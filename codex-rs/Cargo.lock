@@ -1449,8 +1449,6 @@ dependencies = [
  "codex-utils-path-uri",
  "codex-utils-string",
  "codex-verification",
- "dunce",
- "glob",
  "hex",
  "indexmap 2.15.0",
  "memchr",
@@ -1460,7 +1458,6 @@ dependencies = [
  "similar",
  "tempfile",
  "tokio",
- "toml",
  "tracing",
  "uuid",
 ]

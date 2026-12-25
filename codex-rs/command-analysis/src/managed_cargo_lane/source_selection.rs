@@ -21,6 +21,12 @@ use super::configuration::resolved;
 use super::configuration::workspace_excluded;
 use super::configuration::workspace_paths;
 use super::configuration::workspace_root;
+use super::package_graph::GRAPH_MAX_BYTES;
+use super::package_graph::GRAPH_MAX_FILES;
+use super::package_graph::PathBudget;
+use super::package_graph::WorkspaceManifest;
+use super::package_graph::find_workspace_member;
+use super::package_graph::package_name;
 use codex_shell_command::validation::cargo_option;
 use super::is_cargo_program;
 
@@ -95,22 +101,17 @@ pub fn compilation_sources(
     let workspace_manifest = workspace.join("Cargo.toml");
     let mut graph_reads = ConfigReadBudget::default();
     let mut read_manifest = |path: &Path| {
-        read_toml_with_limits(path, &mut graph_reads, 1024, 16 * 1024 * 1024).ok()
+        read_toml_with_limits(path, &mut graph_reads, GRAPH_MAX_FILES, GRAPH_MAX_BYTES).ok()
     };
     let workspace_doc = read_manifest(&workspace_manifest)?;
-    let workspace_dependencies = workspace_doc.get("workspace").and_then(|value| value.get("dependencies"));
+    let workspace_packages = WorkspaceManifest { root: &workspace, doc: &workspace_doc };
     let mut pending = VecDeque::new();
     let direct_doc = (direct_manifest != workspace_manifest)
         .then(|| read_manifest(&direct_manifest))
         .flatten();
     let direct = if direct_manifest == workspace_manifest { Some(&workspace_doc) } else { direct_doc.as_ref() };
-    let mut entries_left = 16_384usize;
-    let mut path_bytes_left = 16 * 1024 * 1024usize;
-    let mut charge = |path: &Path| {
-        entries_left = entries_left.checked_sub(1)?;
-        path_bytes_left = path_bytes_left.checked_sub(path.as_os_str().len())?;
-        Some(())
-    };
+    let mut paths = PathBudget::default();
+    let mut charge = |path: &Path| paths.charge(path);
     for &package in &packages {
         let name = package.split('@').next()?;
         let selected_manifest = if direct.and_then(package_name) == Some(name) {
@@ -127,7 +128,7 @@ pub fn compilation_sources(
             // Preserve the shortcut for named workspace path dependencies, but
             // do not mistake a renamed or excluded dependency for this package.
             let shortcut = (|| {
-                let path = workspace_dependencies?.get(name)?.get("path")?.as_str()?;
+                let path = workspace_packages.dependencies()?.get(name)?.get("path")?.as_str()?;
                 Some(workspace.join(path).join("Cargo.toml"))
             })();
             let mut found = None;
@@ -185,22 +186,11 @@ pub fn compilation_sources(
             collect_target_roots(&doc, &workspace_doc, directory, &targets, &mut charge,
                 &mut roots, &mut target_enumeration_errors)?;
         }
-        let mut tables = vec![&doc];
-        if let Some(targets) = doc.get("target").and_then(toml::Value::as_table) { tables.extend(targets.values()); }
-        for table in tables {
-            for kind in ["dependencies", "build-dependencies", "dev-dependencies"] {
-                if kind == "dev-dependencies" && (!selected || !targets.uses_dev_dependencies()) { continue; }
-                let Some(dependencies) = table.get(kind).and_then(toml::Value::as_table) else { continue; };
-                for (name, dependency) in dependencies {
-                    let inherited = dependency.get("workspace").and_then(toml::Value::as_bool) == Some(true);
-                    let value = if inherited { workspace_dependencies.and_then(|deps| deps.get(name))? } else { dependency };
-                    if let Some(path) = value.get("path").and_then(toml::Value::as_str) {
-                        let path = (if inherited { &workspace } else { directory }).join(path).join("Cargo.toml");
-                        charge(&path)?;
-                        pending.push_back((path, false));
-                    }
-                }
-            }
+        let include_dev = selected && targets.uses_dev_dependencies();
+        for dependency in workspace_packages.local_dependencies(&doc, directory, include_dev)? {
+            let path = dependency.join("Cargo.toml");
+            charge(&path)?;
+            pending.push_back((path, false));
         }
     }
     let mut config_reads = ConfigReadBudget {
@@ -235,90 +225,6 @@ pub fn compilation_sources(
         roots: roots.into_iter().collect(),
         target_enumeration_errors,
     })
-}
-
-fn package_name(doc: &toml::Value) -> Option<&str> {
-    doc.get("package")?.get("name")?.as_str()
-}
-
-enum MemberComponent<'a> {
-    Literal(&'a std::ffi::OsStr),
-    Pattern(glob::Pattern),
-    Recursive,
-}
-
-fn find_workspace_member(
-    workspace: &Path,
-    member: &str,
-    charge: &mut impl FnMut(&Path) -> Option<()>,
-    matches: &mut impl FnMut(&Path) -> bool,
-) -> Option<Option<PathBuf>> {
-    if !member.contains(['*', '?', '[']) {
-        let manifest = workspace.join(member).join("Cargo.toml");
-        charge(&manifest)?;
-        return Some(matches(&manifest).then_some(manifest));
-    }
-    // Validate the complete expression, including placement of recursive **.
-    glob::Pattern::new(member).ok()?;
-    let components = Path::new(member).components().map(|component| {
-        let value = component.as_os_str();
-        let text = value.to_str()?;
-        Some(match text {
-            "**" => MemberComponent::Recursive,
-            text if text.contains(['*', '?', '[']) => MemberComponent::Pattern(glob::Pattern::new(text).ok()?),
-            _ => MemberComponent::Literal(value),
-        })
-    }).collect::<Option<Vec<_>>>()?;
-    // glob::glob buffers/sorts directory entries before yielding a match.
-    // Charge entries as they are read (even if they do not match), and stop
-    // as soon as the package is found rather than materializing the glob.
-    walk_member_glob(workspace, &components, 0, charge, matches)
-}
-
-fn walk_member_glob(
-    directory: &Path,
-    components: &[MemberComponent<'_>],
-    depth: usize,
-    charge: &mut impl FnMut(&Path) -> Option<()>,
-    matches: &mut impl FnMut(&Path) -> bool,
-) -> Option<Option<PathBuf>> {
-    if depth >= 128 { return None; }
-    let Some((component, rest)) = components.split_first() else {
-        let manifest = directory.join("Cargo.toml");
-        charge(&manifest)?;
-        return Some(matches(&manifest).then_some(manifest));
-    };
-    if let MemberComponent::Literal(part) = component {
-        let directory = directory.join(part);
-        charge(&directory)?;
-        return walk_member_glob(&directory, rest, depth + 1, charge, matches);
-    }
-    if matches!(component, MemberComponent::Recursive)
-        && let Some(found) = walk_member_glob(directory, rest, depth + 1, charge, matches)?
-    {
-        return Some(Some(found));
-    }
-    let entries = match std::fs::read_dir(directory) {
-        Ok(entries) => entries,
-        Err(error) if matches!(error.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => return Some(None),
-        Err(_) => return None,
-    };
-    for entry in entries {
-        let entry = entry.ok()?;
-        let path = entry.path();
-        charge(&path)?;
-        if let MemberComponent::Pattern(pattern) = component
-            && !pattern.matches_path(Path::new(&entry.file_name()))
-        {
-            continue;
-        }
-        if !path.is_dir() { continue; }
-        let next = if matches!(component, MemberComponent::Recursive) { components } else { rest };
-        if let Some(found) = walk_member_glob(&path, next, depth + 1, charge, matches)? {
-            return Some(Some(found));
-        }
-    }
-    Some(None)
 }
 
 #[derive(Default)]

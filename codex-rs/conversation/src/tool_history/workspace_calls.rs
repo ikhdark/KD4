@@ -1,6 +1,5 @@
 //! Classify workspace observations and infer their source scope at admission.
 
-mod cargo;
 mod commands;
 
 use std::collections::BTreeSet;
@@ -12,10 +11,13 @@ use codex_command_analysis::command_mutation::command_workspace_access;
 use codex_tools::ToolPayload;
 
 use super::SourceDependencyV1;
-use cargo::cargo_test_dependencies;
 use commands::PlainCommandDependencies;
 use commands::dependencies_for_command;
 use commands::plain_command_source_dependencies;
+
+/// No tool has this name any more. Stored history still holds its results, and
+/// their unknown scope must keep ending with the next edit.
+const RETIRED_CARGO_TEST_TOOL: &str = "cargo_test";
 
 pub fn tool_observes_workspace(tool_identity: &str) -> bool {
     matches!(
@@ -23,7 +25,7 @@ pub fn tool_observes_workspace(tool_identity: &str) -> bool {
         "exec_command"
             | "unified_exec"
             | "write_stdin"
-            | "cargo_test"
+            | RETIRED_CARGO_TEST_TOOL
             | "read_file"
             | "list_files"
     )
@@ -360,9 +362,9 @@ fn source_dependencies_from_arguments(
             })
             .unwrap_or_default();
     }
-    if tool_identity == "cargo_test" {
+    if tool_identity == RETIRED_CARGO_TEST_TOOL {
         *source_scope_complete = false;
-        return cargo_test_dependencies(arguments, cwd);
+        return BTreeSet::new();
     }
     if let Some((command, shell_string)) = dependency_search_command(arguments) {
         use codex_command_analysis::command_preflight::CommandSyntax;

@@ -7,7 +7,6 @@ use std::collections::BTreeSet;
 use std::path::Path;
 
 use super::SourceDependencyV1;
-use super::cargo::cargo_argv_dependencies;
 use super::workspace_path;
 pub(super) use pipeline_stage::PlainCommandDependencies;
 pub(super) use pipeline_stage::plain_command_source_dependencies;
@@ -95,6 +94,16 @@ pub(super) fn dependencies_for_command(
         scopes.push(arg.clone());
     }
     dependencies_for_search_scopes(scopes, cwd)
+}
+
+/// Empty when the scope is unknown.
+fn cargo_argv_dependencies(args: &[String], cwd: &Path) -> BTreeSet<SourceDependencyV1> {
+    let Some(scope) = codex_command_analysis::command_preflight::cargo_package_scope(args, cwd) else {
+        return BTreeSet::new();
+    };
+    let files = scope.files.iter().map(|path| SourceDependencyV1::new(path, false));
+    let directories = scope.directories.iter().map(|path| SourceDependencyV1::new(path, true));
+    files.chain(directories).collect()
 }
 
 fn runner_source_dependencies(

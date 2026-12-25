@@ -284,7 +284,7 @@ pub(super) fn read_config_override(
     }
 }
 
-fn config_exists(path: &Path) -> Result<bool, String> {
+pub(super) fn config_exists(path: &Path) -> Result<bool, String> {
     match std::fs::metadata(path) {
         Ok(_) => Ok(true),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
