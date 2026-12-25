@@ -6,6 +6,7 @@ use super::super::CodexErr;
 use super::super::CodexThread;
 use super::super::JSONRPCErrorError;
 use super::super::Result;
+use super::super::thread_lifecycle::clear_retired_thread_state;
 use super::super::THREAD_SHUTDOWN_TIMEOUT;
 use super::super::ThreadId;
 use super::super::internal_error;
@@ -46,23 +47,16 @@ impl ThreadRequestProcessor {
     }
 
     async fn cleanup_retired_thread_state(&self, thread_id: ThreadId, deleted: bool) {
-        if let Some(queue) = &self.thread_queue_processor {
-            if deleted {
-                queue.retire_deleted_thread(thread_id).await;
-            } else {
-                queue.retire_thread(thread_id).await;
-            }
-        }
         // Only the task owning an unload may release its closing marker.
-        self.outgoing
-            .cancel_requests_for_thread(thread_id, /*error*/ None)
-            .await;
-        self.thread_state_manager
-            .remove_thread_state(thread_id)
-            .await;
-        self.thread_watch_manager
-            .remove_thread(&thread_id.to_string())
-            .await;
+        clear_retired_thread_state(
+            &self.outgoing,
+            &self.thread_state_manager,
+            &self.thread_watch_manager,
+            self.thread_queue_processor.as_ref(),
+            thread_id,
+            deleted,
+        )
+        .await;
     }
 
     pub(super) async fn retire_subtree_thread_runtime(

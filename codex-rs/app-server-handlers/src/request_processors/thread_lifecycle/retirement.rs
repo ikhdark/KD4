@@ -63,6 +63,40 @@ where
     }
 }
 
+/// Clears what app-server keeps for an ID without a loaded thread. The caller holds the
+/// registry lease that keeps a replacement out. Returns the deadline of the status update,
+/// which also bounds a closing broadcast.
+pub(in crate::request_processors) async fn clear_retired_thread_state(
+    outgoing: &OutgoingMessageSender,
+    thread_state_manager: &ThreadStateManager,
+    thread_watch_manager: &ThreadWatchManager,
+    thread_queue_processor: Option<&ThreadQueueRequestProcessor>,
+    thread_id: ThreadId,
+    deleted: bool,
+) -> tokio::time::Instant {
+    if let Some(queue) = thread_queue_processor {
+        if deleted {
+            queue.retire_deleted_thread(thread_id).await;
+        } else {
+            queue.retire_thread(thread_id).await;
+        }
+    }
+    outgoing.forget_dynamic_tool_owner(thread_id).await;
+    outgoing.cancel_requests_for_thread(thread_id, /*error*/ None).await;
+    thread_state_manager.remove_thread_state(thread_id).await;
+    let deadline = tokio::time::Instant::now() + crate::outgoing_message::RESOURCE_DELIVERY_TIMEOUT;
+    if tokio::time::timeout_at(
+        deadline,
+        thread_watch_manager.remove_thread(&thread_id.to_string()),
+    )
+    .await
+    .is_err()
+    {
+        warn!(target: super::LOG_TARGET, %thread_id, "timed out retiring thread watch state");
+    }
+    deadline
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(in crate::request_processors) async fn finish_thread_unload(
     thread_manager: &Arc<ThreadManager>,
@@ -87,31 +121,22 @@ pub(in crate::request_processors) async fn finish_thread_unload(
                 // every await, including release of the old unload marker. No global
                 // thread-map lock is held while consumers or transports retire.
                 if !replacement_present {
-                    if let Some(queue) = thread_queue_processor {
-                        queue.retire_thread(thread_id).await;
-                    }
-                    outgoing.forget_dynamic_tool_owner(thread_id).await;
-                    outgoing.cancel_requests_for_thread(thread_id, /*error*/ None).await;
-                    thread_state_manager.remove_thread_state(thread_id).await;
-                    let deadline = tokio::time::Instant::now()
-                        + crate::outgoing_message::RESOURCE_DELIVERY_TIMEOUT;
-                    let thread_id_string = thread_id.to_string();
-                    if tokio::time::timeout_at(
-                        deadline,
-                        thread_watch_manager.remove_thread(&thread_id_string),
+                    let deadline = clear_retired_thread_state(
+                        outgoing,
+                        thread_state_manager,
+                        thread_watch_manager,
+                        thread_queue_processor,
+                        thread_id,
+                        /*deleted*/ false,
                     )
-                    .await
-                    .is_err()
-                    {
-                        warn!(target: super::LOG_TARGET, %thread_id, "timed out retiring thread watch state");
-                    }
+                    .await;
                     if removed_expected && emit_thread_closed {
                         // The sender owns the remaining budget and records admission or
                         // failure before this exact unload marker and registry lease are released.
                         let outcome = outgoing
                             .send_terminal_broadcast_until(
                                 ServerNotification::ThreadClosed(ThreadClosedNotification {
-                                    thread_id: thread_id_string,
+                                    thread_id: thread_id.to_string(),
                                 }),
                                 deadline,
                             )

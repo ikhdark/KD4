@@ -50,6 +50,7 @@ pub(super) use crate::request_processors::thread_processor::projection::set_thre
 pub(super) use retirement::EvictionCompletion;
 pub(super) use retirement::IdleThreadShutdownResult;
 pub(super) use retirement::THREAD_SHUTDOWN_TIMEOUT;
+pub(super) use retirement::clear_retired_thread_state;
 pub(super) use retirement::finish_thread_unload;
 pub(super) use retirement::retry_owned_thread_retirement;
 pub(super) use retirement::shutdown_idle_thread_for_resume;
