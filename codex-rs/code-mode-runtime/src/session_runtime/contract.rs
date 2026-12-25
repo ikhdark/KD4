@@ -13,6 +13,13 @@ pub(crate) use codex_protocol::ToolName;
 use serde_json::Value as JsonValue;
 use tokio_util::sync::CancellationToken;
 
+const EXPIRED_RESULT: &str = "The terminal result was evicted. \
+    No retained result locator is known; inspect previously retained tool receipts and do not replay effects blindly.";
+const UNKNOWN_CELL: &str = "No retained lifecycle evidence is available for this cell. \
+    It may be unknown, unstarted, or outside retention; absence does not prove completion or safe replay.";
+const ACTIVE_CELL_LIMIT: &str =
+    "code mode has reached its active cell limit; wait for a known dependency or explicitly terminate an unwanted cell before starting another exec";
+
 /// Identifies one execution cell within a session runtime.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub(crate) struct CellId(String);
@@ -195,13 +202,11 @@ pub(crate) fn unavailable_result(cell_id: &str, terminal_state: TerminalState) -
     let (status, message) = match terminal_state {
         TerminalState::Completed | TerminalState::Interrupted => (
             UnavailableStatus::ExpiredResult,
-            "The terminal result was evicted. \
-             No retained result locator is known; inspect previously retained tool receipts and do not replay effects blindly.",
+            EXPIRED_RESULT,
         ),
         TerminalState::Unknown => (
             UnavailableStatus::UnknownCell,
-            "No retained lifecycle evidence is available for this cell. \
-             It may be unknown, unstarted, or outside retention; absence does not prove completion or safe replay.",
+            UNKNOWN_CELL,
         ),
     };
     serde_json::json!({
@@ -257,7 +262,7 @@ impl fmt::Display for Error {
                         "kind": "code_mode_admission_failure",
                         "version": 1,
                         "reason": "active_cell_limit",
-                        "message": "code mode has reached its active cell limit; wait for a known dependency or explicitly terminate an unwanted cell before starting another exec",
+                        "message": ACTIVE_CELL_LIMIT,
                         "started": false,
                         "active_cells": active,
                         "preparing_cells_may_be_unlisted": true,

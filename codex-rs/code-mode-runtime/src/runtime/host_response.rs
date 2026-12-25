@@ -6,6 +6,8 @@ use crate::runtime::RuntimeState;
 use crate::runtime::value::json_to_v8;
 use crate::runtime::value::value_to_error_text;
 
+const COMPLETED_AFTER_DEADLINE: &str = "completed after the nested deadline";
+
 #[derive(Debug)]
 pub(in crate::runtime) enum ToolResponseSettlement {
     Completed,
@@ -55,7 +57,7 @@ pub(in crate::runtime) fn resolve_tool_response(
                 // used by graph recovery, without reporting timely success.
                 let results = serde_json::json!({"completed": {
                     "status": crate::runtime::receipt_status::BatchStatus::Rejected, "value": result,
-                    "reason": "completed after the nested deadline", "retry_safe": false
+                    "reason": COMPLETED_AFTER_DEADLINE, "retry_safe": false
                 }});
                 let results = json_to_v8(&mut tc, &results)
                     .ok_or_else(|| "failed to serialize late tool evidence".to_string())?;

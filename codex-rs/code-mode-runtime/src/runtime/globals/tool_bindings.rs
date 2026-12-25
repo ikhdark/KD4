@@ -15,6 +15,12 @@ use crate::runtime::globals::tool_metadata::tool_description_callback;
 use crate::runtime::globals::tool_metadata::tool_metadata_callback;
 use crate::runtime::globals::tool_metadata::tool_section_callback;
 
+const RESOLVE_TOOL_OPTIONS: &str =
+    "resolve_tool options must be { diagnostic?: boolean, operation?: string, expect_section?: { name: string, text: string } }";
+const NAMESPACE_READ_FAILED: &str = "failed to read tool namespace";
+const TOOL_NAME_ALLOCATION_FAILED: &str = "failed to allocate tool namespace";
+const CALLBACK_INDEX_OUT_OF_RANGE: &str = "tool callback index exceeds u32";
+
 /// Bare call forms the model reaches for inside a cell. Each forwards to the
 /// native `exec_command` nested tool when it is enabled; otherwise calling one throws
 /// a TypeError that names the canonical `tools.<name>(...)` form and the
@@ -135,7 +141,7 @@ pub(super) fn resolve_tool_callback(
             _ => {
                 throw_type_error(
                     scope,
-                    "resolve_tool options must be { diagnostic?: boolean, operation?: string, expect_section?: { name: string, text: string } }",
+                    RESOLVE_TOOL_OPTIONS,
                 );
                 return;
             }
@@ -248,17 +254,17 @@ pub(super) fn build_tools_object<'s>(
     for ((namespace, member), index) in &catalog.namespace_aliases {
         // Namespace aliases never shadow a canonical top-level callable.
         let namespace_key = v8::String::new(scope, namespace)
-            .ok_or_else(|| "failed to allocate tool namespace".to_string())?;
+            .ok_or_else(|| TOOL_NAME_ALLOCATION_FAILED.to_string())?;
         let namespace = if tools.has_own_property(scope, namespace_key.into()) == Some(true) {
             let value = tools
                 .get(scope, namespace_key.into())
-                .ok_or_else(|| "failed to read tool namespace".to_string())?;
+                .ok_or_else(|| NAMESPACE_READ_FAILED.to_string())?;
             if value.is_function() {
                 continue;
             }
             value
                 .to_object(scope)
-                .ok_or_else(|| "failed to read tool namespace".to_string())?
+                .ok_or_else(|| NAMESPACE_READ_FAILED.to_string())?
         } else {
             let namespace = v8::Object::new(scope);
             let null = v8::null(scope);
@@ -279,7 +285,7 @@ fn install_tool_property<'s>(
 ) -> Result<(), String> {
     let key = v8::String::new(scope, name)
         .ok_or_else(|| "failed to allocate tool name".to_string())?;
-    let index = u32::try_from(index).map_err(|_| "tool callback index exceeds u32".to_string())?;
+    let index = u32::try_from(index).map_err(|_| CALLBACK_INDEX_OUT_OF_RANGE.to_string())?;
     let data = v8::Integer::new_from_unsigned(scope, index);
     if object.set_lazy_data_property_with_data(
         scope,
@@ -332,7 +338,7 @@ fn tool_function<'s>(
         .get(tool_index)
         .ok_or_else(|| "missing enabled tool".to_string())?;
     let index =
-        u32::try_from(tool_index).map_err(|_| "tool callback index exceeds u32".to_string())?;
+        u32::try_from(tool_index).map_err(|_| CALLBACK_INDEX_OUT_OF_RANGE.to_string())?;
     let data = v8::Integer::new_from_unsigned(scope, index);
     let template = v8::FunctionTemplate::builder(tool_callback)
         .data(data.into())

@@ -7,6 +7,11 @@ use super::bounded_string;
 use super::copy_string;
 use super::json::has_reserved_json_object_key;
 
+const PYTHON_INDEX_HINT: &str =
+    "\nHint: JavaScript strings use .indexOf(value), not Python's .index(value); a missing match returns -1.";
+const EVIDENCE_UNAVAILABLE: &str =
+    "[evidence unavailable: unserializable or exceeds remaining 16 MiB error-evidence budget]";
+
 // Retained helper evidence is independent of display conversion limits. The
 // existing encoded-output admission still bounds its content/IPC publication.
 const MAX_HELPER_EVIDENCE_BYTES: usize = 16 * 1024 * 1024;
@@ -81,7 +86,7 @@ pub(in crate::runtime) fn value_to_error_text(
     if text.lines().next().is_some_and(|line| {
         line.starts_with("TypeError: ") && line.ends_with(".index is not a function")
     }) {
-        text.push_str("\nHint: JavaScript strings use .indexOf(value), not Python's .index(value); a missing match returns -1.");
+        text.push_str(PYTHON_INDEX_HINT);
     }
     // A guessed tool name is the most common invalid nested call. Name the
     // catalog's candidates instead of returning a bare TypeError.
@@ -165,7 +170,7 @@ pub(in crate::runtime) fn value_to_error_text(
             }
             text.push_str(header);
             text.push_str(serialized.as_deref().unwrap_or(
-                "[evidence unavailable: unserializable or exceeds remaining 16 MiB error-evidence budget]",
+                EVIDENCE_UNAVAILABLE,
             ));
         }
     }

@@ -7,6 +7,9 @@ use super::super::MAX_SESSION_STORED_VALUE_BYTES;
 use super::super::RuntimeState;
 use super::super::value::throw_type_error;
 
+const LIST_KEYS_OPTIONS: &str =
+    "listKeys accepts only {after?: string, limit?: number}. For the next page use listKeys({after: page.next_after}); stop at null.";
+
 pub(in crate::runtime) fn list_keys_callback(
     scope: &mut v8::PinScope<'_, '_>,
     args: v8::FunctionCallbackArguments,
@@ -32,7 +35,7 @@ pub(in crate::runtime) fn list_keys_callback(
             _ => {
                 throw_type_error(
                     scope,
-                    "listKeys accepts only {after?: string, limit?: number}. For the next page use listKeys({after: page.next_after}); stop at null.",
+                    LIST_KEYS_OPTIONS,
                 );
                 return;
             }

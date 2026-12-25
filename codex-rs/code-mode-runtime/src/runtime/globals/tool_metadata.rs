@@ -6,6 +6,9 @@ use crate::runtime::EnabledToolCatalog;
 use crate::runtime::RuntimeState;
 use crate::runtime::value::throw_type_error;
 
+const NO_CONTRACT_SECTIONS: &str = "This contract has no sections; .description is complete.";
+const MISSING_DESCRIPTION: &str = "missing tool description";
+
 pub(in crate::runtime::globals) fn all_tools_callback(
     scope: &mut v8::PinScope<'_, '_>,
     _key: v8::Local<v8::Name>,
@@ -114,7 +117,7 @@ pub(super) fn tool_description_callback(
         .as_ref()
         .and_then(|catalog| index.and_then(|index| catalog.get(index)))
     else {
-        throw_type_error(scope, "missing tool description");
+        throw_type_error(scope, MISSING_DESCRIPTION);
         return;
     };
     match shared_description(scope, codex_code_mode_protocol::contract_core(&tool.description)) {
@@ -138,7 +141,7 @@ pub(super) fn tool_section_callback(
         .as_ref()
         .and_then(|catalog| index.and_then(|index| catalog.get(index)))
     else {
-        throw_type_error(scope, "missing tool description");
+        throw_type_error(scope, MISSING_DESCRIPTION);
         return;
     };
     let requested = args.get(0).is_string().then(|| args.get(0).to_rust_string_lossy(scope));
@@ -152,7 +155,7 @@ pub(super) fn tool_section_callback(
             let names = codex_code_mode_protocol::contract_section_names(&tool.description)
                 .collect::<Vec<_>>();
             unknown = if names.is_empty() {
-                "This contract has no sections; .description is complete.".to_string()
+                NO_CONTRACT_SECTIONS.to_string()
             } else {
                 format!("Sections of this contract: {}.", names.join(", "))
             };

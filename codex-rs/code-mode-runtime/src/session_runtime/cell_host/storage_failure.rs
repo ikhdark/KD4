@@ -3,6 +3,11 @@
 use crate::runtime::stored_value_limit_message;
 use super::super::CellEvent;
 
+const RECOVER_REJECTED_COMMIT: &str =
+    "inspect retained nested call receipts; recompute only the rejected named-state transaction";
+const RECOVER_UNKNOWN_COMMIT: &str =
+    "inspect current named state and retained nested call receipts; durability is unconfirmed, so do not assume a rejected transaction or replay the cell";
+
 pub(super) fn snapshot_precommit_timeout(event: CellEvent) -> CellEvent {
     storage_failure_event(
         event,
@@ -38,9 +43,9 @@ pub(super) fn storage_failure_event_with_status(
         } => {
             let recovery = match status {
                 StoreCommitFailure::Rejected =>
-                    "inspect retained nested call receipts; recompute only the rejected named-state transaction",
+                    RECOVER_REJECTED_COMMIT,
                 StoreCommitFailure::Unknown =>
-                    "inspect current named state and retained nested call receipts; durability is unconfirmed, so do not assume a rejected transaction or replay the cell",
+                    RECOVER_UNKNOWN_COMMIT,
             };
             // This is a rejected local transaction, not rollback of nested
             // tools, or an uncertain durable publication of committed values.

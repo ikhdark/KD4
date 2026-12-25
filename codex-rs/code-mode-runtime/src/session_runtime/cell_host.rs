@@ -39,6 +39,9 @@ use storage_failure::storage_failure_event;
 use storage_failure::storage_failure_event_with_status;
 use storage_failure::storage_rejected_event;
 
+const STORE_CONFLICT: &str =
+    "code-mode store conflict: another cell changed a read or written key; no stored values from this cell were committed. Nested tool effects may already have occurred; do not replay the cell blindly.";
+
 // Bound durable preparation across sessions, not just through each session's
 // one-at-a-time commit gate. Charge estimated additional resident output.
 const SNAPSHOT_PREP_BYTES_LIMIT: usize = 384 * 1024 * 1024;
@@ -190,7 +193,7 @@ impl<D: SessionRuntimeDelegate> CellHost for RuntimeCellHost<D> {
         let conflicting_write = conflicts.values().any(|(_, write)| *write);
         let conflicting_read = conflicts.values().any(|(read, _)| *read);
         let event = if conflicting_write || conflicting_read {
-            let mut event = storage_failure_event(event, "code-mode store conflict: another cell changed a read or written key; no stored values from this cell were committed. Nested tool effects may already have occurred; do not replay the cell blindly.".into());
+            let mut event = storage_failure_event(event, STORE_CONFLICT.into());
             if let CellEvent::Completed {
                 error_text: Some(error),
                 ..

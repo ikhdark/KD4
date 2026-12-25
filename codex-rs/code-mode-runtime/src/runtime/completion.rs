@@ -21,6 +21,8 @@ use super::receipt_status::BatchStatus;
 use super::value;
 use super::value::value_to_error_text;
 
+const CHECK_STORED_KEYS: &str = "Check listKeys() before reusing stored data.";
+
 pub(super) extern "C" fn promise_rejected(message: v8::PromiseRejectMessage) {
     v8::callback_scope!(unsafe scope, &message);
     let promise = v8::Global::new(scope, message.get_promise());
@@ -226,7 +228,7 @@ pub(super) fn send_result(
         });
         if let Some(key) = missing.next() && missing.next().is_none() {
             error.push_str(&format!(
-                "\nload({key:?}) returned undefined. Check listKeys() before reusing stored data."
+                "\nload({key:?}) returned undefined. {CHECK_STORED_KEYS}"
             ));
         }
     }

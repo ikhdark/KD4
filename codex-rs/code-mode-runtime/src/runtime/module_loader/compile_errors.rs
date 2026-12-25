@@ -5,6 +5,15 @@ use super::INVALID_REGEX;
 use super::MAIN_MODULE;
 use super::script_origin;
 
+const TOP_LEVEL_RETURN_HINT: &str =
+    "This cell is an ES module and does not compile as a function body either. Use if/else to guard the remaining work, or return inside an awaited async function.";
+const REGEX_CLASS_HINT: &str =
+    r"Check the closing / and any open character class. In a regex literal, \[ matches [; \\[ can open a class that hides the closing /.";
+const REGEX_GROUP_HINT: &str =
+    r"In a regex literal, \( and \) match parentheses. Outside a class, \\( matches a backslash and opens a group.";
+const REGEX_SLASH_HINT: &str =
+    r"Check the / after the opening parenthesis. An unescaped / ends a regex literal; use \/\/ to match //.";
+
 /// Verify a local diagnostic with the same parser, not a bracket counter
 /// (strings, regex literals and template expressions have different rules).
 /// Never instantiate a candidate or silently choose between valid edits.
@@ -50,20 +59,20 @@ pub(super) fn missing_closer(
 
 pub(super) fn compile_error_hint(message: &str) -> Option<&'static str> {
     if message == ILLEGAL_RETURN {
-        return Some("This cell is an ES module and does not compile as a function body either. Use if/else to guard the remaining work, or return inside an awaited async function.");
+        return Some(TOP_LEVEL_RETURN_HINT);
     }
     // Literals with one possible reading have already compiled. Explain the rest
     // from V8's diagnostic without rewriting or re-evaluating the cell.
     let regex = message.strip_prefix(INVALID_REGEX)?;
     match regex {
         _ if regex == "missing /" || regex.contains(r"\\[") => Some(
-            r"Check the closing / and any open character class. In a regex literal, \[ matches [; \\[ can open a class that hides the closing /.",
+            REGEX_CLASS_HINT,
         ),
         _ if regex.contains(r"\\(") || regex.contains(r"\\)") => Some(
-            r"In a regex literal, \( and \) match parentheses. Outside a class, \\( matches a backslash and opens a group.",
+            REGEX_GROUP_HINT,
         ),
         _ if regex.ends_with("(/: Unterminated group") => Some(
-            r"Check the / after the opening parenthesis. An unescaped / ends a regex literal; use \/\/ to match //.",
+            REGEX_SLASH_HINT,
         ),
         _ => None,
     }

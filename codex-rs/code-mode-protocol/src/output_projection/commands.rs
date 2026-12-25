@@ -6,6 +6,9 @@ use crate::RetrievalAvailability;
 use crate::command_outcome::ExecutionState;
 use serde_json::Map;
 
+const COMPACT_ROOTS: &str =
+    "routine launch fields omitted; the result object keeps the full receipt";
+
 // A projection may use the declared state without certifying process exit.
 // Checks requiring corroboration must still inspect process_exited separately.
 pub(super) fn exited_without_handle(raw: &Value) -> bool {
@@ -189,7 +192,7 @@ pub fn routine_launch_receipt(receipt: &Value) -> Option<Value> {
     }
     Some(serde_json::json!({
         "roots": compact,
-        "compact": "routine launch fields omitted; the result object keeps the full receipt",
+        "compact": COMPACT_ROOTS,
     }))
 }
 

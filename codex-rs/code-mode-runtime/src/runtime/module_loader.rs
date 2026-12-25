@@ -13,6 +13,9 @@ use compile_errors::compile_error_hint;
 use compile_errors::compile_error_location;
 use compile_errors::missing_closer;
 
+const CHECK_GROUPING: &str = "Check the grouping; no corrected code was run.";
+const ONE_BACKSLASH: &str = "A regex literal takes one backslash.";
+
 // Child modules log under this module's path, so existing log filters keep matching.
 pub(super) const LOG_TARGET: &str = module_path!();
 
@@ -65,7 +68,7 @@ pub(super) fn evaluate_main_module(
             && let Some(closing) = missing_closer(&mut tc, source_text, offset, &text)
         {
             text.push_str(&format!(
-                "\nInserting `{closing}` immediately before the caret parses as a module. Check the grouping; no corrected code was run."
+                "\nInserting `{closing}` immediately before the caret parses as a module. {CHECK_GROUPING}"
             ));
         }
         text
@@ -127,7 +130,7 @@ fn compile_with_single_escapes<'s>(
             state.edit_source = String::from_utf16(&source).ok();
             state.emit_output(FunctionCallOutputContentItem::InputText {
                 text: format!(
-                    "{REGEX_ESCAPES_CORRECTED_NOTICE}{}. A regex literal takes one backslash.",
+                    "{REGEX_ESCAPES_CORRECTED_NOTICE}{}. {ONE_BACKSLASH}",
                     readings.join("; ")
                 ),
             });

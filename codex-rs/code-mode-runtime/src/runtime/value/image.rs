@@ -7,6 +7,9 @@ use super::copy_string;
 use super::throw_type_error;
 use crate::runtime::RuntimeState;
 
+const HELPER_KEYS_ALLOCATION_FAILED: &str = "failed to allocate image helper keys";
+const HELPER_KEY_ALLOCATION_FAILED: &str = "failed to allocate image helper key";
+
 const IMAGE_HELPER_EXPECTS_MESSAGE: &str = "image expects a non-empty image URL string, an object with image_url and optional detail, or a raw MCP image block";
 const REMOTE_IMAGE_URL_ERROR: &str = "Tool call failed: remote image URLs are not supported in tool outputs. Pass a base64 data URI instead";
 const INVALID_IMAGE_URL_ERROR: &str =
@@ -117,7 +120,7 @@ fn parse_non_mcp_output_image(
     object: v8::Local<'_, v8::Object>,
 ) -> Result<Option<(String, Option<String>)>, ImageOutputError> {
     let image_url_key = v8::String::new(scope, "image_url")
-        .ok_or_else(|| "failed to allocate image helper keys".to_string())?;
+        .ok_or_else(|| HELPER_KEYS_ALLOCATION_FAILED.to_string())?;
     let Some(image_url) = object.get(scope, image_url_key.into()) else {
         return Ok(None);
     };
@@ -128,7 +131,7 @@ fn parse_non_mcp_output_image(
         .map_err(|_| IMAGE_HELPER_EXPECTS_MESSAGE.to_string())?;
     let image_url = copy_image_url(scope, image_url, 0)?;
     let detail_key = v8::String::new(scope, "detail")
-        .ok_or_else(|| "failed to allocate image helper keys".to_string())?;
+        .ok_or_else(|| HELPER_KEYS_ALLOCATION_FAILED.to_string())?;
     let detail = parse_image_detail_value(scope, object.get(scope, detail_key.into()))?;
     Ok(Some((image_url, detail)))
 }
@@ -139,7 +142,7 @@ fn image_property<'s>(
     key: &str,
 ) -> Result<v8::Local<'s, v8::Value>, String> {
     let key = v8::String::new(scope, key)
-        .ok_or_else(|| "failed to allocate image helper key".to_string())?;
+        .ok_or_else(|| HELPER_KEY_ALLOCATION_FAILED.to_string())?;
     object
         .get(scope, key.into())
         .ok_or_else(|| "failed to read image helper property".to_string())
@@ -194,7 +197,7 @@ fn parse_mcp_output_image(
     let meta = image_property(scope, object, "_meta")?;
     let detail = if let Ok(meta) = v8::Local::<v8::Object>::try_from(meta) {
         let key = v8::String::new(scope, CODEX_IMAGE_DETAIL_META_KEY)
-            .ok_or_else(|| "failed to allocate image helper key".to_string())?;
+            .ok_or_else(|| HELPER_KEY_ALLOCATION_FAILED.to_string())?;
         let detail = meta.get(scope, key.into());
         match detail.and_then(|d| v8::Local::<v8::String>::try_from(d).ok()) {
             Some(detail) => bounded_string(scope, detail, 8)

@@ -24,6 +24,11 @@ use focused_contracts::focused_root_notice;
 use focused_contracts::group_operation;
 use focused_contracts::unique_output_variant;
 
+const RAW_BYTE_RANGES_REFERENCE: &str =
+    " For original-byte reads, see `section(\"raw_byte_ranges\")`.";
+const INTERACT_ARGUMENTS: &str = "In the `arguments` of `manage_process` operation `interact`: ";
+const BUNDLE_HEADER: &str = "exec tool declarations:\n```ts\n";
+
 /// First words of the read_file paragraph served as its `raw_byte_ranges` section.
 pub const RAW_BYTE_RANGES_OPENING: &str = "For raw binary inspection ";
 
@@ -192,7 +197,7 @@ fn render_code_mode_sample_for_definition(definition: &ToolDefinition) -> String
         // stays in details instead of fitting separately into the compact core.
         prose = prose.replacen(
             &format!("\n\n{raw_bytes}"),
-            " For original-byte reads, see `section(\"raw_byte_ranges\")`.",
+            RAW_BYTE_RANGES_REFERENCE,
             1,
         ).into();
     }
@@ -227,7 +232,7 @@ fn render_code_mode_sample_for_definition(definition: &ToolDefinition) -> String
                 .and_then(|properties| properties.get(field))
             {
                 let prefix = if definition.tool_name.name == "manage_process" {
-                    "In the `arguments` of `manage_process` operation `interact`: "
+                    INTERACT_ARGUMENTS
                 } else {
                     ""
                 };
@@ -317,7 +322,7 @@ pub fn render_code_mode_tool_bundle(definitions: &[ToolDefinition]) -> String {
             ));
         }
     }
-    output.push_str("exec tool declarations:\n```ts\n");
+    output.push_str(BUNDLE_HEADER);
     append_type_preamble(&mut output, result_envelope, &aliases);
     let mut declarations = Vec::with_capacity(definitions.len());
     for (definition, (input_type, output_type)) in definitions.iter().zip(types) {

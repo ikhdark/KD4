@@ -50,6 +50,9 @@ use crate::session_runtime::CreateCellRequest as CellRequest;
 use crate::session_runtime::ObserveMode;
 use crate::session_runtime::OutputItem;
 
+const WAIT_IDLE: &str =
+    "Code-mode wait idle for 10 minutes without output or a nested-call completion. The cell is still running, not terminated. Inspect its state before waiting again; do not restart uncertain work.";
+
 const STATE_CHANGE_COMPLETION_GRACE: Duration = Duration::from_millis(500);
 const DECISION_IDLE_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 // Only one observer is active; bound queued arrival bursts independently of runtime events.
@@ -231,7 +234,7 @@ async fn run_cell<H: CellHost>(
                 yield_timer = None;
                 if matches!(observer.as_ref().map(|observer| observer.mode), Some(ObserveMode::Decision)) {
                     content_items.push(OutputItem::Text {
-                        text: "Code-mode wait idle for 10 minutes without output or a nested-call completion. The cell is still running, not terminated. Inspect its state before waiting again; do not restart uncertain work.".to_string(),
+                        text: WAIT_IDLE.to_string(),
                     });
                 }
                 finish_yield_delivery(

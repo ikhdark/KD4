@@ -14,6 +14,10 @@ use codex_protocol::ToolName;
 use serde_json::Value as JsonValue;
 pub(super) use script_resolution::ResolutionStatus;
 
+const WHOLE_HANDLE_PASSED: &str = "This call was not dispatched: received a whole tool handle. \
+    Pass the original continuation.arguments ({ operation, arguments }) instead. \
+    Poll options belong inside continuation.arguments.arguments.";
+
 #[derive(Default)]
 pub(crate) struct EnabledToolCatalog {
     pub(super) tools: Vec<EnabledToolMetadata>,
@@ -198,9 +202,7 @@ impl EnabledToolCatalog {
                 && group["operation"].as_str().is_some_and(|op| operations.contains_key(op))
                 && group["arguments"].is_object()
             {
-                return Err("This call was not dispatched: received a whole tool handle. \
-                    Pass the original continuation.arguments ({ operation, arguments }) instead. \
-                    Poll options belong inside continuation.arguments.arguments.".into());
+                return Err(WHOLE_HANDLE_PASSED.into());
             }
             return Err("native group operation must be a string".into());
         };

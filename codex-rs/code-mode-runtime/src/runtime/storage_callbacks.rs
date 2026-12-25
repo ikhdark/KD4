@@ -15,6 +15,12 @@ pub(super) use expired_search_keys::expired_search_keys_callback;
 pub(super) use list_keys::list_keys_callback;
 pub(super) use snapshot_bytes::snapshot_bytes;
 
+const REQUIRED_EVIDENCE_TOO_LARGE: &str =
+    "Required hidden evidence did not fit; the value was not stored.";
+const ENTRY_LIMIT_ADVICE: &str =
+    "Reuse an existing key or delete only an obsolete one. Preserve results; do not rerun producers.";
+const STAGED_WRITES_ADVICE: &str = "If the cell fails, none of its staged writes commit.";
+
 pub(super) fn store_callback(
     scope: &mut v8::PinScope<'_, '_>,
     args: v8::FunctionCallbackArguments,
@@ -87,7 +93,7 @@ pub(super) fn store_callback(
     let (presentation, required) =
         super::output_projection::capture_stored_presentation(scope, value).unwrap_or_default();
     if required && presentation.is_none() {
-        reject_value_limit(scope, "Required hidden evidence did not fit; the value was not stored.");
+        reject_value_limit(scope, REQUIRED_EVIDENCE_TOO_LARGE);
         return;
     }
     if scope.is_execution_terminating() {
@@ -162,7 +168,7 @@ fn reject_store_admission(scope: &mut v8::PinScope<'_, '_>, entry_limit: bool) {
     {
         state.storage_limit_rejected = true;
         throw_type_error(scope, &format!(
-            "Session storage has {MAX_SESSION_STORED_VALUES} entries; a new key cannot fit. Reuse an existing key or delete only an obsolete one. Preserve results; do not rerun producers."
+            "Session storage has {MAX_SESSION_STORED_VALUES} entries; a new key cannot fit. {ENTRY_LIMIT_ADVICE}"
         ));
     } else {
         reject_storage_limit(scope);
@@ -178,7 +184,7 @@ fn reject_value_limit(scope: &mut v8::PinScope<'_, '_>, cause: &str) {
         format!("{} bytes across {} entries, including staged writes", state.total_stored_value_bytes, state.stored_values.len())
     }).unwrap_or_default();
     throw_type_error(scope, &format!(
-        "{} {cause} Usage: {usage}. If the cell fails, none of its staged writes commit.",
+        "{} {cause} Usage: {usage}. {STAGED_WRITES_ADVICE}",
         stored_value_limit_message()
     ));
 }

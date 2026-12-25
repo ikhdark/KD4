@@ -7,6 +7,12 @@ use crate::output_projection::encoded_json_len;
 use serde_json::Map;
 use serde_json::json;
 
+const INVALID_REPLACE_OPENING: &str = "Invalid codex-replace in ";
+const INVALID_REPLACE_REASON: &str =
+    ": every chunk must be count-guarded; do not mix with line hunks";
+const PATCH_EXCERPT_OPENING: &str = "\nExpected patch excerpt (bounded;";
+const COMMITTED_SUMMARY_HEADER: &str = "Success. Updated the following files:\n";
+
 const VERIFICATION_PREFIX: &str = "apply_patch verification failed: ";
 
 fn refused_without_effects(raw: &Value) -> bool {
@@ -75,9 +81,9 @@ pub(super) fn patch_without_repeated_summary(raw: &Value) -> Option<Value> {
         }
         if owner_diagnostic == Some(diagnostic)
             && let Some((reason, source)) = diagnostic.split_once("\nFile: ")
-            && reason.starts_with("Invalid codex-replace in ")
-            && reason.ends_with(": every chunk must be count-guarded; do not mix with line hunks")
-            && let Some((identity, _)) = source.split_once("\nExpected patch excerpt (bounded;")
+            && reason.starts_with(INVALID_REPLACE_OPENING)
+            && reason.ends_with(INVALID_REPLACE_REASON)
+            && let Some((identity, _)) = source.split_once(PATCH_EXCERPT_OPENING)
         {
             projected["tool_failure"]["details"]["owner_diagnostic"] =
                 Value::String(format!("{reason}\nFile: {identity}"));
@@ -159,7 +165,7 @@ pub(super) fn reference_printed_patch_conflict_duplicates(raw: &Value, projected
 /// The generic summary names each file as the patch wrote it, while the delta
 /// carries resolved paths. Lines must match the delta's kinds and order.
 fn generic_patch_summary(text: &str, changes: &[Value]) -> bool {
-    let Some(lines) = text.strip_prefix("Success. Updated the following files:\n") else {
+    let Some(lines) = text.strip_prefix(COMMITTED_SUMMARY_HEADER) else {
         return false;
     };
     let lines = match lines.strip_suffix('\n') {

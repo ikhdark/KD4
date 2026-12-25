@@ -5,6 +5,9 @@ use serde_json::Value;
 
 use super::evidence_sequence::pack_evidence_sequence;
 
+const UNEXPLORED_SHAPE: &str = "script: unexplored is an array of {path, reason, ...}";
+const ENTRIES_SHAPE: &str = "script: entries is an array of {path, kind, ...}";
+
 pub(super) fn is_listing_tool(tool: &ToolName) -> bool {
     // The native inspect_files list operation and its standalone compatibility
     // tool both have plain registered names. An MCP tool can reuse either name.
@@ -27,7 +30,7 @@ pub(super) fn compact_listing_cutoffs(raw: &Value) -> Option<Value> {
     let mut table = pack_evidence_sequence(stops)?;
     let shared = take_shared_listing_columns(&mut table, &["path"])?;
     table["shared"] = shared;
-    listing_table(&raw["unexplored"], table, "script: unexplored is an array of {path, reason, ...}")
+    listing_table(&raw["unexplored"], table, UNEXPLORED_SHAPE)
 }
 
 pub(super) fn compact_listing_entries(raw: &Value) -> Option<Value> {
@@ -83,7 +86,7 @@ pub(super) fn compact_listing_entries(raw: &Value) -> Option<Value> {
     if let Some(shared) = take_shared_listing_columns(&mut table, &["path", "metadata"]) {
         table["shared"] = shared;
     }
-    listing_table(&raw["entries"], table, "script: entries is an array of {path, kind, ...}")
+    listing_table(&raw["entries"], table, ENTRIES_SHAPE)
 }
 
 // Label the display before the rows: stored results still expose the original

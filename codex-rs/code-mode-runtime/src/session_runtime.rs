@@ -46,6 +46,11 @@ use crate::cell_actor::CellHandle;
 use crate::cell_actor::CellState;
 use crate::runtime::StoredValue;
 
+const PERSISTENCE_NOT_ENABLED: &str =
+    "Named-state persistence was not enabled: existing values or active cells must be preserved. This cell runs with in-memory state only; it is not durable across restart.";
+const DURABLE_CELL_IDS_OVERLAP: &str =
+    "durable cell IDs overlap cells already observed in this runtime; enable persistence before starting cells; no live state was replaced";
+
 type RuntimeEventFuture = Pin<Box<dyn Future<Output = Result<CellEvent, Error>> + Send + 'static>>;
 type CachedToolCatalog = (
     Arc<[codex_code_mode_protocol::ToolDefinition]>,
@@ -348,7 +353,7 @@ impl<D: SessionRuntimeDelegate> SessionRuntime<D> {
                         .map_err(|error| Error::Runtime(error.to_string()))?))
         {
             return Ok(Some(
-                "Named-state persistence was not enabled: existing values or active cells must be preserved. This cell runs with in-memory state only; it is not durable across restart.",
+                PERSISTENCE_NOT_ENABLED,
             ));
         }
         let state = self.inner.durable_state.get_or_try_init(|| async {
@@ -385,7 +390,7 @@ impl<D: SessionRuntimeDelegate> SessionRuntime<D> {
                 same_namespace && cell_id_sequence(id).is_some_and(|id| id < allocated_before)
             }) {
                 return Err(Error::Runtime(
-                    "durable cell IDs overlap cells already observed in this runtime; enable persistence before starting cells; no live state was replaced".into()
+                    DURABLE_CELL_IDS_OVERLAP.into()
                 ));
             }
             *self.inner.restored_cell_ids.lock()

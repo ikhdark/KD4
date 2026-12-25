@@ -42,6 +42,8 @@ use plans::plan_receipt;
 use tool_names::is_command_tool;
 use tool_names::is_read_tool;
 
+const JSON_MIRROR_OMITTED: &str = "[Exact JSON mirror omitted; see structuredContent.]";
+
 /// Display-only envelope projection, never for execution or storage.
 /// Only known tool envelopes qualify; arbitrary user JSON must not be rewritten.
 pub fn model_visible_tool_result(tool: &ToolName, raw: &Value) -> Option<Value> {
@@ -158,7 +160,7 @@ pub fn model_visible_tool_result(tool: &ToolName, raw: &Value) -> Option<Value> 
                 .map(|(key, value)| (key.clone(), value.clone()))
                 .collect::<serde_json::Map<_, _>>();
             reference.insert("text".into(), Value::String(
-                "[Exact JSON mirror omitted; see structuredContent.]".to_string(),
+                JSON_MIRROR_OMITTED.to_string(),
             ));
             Some(Value::Object(reference))
         }).collect();

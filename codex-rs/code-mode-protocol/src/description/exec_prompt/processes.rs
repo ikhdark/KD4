@@ -1,18 +1,23 @@
 //! Command dispatch, collection, and the separate wait tool.
 
+const NESTED_COMMANDS: &str =
+    r#"Nested tools: const r = await tools.exec_command({program:"rg",args:["-n","pattern","src"]}); text(r); console.log aliases text. Use `program`/`args` for a known executable and literal arguments; use `cmd` when shell syntax or shell builtins are needed."#;
+const COMMAND_RESULTS: &str = r#"- exec_command waits for the command: r.output is display text and r.exit_code its status; a nonzero exit returns a receipt and does not throw. If r.session_id is present, collect it with `await await_command(r)` before treating the result as final. Require a successful finished receipt before dependent work.
+"#;
+const NO_NESTED_COMMANDS: &str = concat!(
+    "No native `exec_command` is registered. ",
+    "`console.log` aliases `text`.",
+);
+
 pub(super) fn guidance(has_nested_exec_command: bool) -> (&'static str, &'static str) {
     if has_nested_exec_command {
         (
-            r#"Nested tools: const r = await tools.exec_command({program:"rg",args:["-n","pattern","src"]}); text(r); console.log aliases text. Use `program`/`args` for a known executable and literal arguments; use `cmd` when shell syntax or shell builtins are needed."#,
-            r#"- exec_command waits for the command: r.output is display text and r.exit_code its status; a nonzero exit returns a receipt and does not throw. If r.session_id is present, collect it with `await await_command(r)` before treating the result as final. Require a successful finished receipt before dependent work.
-"#,
+            NESTED_COMMANDS,
+            COMMAND_RESULTS,
         )
     } else {
         (
-            concat!(
-                "No native `exec_command` is registered. ",
-                "`console.log` aliases `text`.",
-            ),
+            NO_NESTED_COMMANDS,
             "",
         )
     }

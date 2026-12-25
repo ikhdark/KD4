@@ -4,6 +4,11 @@ use serde_json::Value as JsonValue;
 
 use crate::description::tool_definition::ToolDefinition;
 
+const SELECTION_RECEIPT_GUIDANCE: &str =
+    "Content selection, not audit_only. Check continuation_stop.resumable and remaining_selectors on incomplete delivery. Each results[] row echoes selector; canonical_range uses half-open source bytes. For search-specific value fields see result.";
+const CHECKLIST_FIELDS_GUIDANCE: &str =
+    "Checklist field schemas, not standalone arguments. Follow the action and revision rules in the core and arguments sections.";
+
 pub(super) fn focused_root_notice(
     fragment: &JsonValue,
     label: &str,
@@ -114,7 +119,7 @@ pub(super) fn add_focused_contracts<'a>(
                 *needs_output_root |= referenced;
                 let suffix = if receipt_hint.is_empty() { row_hint } else { receipt_hint };
                 sections.push(("selection_receipt", format!(
-                    "Content selection, not audit_only. Check continuation_stop.resumable and remaining_selectors on incomplete delivery. Each results[] row echoes selector; canonical_range uses half-open source bytes. For search-specific value fields see result.\nReceipt fields: {receipt}\nNon-search results[] fields: {row}{suffix}"
+                    "{SELECTION_RECEIPT_GUIDANCE}\nReceipt fields: {receipt}\nNon-search results[] fields: {row}{suffix}"
                 )));
             }
         }
@@ -143,7 +148,7 @@ pub(super) fn add_focused_contracts<'a>(
                     if let Some(fields) = selected_properties(properties, keys) {
                         let suffix = focused_root_notice(&fields, "input_schema", needs_input_root);
                         sections.push((label, format!(
-                            "Checklist field schemas, not standalone arguments. Follow the action and revision rules in the core and arguments sections.\n{fields}{suffix}"
+                            "{CHECKLIST_FIELDS_GUIDANCE}\n{fields}{suffix}"
                         )));
                     }
                 }

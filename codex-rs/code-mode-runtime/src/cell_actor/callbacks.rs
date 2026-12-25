@@ -17,6 +17,9 @@ use super::CellToolCall;
 use crate::TaskFailureHandler;
 use crate::runtime::RuntimeCommand;
 
+const COMPLETED_AFTER_TIMEOUT: &str =
+    "; completed evidence is in error.results.completed.value; do not replay its effects";
+
 const CALLBACK_CANCELLATION_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
 const NOTIFICATION_DELIVERY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
@@ -119,7 +122,7 @@ fn deadline_failure(
     };
     if completed {
         if failure.code == ToolFailureCode::TimedOut {
-            failure.message.push_str("; completed evidence is in error.results.completed.value; do not replay its effects");
+            failure.message.push_str(COMPLETED_AFTER_TIMEOUT);
         }
         failure = failure.with_completed_execution();
     }

@@ -2,6 +2,11 @@
 
 use super::EnabledToolCatalog;
 
+const RESOLVE_WITH_DISCOVERY: &str =
+    "Resolve an exact candidate with resolve_tool(name); check ALL_TOOL_NAMES or use tool_search for discovery. No tool was invoked.";
+const RESOLVE_FROM_NAMES: &str =
+    "Check ALL_TOOL_NAMES and resolve an exact candidate with resolve_tool(name). No tool was invoked.";
+
 #[derive(serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(in crate::runtime) enum ResolutionStatus {
@@ -108,9 +113,9 @@ impl EnabledToolCatalog {
             "omitted_candidate_count": total.saturating_sub(candidates.len()),
             "candidates": candidates,
             "recovery": if self.native_index("tool_search").is_some() {
-                "Resolve an exact candidate with resolve_tool(name); check ALL_TOOL_NAMES or use tool_search for discovery. No tool was invoked."
+                RESOLVE_WITH_DISCOVERY
             } else {
-                "Check ALL_TOOL_NAMES and resolve an exact candidate with resolve_tool(name). No tool was invoked."
+                RESOLVE_FROM_NAMES
             }
         })
     }

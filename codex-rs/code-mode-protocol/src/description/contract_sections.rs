@@ -12,6 +12,11 @@ use super::metadata::DECLARATION_HEADER;
 use super::metadata::append_single_declaration;
 use super::metadata::render_definition_declaration;
 
+const ARGUMENTS_IN_SECTION: &str = "type ToolArguments = unknown; // See section(\"arguments\").\n";
+const RESULT_IN_SECTION: &str = "type ToolResult = unknown; // See section(\"result\").\n";
+const DETAIL_SECTIONS_HEADING: &str =
+    "\n\nDetail sections: use `resolve_tool(name).section()` for the full index and `text(resolve_tool(name).section(\"<section>\"))` to print one. Available: ";
+
 /// Divides the core from its sections inside the one `description` string V1 hosts transport.
 const SECTION_SEPARATOR: char = '\u{1e}';
 /// Contracts up to this size stay whole: splitting them would only add a lookup.
@@ -142,10 +147,10 @@ pub(super) fn render_sectioned_contract(parts: ContractParts<'_>) -> String {
     core.push_str(&core_prose);
     core.push_str(DECLARATION_HEADER);
     if !inline_input {
-        core.push_str("type ToolArguments = unknown; // See section(\"arguments\").\n");
+        core.push_str(ARGUMENTS_IN_SECTION);
     }
     if !inline_result {
-        core.push_str("type ToolResult = unknown; // See section(\"result\").\n");
+        core.push_str(RESULT_IN_SECTION);
     } else if let Some(envelope) = parts.result_envelope {
         core.push_str(envelope);
     }
@@ -168,7 +173,7 @@ pub(super) fn render_sectioned_contract(parts: ContractParts<'_>) -> String {
         core = FULL_CORE_NOTICE.to_owned();
     }
     if !sections.is_empty() {
-        core.push_str("\n\nDetail sections: use `resolve_tool(name).section()` for the full index and `text(resolve_tool(name).section(\"<section>\"))` to print one. Available: ");
+        core.push_str(DETAIL_SECTIONS_HEADING);
         for (index, (name, _)) in sections.iter().enumerate() {
             let separator = if index == 0 { "" } else { ", " };
             if core.len() + separator.len() + name.len() + 5 > WHOLE_CONTRACT_BYTES {

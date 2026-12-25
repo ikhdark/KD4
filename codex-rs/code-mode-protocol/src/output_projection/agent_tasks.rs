@@ -9,6 +9,8 @@ use serde_json::Value;
 pub(super) use grouped_findings::grouped_findings_without_repeated_evidence;
 pub(super) use submission_receipt::compact_submitted_receipt;
 
+const CAPSULE_DISPLAY_ONLY: &str = "script value is the capsule JSON string";
+
 /// The multi-agent task read under any configured non-MCP namespace, under its
 /// plain name (no namespace tools), or in its rendered nested-result name.
 /// Code Mode's runtime display recipes (code-mode-runtime tool_result_to_v8)
@@ -67,7 +69,7 @@ pub(super) fn task_without_repeated_capsule_values(raw: &Value) -> Option<Value>
     // Display only: scripts, storage and /task/assignment recovery return the
     // capsule's JSON string, never this object's paths.
     projected["task"]["assignment"]["task_capsule"] = serde_json::json!({
-        "display_only": "script value is the capsule JSON string",
+        "display_only": CAPSULE_DISPLAY_ONLY,
         "sha256": hex::encode(<sha2::Sha256 as sha2::Digest>::digest(text.as_bytes())),
         "bytes": text.len(),
         "same_as_assignment": same,

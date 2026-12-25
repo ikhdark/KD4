@@ -34,6 +34,8 @@ use crate::session_runtime::CellEvent;
 use crate::session_runtime::cell_id_sequence;
 use crate::session_runtime::terminal::TERMINAL_CELL_CACHE_CAPACITY;
 
+const CELL_ID_SPACE_EXHAUSTED: &str = "durable cell ID space exhausted";
+
 fn restore_stored_value(
     key: &str,
     value: &RawValue,
@@ -320,14 +322,14 @@ impl DurableState {
             .max()
             .unwrap_or(0)
             .checked_add(1)
-            .ok_or("durable cell ID space exhausted")?
+            .ok_or(CELL_ID_SPACE_EXHAUSTED)?
             .max(snapshot.next_cell_id)
             .max(minimum_cell_id);
         // Reserve a disjoint range before any cell starts. Interrupted cells
         // have uncertain effects and must never alias a new cell after restart.
         let cell_id_limit = first_cell_id
             .checked_add(1u64 << 32)
-            .ok_or("durable cell ID space exhausted")?;
+            .ok_or(CELL_ID_SPACE_EXHAUSTED)?;
         let mut completed_cells = completed_cells
             .into_iter()
             .map(|(id, event)| {

@@ -27,6 +27,8 @@ use crate::runtime::MAX_SESSION_STORED_VALUES;
 use crate::runtime::StoredValue;
 use crate::runtime::apply_stored_value_writes;
 
+const VALUE_NOT_SERIALIZED: &str = "stored value has no serialized representation";
+
 const MAX_SNAPSHOT_BYTES: usize =
     MAX_SESSION_STORED_VALUE_BYTES + crate::runtime::MAX_BUFFERED_OUTPUT_BYTES + 128 * 1024;
 const JOURNAL_HEADER_V8: &[u8] = b"KD4-CODE-MODE-STATE-8\n";
@@ -332,7 +334,7 @@ impl DurableState {
                             } else {
                                 StateChange::Set {
                                     value: value.serialized.as_deref().ok_or(
-                                        "stored value has no serialized representation",
+                                        VALUE_NOT_SERIALIZED,
                                     )?,
                                     presentation: value.presentation.as_deref(),
                                 }
@@ -392,7 +394,7 @@ impl DurableState {
                     value
                         .serialized
                         .map(|json| (key, json))
-                        .ok_or_else(|| "stored value has no serialized representation".to_string())
+                        .ok_or_else(|| VALUE_NOT_SERIALIZED.to_string())
                 })
                 .collect::<Result<BTreeMap<_, _>, _>>()?,
             completed_cells: Some(

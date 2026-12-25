@@ -1,6 +1,9 @@
 use serde::Deserialize;
 use std::collections::BTreeMap;
 
+const EMPTY_SOURCE: &str =
+    "exec expects raw JavaScript source text (non-empty). Provide JS only, optionally with first-line `// @exec: {\"max_output_tokens\": 40000}`.";
+
 const PRAGMA_FIELDS: &str = "`max_output_tokens`, `deliver`, and `persist`";
 pub const CODE_MODE_PRAGMA_PREFIX: &str = "// @exec:";
 
@@ -27,7 +30,7 @@ pub struct ParsedExecSource<'a> {
 pub fn parse_exec_source(input: &str) -> Result<ParsedExecSource<'_>, String> {
     if input.trim().is_empty() {
         return Err(
-            "exec expects raw JavaScript source text (non-empty). Provide JS only, optionally with first-line `// @exec: {\"max_output_tokens\": 40000}`.".to_string(),
+            EMPTY_SOURCE.to_string(),
         );
     }
 

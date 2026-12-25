@@ -18,6 +18,10 @@ use comments::sanitize_comment;
 use comments::strip_description_prefix;
 use literals::render_bounded_literal;
 
+const RENDERING_LIMIT_UNKNOWN: &str =
+    "unknown /* schema projection incomplete: rendering limit reached */";
+const UNRESOLVED_REF_UNKNOWN: &str = "unknown /* unresolved $ref */";
+
 /// Smallest rendered shape worth replacing with a named alias. Below this the
 /// alias name and its declaration cost more than the repetition they remove.
 const FRAGMENT_HOIST_MIN_BYTES: usize = 160;
@@ -56,7 +60,7 @@ pub fn render_json_schema_to_typescript_recording(schema: &JsonValue) -> (String
 fn render_with_budget(schema: &JsonValue, budget: &mut RenderBudget) -> String {
     render_json_schema_to_typescript_inner(schema, schema, budget).unwrap_or_else(|()| {
         budget.incomplete = true;
-        "unknown /* schema projection incomplete: rendering limit reached */".to_string()
+        RENDERING_LIMIT_UNKNOWN.to_string()
     })
 }
 
@@ -373,7 +377,7 @@ fn render_local_schema_ref(
     };
     if !pointer.is_empty() && !pointer.starts_with('/') {
         budget.incomplete = true;
-        return Ok("unknown /* unresolved $ref */".to_string());
+        return Ok(UNRESOLVED_REF_UNKNOWN.to_string());
     }
     let mut target = root;
     // Walk one escaped token at a time so pointers cannot skip over a resource
@@ -386,7 +390,7 @@ fn render_local_schema_ref(
         }
         let Some(next) = target.pointer(&format!("/{token}")) else {
             budget.incomplete = true;
-            return Ok("unknown /* unresolved $ref */".to_string());
+            return Ok(UNRESOLVED_REF_UNKNOWN.to_string());
         };
         target = next;
     }
