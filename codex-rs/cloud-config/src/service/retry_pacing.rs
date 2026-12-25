@@ -3,6 +3,7 @@
 use std::time::Duration;
 
 use codex_http_client::capped_backoff;
+use codex_http_client::paced_retry_deadline;
 
 use crate::backend::RetryableFailureKind;
 use super::CloudConfigBundleService;
@@ -31,9 +32,12 @@ impl CloudConfigBundleService {
                 max_attempts = CLOUD_CONFIG_BUNDLE_MAX_ATTEMPTS,
                 "Failed to fetch cloud config bundle; retrying"
             );
-            let local_deadline = tokio::time::Instant::now() + backoff(attempt as u64);
-            let deadline = status.retry_after()
-                .map_or(local_deadline, |advice| local_deadline.max(advice.deadline()));
+            let deadline = paced_retry_deadline(
+                tokio::time::Instant::now(),
+                backoff(attempt as u64),
+                status.retry_after().map(codex_http_client::RetryAfter::deadline),
+                None,
+            );
             // The enclosing startup deadline remains authoritative. Advice
             // beyond it exhausts that budget instead of causing an early retry.
             tokio::time::sleep_until(deadline).await;
