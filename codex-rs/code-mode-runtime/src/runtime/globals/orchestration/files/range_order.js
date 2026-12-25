@@ -2,8 +2,10 @@
 // builder, previews and source drafts.
 const planRowLimit = 256;
 
-// Replacement text as newline-free lines. A string or an element splits at its LF or CRLF
-// line ends. One final line end closes the last line; it does not add a blank one.
+// Replacement text as newline-free lines. A string splits at its LF or CRLF line ends. An
+// array holds one line per element: a line break inside one is as likely a missing escape in
+// code as a second line, so it is refused. One final line end closes the last line; it does
+// not add a blank one.
 function replacementLines(value, field) {
   if (value === "")
     throw new TypeError(`${field} is an empty string; use [""] for one blank line or [] to delete a range`);
@@ -17,6 +19,8 @@ function replacementLines(value, field) {
     const invalid = /\r(?!\n)|\0/.exec(part);
     if (invalid)
       throw new TypeError(`${name} contains ${JSON.stringify(invalid[0])}; expected LF or CRLF line ends without NUL`);
+    if (!whole && /\n(?!$)/.test(part))
+      throw new TypeError(name + " contains a line break; use one element per line, or \\\\n where the file needs a backslash and an n");
     if (part.endsWith("\n")) closed++;
     return part;
   });
