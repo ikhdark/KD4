@@ -487,15 +487,10 @@ async fn handle_message_string_tool(
 
     let mut output = serde_json::json!({
         "message_id": message_id.unwrap_or(identity),
-        "accepted": true,
-        "acknowledgment": "queue admission, including an already accepted identity or superseded progress revision; not consumption or task completion",
+        "status": batch_outcome::RecipientStatus::Queued,
     });
     if let Some(coverage_id) = coverage_id {
         output["coverage_id"] = serde_json::Value::String(coverage_id);
-        output["coverage"] = serde_json::json!({
-            "kind":"delegation_inventory",
-            "settlement":"Native follow-up; not an update_plan.resolve ID. Review the exact attempt and any pending gates."
-        });
     }
     Ok(output)
 }

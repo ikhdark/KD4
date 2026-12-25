@@ -61,8 +61,7 @@ pub(crate) struct WaitAgentResult {
     pub(crate) mailbox_wake: bool,
 }
 
-const SELECTED_WAIT_MESSAGE: &str =
-    "Selected-child wait ended; terminal outcomes are not deliverable acceptance.";
+const SELECTED_WAIT_MESSAGE: &str = "Selected-child wait ended.";
 
 pub(super) fn wait_cancelled() -> FunctionCallError {
     FunctionCallError::RespondToModel("wait_agent cancelled".to_string())

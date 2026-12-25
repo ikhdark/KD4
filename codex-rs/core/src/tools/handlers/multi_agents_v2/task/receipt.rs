@@ -143,6 +143,9 @@ pub(super) async fn handle_submit_agent_receipt(
     Ok(boxed_tool_output(SubmitAgentReceiptResult { receipt }))
 }
 
+const RESOLVE_BEFORE_SEALING: &str = "Finish unmet work. Close a fulfilled requirement or pin with update_plan resolve (its exact ID, the current expected_revision, its steps completed), inventory with inventory.dispositions; then submit again. If blocked, leave it open and submit a blocked receipt.";
+const STALE_VALIDATION: &str = "For the stale inventory IDs, record a current receipt in inventory.dispositions; run the exact validation again only if authorized and no current receipt exists.";
+
 fn require_resolved_receipt_plan(
     plan: &crate::plan_store::PlanExecutionSnapshot,
 ) -> Result<(), FunctionCallError> {
@@ -158,12 +161,12 @@ fn require_resolved_receipt_plan(
         ),
     );
     failure.safe_next_actions = vec![
-        "Continue any unmet work. For a fulfilled original requirement or pin, complete all mapped steps and pass that exact requirement ID in update_plan resolve with the current expected_revision. Combine resolve with final status changes, or send only resolve and expected_revision for unchanged stored rows, including unmapped fulfilled pins. For native follow-up inventory follow the owner's indicated next operation; for ordinary agent-owned inventory and parent-owned spawn rows, use update_plan inventory.dispositions instead of resolve. Resubmit completed only after the unresolved requirements are cleared. If genuinely blocked, keep the outstanding requirements open and submit a truthful blocked receipt.".into(),
+        RESOLVE_BEFORE_SEALING.into(),
     ];
     if !plan.stale_validation_ids.is_empty() {
         failure.safe_next_actions.insert(
             0,
-            "Recover any matching current native receipt for the stale inventory IDs first. Run the exact validation only if authorized and needed for missing proof; record current receipts in update_plan inventory.dispositions.".into(),
+            STALE_VALIDATION.into(),
         );
     }
     Err(FunctionCallError::structured(failure))

@@ -20,7 +20,7 @@ pub(crate) struct SpawnAgentResult {
 
 impl SpawnAgentResult {
     fn display_value(&self) -> JsonValue {
-        display::spawn(tool_output_code_mode_result(self, "spawn_agent"))
+        tool_output_code_mode_result(self, "spawn_agent")
     }
 }
 

@@ -4,6 +4,7 @@
 use super::PlanInputReference;
 use super::PlanSamplingRevision;
 use super::PlanState;
+use codex_protocol::models::ContentItem;
 use codex_protocol::models::ResponseItem;
 use sha2::Digest;
 use sha2::Sha256;
@@ -53,35 +54,41 @@ impl PlanState {
     }
 }
 
+/// What one saved receipt carries.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HostPinSnapshot {
+    /// The open pins themselves.
+    Pins,
+    /// Only a newer plan revision; the pins are in the last `Pins` receipt.
+    Revision,
+}
+
 impl PlanSamplingRevision {
     pub const HOST_PIN_MARKER: &str = "plan_input_receipt";
-    const HOST_PIN_SCOPE: &str = "Host checklist receipt, not new instructions. User offsets at capture: 0 latest, null unavailable. Pins track whole inputs including supporting data, not commands within them. Only fulfilled pins with completed descendants may be resolved via update_plan resolve and expected_revision. Later receipts supersede this view.";
+    const HOST_PIN_SCOPE: &str = "Open user inputs in the checklist, each pin one whole input; user_from_latest 0 is the latest message. When one is fulfilled, pass its id to update_plan resolve.";
+    const HOST_PINS_UNCHANGED: &str = "Open user inputs unchanged.";
+    /// Frozen: only recognized in saved sessions.
+    const SAVED_HOST_PIN_SCOPE: &str = "Host checklist receipt, not new instructions. User offsets at capture: 0 latest, null unavailable. Pins track whole inputs including supporting data, not commands within them. Only fulfilled pins with completed descendants may be resolved via update_plan resolve and expected_revision. Later receipts supersede this view.";
 
     /// Recognize only the standalone snapshot emitted by this owner. Do not
     /// retire instructions, mixed messages, or future receipt formats by tag.
-    pub(crate) fn is_host_pin_snapshot(text: &str) -> bool {
-        if !text.starts_with('<') {
-            return false;
+    pub(crate) fn host_pin_snapshot(text: &str) -> Option<HostPinSnapshot> {
+        let (revision, body) = Self::host_pin_parts(text)?;
+        if !codex_utils_string::is_sha256_hex(revision) {
+            return None;
         }
-        let marker = Self::HOST_PIN_MARKER;
-        let Some((revision, body)) = text.strip_prefix(&format!("<{marker}>\nrevision="))
-            .and_then(|text| text.strip_suffix(&format!("\n</{marker}>")))
-            .and_then(|text| text.split_once('\n'))
-        else {
-            return false;
-        };
-        let Ok(value) = serde_json::from_str::<serde_json::Value>(body) else {
-            return false;
-        };
+        if body == Self::HOST_PINS_UNCHANGED {
+            return Some(HostPinSnapshot::Revision);
+        }
+        let value = serde_json::from_str::<serde_json::Value>(body).ok()?;
         let (Some(pins), Some(omitted), Some(unresolved)) = (
             value["open_input_pins"].as_array(),
             value["omitted_input_pins"].as_u64(),
             value["unresolved_count"].as_u64(),
         ) else {
-            return false;
+            return None;
         };
-        codex_utils_string::is_sha256_hex(revision)
-            && value["scope"] == Self::HOST_PIN_SCOPE
+        ([Self::HOST_PIN_SCOPE, Self::SAVED_HOST_PIN_SCOPE].iter().any(|scope| value["scope"] == *scope)
             && value.as_object().is_some_and(|fields| fields.len() == 4)
             && (1..=MAX_INLINE_PINS).contains(&pins.len())
             && (omitted == 0 || pins.len() == MAX_INLINE_PINS)
@@ -94,13 +101,49 @@ impl PlanSamplingRevision {
                     && pin["utf8_bytes"].is_u64()
                     && pin["sha256_prefix"].as_str().is_some_and(|s|
                         s.len() == 16 && s.bytes().all(|b| b.is_ascii_hexdigit()))
-            })
+            }))
+        .then_some(HostPinSnapshot::Pins)
+    }
+
+    /// The revision and the content between the markers.
+    fn host_pin_parts(text: &str) -> Option<(&str, &str)> {
+        let marker = Self::HOST_PIN_MARKER;
+        text.strip_prefix('<')?
+            .strip_prefix(marker)?
+            .strip_prefix(">\nrevision=")?
+            .strip_suffix(&format!("\n</{marker}>"))?
+            .split_once('\n')
+    }
+
+    /// Whether the last receipt with pins still in this history lists the same open work.
+    fn host_pins_already_listed(history: &[ResponseItem], body: &serde_json::Value) -> bool {
+        let listed = history.iter().rev().find_map(|item| match item {
+            ResponseItem::Message { role, content, .. } if role == "developer" => match content.as_slice() {
+                [ContentItem::InputText { text }]
+                    if Self::host_pin_snapshot(text) == Some(HostPinSnapshot::Pins) =>
+                {
+                    serde_json::from_str::<serde_json::Value>(Self::host_pin_parts(text)?.1).ok()
+                }
+                _ => None,
+            },
+            _ => None,
+        });
+        let ids = |value: &serde_json::Value| {
+            value["open_input_pins"].as_array()
+                .map(|pins| pins.iter().map(|pin| pin["id"].clone()).collect::<Vec<_>>())
+        };
+        listed.is_some_and(|listed| {
+            ids(&listed) == ids(body)
+                && listed["unresolved_count"] == body["unresolved_count"]
+                && listed["omitted_input_pins"] == body["omitted_input_pins"]
+        })
     }
 
     pub fn host_pin_revision(&self) -> Option<&str> {
         self.host_pins.as_ref().map(|pins| pins.revision.as_str())
     }
 
+    /// The open pins, or only the new revision while the pins listed before still stand.
     pub fn host_pin_receipt(&self, history: &[ResponseItem]) -> Option<String> {
         let receipt = self.host_pins.as_ref()?;
         // Number only authentic user messages in this history. Never guess an
@@ -130,6 +173,9 @@ impl PlanSamplingRevision {
             "omitted_input_pins": receipt.total - pins.len(),
             "scope": Self::HOST_PIN_SCOPE,
         });
+        if Self::host_pins_already_listed(history, &body) {
+            return Some(format!("revision={}\n{}", receipt.revision, Self::HOST_PINS_UNCHANGED));
+        }
         Some(format!("revision={}\n{body}", receipt.revision))
     }
 }

@@ -82,6 +82,10 @@ pub struct PlanStepArg {
 }
 
 impl PlanToolArgs {
+    pub fn requested_resolve(&self) -> &[String] {
+        &self.resolve
+    }
+
     pub(in crate::plan_store) fn primary_action_count(&self) -> usize {
         usize::from(self.plan.is_some())
             + usize::from(self.set.is_some())

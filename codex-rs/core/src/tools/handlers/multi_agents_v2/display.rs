@@ -2,16 +2,6 @@
 //! recovery, or the JSON objects returned to a script.
 use serde_json::Value;
 
-pub(super) fn spawn(mut view: Value) -> Value {
-    if view["coverage_id"].is_string() {
-        view["coverage"] = serde_json::json!({
-            "kind": "delegation_inventory",
-            "settlement": "Host reconciles completed criteria and gates. coverage_id is not an update_plan.resolve ID; resolve only fulfilled input pins. Reconcile any remaining inventory separately."
-        });
-    }
-    view
-}
-
 pub(super) fn task(mut view: Value) -> Value {
     // Never synthesize an acceptance verdict from the worker's terminal state.
     // Handoffs, bootstrap contexts and historical attempts have different shapes.

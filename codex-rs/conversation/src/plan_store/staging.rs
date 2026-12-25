@@ -22,6 +22,8 @@ use checked_delivery::certify_checked_delivery;
 use input_pins::retain_cited_inputs;
 use step_revisions::advance_step_revisions;
 
+pub const DELEGATION_ROWS_NOT_RESOLVED: &str = "delegation rows are not settled by resolve. A follow-up settles through its own receipt; settle a spawned worker's row through inventory.dispositions.";
+
 impl PlanStore {
     /// Prepare an update without publishing the plan or its revision.
     pub async fn stage_tool(&self, mut args: PlanToolArgs) -> Result<StagedPlanUpdate<'_>, String> {
@@ -30,6 +32,10 @@ impl PlanStore {
         let guard = self.current.lock().await;
         let checked_delivery = args.checked_delivery && args.expected_revision.as_deref() == Some(guard.revision())
             && args.resolve.is_empty() && args.set.is_some() && args.expected_step_revisions.is_none();
+        // The rest of the update is unambiguous without them; the receipt names them as still open.
+        if args.resolve.iter().any(|id| !guard.lineage.is_delegation_row(id)) || !resolve_only {
+            args.resolve.retain(|id| !guard.lineage.is_delegation_row(id));
+        }
         // A revision is an opaque 64-hex identity the caller copies by hand.
         // A 16-character exact prefix still names one revision this owner
         // issued; do not refuse a truncated or mistyped tail as stale.
@@ -306,14 +312,8 @@ impl PlanStore {
                 if lineage.authorized_supersession(&id).is_some() {
                     return Err(format!("obligation {id:?} was retired by an immutable user decision and cannot be marked completed; no changes were made"));
                 }
-                let external = id.strip_prefix(super::INVENTORY_ID_PREFIX).unwrap_or(&id);
-                if external.starts_with(super::DELEGATION_ID_PREFIX)
-                    && lineage.requirements.get(&format!("{}{external}", super::INVENTORY_ID_PREFIX))
-                        .is_some_and(|r| r.inventory.is_some())
-                {
-                    return Err(format!(
-                        "{id:?} identifies delegation inventory, not a pin. Retry without it using the current revision. Check the owner: follow-ups settle only through native delivery and receipt evidence; reconcile parent-owned spawn rows via inventory.dispositions. No changes were made."
-                    ));
+                if lineage.is_delegation_row(&id) {
+                    return Err(format!("{id:?}: {DELEGATION_ROWS_NOT_RESOLVED} No changes were made."));
                 }
                 if lineage.requirements.get(&id).is_some_and(|r| r.inventory.is_some()) {
                     return Err(format!("inventory ID {id:?} requires an explicit disposition; no changes were made"));

@@ -24,7 +24,7 @@ pub(super) fn summarize_plan_updates(
             continue;
         }
         let mut summary = serde_json::json!({"view":"plan_status"});
-        for key in ["revision", "effect", "changed", "step_ids", "unresolved", "completion_authority", "candidate_review"] {
+        for key in ["revision", "effect", "changed", "step_ids", "unresolved", "completion_authority", "candidate_review", "resolve_skipped"] {
             if let Some(value) = raw.get(key) {
                 summary[key] = value.clone();
             }

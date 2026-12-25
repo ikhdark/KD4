@@ -15,6 +15,8 @@ use super::open_wait::OpenWait;
 use super::result::WaitAgentResult;
 use super::result::WaitDelta;
 
+const CRITERIA_OBSERVED: &str = "Selected criteria observed; the task itself may be unfinished.";
+
 pub(super) async fn wait_for_acceptance(
     open: &mut OpenWait<'_>,
     targets: &[AcceptanceTarget],
@@ -57,7 +59,7 @@ pub(super) async fn wait_for_acceptance(
     let readiness = open.before_delivery(subscription.next(acceptance_cursor), parsed_cursor).await?
         .map_err(|error| task_store_context_error("wait_agent", "acceptance observation failed", error))?;
     Ok(WaitAgentResult {
-        message: "Selected criteria observed; this neither completes the whole task nor cancels any required work. Revalidate evidence before consumption.".into(),
+        message: CRITERIA_OBSERVED.into(),
         typed_deltas: vec![WaitDelta::new(json!({"acceptance_readiness": readiness}), None)],
         ..Default::default()
     })

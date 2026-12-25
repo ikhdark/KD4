@@ -128,6 +128,13 @@ impl PlanLineage {
         format!("inventory ID {id:?}: exact native follow-up settlement is owner-managed; no changes were made")
     }
 
+    /// Delegation rows settle through their own receipts, never through `resolve`.
+    pub fn is_delegation_row(&self, id: &str) -> bool {
+        let row = id.strip_prefix(INVENTORY_ID_PREFIX).unwrap_or(id);
+        row.starts_with(DELEGATION_ID_PREFIX)
+            && self.requirements.get(&format!("{INVENTORY_ID_PREFIX}{row}")).is_some_and(|r| r.inventory.is_some())
+    }
+
     pub fn delegation_ids(unresolved: &[String]) -> Vec<&str> {
         unresolved.iter().filter_map(|id| id.strip_prefix(INVENTORY_ID_PREFIX))
             .filter(|id| id.starts_with(DELEGATION_ID_PREFIX)).collect()

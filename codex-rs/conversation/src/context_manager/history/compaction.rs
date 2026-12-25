@@ -6,6 +6,7 @@ use super::PreparedPromptInput;
 use super::retirement::retired_reasoning_indices;
 use crate::context::ContextualUserFragment;
 use crate::context::world_state::SubagentsState;
+use crate::plan_store::host_pins::HostPinSnapshot;
 use crate::plan_store::PlanSamplingRevision;
 use crate::stable_context::StableContextKind;
 use crate::stable_context::SUBAGENTS_REMOVED;
@@ -21,7 +22,8 @@ impl ContextManager {
         mut self,
         modalities: &[InputModality],
     ) -> Option<(PreparedPromptInput, usize)> {
-        let mut seen_plan = false;
+        let mut seen_pins = false;
+        let mut seen_pin_revision = false;
         let mut seen_roster = false;
         let mut seen_repository = false;
         let mut omit = HashSet::new();
@@ -31,10 +33,18 @@ impl ContextManager {
             match role.as_str() {
                 "developer" => {
                     if let [ContentItem::InputText { text }] = content.as_slice()
-                        && PlanSamplingRevision::is_host_pin_snapshot(text)
-                        && std::mem::replace(&mut seen_plan, true)
+                        && let Some(snapshot) = PlanSamplingRevision::host_pin_snapshot(text)
                     {
-                        omit.insert(index);
+                        // A bare revision refers to the pins listed before it: keep both.
+                        let superseded = match snapshot {
+                            HostPinSnapshot::Pins => std::mem::replace(&mut seen_pins, true),
+                            HostPinSnapshot::Revision => {
+                                std::mem::replace(&mut seen_pin_revision, true) || seen_pins
+                            }
+                        };
+                        if superseded {
+                            omit.insert(index);
+                        }
                     }
                 }
                 "user" => {

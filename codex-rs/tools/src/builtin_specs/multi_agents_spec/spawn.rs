@@ -139,15 +139,6 @@ pub(in crate::builtin_specs::multi_agents_spec) fn spawn_agent_output_schema_v2(
             "attempt_id": {"type": "string", "description": "Exact initial attempt of the spawned assignment."},
             "integration_plan": integration_plan,
             "coverage_id": {"type": "string", "description": "Parent-owned plan inventory ID for the dispatch; worker admission does not resolve it."},
-            "coverage": {
-                "type": "object",
-                "properties": {
-                    "kind": {"const": "delegation_inventory"},
-                    "settlement": {"type": "string"}
-                },
-                "required": ["kind", "settlement"],
-                "additionalProperties": false
-            },
             "effective_capabilities": {"type": "object", "description": "Launch-time backend/model/workspace and inherited restriction snapshot; configuration_revision binds its identity. Advisory only, never a permission grant."},
             "overlap_warnings": {
                 "type": "array",

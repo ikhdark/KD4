@@ -22,10 +22,12 @@ pub const DEFERRED_ROOT_HINT: &str = concat!(
     "Before spawning, messaging or waiting on agents, read the team guidance with `read_file(path=\"context:multi-agent\")`.",
 );
 
+const AUTHORITY_NOTICE: &str = "Tool availability does not authorize spawning agents. The delegation policy and applicable task restrictions govern whether delegation is allowed.";
+
+/// For a guide somebody configured. The built-in guides were written with
+/// `POLICY`, which says it in the same request.
 pub fn with_authority_notice(text: &str) -> String {
-    format!(
-        "{text}\n\nTool availability does not authorize spawning agents. The delegation policy and applicable task restrictions govern whether delegation is allowed."
-    )
+    format!("{text}\n\n{AUTHORITY_NOTICE}")
 }
 
 pub fn with_capacity(text: &str, slots: usize, effective: usize) -> String {

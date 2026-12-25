@@ -123,7 +123,7 @@ fn bounded_receipt_projection_with_proof_limit(
         },
         "criterion_execution_references": execution_refs,
         "criterion_source_inspection_references": inspection_refs,
-        "evidence_scope": "Worker-reported results and citations, not verified coverage. Source acquisition is not execution or semantic review; the receipt alone cannot establish applicability, behavioral coverage or current freshness.",
+        "evidence_scope": WORKER_REPORTED,
         "omitted_item_counts": {
             "changed_paths": omitted_changed_paths,
             "proof_references": omitted_proof_references,
@@ -133,6 +133,8 @@ fn bounded_receipt_projection_with_proof_limit(
         },
     })
 }
+
+const WORKER_REPORTED: &str = "worker_reported";
 
 fn retain_exact_string(value: &str, retained: usize, limit: usize) -> bool {
     retained < limit && value.len() <= MAX_PROJECTED_EXACT_STRING_BYTES

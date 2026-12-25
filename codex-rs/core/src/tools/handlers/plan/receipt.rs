@@ -57,6 +57,8 @@ pub struct PlanToolOutput {
     pub(super) effect: PlanUpdateEffect,
     pub(super) revision: String,
     pub(super) lineage: Arc<crate::plan_store::PlanLineage>,
+    /// Delegation rows the request named in `resolve`; the rest of it was applied.
+    pub(super) resolve_skipped: Vec<String>,
     pub(super) followups: Option<std::collections::BTreeMap<String, codex_agent_task_store::FollowupStatus>>,
     pub(super) candidate_review: Option<JsonValue>,
 }
@@ -89,6 +91,12 @@ impl PlanToolOutput {
         };
         response["changed"] = serde_json::json!(self.changed);
         response["unresolved"] = serde_json::json!(obligations.unresolved);
+        if !self.resolve_skipped.is_empty() {
+            response["resolve_skipped"] = serde_json::json!({
+                "ids": self.resolve_skipped,
+                "reason": crate::plan_store::DELEGATION_ROWS_NOT_RESOLVED,
+            });
+        }
         if let Some(review) = &self.candidate_review {
             response["candidate_review"] = review.clone();
         }

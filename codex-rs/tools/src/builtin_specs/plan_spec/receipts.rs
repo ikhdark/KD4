@@ -44,8 +44,12 @@ pub(super) fn update_plan_output_schema() -> Value {
         },"required":["kind","owner","source","required_evidence","next_operation"],"additionalProperties":false}
     });
     let pin_state = json!({"enum":with_superseded(StepStatus::ALL)});
+    let resolve_skipped = json!({"type":"object","description":"Delegation rows named in resolve; not settled by it. The rest of the update was applied.","properties":{
+        "ids":{"type":"array","items":{"type":"string"}},"reason":{"type":"string"}
+    },"required":["ids","reason"],"additionalProperties":false});
     let status_output = json!({
         "type":"object","properties":{
+            "resolve_skipped":resolve_skipped,
             "candidate_review":{"type":"object","description":"Root self-report and host-observed revision coverage. Not independent proof."},
             "receipt":{"const":"status_v1"},"changed":changed,"unresolved":unresolved,
             "obligations":obligations,"pending":pending,
@@ -112,7 +116,8 @@ pub(super) fn update_plan_output_schema() -> Value {
                         },"required":["status","evidence"],"additionalProperties":false}
                     },"required":["requirement"],"additionalProperties":false
                 }},
-                "changed":changed,"unresolved":unresolved,"obligations":obligations,"pending":pending
+                "changed":changed,"unresolved":unresolved,"obligations":obligations,"pending":pending,
+                "resolve_skipped":resolve_skipped
 
             },
             "required":["current_plan","revision","step_ids","message","effect","no_progress","completion_authority","lineage_complete","pinned_requirements","obligations","changed","unresolved"],

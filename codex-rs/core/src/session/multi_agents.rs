@@ -16,9 +16,14 @@ pub(super) fn usage_hint_text<'a>(
     let config = &turn_context.config.multi_agent_v2;
     let audience = guidance_audience(session_source)?;
     let text = audience.configured_hint(config)?;
-    Some(match audience {
+    let hint = match audience {
         GuidanceAudience::Root => Cow::Borrowed(agent_execution_guidance::DEFERRED_ROOT_HINT),
         GuidanceAudience::Worker => Cow::Owned(render_usage_hint(text, config)),
+    };
+    Some(if text == audience.built_in_guide() {
+        hint
+    } else {
+        Cow::Owned(agent_execution_guidance::with_authority_notice(&hint))
     })
 }
 
@@ -46,6 +51,13 @@ enum GuidanceAudience {
 }
 
 impl GuidanceAudience {
+    fn built_in_guide(&self) -> &'static str {
+        match self {
+            Self::Root => agent_execution_guidance::ROOT_GUIDE,
+            Self::Worker => agent_execution_guidance::WORKER_GUIDE,
+        }
+    }
+
     fn configured_hint<'a>(&self, config: &'a MultiAgentV2Config) -> Option<&'a str> {
         match self {
             Self::Root => config.root_agent_usage_hint_text.as_deref(),

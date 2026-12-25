@@ -321,6 +321,7 @@ impl PlanHandler {
             } else {
                 None
             };
+            let requested_resolve = requested_args.requested_resolve().to_vec();
             let staged = cancellation_token.run_until_cancelled(
                 session.services.plan_store.stage_tool(requested_args),
             ).await.ok_or_else(cancelled)?.map_err(no_effects)?;
@@ -352,6 +353,9 @@ impl PlanHandler {
                 effect: staged.update.effect,
                 revision: staged.revision().to_owned(),
                 lineage: staged.update.lineage.clone(),
+                resolve_skipped: requested_resolve.into_iter()
+                    .filter(|id| staged.update.lineage.is_delegation_row(id))
+                    .collect(),
                 followups: None,
                 candidate_review: None,
             };

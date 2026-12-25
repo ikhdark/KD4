@@ -3,7 +3,7 @@
 mod checklist;
 mod coverage;
 mod history;
-mod host_pins;
+pub(crate) mod host_pins;
 mod inventory;
 mod lineage;
 mod scope;
@@ -47,6 +47,7 @@ pub use scope::PinnedRequirementArg;
 pub use scope::PlanInputReference;
 pub use scope::PlanScopeInputs;
 pub use scope_reduction::SCOPE_REDUCTION_QUESTION_PREFIX;
+pub use staging::DELEGATION_ROWS_NOT_RESOLVED;
 pub use tool_request::PlanStatusUpdate;
 pub use tool_request::PlanStepArg;
 pub use tool_request::PlanToolArgs;

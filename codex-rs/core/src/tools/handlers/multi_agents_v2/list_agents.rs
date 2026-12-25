@@ -160,8 +160,8 @@ impl Handler {
                     Err(error) => {
                         // An unprotected or incomplete recovery must not hide
                         // the producer's only complete report.
-                        result.task_text_recovery.get_or_insert_with(String::new)
-                            .push_str(&format!(" Report retention failed; full reports remain inline: {error}"));
+                        result.task_text_recovery =
+                            Some(format!("Report retention failed; full reports remain inline: {error}"));
                     }
                 }
             }
@@ -254,8 +254,6 @@ impl ListAgentsResult {
             for agent in &mut self.agents {
                 agent.last_task_message = None;
             }
-            let failure = self.task_text_recovery.take().unwrap_or_default();
-            self.task_text_recovery = Some(format!("Call the advertised agent_team/list entrypoint with compact:false, status_only:false, and no since_revision to retrieve current task messages and reports that fit inline. Use completed_report_recovery for the exact omitted report snapshot. A changed/unknown revision returns a replacement snapshot for the requested view; unchanged:true preserves the prior visible snapshot, including its failures. Hidden report recovery can change independently.{failure}"));
         }
         // Hash only the delivered view. Omitted report bytes have their own
         // canonical recovery identity, which is returned even on unchanged

@@ -8,6 +8,7 @@ use super::CompactedUserMessage;
 use crate::agent::attempt_result::AgentAttemptResult;
 use crate::agent::control::completion::COMPLETE_ATTEMPT;
 use crate::agent::control::completion::PARTIAL_ATTEMPT;
+use crate::context::InterAgentCompletionMessage;
 
 /// Never feed an automatic handoff through line outlining: that can leave
 /// the exact-snapshot header above an incomplete seal. Keep recovery atomic.
@@ -29,7 +30,7 @@ fn bounded_agent_text(text: &str, remaining: usize) -> String {
         partial.push_str(PARTIAL_ATTEMPT);
         // Independent terminal warnings can precede the seal. Do not
         // interpret any authored payload as a host snapshot.
-        let mut lines = report.lines().take_while(|line| !line.starts_with("Host handoff checkpoint:"));
+        let mut lines = report.lines().take_while(|line| !InterAgentCompletionMessage::is_worker_output_notice(line));
         let label = lines.find(|line| matches!(*line, COMPLETE_ATTEMPT | PARTIAL_ATTEMPT));
         let verdict = match (label, lines.next()) {
             (Some(COMPLETE_ATTEMPT), Some(line)) => serde_json::from_str::<AgentAttemptResult>(line)

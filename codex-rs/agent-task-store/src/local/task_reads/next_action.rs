@@ -2,6 +2,8 @@
 
 use super::super::*;
 
+const MAX_NAMED_CRITERIA: usize = 3;
+
 pub(super) fn recommend_next_action(
     receipt: &Option<AgentReceipt>,
     mut actions: Vec<String>,
@@ -12,10 +14,14 @@ pub(super) fn recommend_next_action(
     if receipt.as_ref().is_some_and(|receipt| receipt.status.is_success()) {
         if applicable_receipt.is_none() {
             actions.push("historical receipt did not retain the original assignment contract; reconcile its requirements with current evidence".into());
-        } else if let Some(index) = criterion_assessments.iter().position(|assessment| !assessment.satisfied) {
-            actions.push(format!(
-                "criterion evidence is not applicable; inspect /task/criterion_assessments/{index} and any other unsatisfied assessments before consuming this result",
-            ));
+        } else {
+            let unmet = criterion_assessments.iter().filter(|assessment| !assessment.satisfied);
+            actions.extend(unmet.clone().take(MAX_NAMED_CRITERIA).map(|assessment| {
+                format!("criterion {} unmet: {}", assessment.criterion_id, assessment.reason)
+            }));
+            if let Some(more) = unmet.count().checked_sub(MAX_NAMED_CRITERIA).filter(|more| *more > 0) {
+                actions.push(format!("{more} more unmet in criterion_assessments"));
+            }
         }
     }
     if !dependency_blockers.is_empty() {

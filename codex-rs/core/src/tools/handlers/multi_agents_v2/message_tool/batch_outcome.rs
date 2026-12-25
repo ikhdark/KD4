@@ -10,7 +10,7 @@ use super::super::*;
 
 #[derive(Serialize)]
 #[serde(rename_all = "snake_case")]
-enum RecipientStatus {
+pub(super) enum RecipientStatus {
     Queued,
     Failed,
 }

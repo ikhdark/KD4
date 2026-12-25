@@ -149,11 +149,5 @@ fn batch_output(results: Vec<Outcome>) -> Box<dyn ToolOutput> {
         }
         value["tool_failure"] = serde_json::json!(failure);
     }
-    let mut model = value.clone();
-    if let Some(rows) = model["results"].as_array_mut() {
-        for result in rows.iter_mut().filter_map(|row| row.get_mut("result")) {
-            *result = display::spawn(result.take());
-        }
-    }
-    boxed_tool_output(JsonToolOutput::with_success(value, Some(success)).with_model_value(model))
+    boxed_tool_output(JsonToolOutput::with_success(value, Some(success)))
 }
