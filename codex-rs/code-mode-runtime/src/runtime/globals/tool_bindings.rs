@@ -18,7 +18,7 @@ use crate::runtime::globals::tool_metadata::tool_section_callback;
 const RESOLVE_TOOL_OPTIONS: &str =
     "resolve_tool options must be { diagnostic?: boolean, operation?: string, expect_section?: { name: string, text: string } }";
 const NAMESPACE_READ_FAILED: &str = "failed to read tool namespace";
-const TOOL_NAME_ALLOCATION_FAILED: &str = "failed to allocate tool namespace";
+const TOOL_NAME_ALLOCATION_FAILED: &str = "failed to allocate tool name";
 const CALLBACK_INDEX_OUT_OF_RANGE: &str = "tool callback index exceeds u32";
 
 /// Bare call forms the model reaches for inside a cell. Each forwards to the
@@ -254,7 +254,7 @@ pub(super) fn build_tools_object<'s>(
     for ((namespace, member), index) in &catalog.namespace_aliases {
         // Namespace aliases never shadow a canonical top-level callable.
         let namespace_key = v8::String::new(scope, namespace)
-            .ok_or_else(|| TOOL_NAME_ALLOCATION_FAILED.to_string())?;
+            .ok_or_else(|| "failed to allocate tool namespace".to_string())?;
         let namespace = if tools.has_own_property(scope, namespace_key.into()) == Some(true) {
             let value = tools
                 .get(scope, namespace_key.into())
@@ -284,7 +284,7 @@ fn install_tool_property<'s>(
     index: usize,
 ) -> Result<(), String> {
     let key = v8::String::new(scope, name)
-        .ok_or_else(|| "failed to allocate tool name".to_string())?;
+        .ok_or_else(|| TOOL_NAME_ALLOCATION_FAILED.to_string())?;
     let index = u32::try_from(index).map_err(|_| CALLBACK_INDEX_OUT_OF_RANGE.to_string())?;
     let data = v8::Integer::new_from_unsigned(scope, index);
     if object.set_lazy_data_property_with_data(
@@ -348,7 +348,7 @@ fn tool_function<'s>(
         .ok_or_else(|| "failed to create tool function".to_string())?;
     let metadata = v8::Object::new(scope);
     let name = v8::String::new(scope, enabled_tools.presentation_name(tool_index))
-        .ok_or_else(|| "failed to allocate tool name".to_string())?;
+        .ok_or_else(|| TOOL_NAME_ALLOCATION_FAILED.to_string())?;
     function.set_name(name);
     set_global(scope, metadata, "name", name.into())?;
     let description_key = v8::String::new(scope, "description")

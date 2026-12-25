@@ -22,6 +22,9 @@ use super::proof_identity;
 use super::read_manifest;
 use super::rust_restoration;
 
+const ORIGINAL_RECEIPT_MISSING: &str =
+    "the original mutation receipt is not available; do not replay the patch";
+
 const RUN_PROBE_DIRECTLY: &str =
     "run this argv directly and synchronously from that checkout root; require exit 0, complete streams, empty stderr, and stdout containing only";
 
@@ -225,7 +228,7 @@ pub(super) fn current(
         let (Some(proof), Some(mut op)) = (&entry.proof, composed_operation(&entries, index)) else {
             issues.push(format!("managed patch {} has no exact reconciliation proof", entry.id));
             if entry.intent.durable_custody && entry.diagnostics.is_empty() {
-                issues.push("the original mutation receipt is not available; do not replay the patch".into());
+                issues.push(ORIGINAL_RECEIPT_MISSING.into());
             }
             issues.extend(entry.diagnostics.iter().cloned());
             continue;

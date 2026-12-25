@@ -7,6 +7,7 @@ use crate::output_projection::encoded_json_len;
 use serde_json::Map;
 use serde_json::json;
 
+// Texts the apply-patch crate writes. Neither crate depends on the other, so a change there needs one here.
 const INVALID_REPLACE_OPENING: &str = "Invalid codex-replace in ";
 const INVALID_REPLACE_REASON: &str =
     ": every chunk must be count-guarded; do not mix with line hunks";

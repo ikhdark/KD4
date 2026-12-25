@@ -72,6 +72,9 @@ mod journal;
 mod layout_contract;
 mod pending_evidence;
 
+const RECEIPT_STILL_QUEUED: &str =
+    "queued managed-patch receipt could not be persisted; retry after storage is available";
+
 const MAX_PENDING: usize = 128;
 const MAX_ENDPOINTS: usize = 4 * super::FILE_LIMIT;
 
@@ -112,7 +115,7 @@ pub(crate) async fn settle_completion(session: &Session, turn: &TurnContext) -> 
         let mut journal = state.0.publication().await;
         if let Err(error) = flush_receipts(session, &state.0, &mut journal.queued).await {
             tracing::warn!(target: "codex_core::tools::handlers::source_path_repair::completion", %error, "could not retry managed-patch evidence persistence");
-            return Some("queued managed-patch receipt could not be persisted; retry after storage is available".into());
+            return Some(RECEIPT_STILL_QUEUED.into());
         }
         let pending = state.0.pending();
         if let Some(error) = &pending.history_error {
