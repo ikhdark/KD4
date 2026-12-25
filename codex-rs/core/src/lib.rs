@@ -141,7 +141,6 @@ pub use rollout::SESSIONS_SUBDIR;
 pub use rollout::SessionMeta;
 pub use rollout::SortDirection;
 pub use rollout::ThreadSortKey;
-pub use rollout::append_thread_name;
 pub use rollout::find_archived_thread_path_by_id_str;
 pub use rollout::find_thread_path_by_id_str;
 pub use rollout::parse_cursor;

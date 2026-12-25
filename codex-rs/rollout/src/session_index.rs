@@ -1,4 +1,5 @@
-//! Appends to and rewrites session_index.jsonl under its lock.
+//! Owns session_index.jsonl, where older builds and a stock Codex record thread names.
+//! KD4 only reads it and removes the names of deleted threads; its own names are in the state database.
 
 mod name_lookup;
 
@@ -17,89 +18,19 @@ use std::path::PathBuf;
 
 use codex_protocol::ThreadId;
 use serde::Deserialize;
-use serde::Serialize;
 pub use name_lookup::find_thread_names_by_ids;
 
 const SESSION_INDEX_FILE: &str = "session_index.jsonl";
 const SESSION_INDEX_LOCK_FILE: &str = "session_index.jsonl.lock";
-const UNPUBLISHED_ENTRY_BYTE: u8 = 0;
 const SESSION_INDEX_LOCK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub struct SessionIndexEntry {
-    pub id: ThreadId,
-    pub thread_name: String,
-    pub updated_at: String,
-}
-
-/// Append a thread name update to the session index.
-/// Name updates are append-only; the most recent entry wins when resolving names or ids.
-pub async fn append_thread_name(
-    codex_home: &Path,
-    thread_id: ThreadId,
-    name: &str,
-) -> std::io::Result<()> {
-    use time::OffsetDateTime;
-    use time::format_description::well_known::Rfc3339;
-
-    let updated_at = OffsetDateTime::now_utc()
-        .format(&Rfc3339)
-        .unwrap_or_else(|_| "unknown".to_string());
-    let entry = SessionIndexEntry {
-        id: thread_id,
-        thread_name: name.to_string(),
-        updated_at,
-    };
-    append_session_index_entry(codex_home, &entry).await
-}
-
-/// Append a raw session index entry to `session_index.jsonl`.
-/// Consumers scan from the end to find the newest match.
-pub async fn append_session_index_entry(
-    codex_home: &Path,
-    entry: &SessionIndexEntry,
-) -> std::io::Result<()> {
-    let codex_home = codex_home.to_path_buf();
-    let entry = entry.clone();
-    tokio::task::spawn_blocking(move || append_session_index_entry_blocking(&codex_home, &entry))
-        .await
-        .map_err(std::io::Error::other)?
-}
-
-fn append_session_index_entry_blocking(
-    codex_home: &Path,
-    entry: &SessionIndexEntry,
-) -> std::io::Result<()> {
-    with_session_index_lock(codex_home, || {
-        let path = session_index_path(codex_home);
-        // The sidecar lock serializes appends and removals. A seekable writer
-        // lets the final one-byte overwrite publish the row after its LF exists.
-        let mut file = std::fs::OpenOptions::new()
-            .create(true)
-            .read(true)
-            .write(true)
-            .truncate(false)
-            .open(&path)?;
-        let mut line = serde_json::to_vec(entry).map_err(std::io::Error::other)?;
-        let commit_byte = line
-            .pop()
-            .ok_or_else(|| std::io::Error::other("empty session index entry"))?;
-        // Raw NUL is invalid JSON, even for readers that accept legacy rows
-        // without LF and even if a later mutation adds the missing separator.
-        line.extend_from_slice(&[UNPUBLISHED_ENTRY_BYTE, b'\n']);
-        if file.seek(SeekFrom::End(0))? > 0 {
-            file.seek(SeekFrom::End(-1))?;
-            let mut tail = [0];
-            file.read_exact(&mut tail)?;
-            if tail[0] != b'\n' {
-                file.write_all(b"\n")?;
-            }
-        }
-        file.write_all(&line)?;
-        file.flush()?;
-        file.seek(SeekFrom::Current(-2))?;
-        file.write_all(&[commit_byte])
-    })
+/// One row. The most recent row of a thread has its name.
+#[derive(Deserialize)]
+struct SessionIndexEntry {
+    id: ThreadId,
+    thread_name: String,
+    #[expect(dead_code, reason = "a row without a time is not an entry")]
+    updated_at: String,
 }
 
 fn with_session_index_lock<T>(

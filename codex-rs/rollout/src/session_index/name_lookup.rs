@@ -13,11 +13,14 @@ use std::path::PathBuf;
 use codex_protocol::ThreadId;
 
 use super::SessionIndexEntry;
-use super::UNPUBLISHED_ENTRY_BYTE;
 use super::parse_index_line;
 use super::session_index_path;
 
 const READ_CHUNK_SIZE: usize = 8192;
+
+/// A writer of an older build put this in place of the last byte of a row until the
+/// row was complete, so a row that still ends with it was never published.
+const UNPUBLISHED_ENTRY_BYTE: u8 = 0;
 
 const MAX_CACHED_IDS: usize = 2048;
 

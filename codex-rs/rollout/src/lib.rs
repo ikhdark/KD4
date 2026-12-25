@@ -99,7 +99,6 @@ pub use recorder::is_rollout_reconstruction_notice;
 pub use recorder::is_rollout_reconstruction_notice_id;
 pub use recorder::replay_checkpointed_session_meta;
 pub use search::RolloutSearchQuery;
-pub use session_index::append_thread_name;
 pub use session_index::find_thread_names_by_ids;
 pub use session_index::remove_threads_name_entries;
 pub use state_integration::StateDbHandle;
