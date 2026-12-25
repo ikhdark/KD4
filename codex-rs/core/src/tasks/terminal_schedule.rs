@@ -358,7 +358,6 @@ impl Session {
                         terminal_dispatch_source: None,
                         terminal_dispatch_owner,
                         terminal_post_dispatch_completed: false,
-                        terminal_lifecycle_dispatched: false,
                         restart_for_pending_input: false,
                     };
                     if AssertUnwindSafe(session.finalize_turn_terminal(&mut finalization))

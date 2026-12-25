@@ -21,15 +21,12 @@ pub(crate) async fn emit_status_affecting_turn_error(
 }
 
 impl Session {
-    /// Extensions learn of the error before clients do.
     pub(in crate::session) async fn publish_turn_error(
         &self,
         turn_context: &TurnContext,
         error: CodexErrorInfo,
         message: String,
     ) {
-        self.emit_turn_error_lifecycle(turn_context, error.clone())
-            .await;
         self.send_event(
             turn_context,
             EventMsg::Error(ErrorEvent {

@@ -106,7 +106,6 @@ pub(super) async fn reconcile_held_delivery(
     ordinary_root: bool,
     gate_plan_final: bool,
     has_pending_input: bool,
-    has_terminal_feedback: bool,
     server_end_turn_false: bool,
     needs_follow_up: bool,
     tool_result_continuation: bool,
@@ -115,7 +114,6 @@ pub(super) async fn reconcile_held_delivery(
     let unsteered_request = budget_forced_terminal.is_none()
         && !has_pending_input
         && sess.input_queue.is_current_user_intent(step_context.user_intent_epoch)
-        && !has_terminal_feedback
         && !server_end_turn_false
         && !turn_execution.has_pending_validation_for_stop();
     // Only the request that sealed this attempt may offer its handoff.

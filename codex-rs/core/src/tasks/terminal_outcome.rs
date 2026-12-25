@@ -74,8 +74,8 @@ pub(super) struct TerminalFinalization {
     pub(super) coordinator: Arc<TurnTerminalCoordinator>,
     pub(super) outcome: TurnTerminalOutcome,
     /// Abort reason reported for `outcome`, resolved once when it claimed the
-    /// terminal. The tool cancellation cause, history marker, lifecycle
-    /// observers and terminal event all read it, so they cannot disagree.
+    /// terminal. The tool cancellation cause, history marker and terminal
+    /// event all read it, so they cannot disagree.
     pub(super) abort_reason: Option<TurnAbortReason>,
     pub(super) permit: Option<TurnTerminalPermit>,
     pub(super) worker_failure_reported: bool,
@@ -86,6 +86,5 @@ pub(super) struct TerminalFinalization {
     pub(super) terminal_dispatch_source: Option<EventMsg>,
     pub(super) terminal_dispatch_owner: Option<crate::agent::task_coordinator::TerminalDispatchOwner>,
     pub(super) terminal_post_dispatch_completed: bool,
-    pub(super) terminal_lifecycle_dispatched: bool,
     pub(super) restart_for_pending_input: bool,
 }

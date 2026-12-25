@@ -49,7 +49,6 @@ impl SessionTask for RegularTask {
     ) -> BoxFuture<'static, SessionTaskResult> {
         Box::pin(async move {
             let sess = session;
-            let turn_extension_data = Arc::clone(&ctx.extension_data);
             let run_turn_span = trace_span!("run_turn");
             // Emit the turn lifecycle immediately. Startup prewarm ownership is claimed only at the
             // first model-send boundary, after ordinary turn preparation has completed.
@@ -65,7 +64,7 @@ impl SessionTask for RegularTask {
                 let mut final_response_client_session = None;
                 let mut turn_result = Box::pin(run_turn(
                     Arc::clone(&sess),
-                    (Arc::clone(&ctx), Arc::clone(&turn_extension_data)),
+                    Arc::clone(&ctx),
                     next_input,
                     continuing_client_session.take(),
                     &mut final_response_client_session,

@@ -153,7 +153,7 @@ const LOG_TARGET: &str = module_path!();
 ///
 pub(crate) fn run_turn<'a>(
     sess: Arc<Session>,
-    (turn_context, turn_extension_data): (Arc<TurnContext>, Arc<codex_extension_api::ExtensionData>),
+    turn_context: Arc<TurnContext>,
     input: Vec<TurnInput>,
     continuing_client_session: Option<ModelClientSession>,
     final_response_client_session: &'a mut Option<ModelClientSession>,
@@ -588,7 +588,6 @@ pub(crate) fn run_turn<'a>(
                         break 'sampling_loop;
                     }
                     let SampledOutput {
-                        has_terminal_feedback,
                         sampled_assistant_output,
                         has_pending_input,
                         token_status,
@@ -596,7 +595,6 @@ pub(crate) fn run_turn<'a>(
                         &mut state,
                         &sess,
                         &turn_context,
-                        &turn_extension_data,
                         &turn_execution,
                         &request_signals,
                         &settled_state,
@@ -659,7 +657,6 @@ pub(crate) fn run_turn<'a>(
                         ordinary_root,
                         gate_plan_final,
                         has_pending_input,
-                        has_terminal_feedback,
                         server_end_turn_false,
                         needs_follow_up,
                         tool_result_continuation,

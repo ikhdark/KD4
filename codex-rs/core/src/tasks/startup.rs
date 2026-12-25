@@ -190,7 +190,6 @@ impl Session {
         turn_context
             .turn_metadata_state
             .set_turn_started_at_unix_ms(turn_started_at_unix_ms);
-        let token_usage_at_turn_start = self.total_token_usage().await.unwrap_or_default();
 
         let cancellation_token = CancellationToken::new();
         let auxiliary_cancellation_token = cancellation_token.child_token();
@@ -322,7 +321,6 @@ impl Session {
                     turn_context.agent_task_binding.get_or_init(|| Some(active.binding.clone()));
                 }
                 let task_cancellation_token = cancellation_token.child_token();
-                let lifecycle_token_usage = token_usage_at_turn_start.clone();
                 let (start_tx, start_rx) = oneshot::channel::<()>();
                 // Task-owned turn spans keep a core-owned span open for the
                 // full task lifecycle after the submission dispatch span ends.
@@ -354,9 +352,6 @@ impl Session {
                         // coordinator are visible under the active-turn lock.
                         let _ = start_rx.await;
                         ctx.turn_timing_state.mark_turn_worker_started();
-                        session
-                            .emit_turn_start_lifecycle(ctx.as_ref(), &lifecycle_token_usage)
-                            .await;
                         task_for_run
                             .run(
                                 session,

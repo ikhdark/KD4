@@ -140,22 +140,6 @@ impl Session {
         finalization.worker_failure_reported = true;
     }
 
-    pub(super) async fn dispatch_terminal_lifecycle(&self, finalization: &mut TerminalFinalization) {
-        if finalization.terminal_lifecycle_dispatched {
-            return;
-        }
-        // A panic after an observer accepted its callback must not replay that callback.
-        finalization.terminal_lifecycle_dispatched = true;
-        let turn_context = &finalization.task.turn_context;
-        if let Some(reason) = finalization.abort_reason.clone() {
-            self.emit_turn_abort_lifecycle(reason, turn_context.extension_data.as_ref())
-                .await;
-        } else {
-            self.emit_turn_stop_lifecycle(turn_context.extension_data.as_ref())
-                .await;
-        }
-    }
-
     pub(super) async fn publish_terminal_outcome(
         self: &Arc<Self>,
         finalization: &mut TerminalFinalization,

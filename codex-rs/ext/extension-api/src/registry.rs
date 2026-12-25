@@ -6,7 +6,6 @@ use crate::McpServerContributor;
 use crate::ThreadLifecycleContributor;
 use crate::ToolContributor;
 use crate::ToolLifecycleContributor;
-use crate::TurnLifecycleContributor;
 
 /// Mutable registry used while hosts register typed runtime contributions.
 pub struct ExtensionRegistryBuilder<C: Sync> {
@@ -18,7 +17,6 @@ impl<C: Sync> Default for ExtensionRegistryBuilder<C> {
         Self {
             registry: ExtensionRegistry {
                 thread_lifecycle_contributors: Vec::new(),
-                turn_lifecycle_contributors: Vec::new(),
                 config_contributors: Vec::new(),
                 context_contributors: Vec::new(),
                 mcp_server_contributors: Vec::new(),
@@ -41,11 +39,6 @@ impl<C: Sync> ExtensionRegistryBuilder<C> {
         contributor: Arc<dyn ThreadLifecycleContributor<C>>,
     ) {
         self.registry.thread_lifecycle_contributors.push(contributor);
-    }
-
-    /// Registers one turn-lifecycle contributor.
-    pub fn turn_lifecycle_contributor(&mut self, contributor: Arc<dyn TurnLifecycleContributor>) {
-        self.registry.turn_lifecycle_contributors.push(contributor);
     }
 
     /// Registers one config contributor.
@@ -82,7 +75,6 @@ impl<C: Sync> ExtensionRegistryBuilder<C> {
 /// Immutable typed registry produced after extensions are installed.
 pub struct ExtensionRegistry<C: Sync> {
     thread_lifecycle_contributors: Vec<Arc<dyn ThreadLifecycleContributor<C>>>,
-    turn_lifecycle_contributors: Vec<Arc<dyn TurnLifecycleContributor>>,
     config_contributors: Vec<Arc<dyn ConfigContributor<C>>>,
     context_contributors: Vec<Arc<dyn ContextContributor>>,
     mcp_server_contributors: Vec<Arc<dyn McpServerContributor<C>>>,
@@ -94,11 +86,6 @@ impl<C: Sync> ExtensionRegistry<C> {
     /// Returns the registered thread-lifecycle contributors.
     pub fn thread_lifecycle_contributors(&self) -> &[Arc<dyn ThreadLifecycleContributor<C>>] {
         &self.thread_lifecycle_contributors
-    }
-
-    /// Returns the registered turn-lifecycle contributors.
-    pub fn turn_lifecycle_contributors(&self) -> &[Arc<dyn TurnLifecycleContributor>] {
-        &self.turn_lifecycle_contributors
     }
 
     /// Returns the registered config contributors.

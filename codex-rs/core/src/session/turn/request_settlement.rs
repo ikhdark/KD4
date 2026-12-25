@@ -29,7 +29,6 @@ use super::background_completions::BackgroundCommandCompletion;
 use super::generation_budget::LogicalGenerationBudget;
 use super::held_delivery::BlockedNativeDelivery;
 use super::loop_state::TurnLoopState;
-use super::request_context::record_developer_steering;
 use super::request_policy::no_prose_authorized;
 
 async fn collect_post_sampling_state<A, B>(
@@ -105,7 +104,6 @@ pub(super) async fn settle_request_evidence(
 }
 
 pub(super) struct SampledOutput {
-    pub(super) has_terminal_feedback: bool,
     pub(super) sampled_assistant_output: bool,
     pub(super) has_pending_input: bool,
     pub(super) token_status: Option<ContextWindowTokenStatus>,
@@ -116,7 +114,6 @@ pub(super) async fn observe_sampled_output(
     state: &mut TurnLoopState,
     sess: &Arc<Session>,
     turn_context: &Arc<TurnContext>,
-    turn_extension_data: &Arc<codex_extension_api::ExtensionData>,
     turn_execution: &TurnExecutionControl,
     request_signals: &SamplingRequestSignalCollector,
     settled_state: &SamplingRequestSettledState,
@@ -127,14 +124,8 @@ pub(super) async fn observe_sampled_output(
     generation_request: &GenerationRequestDisposition,
     cancellation_token: &CancellationToken,
 ) -> CodexResult<SampledOutput> {
-    let terminal_feedback = sess
-        .settle_extension_terminal_intents(turn_extension_data)
-        .or_cancel(cancellation_token)
-        .await
-        .map_err(|_| CodexErr::TurnAborted)??;
-    let has_terminal_feedback = !terminal_feedback.is_empty();
-    for text in terminal_feedback {
-        record_developer_steering(sess, turn_context, "terminal_feedback", text).await?;
+    if cancellation_token.is_cancelled() {
+        return Err(CodexErr::TurnAborted);
     }
     let output_revision = turn_execution
         .baselines_with_tool_exposure_revision(
@@ -173,7 +164,6 @@ pub(super) async fn observe_sampled_output(
     .instrument(trace_span!(target: LOG_TARGET, "run_turn.collect_post_sampling_state"))
     .await;
     Ok(SampledOutput {
-        has_terminal_feedback,
         sampled_assistant_output,
         has_pending_input,
         token_status,

@@ -13,7 +13,6 @@ mod prompt;
 mod thread_lifecycle;
 mod tool_lifecycle;
 mod turn_input;
-mod turn_lifecycle;
 mod world_state;
 
 pub use context::TurnContextContributionInput;
@@ -31,10 +30,6 @@ pub use tool_lifecycle::ToolFinishInput;
 pub use tool_lifecycle::ToolLifecycleFuture;
 pub use tool_lifecycle::ToolStartInput;
 pub use turn_input::TurnInputEnvironment;
-pub use turn_lifecycle::TurnAbortInput;
-pub use turn_lifecycle::TurnErrorInput;
-pub use turn_lifecycle::TurnStartInput;
-pub use turn_lifecycle::TurnStopInput;
 pub use world_state::PreviousWorldStateSection;
 pub use world_state::RenderedWorldStateFragment;
 pub use world_state::WorldStateContributionInput;
@@ -177,47 +172,6 @@ pub trait ThreadLifecycleContributor<C: Sync>: Send + Sync {
 
     /// Called before the host drops the thread runtime and thread-scoped store.
     fn on_thread_stop<'a>(&'a self, input: ThreadStopInput<'a>) -> ExtensionFuture<'a, ()> {
-        empty_contribution((self, input))
-    }
-}
-
-/// Contributor for host-owned turn lifecycle gates.
-///
-/// Implementations should use these callbacks to seed, observe, or clear
-/// extension-private turn state. The host exposes stable identifiers and
-/// extension stores instead of core runtime objects.
-/// Callbacks must be cancellation safe: the host drops a callback after 30 seconds.
-/// A failed start prevents task execution; failed terminal callbacks do not prevent
-/// terminal recovery. Keep external cleanup independently owned when interrupted.
-pub trait TurnLifecycleContributor: Send + Sync {
-    /// Called after accepted sibling tool effects settle, never while the host
-    /// is waiting for an extension tool. Return model-visible reconciliation
-    /// feedback; a staged terminal intent must not suppress continuation yet.
-    fn on_turn_settled<'a>(
-        &'a self,
-        input: TurnStopInput<'a>,
-    ) -> ExtensionFuture<'a, Option<String>> {
-        empty_contribution(input)
-    }
-
-    /// Called after turn-scoped extension stores are created, before the task
-    /// for the turn starts running.
-    fn on_turn_start<'a>(&'a self, input: TurnStartInput<'a>) -> ExtensionFuture<'a, ()> {
-        empty_contribution((self, input))
-    }
-
-    /// Called before the host drops the completed turn runtime and turn store.
-    fn on_turn_stop<'a>(&'a self, input: TurnStopInput<'a>) -> ExtensionFuture<'a, ()> {
-        empty_contribution((self, input))
-    }
-
-    /// Called after the host aborts a running turn.
-    fn on_turn_abort<'a>(&'a self, input: TurnAbortInput<'a>) -> ExtensionFuture<'a, ()> {
-        empty_contribution((self, input))
-    }
-
-    /// Called when the host observes an error for a running turn.
-    fn on_turn_error<'a>(&'a self, input: TurnErrorInput<'a>) -> ExtensionFuture<'a, ()> {
         empty_contribution((self, input))
     }
 }

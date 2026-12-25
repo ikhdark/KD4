@@ -1,10 +1,8 @@
 //! Settle terminal history, usage and cleanup, including the fail-safe path.
 
-use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 use std::time::Duration;
 
-use futures::FutureExt;
 use tracing::warn;
 
 use crate::hook_runtime::run_turn_interrupt_hooks;
@@ -109,7 +107,6 @@ impl Session {
         ) {
             run_turn_interrupt_hooks(self, &turn_context).await;
         }
-        self.dispatch_terminal_lifecycle(finalization).await;
 
         let turn_tool_calls = finalization.turn_state.lock().await.tool_calls;
 
@@ -387,13 +384,6 @@ impl Session {
                 .await;
         } else if let Err(err) = self.revoke_pending_turn_input(&turn_context.sub_id, &finalization.turn_state).await {
             warn!(target: "codex_core::tasks", turn_id = %turn_context.sub_id, "failed to revoke cancelled input receipts in fail-safe: {err}");
-        }
-        if AssertUnwindSafe(self.dispatch_terminal_lifecycle(finalization))
-            .catch_unwind()
-            .await
-            .is_err()
-        {
-            warn!(target: "codex_core::tasks", turn_id = %turn_context.sub_id, "turn lifecycle observer panicked during fail-safe cleanup");
         }
         turn_context.turn_timing_state.resume_finalization();
         let timing_snapshot = turn_context
