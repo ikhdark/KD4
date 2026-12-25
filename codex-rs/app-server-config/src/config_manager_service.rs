@@ -28,6 +28,8 @@ use thiserror::Error;
 pub use key_path::parse_key_path;
 use key_path::value_at_path;
 
+const CONFIG_LAYERS_UNREADABLE: &str = "failed to read configuration layers";
+
 #[derive(Debug, Error)]
 pub enum ConfigManagerError {
     #[error("{0}")]
@@ -122,7 +124,7 @@ impl ConfigManager {
         let (layers, candidate) = self
             .load_config_layers_with_candidate(cwd)
             .await
-            .map_err(|err| ConfigManagerError::io("failed to read configuration layers", err))?;
+            .map_err(|err| ConfigManagerError::io(CONFIG_LAYERS_UNREADABLE, err))?;
 
         let (effective_config_toml, mut features) =
             resolve_read_config(&layers).inspect_err(|_| candidate.reject_loaded_candidate())?;
@@ -187,7 +189,7 @@ impl ConfigManager {
         let layers = self
             .load_thread_agnostic_config()
             .await
-            .map_err(|err| ConfigManagerError::io("failed to read configuration layers", err))?;
+            .map_err(|err| ConfigManagerError::io(CONFIG_LAYERS_UNREADABLE, err))?;
 
         let requirements = layers.requirements_toml().clone();
         if requirements.is_empty() {

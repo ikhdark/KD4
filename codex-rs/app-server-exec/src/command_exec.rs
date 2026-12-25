@@ -30,6 +30,9 @@ use codex_app_server_rpc::outgoing_message::ConnectionId;
 use codex_app_server_rpc::outgoing_message::ConnectionRequestId;
 use codex_app_server_rpc::outgoing_message::OutgoingMessageSender;
 
+pub(crate) const STREAMING_NEEDS_PROCESS_ID: &str =
+    "command/exec tty or streaming requires a client-supplied processId";
+
 // Leaves ample room for a coalesced output batch and its envelope, and for
 // the connection's control RPC envelope even with JSON escaping.
 const MAX_COMMAND_PROCESS_ID_BYTES: usize = 8 * 1024;
@@ -146,7 +149,7 @@ impl CommandExecManager {
         let (connection_cancellation, run_owner) = self.run_tasks.register(rpc_gate)?;
         if process_id.is_none() && (tty || stream_stdin || stream_stdout_stderr) {
             return Err(invalid_request(
-                "command/exec tty or streaming requires a client-supplied processId",
+                STREAMING_NEEDS_PROCESS_ID,
             ));
         }
         if process_id

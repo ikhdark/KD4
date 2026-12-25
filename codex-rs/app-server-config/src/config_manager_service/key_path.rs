@@ -2,6 +2,9 @@
 
 use toml::Value as TomlValue;
 
+pub(super) const KEY_PATH_EMPTY: &str = "keyPath must not be empty";
+const KEY_PATH_SEGMENT_EMPTY: &str = "keyPath segments must not be empty";
+
 pub fn parse_key_path(path: &str) -> Result<Vec<String>, String> {
     const MAX_KEY_PATH_BYTES: usize = 4096;
     const MAX_KEY_PATH_SEGMENTS: usize = 64;
@@ -9,7 +12,7 @@ pub fn parse_key_path(path: &str) -> Result<Vec<String>, String> {
         return Err(format!("keyPath must not exceed {MAX_KEY_PATH_BYTES} bytes"));
     }
     if path.trim().is_empty() {
-        return Err("keyPath must not be empty".to_string());
+        return Err(KEY_PATH_EMPTY.to_string());
     }
 
     let mut segments = Vec::new();
@@ -41,7 +44,7 @@ pub fn parse_key_path(path: &str) -> Result<Vec<String>, String> {
             }
             '.' if !quoted => {
                 if segment.is_empty() {
-                    return Err("keyPath segments must not be empty".to_string());
+                    return Err(KEY_PATH_SEGMENT_EMPTY.to_string());
                 }
                 segments.push(std::mem::take(&mut segment));
                 if segments.len() >= MAX_KEY_PATH_SEGMENTS {
@@ -58,7 +61,7 @@ pub fn parse_key_path(path: &str) -> Result<Vec<String>, String> {
         return Err("unterminated quoted keyPath segment".to_string());
     }
     if segment.is_empty() {
-        return Err("keyPath segments must not be empty".to_string());
+        return Err(KEY_PATH_SEGMENT_EMPTY.to_string());
     }
 
     segments.push(segment);

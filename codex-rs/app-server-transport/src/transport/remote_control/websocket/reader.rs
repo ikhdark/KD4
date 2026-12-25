@@ -38,6 +38,11 @@ use tokio_util::sync::CancellationToken;
 use tokio_util::task::AbortOnDropHandle;
 use tracing::warn;
 
+const INGRESS_WORKER_STOPPED: &str = "remote control ingress worker stopped";
+const REASSEMBLED_MESSAGE_INVALID: &str = "dropping invalid reassembled remote-control message";
+const REPLACEMENT_NOT_INITIALIZE: &str =
+    "remote control replacement was not a valid initialize; resubscribing";
+
 /// Large direct envelopes and reassemblies share one transport-owned decoder.
 const INBOUND_DECODE_OFFLOAD_BYTES: usize = 64 * 1024;
 const INBOUND_DECODE_QUIESCE_GRACE: std::time::Duration = std::time::Duration::from_millis(500);
@@ -197,7 +202,7 @@ impl RemoteControlWebsocket {
         tokio::select! {
             biased;
             _ = shutdown_token.cancelled() => return Ok(()),
-            result = ready_rx => result.map_err(|_| io::Error::new(ErrorKind::BrokenPipe, "remote control ingress worker stopped"))?,
+            result = ready_rx => result.map_err(|_| io::Error::new(ErrorKind::BrokenPipe, INGRESS_WORKER_STOPPED))?,
         }
         let decode_owner = {
             let mut state = state.lock().await;
@@ -226,7 +231,7 @@ impl RemoteControlWebsocket {
                 _ = shutdown_token.cancelled() => return Ok(()),
                 _ = &mut ingress_worker => {
                     if shutdown_token.is_cancelled() { return Ok(()); }
-                    return Err(io::Error::new(ErrorKind::BrokenPipe, "remote control ingress worker stopped"));
+                    return Err(io::Error::new(ErrorKind::BrokenPipe, INGRESS_WORKER_STOPPED));
                 }
                 _ = &mut pong_deadline => return Err(io::Error::new(ErrorKind::TimedOut, "remote control websocket pong timeout")),
                 _ = assembly_sweep.tick() => {
@@ -241,7 +246,7 @@ impl RemoteControlWebsocket {
                 }
                 result = async { (&mut pending.front_mut().expect("nonempty frontier").completion).await }, if !pending.is_empty() => {
                     if shutdown_token.is_cancelled() { return Ok(()); }
-                    let delivered = result.map_err(|_| io::Error::new(ErrorKind::BrokenPipe, "remote control ingress worker stopped"))?
+                    let delivered = result.map_err(|_| io::Error::new(ErrorKind::BrokenPipe, INGRESS_WORKER_STOPPED))?
                         .map_err(|_| io::Error::new(ErrorKind::BrokenPipe, "remote control ingress admission failed"))?;
                     let delivery = pending.pop_front().expect("completed frontier");
                     pending_bytes -= delivery.bytes;
@@ -363,10 +368,10 @@ impl RemoteControlWebsocket {
                 Err(error) => {
                     if let Some(completed) = completed {
                         state.lock().await.client_segment_reassembler.commit_completed(completed.id);
-                        warn!(target: LOG_TARGET, %error, "dropping invalid reassembled remote-control message");
+                        warn!(target: LOG_TARGET, %error, "{REASSEMBLED_MESSAGE_INVALID}");
                         if completed.replaces_incomplete {
                             state.lock().await.client_segment_reassembler.restart_incomplete();
-                            return Err(io::Error::new(ErrorKind::ConnectionAborted, "remote control replacement was not a valid initialize; resubscribing"));
+                            return Err(io::Error::new(ErrorKind::ConnectionAborted, REPLACEMENT_NOT_INITIALIZE));
                         }
                     } else {
                         warn!(target: LOG_TARGET, %error, "failed to deserialize remote-control client event");
@@ -406,11 +411,11 @@ impl RemoteControlWebsocket {
                         let message = match serde_json::from_slice(&completed.raw) {
                             Ok(message) => message,
                             Err(error) => {
-                                warn!(target: LOG_TARGET, %error, "dropping invalid reassembled remote-control message");
+                                warn!(target: LOG_TARGET, %error, "{REASSEMBLED_MESSAGE_INVALID}");
                                 state.lock().await.client_segment_reassembler.commit_completed(completed.id);
                                 if completed.replaces_incomplete {
                                     state.lock().await.client_segment_reassembler.restart_incomplete();
-                                    return Err(io::Error::new(ErrorKind::ConnectionAborted, "remote control replacement was not a valid initialize; resubscribing"));
+                                    return Err(io::Error::new(ErrorKind::ConnectionAborted, REPLACEMENT_NOT_INITIALIZE));
                                 }
                                 continue;
                             }

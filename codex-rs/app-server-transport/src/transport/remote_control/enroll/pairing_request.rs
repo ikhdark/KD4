@@ -25,6 +25,9 @@ use super::super::protocol::RemoteControlPairingStatusRequest;
 use super::super::protocol::StartRemoteControlPairingRequest;
 use super::super::protocol::StartRemoteControlPairingResponse;
 
+pub(in crate::transport::remote_control) const PAIRING_UNAVAILABLE: &str =
+    "remote control pairing is unavailable until enrollment completes";
+
 const REMOTE_CONTROL_PAIRING_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 #[derive(Debug)]
@@ -37,7 +40,7 @@ impl fmt::Display for PairingCredentialError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Unavailable => formatter
-                .write_str("remote control pairing is unavailable until enrollment completes"),
+                .write_str(PAIRING_UNAVAILABLE),
             Self::Rejected(diagnostic) => formatter.write_str(diagnostic),
         }
     }

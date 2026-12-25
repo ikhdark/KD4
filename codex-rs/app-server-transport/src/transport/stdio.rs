@@ -38,6 +38,8 @@ use tokio_util::task::AbortOnDropHandle;
 use tracing::info;
 use tracing::warn;
 
+const STDIO_SHUTTING_DOWN: &str = "stdio transport shutting down";
+
 const LOG_TARGET: &str = module_path!();
 
 const STDIO_CONNECTION_OPEN_TIMEOUT: Duration = Duration::from_secs(30);
@@ -121,7 +123,7 @@ async fn open_stdio_connection<T>(
     let permit = tokio::select! {
         biased;
         _ = shutdown_token.cancelled() => {
-            return Err(std::io::Error::new(ErrorKind::Interrupted, "stdio transport shutting down"));
+            return Err(std::io::Error::new(ErrorKind::Interrupted, STDIO_SHUTTING_DOWN));
         }
         result = reservation => result
             .map_err(|_| std::io::Error::new(ErrorKind::TimedOut, "stdio connection registration timed out"))?
@@ -136,7 +138,7 @@ async fn open_stdio_connection<T>(
     if cancellation.is_cancelled() {
         return Err(std::io::Error::new(
             ErrorKind::Interrupted,
-            "stdio transport shutting down",
+            STDIO_SHUTTING_DOWN,
         ));
     }
     // Only claim native stdin once publication can succeed without another

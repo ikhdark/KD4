@@ -31,6 +31,14 @@ use std::io::ErrorKind;
 use std::sync::Arc;
 use tracing::info;
 
+pub(super) const ENROLLMENT_MISSING: &str =
+    "missing remote control enrollment after enrollment step";
+const STATE_DB_REQUIRED: &str = "remote control requires sqlite state db";
+
+fn retrying_after_auth_recovery(err: &impl std::fmt::Display) -> String {
+    format!("{err}; retrying after auth recovery")
+}
+
 pub(super) async fn prepare_remote_control_enrollment(
     remote_control_target: &RemoteControlTarget,
     state_db: Option<&StateRuntime>,
@@ -43,7 +51,7 @@ pub(super) async fn prepare_remote_control_enrollment(
         **enrollment = None;
         return Err(io::Error::new(
             ErrorKind::NotFound,
-            "remote control requires sqlite state db",
+            STATE_DB_REQUIRED,
         ));
     };
 
@@ -138,11 +146,11 @@ pub(super) async fn prepare_remote_control_enrollment(
 
     if enrollment
         .as_ref()
-        .ok_or_else(|| io::Error::other("missing remote control enrollment after enrollment step"))?
+        .ok_or_else(|| io::Error::other(ENROLLMENT_MISSING))?
         .should_refresh_server_token()
     {
         let enrollment_ref = enrollment.as_ref().ok_or_else(|| {
-            io::Error::other("missing remote control enrollment after enrollment step")
+            io::Error::other(ENROLLMENT_MISSING)
         })?;
         let server_id = enrollment_ref.server_id.clone();
         let environment_id = enrollment_ref.environment_id.clone();
@@ -204,9 +212,7 @@ pub(super) async fn prepare_remote_control_enrollment(
                     )
                     .await
                 {
-                    return Err(state_repaired_error(format!(
-                        "{err}; retrying after auth recovery"
-                    )));
+                    return Err(state_repaired_error(retrying_after_auth_recovery(&err)));
                 }
                 enrollment_ref.clear_server_token();
                 return Err(err);
@@ -284,7 +290,7 @@ pub(super) async fn replace_remote_control_enrollment_if_matches(
     let Some(state_db) = state_db else {
         return Err(io::Error::new(
             ErrorKind::NotFound,
-            "remote control requires sqlite state db",
+            STATE_DB_REQUIRED,
         ));
     };
     let mut current_enrollment = current_enrollment.lock().await;
@@ -378,9 +384,7 @@ async fn enroll_and_persist_remote_control_server(
                 )
                 .await =>
         {
-            return Err(state_repaired_error(format!(
-                "{err}; retrying after auth recovery"
-            )));
+            return Err(state_repaired_error(retrying_after_auth_recovery(&err)));
         }
         Err(err) => return Err(err),
     };

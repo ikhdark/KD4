@@ -16,5 +16,6 @@ mod publication;
 mod sessions;
 mod stdin;
 
+pub use admission::COMMAND_EMPTY;
 pub use command_exec_processor::CommandExecRequestProcessor;
 pub use process_exec_processor::ProcessExecRequestProcessor;

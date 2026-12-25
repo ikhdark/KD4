@@ -145,7 +145,11 @@ fn write_json_tree(
     Ok(())
 }
 
+fn output_dir_not_created(dir: &Path) -> String {
+    format!("Failed to create output directory {}", dir.display())
+}
+
 fn ensure_dir(dir: &Path) -> Result<()> {
     fs::create_dir_all(dir)
-        .with_context(|| format!("Failed to create output directory {}", dir.display()))
+        .with_context(|| output_dir_not_created(dir))
 }

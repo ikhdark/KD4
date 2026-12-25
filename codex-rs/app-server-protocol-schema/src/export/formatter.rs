@@ -112,15 +112,19 @@ fn prettier_file_batches<'a>(
     Ok(batches)
 }
 
+fn timeout_env_invalid() -> String {
+    format!("{TIMEOUT_ENV} must be a positive number of seconds")
+}
+
 fn run_prettier_batches(prettier: &Path, batches: Vec<&[PathBuf]>) -> Result<()> {
     let timeout = match env::var(TIMEOUT_ENV) {
         Ok(value) => {
             let seconds: u64 = value
                 .parse()
-                .with_context(|| format!("{TIMEOUT_ENV} must be a positive number of seconds"))?;
+                .with_context(timeout_env_invalid)?;
             anyhow::ensure!(
                 seconds > 0,
-                "{TIMEOUT_ENV} must be a positive number of seconds"
+                "{}", timeout_env_invalid()
             );
             Duration::from_secs(seconds)
         }

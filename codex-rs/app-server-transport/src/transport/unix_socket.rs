@@ -43,6 +43,10 @@ pub fn app_server_startup_lock_path(codex_home: &Path) -> std::io::Result<Absolu
 // Local clients must finish setup promptly; idle partial HTTP requests retain a socket/task.
 pub(super) const CONTROL_SOCKET_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
+pub fn startup_cancelled() -> std::io::Error {
+    std::io::Error::new(ErrorKind::Interrupted, "app-server startup cancelled")
+}
+
 pub async fn start_control_socket_acceptor(
     socket_path: AbsolutePathBuf,
     transport_event_tx: ControlReserveSender<TransportEvent>,
@@ -56,10 +60,7 @@ pub async fn start_control_socket_acceptor(
     let cutoff = async {
         tokio::select! {
             biased;
-            _ = startup_signal => std::io::Error::new(
-                ErrorKind::Interrupted,
-                "app-server startup cancelled",
-            ),
+            _ = startup_signal => startup_cancelled(),
             _ = tokio::time::sleep_until(startup_deadline) => timed_out(),
         }
     };

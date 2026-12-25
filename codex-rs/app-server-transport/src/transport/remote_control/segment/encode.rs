@@ -10,6 +10,10 @@ use base64::Engine;
 use std::io;
 use std::io::ErrorKind;
 
+const ENVELOPE_EXCEEDS_SEGMENT_SIZE: &str =
+    "remote-control server envelope cannot fit within segment size limit";
+const SEGMENT_COUNT_EXCEEDED: &str = "remote-control segment count exceeds maximum";
+
 pub(in super::super) struct EncodedServerPayload {
     pub(in super::super) client_id: ClientId,
     pub(in super::super) stream_id: StreamId,
@@ -265,7 +269,7 @@ fn segmented_layout(envelope: &ServerRouting<'_>, message_size_bytes: usize) -> 
     {
         return Err(io::Error::new(
             ErrorKind::InvalidData,
-            "remote-control server envelope cannot fit within segment size limit",
+            ENVELOPE_EXCEEDS_SEGMENT_SIZE,
         ));
     }
 
@@ -281,7 +285,7 @@ fn segmented_layout(envelope: &ServerRouting<'_>, message_size_bytes: usize) -> 
         // id and the possibly shorter final chunk before allocating a frame.
         let last_id = segment_count - 1;
         if segment_count > REMOTE_CONTROL_SEGMENT_COUNT_MAX {
-            return Err(io::Error::new(ErrorKind::InvalidData, "remote-control segment count exceeds maximum"));
+            return Err(io::Error::new(ErrorKind::InvalidData, SEGMENT_COUNT_EXCEEDED));
         }
         let full_chunks_fit = segment_count == 1
             || chunk_len(last_id - 1, segment_count, chunk_size) <= REMOTE_CONTROL_SEGMENT_MAX_BYTES;
@@ -294,7 +298,7 @@ fn segmented_layout(envelope: &ServerRouting<'_>, message_size_bytes: usize) -> 
         if chunk_size == 1 {
             return Err(io::Error::new(
                 ErrorKind::InvalidData,
-                "remote-control server envelope cannot fit within segment size limit",
+                ENVELOPE_EXCEEDS_SEGMENT_SIZE,
             ));
         }
         let next_segment_count = segment_count + 1;
@@ -322,7 +326,7 @@ fn build_chunk_envelope(
     if segment_count > REMOTE_CONTROL_SEGMENT_COUNT_MAX {
         return Err(io::Error::new(
             ErrorKind::InvalidData,
-            "remote-control segment count exceeds maximum",
+            SEGMENT_COUNT_EXCEEDED,
         ));
     }
     Ok(ServerEnvelope {

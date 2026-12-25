@@ -14,6 +14,8 @@ use tokio::sync::watch;
 use tracing::info;
 use tracing::warn;
 
+const CREDENTIALS_CHANGED_WHILE_LOADING: &str = "remote control credentials changed while loading";
+
 pub(super) const REMOTE_CONTROL_ACCOUNT_ID_HEADER: &str = "chatgpt-account-id";
 // Initial attempt plus the managed Reload and RefreshToken recovery steps.
 pub(super) const REMOTE_CONTROL_AUTH_ATTEMPTS: usize = 3;
@@ -134,13 +136,13 @@ pub(super) async fn load_remote_control_auth(
 
     let (epoch, _) = auth_manager.policy_auth_snapshot()?;
     let revision = auth_manager.auth_revision_for_snapshot(&auth).ok_or_else(|| {
-        io::Error::new(ErrorKind::WouldBlock, "remote control credentials changed while loading")
+        io::Error::new(ErrorKind::WouldBlock, CREDENTIALS_CHANGED_WHILE_LOADING)
     })?;
     auth_manager.with_usable_auth(epoch, |_, current_revision, _| {
         if revision != current_revision {
             return Err(io::Error::new(
                 ErrorKind::WouldBlock,
-                "remote control credentials changed while loading",
+                CREDENTIALS_CHANGED_WHILE_LOADING,
             ));
         }
         Ok(RemoteControlConnectionAuth {

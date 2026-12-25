@@ -14,6 +14,7 @@ use std::io::ErrorKind;
 use time::OffsetDateTime;
 pub(crate) use response_body::format_headers;
 pub(super) use pairing_request::ExpiredPairingCode;
+pub(super) use pairing_request::PAIRING_UNAVAILABLE;
 pub(super) use pairing_request::ensure_pairing_code_unexpired;
 pub(super) use pairing_request::pairing_error_rejected_server_token;
 pub(super) use pairing_request::pairing_error_requires_server_token_refresh;

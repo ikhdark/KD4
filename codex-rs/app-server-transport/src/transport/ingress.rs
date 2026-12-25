@@ -7,6 +7,7 @@ use codex_app_server_protocol_types::JSONRPCErrorError;
 use codex_app_server_protocol_types::JSONRPCMessage;
 use codex_app_server_protocol_types::OverloadReason;
 use codex_app_server_protocol_types::RequestId;
+use codex_app_server_protocol_types::SERVER_OVERLOADED_RETRY;
 use codex_app_server_protocol_types::overloaded_error;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -218,7 +219,7 @@ pub(super) fn enqueue_incoming_message_with_admission(
             request.id,
             overloaded_error(
                 OverloadReason::TransportIngress,
-                "Server overloaded; retry later.",
+                SERVER_OVERLOADED_RETRY,
             ),
         )
         .map(|()| false),

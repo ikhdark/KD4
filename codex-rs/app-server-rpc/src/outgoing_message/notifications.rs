@@ -10,6 +10,7 @@ use super::RoutePublicationFence;
 use super::ServerNotificationPermit;
 use super::TerminalBroadcastOutcome;
 use super::ThreadScopedOutgoingMessageSender;
+use super::app_server_event;
 use super::clone_or_take_last;
 use std::collections::HashSet;
 use std::sync::atomic::Ordering;
@@ -204,7 +205,7 @@ impl OutgoingMessageSender {
         notification: ServerNotification,
         deadline: tokio::time::Instant,
     ) -> TerminalBroadcastOutcome {
-        tracing::trace!(target: "codex_app_server_rpc::outgoing_message", targeted_connections = 0, "app-server event: {notification}");
+        tracing::trace!(target: "codex_app_server_rpc::outgoing_message", targeted_connections = 0, "{}", app_server_event(&notification));
         let observation = notification_route_observation(&[], &notification);
         let mut failure_targets = None;
         let failure = tokio::select! {
@@ -259,7 +260,7 @@ impl OutgoingMessageSender {
         Box::pin(async move {
             tracing::trace!(target: "codex_app_server_rpc::outgoing_message",
                 targeted_connections = connection_ids.len(),
-                "app-server event: {notification}"
+                "{}", app_server_event(&notification)
             );
             let observation = notification_route_observation(connection_ids, &notification);
             let outgoing_message = OutgoingMessage::AppServerNotification(notification);

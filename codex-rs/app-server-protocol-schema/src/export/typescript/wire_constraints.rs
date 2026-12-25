@@ -43,6 +43,10 @@ fn unsupported(params_type: &str, names: &[&str]) -> Result<String> {
     Ok(members.join(", "))
 }
 
+fn type_alias_missing(name: &impl std::fmt::Display) -> String {
+    format!("Expected a generated type alias for {name}")
+}
+
 // ts-rs emits the shared payload shapes. Narrow only the messages whose wire
 // contracts constrain those shapes, keeping the generated fields and imports.
 pub(in crate::export) fn apply_wire_constraints(v2: &Path, experimental_api: bool) -> Result<()> {
@@ -51,7 +55,7 @@ pub(in crate::export) fn apply_wire_constraints(v2: &Path, experimental_api: boo
         let path = root.join(format!("{name}.ts"));
         let content = fs::read_to_string(&path)?;
         let (prefix, body, suffix) = split_type_alias(&content)
-            .with_context(|| format!("Expected a generated type alias for {name}"))?;
+            .with_context(|| type_alias_missing(&name))?;
         let trace = name.ends_with("Request")
             .then(|| r#"trace?: import("./W3cTraceContext").W3cTraceContext | null"#.to_string());
         let forbidden = rpc_envelope_forbidden_fields(name)
@@ -190,7 +194,7 @@ pub(in crate::export) fn apply_wire_constraints(v2: &Path, experimental_api: boo
         let path = v2.join(format!("{name}.ts"));
         let content = fs::read_to_string(&path)?;
         let (prefix, body, suffix) = split_type_alias(&content)
-            .with_context(|| format!("Expected a generated type alias for {name}"))?;
+            .with_context(|| type_alias_missing(&name))?;
         let legacy = unsupported_fields(name)
             .filter(|field| matches!(field.harmless, HarmlessValues::LegacyPermission { .. }))
             .map(unsupported_member)

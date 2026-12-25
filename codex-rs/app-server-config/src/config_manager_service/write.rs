@@ -1,4 +1,5 @@
 use super::ConfigManagerError;
+use super::key_path::KEY_PATH_EMPTY;
 use super::otel_headers::redact_otel_exporter_headers;
 use super::otel_headers::restore_redacted_otel_headers;
 use super::parse_key_path;
@@ -32,6 +33,8 @@ use std::borrow::Cow;
 use std::path::PathBuf;
 use toml::Value as TomlValue;
 use toml_edit::Item as TomlItem;
+
+const USER_CONFIG_PATH_UNRESOLVED: &str = "failed to resolve user config path";
 
 impl ConfigManagerError {
     fn version_conflict() -> Self {
@@ -82,10 +85,10 @@ impl ConfigManager {
     ) -> Result<ConfigWriteResponse, ConfigManagerError> {
         let allowed_path = self
             .user_config_path()
-            .map_err(|err| ConfigManagerError::io("failed to resolve user config path", err))?;
+            .map_err(|err| ConfigManagerError::io(USER_CONFIG_PATH_UNRESOLVED, err))?;
         let provided_path = match file_path {
             Some(path) => AbsolutePathBuf::from_absolute_path(PathBuf::from(path))
-                .map_err(|err| ConfigManagerError::io("failed to resolve user config path", err))?,
+                .map_err(|err| ConfigManagerError::io(USER_CONFIG_PATH_UNRESOLVED, err))?,
             None => allowed_path.clone(),
         };
 
@@ -263,7 +266,7 @@ async fn read_raw_user_config(
         read_path,
         write_path: _,
     } = resolve_symlink_write_paths(config_toml.as_path())
-        .map_err(|err| ConfigManagerError::io("failed to resolve user config path", err))?;
+        .map_err(|err| ConfigManagerError::io(USER_CONFIG_PATH_UNRESOLVED, err))?;
     let toml_value = match read_path {
         Some(path) => match tokio::fs::read_to_string(&path).await {
             Ok(contents) => toml::from_str(&contents).map_err(|err| {
@@ -314,7 +317,7 @@ fn apply_merge(
     upsert: bool,
 ) -> Result<(), String> {
     let Some((last, parents)) = segments.split_last() else {
-        return Err("keyPath must not be empty".to_string());
+        return Err(KEY_PATH_EMPTY.to_string());
     };
 
     // Reads support array indices; all mutations, including clears and table

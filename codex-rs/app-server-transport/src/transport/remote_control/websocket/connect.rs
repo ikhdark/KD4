@@ -40,6 +40,7 @@ use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_util::sync::CancellationToken;
 use tracing::info;
 use tracing::warn;
+use enrollment::ENROLLMENT_MISSING;
 
 const REMOTE_CONTROL_SUBSCRIBE_CURSOR_HEADER: &str = "x-codex-subscribe-cursor";
 
@@ -428,7 +429,7 @@ async fn connect_remote_control_websocket(
         )
         .await?;
         let enrollment = current_enrollment.as_ref().cloned().ok_or_else(|| {
-            io::Error::other("missing remote control enrollment after enrollment step")
+            io::Error::other(ENROLLMENT_MISSING)
         })?;
         (auth, enrollment)
     };

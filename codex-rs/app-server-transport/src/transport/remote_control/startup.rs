@@ -37,6 +37,9 @@ use tracing::error;
 use tracing::info;
 use tracing::warn;
 
+pub const REMOTE_CONTROL_WITHOUT_STATE_DB: &str =
+    "remote control disabled because sqlite state db is unavailable";
+
 fn remote_control_http_clients(factory: HttpClientFactory) -> RouteAwareClientPool {
     create_client_pool_without_request_logging(factory, ClientRouteClass::Api)
 }
@@ -109,7 +112,7 @@ pub async fn start_remote_control(
     };
     let initial_enabled = desired_state.is_enabled();
     if requested_initial_enabled && !state_db_available {
-        warn!(target: LOG_TARGET, "remote control disabled because sqlite state db is unavailable");
+        warn!(target: LOG_TARGET, "{REMOTE_CONTROL_WITHOUT_STATE_DB}");
     }
     let remote_control_target = if initial_enabled {
         Some(normalize_remote_control_url(&config.remote_control_url)?)

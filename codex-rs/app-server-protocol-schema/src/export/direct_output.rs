@@ -7,6 +7,7 @@ use std::fs;
 use std::io::ErrorKind;
 use std::path::Path;
 use std::path::PathBuf;
+use super::output_dir_not_created;
 
 /// Public exports own a fresh tree; refusing reused output avoids retired schemas
 /// and prevents postprocessing unrelated files supplied by the caller.
@@ -99,9 +100,7 @@ impl OutputAttempt<'_> {
                 );
             }
             Err(error) => {
-                return Err(error).with_context(|| {
-                    format!("Failed to create output directory {}", path.display())
-                });
+                return Err(error).with_context(|| output_dir_not_created(&path));
             }
         }
         self.ensured_directories.insert(relative_path.to_owned());

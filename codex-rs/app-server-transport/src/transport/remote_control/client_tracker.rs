@@ -30,6 +30,8 @@ use tokio_util::sync::CancellationToken;
 use tracing::info;
 use tracing::warn;
 
+const EVENT_RECEIVER_DROPPED: &str = "remote control transport event receiver dropped";
+
 const MAX_REMOTE_CONTROL_CLIENTS: usize = 4096;
 const REMOTE_CONTROL_CLIENT_IDLE_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 pub(crate) const REMOTE_CONTROL_IDLE_SWEEP_INTERVAL: Duration = Duration::from_secs(30);
@@ -136,7 +138,7 @@ impl PendingClientOpen {
         ).await {
             Ok(Ok(())) => Ok(()),
             Ok(Err(_)) => {
-                warn!(transport_event = "connection_opened", "remote control transport event receiver dropped");
+                warn!(transport_event = "connection_opened", "{EVENT_RECEIVER_DROPPED}");
                 Err(Stopped)
             }
             Err(_) => {
@@ -701,7 +703,7 @@ impl ClientTracker {
                 .map_err(|_| {
                     warn!(
                         transport_event = "connection_closed",
-                        "remote control transport event receiver dropped"
+                        "{EVENT_RECEIVER_DROPPED}"
                     );
                     Stopped
                 })

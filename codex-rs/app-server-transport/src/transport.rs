@@ -27,8 +27,10 @@ mod control_reserve;
 mod ingress;
 mod listen_url;
 
+pub use remote_control::REMOTE_CONTROL_DISABLED_BY_REQUIREMENTS;
 pub use remote_control::REMOTE_CONTROL_DISABLED_ENV_VAR;
 pub use remote_control::REMOTE_CONTROL_REASSEMBLED_MAX_BYTES;
+pub use remote_control::REMOTE_CONTROL_WITHOUT_STATE_DB;
 pub use remote_control::REMOTE_PREVIEW_FIELD_BYTES;
 pub use remote_control::RemoteControlDisabledByRequirements;
 pub use remote_control::RemoteControlEnableError;
@@ -53,6 +55,7 @@ pub use unix_socket::app_server_control_socket_path;
 pub use unix_socket::app_server_startup_lock_path;
 pub use unix_socket::prepare_control_socket_path;
 pub use unix_socket::start_control_socket_acceptor;
+pub use unix_socket::startup_cancelled;
 pub use websocket::start_websocket_acceptor;
 pub use websocket::start_websocket_acceptor_with_local_addr;
 pub use websocket::validate_websocket_listener;
@@ -118,11 +121,15 @@ fn next_connection_id() -> ConnectionId {
     ConnectionId(CONNECTION_ID_COUNTER.fetch_add(1, Ordering::Relaxed))
 }
 
+fn message_not_serialized(err: &impl std::fmt::Display) -> String {
+    format!("Failed to serialize OutgoingMessage: {err}")
+}
+
 fn serialize_outgoing_message(outgoing_message: OutgoingMessage) -> Option<String> {
     match serde_json::to_string(&outgoing_message) {
         Ok(json) => Some(json),
         Err(err) => {
-            error!("Failed to serialize OutgoingMessage: {err}");
+            error!("{}", message_not_serialized(&err));
             None
         }
     }

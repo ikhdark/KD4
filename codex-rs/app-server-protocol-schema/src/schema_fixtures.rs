@@ -9,6 +9,8 @@ use std::io::Read;
 use std::path::Path;
 use std::path::PathBuf;
 
+const PUBLICATION_LOCK_FAILED: &str = "failed to lock schema publication root";
+
 #[derive(Clone, Copy, Debug, Default)]
 pub struct SchemaFixtureOptions {
     pub experimental_api: bool,
@@ -31,7 +33,7 @@ pub fn write_schema_fixtures_with_options(
         .open(schema_root.join(".schema-publication.lock"))?;
     publication_lock
         .lock()
-        .context("failed to lock schema publication root")?;
+        .context(PUBLICATION_LOCK_FAILED)?;
     let baseline = [
         ("typescript", fixture_snapshot(&schema_root.join("typescript"))?),
         ("json", fixture_snapshot(&schema_root.join("json"))?),
@@ -56,7 +58,7 @@ pub fn write_schema_fixtures_with_options(
 
     publication_lock
         .lock()
-        .context("failed to lock schema publication root")?;
+        .context(PUBLICATION_LOCK_FAILED)?;
 
     // Publish only after both generators (including the formatter) succeed.
     // Readers can observe the rename boundary, but successful writers cannot

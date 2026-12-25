@@ -5,6 +5,8 @@ use base64::engine::general_purpose::STANDARD;
 use codex_app_server_protocol_types::JSONRPCErrorError;
 use codex_utils_pty::ProcessHandle;
 use codex_utils_pty::StdinSendError;
+use codex_utils_pty::TERMINAL_HALF_CLOSE_REFUSED;
+use codex_utils_pty::stdin_chunk_too_large;
 use tokio::sync::OwnedSemaphorePermit;
 use tokio::sync::Semaphore;
 use tokio::sync::mpsc;
@@ -129,7 +131,7 @@ pub(crate) struct StdinWriteRequest {
 pub(crate) fn validate_stdin_close(tty: bool, close_stdin: bool) -> Result<(), JSONRPCErrorError> {
     if tty && close_stdin {
         return Err(invalid_request(
-            "terminal input cannot be half-closed; pipe EOF is not Ctrl-D",
+            TERMINAL_HALF_CLOSE_REFUSED,
         ));
     }
     Ok(())
@@ -161,17 +163,13 @@ pub(crate) fn decode_stdin_delta(delta_base64: &str) -> Result<PendingStdinDelta
         .map_err(|err| invalid_params(format!("invalid deltaBase64: {err}")))?;
     let limit = codex_utils_pty::MAX_STDIN_CHUNK_BYTES;
     if actual > limit {
-        return Err(invalid_params(stdin_chunk_too_large(actual, limit)));
+        return Err(invalid_params(stdin_chunk_too_large(&actual, &limit)));
     }
     bytes.truncate(actual);
     Ok(PendingStdinDelta {
         bytes,
         pending: Some(pending),
     })
-}
-
-fn stdin_chunk_too_large(actual: usize, limit: usize) -> String {
-    format!("stdin chunk contains {actual} bytes; limit is {limit} bytes; input was not accepted")
 }
 
 pub(crate) fn spawn_stdin_writer(
@@ -227,7 +225,7 @@ async fn handle_process_write(
                 .map_err(|error| match error {
                     StdinSendError::Closed(_) => invalid_request("stdin is already closed"),
                     StdinSendError::TooLarge { actual, limit, .. } => {
-                        invalid_params(stdin_chunk_too_large(actual, limit))
+                        invalid_params(stdin_chunk_too_large(&actual, &limit))
                     }
                 })?;
         }

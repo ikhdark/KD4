@@ -454,10 +454,14 @@ fn absolute_path_arg(flag_name: &str, path: PathBuf) -> anyhow::Result<AbsoluteP
     AbsolutePathBuf::try_from(path).with_context(|| format!("{flag_name} must be an absolute path"))
 }
 
+fn invalid_sha256_digest(flag_name: &impl std::fmt::Display) -> String {
+    format!("{flag_name} must be a 64-character hex SHA-256 digest")
+}
+
 fn sha256_digest_arg(flag_name: &str, value: &str) -> anyhow::Result<[u8; 32]> {
     let trimmed = value.trim();
     if trimmed.len() != 64 {
-        anyhow::bail!("{flag_name} must be a 64-character hex SHA-256 digest");
+        anyhow::bail!("{}", invalid_sha256_digest(&flag_name));
     }
 
     let mut digest = [0u8; 32];
@@ -474,7 +478,7 @@ fn hex_nibble(flag_name: &str, byte: u8) -> anyhow::Result<u8> {
         b'0'..=b'9' => Ok(byte - b'0'),
         b'a'..=b'f' => Ok(byte - b'a' + 10),
         b'A'..=b'F' => Ok(byte - b'A' + 10),
-        _ => anyhow::bail!("{flag_name} must be a 64-character hex SHA-256 digest"),
+        _ => anyhow::bail!("{}", invalid_sha256_digest(&flag_name)),
     }
 }
 

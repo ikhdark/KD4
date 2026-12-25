@@ -3,6 +3,7 @@ use super::StdioConnectionState;
 use super::StdioWriterEnd;
 use crate::outgoing_message::OutgoingMessage;
 use crate::outgoing_message::QueuedOutgoingMessage;
+use crate::transport::message_not_serialized;
 use std::io::ErrorKind;
 use std::io::Result as IoResult;
 use std::sync::Arc;
@@ -18,6 +19,10 @@ use tracing::info;
 const MAX_STDOUT_BATCH_MESSAGES: usize = 64;
 const STDOUT_BATCH_TARGET_BYTES: usize = 64 * 1024;
 const STDOUT_STREAM_CHUNK_BYTES: usize = 64 * 1024;
+
+fn stdout_not_flushed(err: &impl std::fmt::Display) -> String {
+    format!("Failed to flush stdout: {err}")
+}
 
 /// Retains stdout and the cut-frame flag only for reattachment.
 pub(super) fn spawn_stdio_writer<W>(
@@ -89,7 +94,7 @@ where
                         result = stdout.flush() => result,
                     };
                     if let Err(err) = flush_result {
-                        error!(target: LOG_TARGET, "Failed to flush stdout: {err}");
+                        error!(target: LOG_TARGET, "{}", stdout_not_flushed(&err));
                         state.transport_ended.store(true, Ordering::Release);
                         break;
                     }
@@ -122,7 +127,7 @@ where
                     Err(err) => {
                         faulted = true;
                         batch.truncate(frame_start);
-                        error!(target: LOG_TARGET, "Failed to serialize OutgoingMessage: {err}");
+                        error!(target: LOG_TARGET, "{}", message_not_serialized(&err));
                     }
                 }
                 // Never wait to fill a batch. Lifecycle/control events and receipts
@@ -166,7 +171,7 @@ where
                     result = stdout.flush() => result,
                 };
                 if let Err(err) = flush_result {
-                    error!(target: LOG_TARGET, "Failed to flush stdout: {err}");
+                    error!(target: LOG_TARGET, "{}", stdout_not_flushed(&err));
                     state.transport_ended.store(true, Ordering::Release);
                     break;
                 }

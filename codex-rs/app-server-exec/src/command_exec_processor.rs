@@ -24,6 +24,7 @@ use codex_utils_pty::DEFAULT_OUTPUT_BYTES_CAP;
 use tokio_util::sync::CancellationToken;
 
 use crate::command_exec::CommandExecManager;
+use crate::command_exec::STREAMING_NEEDS_PROCESS_ID;
 use crate::command_exec::StartCommandExecParams;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -209,7 +210,7 @@ impl CommandExecRequestProcessor {
         }
 
         if process_id.is_none() && (tty || stream_stdin || stream_stdout_stderr) {
-            return Err(invalid_request("command/exec tty or streaming requires a client-supplied processId"));
+            return Err(invalid_request(STREAMING_NEEDS_PROCESS_ID));
         }
         if disable_timeout && process_id.is_none() {
             return Err(invalid_request(

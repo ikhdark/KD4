@@ -27,6 +27,9 @@ use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
+pub(super) const RETIRED_BY_DISABLE: &str = "remote control operation retired by disable";
+pub(super) const POLICY_IDENTITY_CHANGED: &str = "remote control policy identity changed";
+
 pub(super) struct RemoteControlEnrollmentState {
     pub(super) enrollment: StdMutex<Option<RemoteControlEnrollment>>,
     pub(super) selection_changed: watch::Sender<()>,
@@ -209,7 +212,7 @@ impl RemoteControlEnrollmentState {
             if lifecycle.is_retired() {
                 return Err(io::Error::new(
                     io::ErrorKind::Interrupted,
-                    "remote control operation retired by disable",
+                    RETIRED_BY_DISABLE,
                 ));
             }
             Ok(identity.current_epoch)
@@ -264,7 +267,7 @@ impl RemoteControlEnrollmentState {
                     {
                         return Err(io::Error::new(
                             io::ErrorKind::WouldBlock,
-                            "remote control policy identity changed",
+                            POLICY_IDENTITY_CHANGED,
                         ));
                     }
                     if reply.is_closed() {

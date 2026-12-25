@@ -12,6 +12,7 @@ use super::auth::load_remote_control_auth;
 use super::auth::recover_remote_control_auth;
 use super::desired_state::RemoteControlDesiredState;
 use super::desired_state::acquire_persistence_lock;
+use super::enroll::PAIRING_UNAVAILABLE;
 use super::enroll::RemoteControlEnrollment;
 use super::enroll::load_persisted_remote_control_enrollment;
 use super::enroll::persist_remote_control_enrollment;
@@ -725,6 +726,6 @@ fn clear_pairing_server_token(
 fn pairing_unavailable_error() -> io::Error {
     io::Error::new(
         io::ErrorKind::InvalidInput,
-        "remote control pairing is unavailable until enrollment completes",
+        PAIRING_UNAVAILABLE,
     )
 }

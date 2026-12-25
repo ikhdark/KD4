@@ -24,6 +24,8 @@ mod replay_budget;
 use self::auth::load_remote_control_auth;
 use self::desired_state::RemoteControlDesiredState;
 use self::desired_state::acquire_persistence_lock;
+use self::enrollment_state::POLICY_IDENTITY_CHANGED;
+use self::enrollment_state::RETIRED_BY_DISABLE;
 use self::enrollment_state::RemoteControlEnrollmentLease;
 use self::enrollment_state::RemoteControlEnrollmentState;
 use self::enrollment_state::RemoteControlLifecycle;
@@ -35,6 +37,7 @@ use self::pairing::RemoteControlHttpClientSource;
 pub use self::protocol::remote_control_user_agent;
 pub use self::segment::remote_control_response_size_error;
 pub use self::enrollment_state::remote_control_retry_details;
+pub use self::startup::REMOTE_CONTROL_WITHOUT_STATE_DB;
 pub use self::startup::start_remote_control;
 use self::protocol::normalize_remote_control_url;
 use super::CHANNEL_CAPACITY;
@@ -63,6 +66,9 @@ use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 use tracing::info;
 use tracing::warn;
+
+pub const REMOTE_CONTROL_DISABLED_BY_REQUIREMENTS: &str =
+    "remote control is disabled by managed requirements";
 
 const LOG_TARGET: &str = module_path!();
 
@@ -179,7 +185,7 @@ pub struct RemoteControlDisabledByRequirements;
 
 impl fmt::Display for RemoteControlDisabledByRequirements {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "remote control is disabled by managed requirements")
+        write!(f, "{REMOTE_CONTROL_DISABLED_BY_REQUIREMENTS}")
     }
 }
 
@@ -211,7 +217,7 @@ impl RemoteControlHandle {
         let interrupted = || {
             io::Error::new(
                 io::ErrorKind::Interrupted,
-                "remote control operation retired by disable",
+                RETIRED_BY_DISABLE,
             )
         };
         if lifecycle.is_retired() {
@@ -311,7 +317,7 @@ impl RemoteControlHandle {
             if identity.current_epoch != epoch {
                 return Err(io::Error::new(
                     io::ErrorKind::WouldBlock,
-                    "remote control policy identity changed",
+                    POLICY_IDENTITY_CHANGED,
                 ));
             }
             if !policy_admits(*self.policy.borrow(), identity) {

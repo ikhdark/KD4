@@ -21,6 +21,8 @@ use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 use url::Url;
 
+const URL_CANNOT_BE_BASE: &str = "remote control URL cannot be a base";
+
 const REMOTE_CONTROL_CLIENT_MANAGEMENT_TIMEOUT: std::time::Duration =
     std::time::Duration::from_secs(30);
 
@@ -181,7 +183,7 @@ pub(super) async fn revoke_remote_control_client_with_client(
         .map_err(|()| {
             io::Error::new(
                 ErrorKind::InvalidInput,
-                "remote control URL cannot be a base",
+                URL_CANNOT_BE_BASE,
             )
         })?
         .push(&params.client_id);
@@ -217,7 +219,7 @@ pub(super) async fn revoke_remote_control_client_with_pool(
         .map_err(|()| {
             io::Error::new(
                 ErrorKind::InvalidInput,
-                "remote control URL cannot be a base",
+                URL_CANNOT_BE_BASE,
             )
         })?
         .push(&params.client_id);
@@ -366,7 +368,7 @@ fn environment_clients_url(remote_control_url: &str, environment_id: &str) -> io
         .map_err(|()| {
             io::Error::new(
                 ErrorKind::InvalidInput,
-                "remote control URL cannot be a base",
+                URL_CANNOT_BE_BASE,
             )
         })?
         .push(environment_id)

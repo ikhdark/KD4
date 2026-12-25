@@ -15,6 +15,10 @@ use tracing::Instrument;
 use crate::connection_rpc_gate::ConnectionRpcGate;
 use crate::outgoing_message::ConnectionId;
 
+pub const THREAD_PATH_ADMISSION_TIMED_OUT: &str = "thread path preparation admission timed out";
+pub const THREAD_PATH_PREPARATION_TIMED_OUT: &str =
+    "thread path preparation timed out; request not dispatched";
+
 type BoxFutureUnit = Pin<Box<dyn Future<Output = ()> + Send + 'static>>;
 
 const MAX_TOTAL_QUEUED_REQUESTS: usize = 1024;
@@ -121,7 +125,7 @@ impl RequestSerializationQueueKey {
                     .map_err(|_| {
                         std::io::Error::new(
                             std::io::ErrorKind::TimedOut,
-                            "thread path preparation admission timed out",
+                            THREAD_PATH_ADMISSION_TIMED_OUT,
                         )
                     })?
                     .map_err(|_| {
@@ -139,7 +143,7 @@ impl RequestSerializationQueueKey {
                     .map_err(|_| {
                         std::io::Error::new(
                             std::io::ErrorKind::TimedOut,
-                            "thread path preparation timed out; request not dispatched",
+                            THREAD_PATH_PREPARATION_TIMED_OUT,
                         )
                     })?
                     .map_err(std::io::Error::other)??;

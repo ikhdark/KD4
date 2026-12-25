@@ -2,13 +2,15 @@ use codex_app_server_protocol_types::JSONRPCErrorError;
 use codex_app_server_rpc::error_code::internal_error;
 use codex_app_server_rpc::error_code::invalid_request;
 
+pub const COMMAND_EMPTY: &str = "command must not be empty";
+
 /// Validate command argv at an app-server request boundary.
 ///
 /// Execution managers only accept requests produced by those boundaries and
 /// may rely on the first argv entry being present.
 pub(crate) fn validate_command_argv(command: &[String]) -> Result<(), JSONRPCErrorError> {
     if command.is_empty() {
-        return Err(invalid_request("command must not be empty"));
+        return Err(invalid_request(COMMAND_EMPTY));
     }
     Ok(())
 }

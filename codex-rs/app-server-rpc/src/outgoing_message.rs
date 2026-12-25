@@ -53,6 +53,9 @@ use connection_routes::DeliveryRoute;
 use dynamic_tool_owners::DynamicToolOwners;
 use dynamic_tool_owners::remove_index_value;
 
+/// Marks the observation id of a request from a local client; ids without it are mobile.
+pub const LOCAL_OPERATION_PREFIX: &str = "local:";
+
 pub type ClientRequestResult = std::result::Result<Result, JSONRPCErrorError>;
 
 pub const RESOURCE_DELIVERY_TIMEOUT: Duration = Duration::from_secs(5);
@@ -67,9 +70,13 @@ pub struct ServerNotificationPermit {
     shutdown: CancellationToken,
 }
 
+fn app_server_event(notification: &impl std::fmt::Display) -> String {
+    format!("app-server event: {notification}")
+}
+
 impl ServerNotificationPermit {
     pub fn send(self, notification: ServerNotification) {
-        tracing::trace!("app-server event: {notification}");
+        tracing::trace!("{}", app_server_event(&notification));
         if self.shutdown.is_cancelled() {
             return;
         }

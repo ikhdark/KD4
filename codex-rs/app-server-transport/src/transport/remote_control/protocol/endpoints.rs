@@ -34,6 +34,10 @@ fn is_localhost(host: &Option<Host<&str>>) -> bool {
     }
 }
 
+fn invalid_remote_control_url(err: &impl std::fmt::Display) -> String {
+    format!("invalid remote control URL (details withheld): {err}")
+}
+
 pub(in crate::transport::remote_control) fn normalize_remote_control_url(
     remote_control_url: &str,
 ) -> io::Result<RemoteControlTarget> {
@@ -41,7 +45,7 @@ pub(in crate::transport::remote_control) fn normalize_remote_control_url(
     let map_url_parse_error = |err: url::ParseError| -> io::Error {
         io::Error::new(
             ErrorKind::InvalidInput,
-            format!("invalid remote control URL (details withheld): {err}"),
+            invalid_remote_control_url(&err),
         )
     };
 
@@ -86,7 +90,7 @@ pub(in crate::transport::remote_control) fn normalize_remote_control_base_url(re
     let map_url_parse_error = |err: url::ParseError| -> io::Error {
         io::Error::new(
             ErrorKind::InvalidInput,
-            format!("invalid remote control URL (details withheld): {err}"),
+            invalid_remote_control_url(&err),
         )
     };
     let map_scheme_error = |_: ()| -> io::Error {

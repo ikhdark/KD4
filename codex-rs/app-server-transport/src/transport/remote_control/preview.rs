@@ -7,6 +7,8 @@ use codex_app_server_protocol_types::ServerNotification;
 use codex_app_server_protocol_types::ThreadItem;
 use serde_json::Value;
 
+const NO_NEWLINE_MARKER: &str = "\\ No newline at end of file";
+
 pub const REMOTE_PREVIEW_FIELD_BYTES: usize = 8 * 1024;
 const RESPONSE_TEXT_BYTES: usize = 4 * 1024 * 1024;
 const NOTICE_TEXT_BYTES: usize = 64 * 1024;
@@ -54,13 +56,13 @@ fn complete_diff_prefix(value: &str, limit: usize) -> usize {
                 Some(b' ') if *old > 0 && *new > 0 => { *old -= 1; *new -= 1; }
                 Some(b'-') if *old > 0 => *old -= 1,
                 Some(b'+') if *new > 0 => *new -= 1,
-                Some(b'\\') if line.starts_with("\\ No newline at end of file") => {}
+                Some(b'\\') if line.starts_with(NO_NEWLINE_MARKER) => {}
                 _ => break,
             }
             if *old == 0 && *new == 0 {
                 // Do not cut just before a marker and change its line ending.
                 let rest = &value[offset..];
-                let end = if rest.starts_with("\\ No newline at end of file") {
+                let end = if rest.starts_with(NO_NEWLINE_MARKER) {
                     rest.find('\n').map_or(value.len(), |newline| offset + newline + 1)
                 } else {
                     offset

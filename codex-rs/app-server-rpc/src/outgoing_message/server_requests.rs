@@ -202,6 +202,18 @@ impl ThreadScopedOutgoingMessageSender {
     }
 }
 
+fn callback_not_notified(request_id: &impl std::fmt::Debug, err: &impl std::fmt::Debug) -> String {
+    format!("could not notify callback for {request_id:?} due to: {err:?}")
+}
+
+fn callback_receiver_closed(id: &impl std::fmt::Debug) -> String {
+    format!("could not notify callback for {id:?}: receiver closed")
+}
+
+fn callback_missing(id: &impl std::fmt::Debug) -> String {
+    format!("could not find callback for {id:?}")
+}
+
 impl OutgoingMessageSender {
     pub async fn retire_connection_callbacks(&self, connection_id: ConnectionId) {
         let orphaned_entries = {
@@ -230,7 +242,7 @@ impl OutgoingMessageSender {
             if let Err(err) = entry.callback.send(Err(internal_error(
                 ALL_AUTHORIZED_CONNECTIONS_DISCONNECTED_ERROR,
             ))) {
-                warn!(target: "codex_app_server_rpc::outgoing_message", "could not notify callback for {request_id:?} due to: {err:?}");
+                warn!(target: "codex_app_server_rpc::outgoing_message", "{}", callback_not_notified(&request_id, &err));
             }
         }
     }
@@ -261,7 +273,7 @@ impl OutgoingMessageSender {
                     &result,
                 );
                 if entry.callback.send(Ok(result)).is_err() {
-                    warn!(target: "codex_app_server_rpc::outgoing_message", "could not notify callback for {id:?}: receiver closed");
+                    warn!(target: "codex_app_server_rpc::outgoing_message", "{}", callback_receiver_closed(&id));
                 }
             }
             TakeCallbackResult::Unauthorized => {
@@ -270,7 +282,7 @@ impl OutgoingMessageSender {
                 );
             }
             TakeCallbackResult::Missing => {
-                warn!(target: "codex_app_server_rpc::outgoing_message", "could not find callback for {id:?}");
+                warn!(target: "codex_app_server_rpc::outgoing_message", "{}", callback_missing(&id));
             }
         }
     }
@@ -291,14 +303,14 @@ impl OutgoingMessageSender {
                 self.analytics_events_client
                     .track_server_request_aborted(now_unix_timestamp_ms(), id.clone());
                 if entry.callback.send(Err(error)).is_err() {
-                    warn!(target: "codex_app_server_rpc::outgoing_message", "could not notify callback for {id:?}: receiver closed");
+                    warn!(target: "codex_app_server_rpc::outgoing_message", "{}", callback_receiver_closed(&id));
                 }
             }
             TakeCallbackResult::Unauthorized => {
                 warn!(target: "codex_app_server_rpc::outgoing_message", "ignoring error for {id:?} from unauthorized connection {connection_id:?}");
             }
             TakeCallbackResult::Missing => {
-                warn!(target: "codex_app_server_rpc::outgoing_message", "could not find callback for {id:?}");
+                warn!(target: "codex_app_server_rpc::outgoing_message", "{}", callback_missing(&id));
             }
         }
     }
@@ -333,7 +345,7 @@ impl OutgoingMessageSender {
                 && let Err(err) = entry.callback.send(Err(error.clone()))
             {
                 let request_id = entry.request.id();
-                warn!(target: "codex_app_server_rpc::outgoing_message", "could not notify callback for {request_id:?} due to: {err:?}");
+                warn!(target: "codex_app_server_rpc::outgoing_message", "{}", callback_not_notified(&request_id, &err));
             }
         }
         observation.finish("callbacks_removed", serde_json::json!({"count":cancelled}));
@@ -399,7 +411,7 @@ impl OutgoingMessageSender {
                 && let Err(err) = entry.callback.send(Err(error.clone()))
             {
                 let request_id = entry.request.id();
-                warn!(target: "codex_app_server_rpc::outgoing_message", "could not notify callback for {request_id:?} due to: {err:?}",);
+                warn!(target: "codex_app_server_rpc::outgoing_message", "{}", callback_not_notified(&request_id, &err),);
             }
         }
     }

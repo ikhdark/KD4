@@ -43,10 +43,7 @@ impl CommandExecManager {
             .active(&target_process_id)
             .cloned()
             .ok_or_else(|| {
-                invalid_request(format!(
-                    "no active command/exec for process id {}",
-                    target_process_id.process_id.error_repr(),
-                ))
+                no_active_command_error(&target_process_id.process_id)
             })?;
         session.stdin.submit(
             input, rpc_gate, outgoing, request_id, CommandExecWriteResponse {}, "command/exec",
@@ -112,14 +109,18 @@ impl CommandExecManager {
                 .active(&process_id)
                 .cloned()
                 .ok_or_else(|| {
-                    invalid_request(format!(
-                        "no active command/exec for process id {}",
-                        process_id.process_id.error_repr(),
-                    ))
+                    no_active_command_error(&process_id.process_id)
                 })?
         };
         session.send(control, || command_no_longer_running_error(&process_id.process_id)).await
     }
+}
+
+fn no_active_command_error(process_id: &InternalProcessId) -> JSONRPCErrorError {
+    invalid_request(format!(
+        "no active command/exec for process id {}",
+        process_id.error_repr(),
+    ))
 }
 
 fn command_no_longer_running_error(process_id: &InternalProcessId) -> JSONRPCErrorError {

@@ -25,6 +25,10 @@ const GENERATED_TS_HEADER: &str = "// GENERATED CODE! DO NOT MODIFY BY HAND!\n\n
 // Support up to 64 MiB per TypeScript file without an unbounded allocation.
 const MAX_TYPESCRIPT_HEADER_INPUT_BYTES: u64 = 64 * 1024 * 1024;
 
+fn dir_not_read(dir: &Path) -> String {
+    format!("Failed to read dir {}", dir.display())
+}
+
 fn trim_trailing_line_whitespace(content: &str) -> String {
     let mut trimmed = String::with_capacity(content.len());
     for line in content.split_inclusive('\n') {
@@ -86,7 +90,7 @@ pub(super) fn ts_files_in_recursive(dir: &Path) -> Result<Vec<PathBuf>> {
     let mut stack = vec![dir.to_path_buf()];
     while let Some(d) = stack.pop() {
         for entry in
-            fs::read_dir(&d).with_context(|| format!("Failed to read dir {}", d.display()))?
+            fs::read_dir(&d).with_context(|| dir_not_read(&d))?
         {
             let entry = entry?;
             let path = entry.path();

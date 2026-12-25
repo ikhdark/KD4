@@ -33,6 +33,9 @@ use crate::server_request_error::ALL_AUTHORIZED_CONNECTION_SENDS_FAILED_ERROR;
 use crate::server_request_error::NO_ACTIVE_AUTHORIZED_CONNECTIONS_ERROR;
 use crate::server_request_error::NO_INITIALIZED_CONNECTIONS_ERROR;
 
+const DELIVERY_CANCELLED_BY_SHUTDOWN: &str = "request delivery was cancelled by shutdown";
+const DELIVERY_BUDGET_EXCEEDED: &str = "request delivery exceeded the resource delivery budget";
+
 impl ActiveConnection {
     fn accepts_request(&self, request: &ServerRequest) -> bool {
         if !self.initialized.load(Ordering::Acquire) {
@@ -313,7 +316,7 @@ impl OutgoingMessageSender {
                 _ = self.request_publication_stopped.cancelled() => break,
                 _ = route.failed.cancelled() => continue,
                 _ = self.delivery_shutdown.cancelled() => {
-                    send_error = Some("request delivery was cancelled by shutdown");
+                    send_error = Some(DELIVERY_CANCELLED_BY_SHUTDOWN);
                     break;
                 }
                 result = tokio::time::timeout_at(delivery_deadline, self.sender.reserve()) => {
@@ -324,7 +327,7 @@ impl OutgoingMessageSender {
                             break;
                         }
                         Err(_) => {
-                            send_error = Some("request delivery exceeded the resource delivery budget");
+                            send_error = Some(DELIVERY_BUDGET_EXCEEDED);
                             break;
                         }
                     }
@@ -368,11 +371,11 @@ impl OutgoingMessageSender {
                 continue;
             }
             if self.delivery_shutdown.is_cancelled() {
-                send_error = Some("request delivery was cancelled by shutdown");
+                send_error = Some(DELIVERY_CANCELLED_BY_SHUTDOWN);
                 break;
             }
             if tokio::time::Instant::now() >= delivery_deadline {
-                send_error = Some("request delivery exceeded the resource delivery budget");
+                send_error = Some(DELIVERY_BUDGET_EXCEEDED);
                 break;
             }
             if !entry.delivered_connection_ids.contains(&connection_id) {

@@ -11,11 +11,12 @@ use anyhow::Context;
 use anyhow::Result;
 
 use super::GENERATED_TS_HEADER;
+use super::dir_not_read;
 
 fn ts_files_in(dir: &Path) -> Result<Vec<PathBuf>> {
     let mut files = Vec::new();
     for entry in
-        fs::read_dir(dir).with_context(|| format!("Failed to read dir {}", dir.display()))?
+        fs::read_dir(dir).with_context(|| dir_not_read(dir))?
     {
         let entry = entry?;
         let path = entry.path();

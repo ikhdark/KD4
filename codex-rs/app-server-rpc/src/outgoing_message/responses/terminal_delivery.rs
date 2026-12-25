@@ -20,6 +20,8 @@ use crate::outgoing_message::RoutePublicationFence;
 use crate::outgoing_message::RequestContext;
 use crate::outgoing_message::ThreadScopedOutgoingMessageSender;
 
+const REQUEST_SETTLED: &str = "app-server request settled";
+
 /// A request answered slower than this is logged with its outcome. Refusals
 /// are logged at any latency: a client only shows them as a failure, and the
 /// log otherwise holds nothing about a request after its receipt.
@@ -276,7 +278,7 @@ impl OutgoingMessageSender {
                 let reason: String = error.error.message.chars().take(200).collect();
                 tracing::info!(target: "codex_request_outcome", parent: &context.span,
                     outcome = "error", code = error.error.code, elapsed_ms = context.elapsed_ms(), %reason,
-                    "app-server request settled");
+                    "{REQUEST_SETTLED}");
             }
             true
         } else {
@@ -350,7 +352,7 @@ impl OutgoingMessageSender {
         {
             tracing::info!(target: "codex_request_outcome", parent: &context.span,
                 outcome = "ok", elapsed_ms = context.elapsed_ms(), enqueued,
-                "app-server request settled");
+                "{REQUEST_SETTLED}");
         }
         // Keep the exact claim through either admission or route failure.
         delivery.finish();

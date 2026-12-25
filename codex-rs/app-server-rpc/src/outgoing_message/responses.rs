@@ -2,6 +2,7 @@ mod terminal_delivery;
 
 use super::ConnectionRequestId;
 use super::DeliveryRoute;
+use super::LOCAL_OPERATION_PREFIX;
 use super::OutgoingEnvelope;
 use super::OutgoingError;
 use super::OutgoingMessage;
@@ -155,6 +156,10 @@ impl ThreadScopedOutgoingMessageSender {
     }
 }
 
+fn response_not_serialized(error: &impl std::fmt::Display) -> String {
+    format!("failed to serialize response: {error}")
+}
+
 impl OutgoingMessageSender {
     pub async fn send_response<T>(&self, request_id: ConnectionRequestId, response: T)
     where
@@ -261,7 +266,7 @@ impl OutgoingMessageSender {
                 let _ = self.send_error_on_route(
                     request_context,
                     request_id,
-                    internal_error(format!("failed to serialize response: {error}")),
+                    internal_error(response_not_serialized(&error)),
                     Some(deadline),
                     route,
                 ).await;
@@ -404,7 +409,7 @@ impl OutgoingMessageSender {
         timing: Option<(u128, u128, bool)>,
     ) {
         if let (Some(operation), Some((start_ns, end_ns, encoded))) = (
-            context.and_then(RequestContext::mobile_observation_id).filter(|id| id.starts_with("local:")),
+            context.and_then(RequestContext::mobile_observation_id).filter(|id| id.starts_with(LOCAL_OPERATION_PREFIX)),
             timing,
         ) {
             let _ = codex_protocol::timing::observations::record(
@@ -422,7 +427,7 @@ impl OutgoingMessageSender {
     ) -> Option<codex_protocol::timing::observations::Span> {
         context
             .and_then(RequestContext::mobile_observation_id)
-            .filter(|id| id.starts_with("local:"))
+            .filter(|id| id.starts_with(LOCAL_OPERATION_PREFIX))
             .map(|operation| {
                 codex_protocol::timing::observations::Span::start(
                     "local_rpc_response",
@@ -536,7 +541,7 @@ impl OutgoingMessageSender {
                 self.send_error_on_route(
                     request_context,
                     request_id,
-                    internal_error(format!("failed to serialize response: {err}")),
+                    internal_error(response_not_serialized(&err)),
                     Some(enqueue_deadline),
                     route,
                 )

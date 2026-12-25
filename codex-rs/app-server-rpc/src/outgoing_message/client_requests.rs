@@ -2,6 +2,7 @@
 //! an error, or disconnect cleanup retires them. Server-initiated calls use `server_requests`.
 
 use super::ConnectionRequestId;
+use super::LOCAL_OPERATION_PREFIX;
 use super::OutgoingMessageSender;
 use super::RequestContext;
 use super::RequestWorkLease;
@@ -118,7 +119,7 @@ impl OutgoingMessageSender {
         if let Some(context) = self.request_context(request_id) {
             context.record_turn_id(turn_id);
             if let Some(operation) = context.mobile_observation_id() {
-                let kind = if operation.starts_with("local:") {
+                let kind = if operation.starts_with(LOCAL_OPERATION_PREFIX) {
                     "local_rpc_turn_scope"
                 } else {
                     "mobile_rpc_turn_scope"
