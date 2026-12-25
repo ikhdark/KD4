@@ -15,6 +15,21 @@ use super::user_settable_features;
 /// Configuration key for operational multi-agent settings, not a feature toggle.
 pub const MULTI_AGENT_V2_CONFIG_KEY: &str = "multi_agent_v2";
 
+const REMOVED_NETWORK_PROXY_KEY: &str = "network_proxy";
+const REMOVED_NETWORK_PROXY_MESSAGE: &str =
+    "network_proxy was removed; refusing to run without the requested network enforcement";
+const INVALID_TOGGLE_PREFIX: &str = "feature `";
+const INVALID_TOGGLE_SUFFIX: &str = "` must be a boolean";
+
+/// Reads the rejected key back out of a [features] decoding error, which carries
+/// no path of its own.
+pub fn rejected_feature_key(message: &str) -> Option<&str> {
+    message
+        .strip_prefix(INVALID_TOGGLE_PREFIX)
+        .and_then(|rest| rest.strip_suffix(INVALID_TOGGLE_SUFFIX))
+        .or_else(|| (message == REMOVED_NETWORK_PROXY_MESSAGE).then_some(REMOVED_NETWORK_PROXY_KEY))
+}
+
 /// Deserializable features table for TOML.
 #[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, JsonSchema)]
 pub struct FeaturesToml {
@@ -27,7 +42,7 @@ pub struct FeaturesToml {
 
 // A removed compatibility setting is accepted only when it requests no enforcement.
 pub(super) fn removed_network_proxy_compatibility(key: &str, value: &toml::Value) -> Option<bool> {
-    (key == "network_proxy").then(|| value.as_bool() == Some(false))
+    (key == REMOVED_NETWORK_PROXY_KEY).then(|| value.as_bool() == Some(false))
 }
 
 pub(super) enum FeatureEntry {
@@ -71,13 +86,11 @@ where
                 tracing::warn!(target: super::LOG_TARGET, "unknown feature key in config: {key}");
             }
             FeatureEntry::InvalidRemovedNetworkProxy => {
-                return Err(serde::de::Error::custom(
-                    "network_proxy was removed; refusing to run without the requested network enforcement",
-                ));
+                return Err(serde::de::Error::custom(REMOVED_NETWORK_PROXY_MESSAGE));
             }
             FeatureEntry::InvalidToggle => {
                 return Err(serde::de::Error::custom(format!(
-                    "feature `{key}` must be a boolean"
+                    "{INVALID_TOGGLE_PREFIX}{key}{INVALID_TOGGLE_SUFFIX}"
                 )));
             }
         }

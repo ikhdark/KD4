@@ -3,6 +3,7 @@
 use std::io;
 use std::path::PathBuf;
 
+use codex_features::rejected_feature_key;
 use serde::de::DeserializeOwned;
 use serde_path_to_error::Path as SerdePath;
 use serde_path_to_error::Segment as SerdeSegment;
@@ -17,7 +18,6 @@ use super::ConfigError;
 use super::io_error_from_config_error;
 use super::source_location::TomlNode;
 use super::source_location::map_child;
-use super::source_location::named_feature_for_error;
 use super::source_location::seq_child;
 use super::source_location::text_range_from_span;
 
@@ -92,7 +92,7 @@ fn config_error_path<'a>(
     // the containing table. Only use the key named by the effective error:
     // the first non-boolean value might be a valid structured feature.
     if matches!(segments.last(), Some(ConfigPathSegment::Key("features")))
-        && let Some(feature) = named_feature_for_error(message)
+        && let Some(feature) = rejected_feature_key(message)
     {
         segments.push(ConfigPathSegment::Key(feature));
     }

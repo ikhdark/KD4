@@ -22,6 +22,7 @@ pub use feature_configs::MULTI_AGENT_V2_DEFAULT_MAX_CONCURRENT_THREADS_PER_SESSI
 pub use feature_configs::MULTI_AGENT_V2_MIN_CONCURRENT_THREADS_PER_SESSION;
 pub use features_toml::FeaturesToml;
 pub use features_toml::MULTI_AGENT_V2_CONFIG_KEY;
+pub use features_toml::rejected_feature_key;
 use features_toml::FeatureEntry;
 use features_toml::classify_feature_entry;
 use features_toml::removed_network_proxy_compatibility;

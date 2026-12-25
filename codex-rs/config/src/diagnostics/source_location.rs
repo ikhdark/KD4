@@ -2,22 +2,13 @@
 
 use codex_execpolicy::TextPosition;
 use codex_execpolicy::TextRange;
+use codex_features::rejected_feature_key;
 use serde_path_to_error::Path as SerdePath;
 use serde_path_to_error::Segment as SerdeSegment;
 use toml_edit::Document;
 use toml_edit::Item;
 use toml_edit::Table;
 use toml_edit::Value;
-
-pub(super) fn named_feature_for_error(message: &str) -> Option<&str> {
-    message
-        .strip_prefix("feature `")
-        .and_then(|rest| rest.strip_suffix("` must be a boolean"))
-        .or_else(|| {
-            (message == "network_proxy was removed; refusing to run without the requested network enforcement")
-                .then_some("network_proxy")
-        })
-}
 
 pub(crate) fn text_range_from_span(contents: &str, span: std::ops::Range<usize>) -> TextRange {
     let start = position_for_offset(contents, span.start);
@@ -81,7 +72,7 @@ pub(super) fn span_for_config_error(
     let node = node_for_path(doc.as_item(), path);
     if matches!(path.iter().next_back(), Some(SerdeSegment::Map { key }) if key == "features") {
         if let Some(span) = node.as_ref().and_then(|node| {
-            let feature = named_feature_for_error(message)?;
+            let feature = rejected_feature_key(message)?;
             map_child(node, feature)?.span()
         }) {
             return Some(span);
