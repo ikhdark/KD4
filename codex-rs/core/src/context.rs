@@ -21,7 +21,6 @@ pub(crate) use codex_conversation::context::RecommendedPluginsInstructions;
 pub(crate) use codex_conversation::context::TaskCapsuleFragment;
 pub(crate) use codex_conversation::context::UserInstructions;
 pub(crate) use codex_conversation::context::UserShellCommand;
-pub(crate) use codex_conversation::context::WorkflowCheckpoint;
 pub(crate) use codex_conversation::context::{desktop_instructions, mcp_catalog_notice, world_state};
 mod turn_aborted;
 pub(crate) use turn_aborted::{TurnAborted, append_replayed_work, lost_turn_recovery};

@@ -68,9 +68,7 @@ impl TurnExecutionControl {
             continuations_without_progress: 0,
             source_actions_since_progress: 0,
             next_assessment_at: NO_PROGRESS_ASSESSMENT_THRESHOLD,
-            serial_single_action_streak: 0,
             tool_free_exec_streak: 0,
-            batching_advice_issued: false,
             unproductive_wait_streak: 0,
             wait_advice_issued: false,
             guard_notice_pending: None,
@@ -174,13 +172,11 @@ impl TurnExecutionControl {
         self.reset_assessment(NO_PROGRESS_ASSESSMENT_THRESHOLD);
         // What follows new input is not attributable to an earlier notice.
         self.guard_notice_pending = None;
-        self.serial_single_action_streak = 0;
         self.tool_free_exec_streak = 0;
         self.unproductive_wait_streak = 0;
         // A report from a child or peer is new information, not a new instruction.
         // New instructions reset passive cycle identity, not durable recovery debt.
         if instructions_changed {
-            self.batching_advice_issued = false;
             self.wait_advice_issued = false;
             self.instruction_revision = self.instruction_revision.saturating_add(1);
             self.reset_convergence();

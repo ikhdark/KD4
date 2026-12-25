@@ -161,7 +161,6 @@ mod rollout_reconstruction;
 #[allow(clippy::module_inception)]
 pub(crate) mod session;
 pub(crate) mod step_context;
-pub(crate) mod workflow_checkpoint;
 pub(crate) mod turn;
 pub(crate) mod turn_context;
 pub(crate) mod turn_execution;

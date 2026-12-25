@@ -29,7 +29,7 @@ use super::loop_state::TurnLoopState;
 /// Host-only, turn-scoped opt-in; schema absence and model text cannot grant it.
 pub(in crate::session) struct NoProseAuthorization;
 
-pub(super) const MISSING_ANSWER_REPAIR_DIRECTIVE: &str = "The response ended without a completed final answer. Deliver the answer required by the current request, including any requested explanation or truthful blocker; Commentary and successful tool stdout are not a final answer. Do not repeat completed effects or invent validation. If and only if the request explicitly authorizes no prose, and no structured output schema applies, declare that disposition with an empty final_answer message rather than an empty response. Otherwise supply a nonempty final answer. This is the single missing-answer repair attempt.";
+pub(super) const MISSING_ANSWER_REPAIR_DIRECTIVE: &str = "The response ended without a completed final answer. Give it now, in one try; commentary and tool output are not a final answer. Only if the request explicitly allows no prose and no output schema applies, send an empty final_answer.";
 
 #[derive(Debug, Default)]
 pub(super) enum AnswerDelivery {

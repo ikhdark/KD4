@@ -54,7 +54,6 @@ pub(super) async fn settle_request_evidence(
     model_needs_follow_up: bool,
     logical_generation_budget: &LogicalGenerationBudget,
     prior_delivery: &Option<BlockedNativeDelivery>,
-    assistant_output: &Option<FinalizedAssistantOutput>,
     authored_receipt_sealed: impl Fn() -> bool,
     cancellation_token: &CancellationToken,
 ) -> CodexResult<(Vec<TurnTimingProgressKind>, bool)> {
@@ -79,11 +78,7 @@ pub(super) async fn settle_request_evidence(
         turn_execution.refresh_plan(plan);
     }
     let fresh_failure = turn_execution.settle(request_signals, background_completions);
-    turn_context.interventions.generation_completed(
-        std::time::Instant::now(),
-        assistant_output.as_ref().is_some_and(|output| !output.text.trim().is_empty()),
-        fresh_failure,
-    );
+    turn_context.interventions.generation_completed();
     let rework_only = if fresh_failure || request_baselines.has_patch_effect(settled_state) {
         turn_diff_tracker.lock().await.settle_edit_audit(fresh_failure)
     } else {

@@ -199,6 +199,10 @@ impl TurnExecutionControl {
         !self.pending_validation_processes.is_empty()
     }
 
+    pub(crate) fn pending_validation_process_ids(&self) -> Vec<u32> {
+        self.pending_validation_processes.keys().filter_map(|id| u32::try_from(*id).ok()).collect()
+    }
+
     pub(crate) fn has_pending_command_collections(&self) -> bool {
         !self.pending_command_collections.is_empty() || !self.pending_validation_processes.is_empty()
     }

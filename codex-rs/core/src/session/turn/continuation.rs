@@ -225,9 +225,6 @@ pub(super) async fn record_convergence_decision(
                     ConvergenceGuardKind::ProgressAssessment => {
                         codex_turn_timing::ConvergenceGuardNotice::ProgressAssessment
                     }
-                    ConvergenceGuardKind::BatchingAdvice => {
-                        codex_turn_timing::ConvergenceGuardNotice::BatchingAdvice
-                    }
                     ConvergenceGuardKind::WaitAdvice => {
                         codex_turn_timing::ConvergenceGuardNotice::WaitAdvice
                     }

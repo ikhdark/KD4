@@ -34,6 +34,7 @@ use super::generation_budget::ForcedTerminalReason;
 use super::generation_budget::LogicalGenerationBudget;
 use super::input::RecordedInputOutcome;
 use super::loop_state::TurnLoopState;
+use super::policy_audit::audit_effective_policy;
 use super::request_context;
 use super::request_context::record_sampling_notices;
 use super::request_policy::request_policy;
@@ -68,50 +69,26 @@ pub(super) async fn dispatch_logical_request(
     preparation_timing_guard: &mut Option<TurnTimingGuard>,
     cancellation_token: &CancellationToken,
 ) -> CodexResult<(SamplingRequestResult, Arc<[ResponseItem]>)> {
-    // Resolve once so checkpoint references and this request use
-    // the same effective policy, including any explicit override.
     let (base_instructions, embedded_policy_source) = request_policy(turn_context).await;
-    let checkpoint_policy = match embedded_policy_source {
-        Some(source) => source,
-        None => &base_instructions.text,
-    };
     if generation_id.ordinal == 0 {
         if let Some(policy) = embedded_policy_source {
             // The compiled reference table is immutable across all
             // turns. Authored overrides may change between turns.
             static EMBEDDED_POLICY_AUDIT: std::sync::Once = std::sync::Once::new();
             EMBEDDED_POLICY_AUDIT.call_once(|| {
-                super::super::workflow_checkpoint::audit_effective_policy_preflight(policy);
+                audit_effective_policy(policy);
             });
         } else {
-            super::super::workflow_checkpoint::audit_effective_policy_preflight(
-                checkpoint_policy,
-            );
+            audit_effective_policy(&base_instructions.text);
         }
     }
     // The partial/unavailable turn-diff warning tells the model not to claim
     // unchanged files; deliver it once, at this request boundary, not only to the UI.
-    let (diff_warning, checkpoint_activity) = {
-        let mut tracker = turn_diff_tracker.lock().await;
-        (tracker.take_pending_model_warning(), tracker.workflow_checkpoint_activity())
-    };
+    let diff_warning = turn_diff_tracker.lock().await.take_pending_model_warning();
     if let Some(message) = diff_warning {
         let item = request_context::developer_message(message);
         sess.record_conversation_items(turn_context.as_ref(), std::slice::from_ref(&item))
             .await?;
-    }
-    if let Some(id) = super::super::workflow_checkpoint::maybe_record_workflow_checkpoint(
-        sess.as_ref(),
-        turn_context.as_ref(),
-        checkpoint_policy,
-        checkpoint_activity,
-        embedded_policy_source.is_some(),
-    )
-    .await?
-    {
-        // Exact retirement can retry the same unsampled history without
-        // appending another reminder. Keep the original ID until sampled.
-        state.unsampled_checkpoint = Some(id);
     }
 
     *world_state = sess
@@ -144,7 +121,6 @@ pub(super) async fn dispatch_logical_request(
         // A yielded cell can finish an admitted launch between
         // requests. Register it before selecting ready receipts.
         if turn_execution.settle_late_commands() {
-            turn_context.interventions.late_failure();
             turn_diff_tracker.lock().await.settle_edit_audit(true);
         }
         let process_ids = turn_execution.pending_command_process_ids();
@@ -155,7 +131,6 @@ pub(super) async fn dispatch_logical_request(
                 process_ids,
             ).await?;
             if turn_execution.settle_pre_capture_commands(&receipts) {
-                turn_context.interventions.late_failure();
                 turn_diff_tracker.lock().await.settle_edit_audit(true);
             }
         }

@@ -182,7 +182,6 @@ impl Session {
             let rollout_items = items.iter().cloned().map(RolloutItem::ResponseItem).collect::<Vec<_>>();
             session.persist_rollout_items_ordered(&rollout_items).await?;
             let mut state = session.state.lock().await;
-            state.workflow_checkpoint.note_recorded_items(&items);
             state.record_items(items.iter(), truncation);
             if let Some(saved) = retirement_savings {
                 state.proactive_retirement_rent_by_call.clear();
@@ -447,7 +446,6 @@ impl Session {
                 }
                 {
                     let mut state = session.state.lock().await;
-                    state.workflow_checkpoint.note_recorded_items(&items);
                     state.record_items(
                         items.iter(),
                         turn_context.model_info.truncation_policy.into(),

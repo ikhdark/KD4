@@ -175,9 +175,6 @@ pub(in crate::session::turn) async fn relieve_refused_request(
     // Turn timing restores the refused cause after exact retirement.
     // Only an applied summary creates a compaction continuation.
     if relief == ContextPressureRelief::Compaction {
-        if let Some(id) = state.unsampled_checkpoint.take() {
-            crate::session::workflow_checkpoint::rearm_lost_workflow_checkpoint(sess, id).await;
-        }
         state.pending_continuation_cause = Some(ContinuationCause::Compaction);
     }
     if relief.counts_as_context_pressure_event() {
@@ -235,9 +232,6 @@ pub(in crate::session::turn) async fn relieve_refused_checkpoint(
             sess.report_turn_codex_error(turn_context, &refusal).await;
             return Ok(RefusedRequestRelief::EndTurn);
         }
-    }
-    if let Some(id) = state.unsampled_checkpoint.take() {
-        crate::session::workflow_checkpoint::rearm_lost_workflow_checkpoint(sess, id).await;
     }
     // A refused request for the final answer stays one.
     state.pending_generation_request = generation_request

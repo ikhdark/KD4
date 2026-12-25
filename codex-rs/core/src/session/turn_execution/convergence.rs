@@ -56,8 +56,6 @@ impl TurnExecutionControl {
         }
         let calls = state.effective_call_count();
         let tool_free_exec = calls == 0 && state.direct_code_mode_exec_count != 0;
-        let mut visible_projection = false;
-        let mut covered_source_read = false;
         let wrappers = state.wrapper_ordinals();
         let nested_views = state.nested_source_views();
         for outcome in &state.outcomes {
@@ -78,11 +76,9 @@ impl TurnExecutionControl {
                 && outcome.kind == SamplingToolOutcomeKind::Success
                 && let Some(items) = outcome.source_evidence.as_ref()
                     .and_then(|evidence| evidence["content_items"].as_array())
+                && !super::has_visible_projection(items)
             {
-                if !super::has_visible_projection(items) {
-                    continue;
-                }
-                visible_projection = true;
+                continue;
             }
             // Reordering a group or changing its pending siblings isn't progress.
             for identity in &outcome.settled_process_wait {
@@ -98,8 +94,6 @@ impl TurnExecutionControl {
                     if self.budget_progress_evidence.insert(format!("source_view:{view}")) {
                         progress.push(TurnTimingProgressKind::NewSourceEvidence);
                         self.evidence_fingerprint.take();
-                    } else {
-                        covered_source_read = true;
                     }
                 }
                 continue;
@@ -113,10 +107,7 @@ impl TurnExecutionControl {
             }) {
                 match delivery {
                     SourceDelivery::Novel => progress.push(TurnTimingProgressKind::NewSourceEvidence),
-                    SourceDelivery::Covered => {
-                        covered_source_read |= outcome.kind == SamplingToolOutcomeKind::Success;
-                    }
-                    SourceDelivery::Empty => {}
+                    SourceDelivery::Covered | SourceDelivery::Empty => {}
                 }
                 if !outcome.is_failure_evidence() {
                     continue;
@@ -257,25 +248,8 @@ impl TurnExecutionControl {
                         && !state.process_monitor_ordinals.contains(&outcome.ordinal)
                 }
         });
-        // Local projections can deliver new observations without a nested
-        // action. Require a single successful cell with actual visible output;
-        // a cell invocation alone is not evidence of either progress or churn.
-        let local_observation = visible_projection
-            && state.direct_code_mode_exec_count == 1
-            && progress.contains(&TurnTimingProgressKind::NewSourceEvidence);
-        // A command can mutate without registering a structured edit.
-        // Settling a process wait is progress, not an independent observation to batch.
-        let observation_only = !wait_calls_only
-            && !state.saw_mutation
-            && !state.saw_coordination
-            && settled.attributed_mutation_revision == baselines.attributed_mutation_revision
-            && settled.command_mutation_intent_revision == baselines.command_mutation_intent_revision
-            && (calls != 0 || local_observation);
         drop(state);
         if tool_free_exec {
-            if !local_observation {
-                self.serial_single_action_streak = 0;
-            }
             self.tool_free_exec_streak = self.tool_free_exec_streak.saturating_add(1);
             if self.tool_free_exec_streak >= 3 {
                 tracing::info!(
@@ -309,9 +283,6 @@ impl TurnExecutionControl {
             wait_only,
             quiet_process_wait,
             unclassified,
-            observation_only,
-            new_failure,
-            covered_source_read,
         });
         (progress, progressed)
     }

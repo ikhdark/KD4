@@ -156,9 +156,11 @@ fn resets_turn_execution(input: &TurnInput) -> bool {
 /// results would never reach the forced synthesis.
 fn renews_generation_budget(input: &TurnInput) -> bool {
     match input {
-        TurnInput::InterAgentCommunication(mail) => crate::context::WorkflowCheckpoint::is_owner_instruction(
-            mail.author.as_str(), mail.recipient.as_str(),
-        ),
+        TurnInput::InterAgentCommunication(mail) => mail
+            .recipient
+            .as_str()
+            .strip_prefix(mail.author.as_str())
+            .is_some_and(|tail| tail.starts_with('/')),
         input => resets_turn_execution(input),
     }
 }
@@ -243,10 +245,7 @@ async fn record_inspected_batch(
             && !content.is_empty()
             && !turn.session_source.is_non_root_agent()
         {
-            turn.interventions.user_input(
-                std::time::Instant::now(),
-                steering.is_some() || identity.is_receipted_steering(),
-            );
+            turn.interventions.user_input(steering.is_some() || identity.is_receipted_steering());
         }
         if let Some(state) = state {
             let mut state = state.lock().await;

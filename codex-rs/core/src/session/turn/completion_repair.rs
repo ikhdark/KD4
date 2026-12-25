@@ -23,6 +23,10 @@ use super::generation_budget::admit_follow_up;
 use super::loop_state::TurnLoopState;
 use super::request_context::record_developer_steering;
 
+// The first words name the notice in recorded sessions.
+const ANSWER_DEFERRED: &str = "Final answer deferred: a check you started has no result yet";
+const COLLECT_PENDING_CHECK: &str = "Collect it through that handle, do not start it again; if it delivers no result, report it as pending.";
+
 fn rejected_completion_result(defer_pending_input: bool) -> TurnTaskResult {
     TurnTaskResult {
         stop_cause: None,
@@ -86,12 +90,10 @@ pub(super) async fn recover_pending_validation(
             sess,
             turn_context,
             "final_answer_deferred",
-            concat!(
-                "Final answer deferred: a validation check already launched in this turn has no terminal result. ",
-                "Collect the exact existing operation through its owner using the retained launch receipt. ",
-                "Do not launch or replay the check. ",
-                "If the owner cannot deliver a terminal result, report the pending validation honestly.",
-            ).to_string(),
+            format!(
+                "{ANSWER_DEFERRED} (session_id {}). {COLLECT_PENDING_CHECK}",
+                turn_execution.pending_validation_process_ids().iter().map(u32::to_string).collect::<Vec<_>>().join(", "),
+            ),
         ).await?;
         state.output_state.discard_held_answer(turn_context, &mut state.last_agent_message);
         request_repair_generation(state, Some(GenerationRequestDisposition::repair(
@@ -133,10 +135,8 @@ pub(super) async fn repair_rejected_schema(
                     format!(
                         concat!(
                             "Final response validation failed: {}\n",
-                            "Repair the final JSON to satisfy the explicitly requested output schema. ",
-                            "Preserve its types and constraints; do not coerce values or replay tools. ",
-                            "Return only the corrected final JSON. ",
-                            "This is the single tool-free final-schema repair attempt; another failure ends this turn with a recoverable validation error.",
+                            "Return only the corrected JSON. Keep the schema's types and constraints; do not coerce values. ",
+                            "This is the only repair.",
                         ),
                         validation,
                     ),

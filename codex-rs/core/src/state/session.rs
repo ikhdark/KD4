@@ -12,7 +12,6 @@ use super::permission_grants::PermissionGrants;
 use crate::context_manager::ContextManager;
 use crate::session::PreviousTurnSettings;
 use crate::session::session::SessionConfiguration;
-use crate::session::workflow_checkpoint::WorkflowCheckpointState;
 use crate::session_startup_prewarm::SessionStartupPrewarmHandle;
 use crate::session_startup_prewarm::SessionStartupTransportHandle;
 use crate::tool_history::ModelGenerationId;
@@ -69,7 +68,6 @@ pub(crate) struct SessionState {
     pub(crate) startup_prewarm: Option<SessionStartupPrewarmHandle>,
     /// Transport-only preconnect scheduled before MCP/tool initialization.
     pub(crate) startup_transport: Option<SessionStartupTransportHandle>,
-    pub(crate) workflow_checkpoint: WorkflowCheckpointState,
     pending_initial_session_start_source: Option<codex_hooks::SessionStartSource>,
     pending_compact_session_starts: u64,
     permission_grants: PermissionGrants,
@@ -106,7 +104,6 @@ impl SessionState {
             auto_compact_window: AutoCompactWindow::new_with_ids(auto_compact_window_ids),
             startup_prewarm: None,
             startup_transport: None,
-            workflow_checkpoint: WorkflowCheckpointState::default(),
             pending_initial_session_start_source: None,
             pending_compact_session_starts: 0,
             permission_grants: PermissionGrants::default(),

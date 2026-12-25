@@ -2,7 +2,6 @@
 
 use std::sync::Arc;
 
-use codex_protocol::ResponseItemId;
 use codex_protocol::protocol::AcceptedFinalMessage;
 use codex_protocol::protocol::SurfacedToolResult;
 use codex_protocol::protocol::TurnCompletionAssessment;
@@ -35,7 +34,6 @@ pub(super) struct TurnLoopState {
     // How the overflow arm last relieved the context, until a request
     // completes. A summary leaves no smaller history to summarize.
     pub(super) unsampled_overflow_relief: Option<ContextPressureRelief>,
-    pub(super) unsampled_checkpoint: Option<ResponseItemId>,
     pub(super) soft_limit_waiver: SoftLimitWaiver,
     pub(super) last_agent_message: Option<String>,
     pub(super) surfaced_result: Option<SurfacedToolResult>,
@@ -72,7 +70,6 @@ impl TurnLoopState {
             provider_overflow_recovery_attempted: false,
             stream_interruption_recovery: StreamInterruptionRecovery::default(),
             unsampled_overflow_relief: None,
-            unsampled_checkpoint: None,
             soft_limit_waiver: SoftLimitWaiver::new(pending_soft_limit_waiver),
             last_agent_message: None,
             surfaced_result: None,
@@ -97,7 +94,6 @@ impl TurnLoopState {
 
 pub(super) async fn reset_after_manual_compaction(
     state: &mut TurnLoopState,
-    sess: &Arc<Session>,
     turn_context: &Arc<TurnContext>,
 ) {
     turn_context.interventions.compacted(/*context_limit*/ false);
@@ -107,9 +103,6 @@ pub(super) async fn reset_after_manual_compaction(
     state.soft_limit_waiver.revoke();
     state.pending_continuation_cause = Some(ContinuationCause::Compaction);
     state.unsampled_overflow_relief = Some(ContextPressureRelief::Compaction);
-    if let Some(id) = state.unsampled_checkpoint.take() {
-        super::super::workflow_checkpoint::rearm_lost_workflow_checkpoint(sess, id).await;
-    }
 }
 
 #[allow(clippy::too_many_arguments)]

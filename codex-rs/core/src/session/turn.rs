@@ -17,6 +17,7 @@ mod opened_project;
 mod ordered_tool_delivery;
 mod pending_plan;
 mod plan_blocker;
+mod policy_audit;
 mod prepared_prompt;
 mod request_context;
 mod request_policy;
@@ -333,7 +334,7 @@ pub(crate) fn run_turn<'a>(
                 ))
                 .await?
             {
-                reset_after_manual_compaction(&mut state, &sess, &turn_context).await;
+                reset_after_manual_compaction(&mut state, &turn_context).await;
             }
             // A final-looking item is not terminal authority. Every admitted
             // regular continuation (including provider-false and Stop repairs)
@@ -521,7 +522,6 @@ pub(crate) fn run_turn<'a>(
                     crate::compact::ahead::confirm(&sess);
                     state.soft_limit_waiver.request_completed();
                     state.unsampled_overflow_relief = None;
-                    state.unsampled_checkpoint = None;
                     let SamplingRequestResult {
                         needs_follow_up: model_needs_follow_up,
                         generation_cache_warm,
@@ -548,7 +548,6 @@ pub(crate) fn run_turn<'a>(
                         model_needs_follow_up,
                         logical_generation_budget,
                         &prior_delivery,
-                        &assistant_output,
                         authored_receipt_sealed,
                         &cancellation_token,
                     ))

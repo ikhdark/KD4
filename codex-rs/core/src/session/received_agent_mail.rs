@@ -103,7 +103,6 @@ impl Session {
                 .await?;
             {
                 let mut state = session.state.lock().await;
-                state.workflow_checkpoint.note_recorded_items(&items);
                 state.record_items(
                     items.iter(),
                     turn_context.model_info.truncation_policy.into(),

@@ -557,9 +557,6 @@ impl Session {
             session
                 .persist_rollout_items_ordered(&rollout_items)
                 .await?;
-            state
-                .workflow_checkpoint
-                .note_recorded_items(&context_items);
             state.record_items(
                 context_items.iter(),
                 turn_context.model_info.truncation_policy.into(),

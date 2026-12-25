@@ -26,7 +26,6 @@ mod issue;
 mod lints;
 mod local_read;
 mod rg_leaf_glob;
-mod source_paging;
 mod sqlite;
 
 use lints::preflight_command_issue;
@@ -44,7 +43,6 @@ use rg_leaf_glob::local_search_path;
 use rg_leaf_glob::powershell_invocation;
 use rg_leaf_glob::repair_powershell_rg_leaf_glob;
 use rg_leaf_glob::resolve_rg_leaf_glob;
-use source_paging::source_paging_advisory;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommandPreflightOutcome {
@@ -96,7 +94,6 @@ async fn analyze_preflight(
         let outcome = preflight_invocation_with_equivalent_repair_detailed(
             &invocation,
             &command,
-            cwd.is_some(),
         )
         .map_err(|issue| CommandPreflightError {
             issue: Some(issue.code),
@@ -211,7 +208,6 @@ fn rg_glob_repair_is_safe(argv: &[String], rg_configured: bool) -> bool {
 fn preflight_invocation_with_equivalent_repair_detailed(
     invocation: &CommandInvocation,
     command: &[String],
-    advise_source_paging: bool,
 ) -> Result<CommandPreflightOutcome, CommandPreflightIssue> {
     // Direct argv is a single command, so rejecting it costs nothing. A script
     // runs its other commands too; discarding all of them for one literal glob
@@ -221,7 +217,7 @@ fn preflight_invocation_with_equivalent_repair_detailed(
         command,
         (!invocation.is_argv()).then_some(&mut literal_glob_advisories),
     ) {
-        Ok(argv_commands) => {
+        Ok(_) => {
             if let Some(repaired) = git_status_read_only_equivalent(invocation) {
                 let Some(repaired_command) = repaired.to_direct_argv() else {
                     return Ok(CommandPreflightOutcome {
@@ -241,18 +237,10 @@ fn preflight_invocation_with_equivalent_repair_detailed(
                     invocation: repaired,
                 });
             }
-            let mut advisories = literal_glob_advisories
+            let advisories = literal_glob_advisories
                 .iter()
                 .map(CommandPreflightIssue::render_advisory_for_model)
                 .collect::<Vec<_>>();
-            // These stages are for advice only; validation and execution still
-            // receive the complete original invocation.
-            if advise_source_paging
-                && direct_shell_syntax(command) == Some(CommandSyntax::PowerShell)
-                && let Some(notice) = source_paging_advisory(&argv_commands)
-            {
-                advisories.push(notice.to_string());
-            }
             let advisory = (!advisories.is_empty()).then(|| advisories.join("\n"));
             return Ok(CommandPreflightOutcome {
                 invocation: invocation.clone(),

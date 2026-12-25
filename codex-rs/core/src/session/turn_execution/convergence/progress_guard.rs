@@ -15,17 +15,18 @@ pub(super) const NO_PROGRESS_ASSESSMENT_REARM: u32 = 8;
 /// once at least two continuations made no progress.
 const SOURCE_ACTIONS_WITHOUT_PROGRESS_BUDGET: u32 = 24;
 
-/// Consecutive single reads of already delivered evidence before advice.
-/// A productive batch re-arms it; new input is handled by accepted_context_input.
-const SERIAL_SINGLE_ACTION_THRESHOLD: u32 = 3;
-
 /// Consecutive wait-only continuations without new information before wait advice.
 const UNPRODUCTIVE_WAIT_THRESHOLD: u32 = 2;
+
+// The first words name the notice in recorded sessions.
+const WAIT_ADVICE: &str = "Wait advice:";
+const WAIT_ADVICE_CALLS: &str = "Use a longer wait: await_command collects the end; manage_process/interact with empty chars and wait_for_output:true returns on the next output or exit.";
+const PROGRESS_ASSESSMENT: &str = "Progress assessment:";
+const PROGRESS_ASSESSMENT_STEP: &str = "Decide from what you have, or name what is missing. This is not a limit.";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum ConvergenceGuardKind {
     ProgressAssessment,
-    BatchingAdvice,
     WaitAdvice,
 }
 
@@ -34,7 +35,6 @@ impl ConvergenceGuardKind {
     pub(crate) fn steering_kind(self) -> &'static str {
         match self {
             Self::ProgressAssessment => "progress_assessment",
-            Self::BatchingAdvice => "batching_advice",
             Self::WaitAdvice => "wait_advice",
         }
     }
@@ -51,9 +51,6 @@ pub(super) struct ContinuationProgressObservation {
     pub(super) quiet_process_wait: bool,
     /// A dependency wait or a result whose semantics the guard cannot classify.
     pub(super) unclassified: bool,
-    pub(super) observation_only: bool,
-    pub(super) new_failure: bool,
-    pub(super) covered_source_read: bool,
 }
 
 impl TurnExecutionControl {
@@ -63,16 +60,11 @@ impl TurnExecutionControl {
         if observation.calls == 0 && !observation.progressed {
             return;
         }
-        // A local projection can answer a pending notice, but its call count
-        // alone cannot show that the model repeated a read.
-        if (observation.calls != 0
-            || (observation.observation_only
-                && self.guard_notice_pending == Some(ConvergenceGuardKind::BatchingAdvice)))
+        if observation.calls != 0
             && let Some(kind) = self.guard_notice_pending.take()
         {
             let changed = match kind {
                 ConvergenceGuardKind::ProgressAssessment => observation.progressed,
-                ConvergenceGuardKind::BatchingAdvice => observation.calls > 1,
                 ConvergenceGuardKind::WaitAdvice => !observation.quiet_process_wait,
             };
             self.guard_notice_outcome = Some((kind, changed));
@@ -100,24 +92,6 @@ impl TurnExecutionControl {
             self.source_actions_since_progress = self.source_actions_since_progress.saturating_add(
                 u32::try_from(observation.source_actions).unwrap_or(u32::MAX),
             );
-        }
-        // Novel reads can depend on one another. Only count a proven reread,
-        // without changing progress accounting or the assessment above.
-        let eligible = observation.observation_only
-            && !observation.wait_only
-            && !observation.new_failure;
-        if eligible && observation.progressed && observation.calls > 1 {
-            self.serial_single_action_streak = 0;
-            self.batching_advice_issued = false;
-        } else if eligible
-            && !observation.progressed
-            && observation.calls == 1
-            && observation.source_actions == 1
-            && observation.covered_source_read
-        {
-            self.serial_single_action_streak = self.serial_single_action_streak.saturating_add(1);
-        } else {
-            self.serial_single_action_streak = 0;
         }
     }
 
@@ -149,7 +123,7 @@ impl TurnExecutionControl {
             return Some((
                 ConvergenceGuardKind::WaitAdvice,
                 format!(
-                    "Wait advice: the last {} continuations only polled a running process and received no new output or state change. Keep the same owner. In Code Mode use await_command for terminal collection, not to return on new output. For the next output or exit use manage_process/interact with empty chars and wait_for_output:true when available; otherwise use a longer owner wait. Act sooner only if independent work remains.",
+                    "{WAIT_ADVICE} the last {} polls returned nothing new. {WAIT_ADVICE_CALLS}",
                     self.unproductive_wait_streak
                 ),
             ));
@@ -170,25 +144,7 @@ impl TurnExecutionControl {
             return Some((
                 ConvergenceGuardKind::ProgressAssessment,
                 format!(
-                    "Progress assessment: no new source evidence, independent workspace progress, validation result, failure, process output or plan change was confirmed across {since_assessment} counted tool continuations ({sources} source reads or searches). Unclassified results may still be useful. Do not repeat equivalent observations or widen the search. From the evidence already retained, take the next decisive step: edit, validate or finish; batch every remaining read or check whose target is already known into one response; or name the exact unresolved dependency and the observation that would resolve it. This is an internal checkpoint, not a limit: genuinely new evidence or a changed strategy may continue."
-                ),
-            ));
-        }
-        if !self.batching_advice_issued
-            && self.serial_single_action_streak >= SERIAL_SINGLE_ACTION_THRESHOLD
-        {
-            self.batching_advice_issued = true;
-            return Some((
-                ConvergenceGuardKind::BatchingAdvice,
-                format!(
-                    concat!(
-                        "Batching advice: the last {} single reads returned previously delivered evidence. ",
-                        "Reuse retained views (show_source on stored rows) where current. ",
-                        "Group independent reads of sibling branches, callers and consumers with known targets ",
-                        "in one response (one cell) when results fit. Finish the investigation before editing. ",
-                        "Keep dependent steps separate and serialize work sharing a build target.",
-                    ),
-                    self.serial_single_action_streak
+                    "{PROGRESS_ASSESSMENT} no new evidence, edit or check result in the last {since_assessment} tool rounds ({sources} source reads or searches). {PROGRESS_ASSESSMENT_STEP}"
                 ),
             ));
         }

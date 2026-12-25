@@ -40,17 +40,18 @@ async fn background_completion_receipts(
     use crate::context::AdditionalContextUserFragment;
     use crate::context::ContextualUserFragment;
 
+    /// With the whole output on display nothing is left to recover, and an
+    /// empty field says nothing. An unknown success is a fact of its own.
     fn encode(entries: &[serde_json::Value]) -> String {
-        serde_json::json!({
-            "background_completion": entries,
-            "note": concat!(
-                "Execution evidence only. Check shutdown and success separately from exit. ",
-                "Use continuation only for remaining output. Do not restart. ",
-                "Only available references support read_tool_output. The recovery tail cannot restore uncaptured bytes. ",
-                "For cached streams use manage_process/interact with session_id, incarnation, chars:\"\", recover_streams:true; check streams_complete.",
-            ),
-        })
-        .to_string()
+        let shown = entries.iter().cloned().map(|mut entry| {
+            if entry["current_chunk_display_complete"] == true
+                && let Some(fields) = entry.as_object_mut()
+            {
+                fields.retain(|key, value| key != "recovery" && (key == "success" || !value.is_null()));
+            }
+            entry
+        }).collect::<Vec<_>>();
+        serde_json::json!({"background_completion": shown}).to_string()
     }
 
     fn fragment(value: String) -> ResponseItem {

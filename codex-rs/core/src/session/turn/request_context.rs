@@ -16,7 +16,6 @@ use crate::session::session::Session;
 use crate::session::step_context::McpToolSnapshot;
 use crate::session::turn_context::TurnContext;
 use crate::tools::ToolRouter;
-use crate::session::turn::request_policy::no_prose_authorized;
 
 pub(super) fn developer_message(text: String) -> ResponseItem {
     ContextualUserFragment::into(RenderedContextFragment::new("developer", text))
@@ -123,49 +122,29 @@ pub(super) fn context_notice_item_if_changed(
     Some(developer_message(rendered))
 }
 
+const EXHAUSTIVE_SCOPE_FEASIBILITY: &str = "exhaustive_scope_feasibility";
 /// Rough text capacity illustration, not a measured token or timing model.
 const SCOPE_ESTIMATE_BYTES_PER_TOKEN: i64 = 4;
 
 /// Spawned agents always need their host-enforced budget, regardless of wording.
-fn spawned_agent_context_budget_notice(turn: &TurnContext, events: u32, remaining: u32) -> String {
-    let mut notice = String::from(concat!(
-        "Before committing to an exhaustive review or full-read request, use the known file count, byte volume, and tool throughput to assess whether the requested coverage is feasible. ",
-        "Estimated total volume is a batching or splitting signal, not evidence that the current counted context budget is exhausted.",
-    ));
-    if let Some(limit) = turn
+/// The runtime ends the turn at the limit; the count appears once there is one.
+fn spawned_agent_context_budget_notice(turn: &TurnContext, events: u32) -> String {
+    // Three quarters of the limit: instructions, history and output need the rest.
+    let capacity = turn
         .model_info
         .auto_compact_token_limit()
         .or_else(|| turn.model_context_window())
         .filter(|limit| *limit > 0)
-    {
-        // Illustrate a reserve for instructions, history, and output. This is
-        // not current headroom or a prediction of the number of compactions.
-        let inline_bytes = i128::from(limit) * 3 / 4 * i128::from(SCOPE_ESTIMATE_BYTES_PER_TOKEN);
-        let megabytes = inline_bytes as f64 / 1_000_000.0;
-        notice.push_str(&format!(
-            " Rough inline capacity illustration, not a timing estimate: at about {SCOPE_ESTIMATE_BYTES_PER_TOKEN} bytes per token, ~{megabytes:.1} MB uses three quarters of this model's compaction/context limit. \
-            Actual headroom depends on existing context and how tool output is projected."
-        ));
-    } else {
-        notice.push_str(
-            " The model context limit is unknown; no inline capacity estimate is available.",
-        );
-    }
-    notice.push_str(
-        " Context pressure may be relieved by retiring exactly recoverable consumed output or by remote compaction on the current model, which can lose detail.",
-    );
-    notice.push_str(&format!(
-        " Authoritative counted events this turn: {events}/{MAX_SUBAGENT_CONTEXT_PRESSURE_EVENTS}; remaining: {remaining}. \
-        Routine exact retirement is uncounted regardless of its trigger; only remote compaction counts. \
-        Required next action: {}.",
-        if remaining == 0 { "tool-free partial handback to the parent" } else { "continue the assigned scope within the remaining allowance" },
-    ));
-    notice.push_str(&format!(
-        " As a spawned agent, cover exactly the files or ranges your assignment names and never silently substitute a sample. \
-        Your context budget is {MAX_SUBAGENT_CONTEXT_PRESSURE_EVENTS} counted context-pressure events per turn: when the assigned scope needs more, stop at the budget and report what you read with the unread files or byte ranges listed, so the parent can split the remaining work. \
-        Report unfinished coverage in the final answer."
-    ));
-    notice
+        .map(|limit| {
+            let bytes = i128::from(limit) * 3 / 4 * i128::from(SCOPE_ESTIMATE_BYTES_PER_TOKEN);
+            format!("about {:.1} MB of text per context window; ", bytes as f64 / 1_000_000.0)
+        })
+        .unwrap_or_default();
+    let used = if events == 0 { String::new() } else { format!(" Compactions so far: {events}.") };
+    format!(
+        "Context budget: {capacity}at {MAX_SUBAGENT_CONTEXT_PRESSURE_EVENTS} compactions this turn you must hand back.{used} \
+        Cover exactly the files or ranges your assignment names, never a sample; list what stays unread, so the parent can split it."
+    )
 }
 
 /// Append only at the sampling tail, after late commands settle. Keep advice
@@ -186,10 +165,6 @@ pub(super) async fn record_sampling_interventions(
         codex_verification::intervention::Sampling {
             accepted_input,
             terminal,
-            interactive: !turn.session_source.is_non_root_agent()
-                && turn.supports_interactive_user_input()
-                && turn.final_output_json_schema.is_none()
-                && !no_prose_authorized(turn),
         },
     );
     if notices.is_empty() {
@@ -276,12 +251,12 @@ pub(super) async fn record_sampling_notices(
     }
     // Root scope comes from the actual request and configured instructions, not
     // keyword matches in quotations, prohibitions, reports or rejected input.
-    if let Some((events, remaining)) = budget.subagent_context_pressure(turn) {
+    if let Some((events, _)) = budget.subagent_context_pressure(turn) {
         record_context_notice_if_changed(
             sess,
             turn,
-            "exhaustive_scope_feasibility",
-            ContextNoticeUpdate::Upsert(&spawned_agent_context_budget_notice(turn, events, remaining)),
+            EXHAUSTIVE_SCOPE_FEASIBILITY,
+            ContextNoticeUpdate::Upsert(&spawned_agent_context_budget_notice(turn, events)),
         )
         .await?;
     }

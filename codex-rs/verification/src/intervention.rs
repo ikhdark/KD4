@@ -10,7 +10,6 @@ use std::time::Instant;
 const SLOW_BATCH: Duration = Duration::from_secs(15);
 const REMINDER_INTERVAL: Duration = Duration::from_secs(60);
 const LONG_COMMAND: Duration = Duration::from_secs(300);
-const QUIET_INTERVAL: Duration = Duration::from_secs(300);
 const RAPID_REFILL_GENERATIONS: u8 = 3;
 const REMINDER: &str = concat!(
     "<slow_command>\n",
@@ -28,7 +27,6 @@ pub enum Notice {
     RapidRefill,
     TimeRefresh,
     SlowCommand,
-    MaterialUpdate,
     PopulationGap,
 }
 
@@ -39,7 +37,6 @@ impl Notice {
             Self::RapidRefill => "rapid_refill",
             Self::TimeRefresh => "time_refresh",
             Self::SlowCommand => "slow_command",
-            Self::MaterialUpdate => "material_update",
             Self::PopulationGap => "population_gap",
         }
     }
@@ -48,38 +45,24 @@ impl Notice {
         match self {
             Self::UserSteering => concat!(
                 "<user_steering>\n",
-                "Before the next affected action, apply the user's latest clarification or correction.\n",
-                "Keep compatible requirements and prior work; do not continue a superseded step.\n",
+                "Apply the user's latest message before the next step it affects.\n",
                 "</user_steering>",
             ),
             Self::RapidRefill => concat!(
                 "<rapid_refill>\n",
-                "Context filled again within three generations of compaction.\n",
-                "Prefer searches, bounded ranges and smaller projections of large files and results.\n",
-                "Keep exact recovery locators and recover all required evidence without repeating producers or narrowing scope.\n",
+                "Context refilled within three rounds of compaction; read smaller ranges, but still all required evidence.\n",
                 "</rapid_refill>",
             ),
             Self::TimeRefresh => concat!(
                 "<time_refresh>\n",
-                "A command took at least five minutes. ",
-                "Pre-call time and live-state observations may be stale.\n",
-                "Refresh only time-sensitive assumptions needed for the next decision; keep valid results.\n",
+                "A command ran for five minutes or more; recheck anything time-sensitive.\n",
                 "</time_refresh>",
             ),
             Self::SlowCommand => REMINDER,
             Self::PopulationGap => concat!(
                 "<population_gap>\n",
-                "A completed command reported a partial or inconsistent population.\n",
-                "Check its denominators, identities and trigger before treating equal results as coverage.\n",
-                "Distinguish intentional negative cases from missing evidence; reuse completed results.\n",
+                "The command reported a partial or inconsistent population; check its denominators.\n",
                 "</population_gap>",
-            ),
-            Self::MaterialUpdate => concat!(
-                "<material_update>\n",
-                "Respect requests for silence.\n",
-                "Only if permitted and a new blocker, user decision or material change of direction needs prompt attention, briefly say what changed.\n",
-                "Do not send routine progress or delay work for an update.\n",
-                "</material_update>",
             ),
         }
     }
@@ -89,7 +72,6 @@ impl Notice {
 pub struct Sampling {
     pub accepted_input: bool,
     pub terminal: bool,
-    pub interactive: bool,
 }
 
 #[derive(Debug, Default)]
@@ -101,8 +83,6 @@ struct State {
     /// Slow commands whose reminder gave way to a background receipt.
     deferred: Vec<(Instant, Instant)>,
     last_notice: Option<Instant>,
-    quiet_since: Option<Instant>,
-    fresh_failure: bool,
     population_gap: bool,
     background_delivered: bool,
     user_steering: bool,
@@ -133,9 +113,8 @@ impl Interventions {
     }
 
     /// Only committed prompts count. Startup establishes contact but is not a correction.
-    pub fn user_input(&self, now: Instant, steering: bool) {
+    pub fn user_input(&self, steering: bool) {
         let mut state = self.state();
-        state.quiet_since = Some(now);
         state.committed_prompt = true;
         state.user_steering |= steering;
     }
@@ -155,22 +134,13 @@ impl Interventions {
         self.state().background_delivered = true;
     }
 
-    /// An already launched command can settle after its original generation.
-    pub fn late_failure(&self) {
-        self.state().fresh_failure = true;
-    }
-
     /// Count settled logical generations, not projections, attempts or tool calls.
-    pub fn generation_completed(&self, now: Instant, communicated: bool, fresh_failure: bool) {
+    pub fn generation_completed(&self) {
         let mut state = self.state();
         state.unsampled.clear();
         if let Some(count) = &mut state.generations_since_compaction {
             *count = count.saturating_add(1);
         }
-        if communicated {
-            state.quiet_since = Some(now);
-        }
-        state.fresh_failure = fresh_failure;
     }
 
     /// A manual or compatibility summary starts a new window but is not itself pressure.
@@ -229,7 +199,6 @@ impl State {
         self.committed_prompt = false;
         let steering = std::mem::take(&mut self.user_steering);
         let refill = std::mem::take(&mut self.rapid_refill);
-        let failure = std::mem::take(&mut self.fresh_failure);
         let population_gap = std::mem::take(&mut self.population_gap);
         let delivery = std::mem::take(&mut self.background_delivered);
         let resend = std::mem::take(&mut self.resend);
@@ -268,16 +237,6 @@ impl State {
             {
                 self.last_notice = Some(now);
                 self.queue(Notice::SlowCommand);
-            }
-            // Silence alone is never evidence of a blocker or a reason to speak.
-            if sampling.interactive
-                && failure
-                && self
-                    .quiet_since
-                    .is_some_and(|last| now.saturating_duration_since(last) >= QUIET_INTERVAL)
-            {
-                self.quiet_since = Some(now);
-                self.queue(Notice::MaterialUpdate);
             }
         }
         self.unsampled[sent..].to_vec()

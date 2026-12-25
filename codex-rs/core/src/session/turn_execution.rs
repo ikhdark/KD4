@@ -428,11 +428,8 @@ pub(crate) struct TurnExecutionControl {
     continuations_without_progress: u32,
     source_actions_since_progress: u32,
     next_assessment_at: u32,
-    /// Productive single observations, including local cells with no nested action.
-    serial_single_action_streak: u32,
     /// Consecutive exec-only generations with no nested calls. Diagnostic only.
     tool_free_exec_streak: u32,
-    batching_advice_issued: bool,
     /// Consecutive wait-only continuations that returned no new information.
     unproductive_wait_streak: u32,
     wait_advice_issued: bool,
