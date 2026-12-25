@@ -26,6 +26,9 @@ const MAX_UTF8_BOUNDARY_LOOKAHEAD_BYTES: usize = 3;
 /// additional, finite allowance.
 const PROJECT_DOC_RENDERED_OVERHEAD_BYTES: usize = 4 * 1024;
 
+const INVALID_UTF8_NOTICE: &str =
+    "\n\n[Project documentation encoding notice: invalid UTF-8 bytes were replaced with U+FFFD; instructions may be incomplete.]";
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum RetainedUtf8Boundary {
     CompleteOrInvalid,
@@ -176,7 +179,7 @@ fn render_project_doc_to_budget(
         let invalid_utf8 = matches!(decoded, std::borrow::Cow::Owned(_));
         let mut text = decoded.into_owned();
         if invalid_utf8 {
-            text.push_str("\n\n[Project documentation encoding notice: invalid UTF-8 bytes were replaced with U+FFFD; instructions may be incomplete.]");
+            text.push_str(INVALID_UTF8_NOTICE);
         }
         if original_bytes > raw.len() as u64 {
             if !text.is_empty() {

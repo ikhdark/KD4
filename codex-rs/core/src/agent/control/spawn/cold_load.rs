@@ -2,6 +2,10 @@ use super::*;
 use tracing::Instrument;
 
 const V2_COLD_LOAD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+const RESIDENCY_IN_TRANSITION: &str =
+    "residency transition is still in progress; retry after it completes";
+const STOPPED_BEFORE_PUBLICATION: &str =
+    "stopped before residency publication; retry with fresh history";
 
 struct V2AgentLoadOwner {
     thread_id: ThreadId,
@@ -225,7 +229,7 @@ impl AgentControl {
             super::super::residency::RESIDENCY_ACQUISITION_TIMEOUT,
             self.use_loaded_v2_agent_or_clear_stopped_inner(state, thread_id),
         ).await.map_err(|_| CodexErr::UnsupportedOperation(format!(
-            "agent {thread_id} residency transition is still in progress; retry after it completes"
+            "agent {thread_id} {RESIDENCY_IN_TRANSITION}"
         )))?
     }
 
@@ -379,7 +383,7 @@ impl AgentControl {
                         return Ok(());
                     }
                     return Err(CodexErr::InvalidRequest(format!(
-                        "agent {thread_id} stopped before residency publication; retry with fresh history"
+                        "agent {thread_id} {STOPPED_BEFORE_PUBLICATION}"
                     )));
                 }
                 self.watch_loaded_typed_actor(

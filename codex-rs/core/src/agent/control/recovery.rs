@@ -1,5 +1,9 @@
 use super::*;
 
+pub(super) fn retained_agent_without_thread(path: &str) -> CodexErr {
+    CodexErr::InvalidRequest(format!("retained agent `{path}` has no valid thread id"))
+}
+
 /// The parent that both the recorded id and the session source name.
 fn agreed_parent(recorded: Option<ThreadId>, source: &SessionSource) -> Option<ThreadId> {
     recorded.filter(|parent| source.parent_thread_id() == Some(*parent))
@@ -396,12 +400,7 @@ impl AgentControl {
             .thread_id
             .as_deref()
             .and_then(|id| ThreadId::from_string(id).ok())
-            .ok_or_else(|| {
-                CodexErr::InvalidRequest(format!(
-                    "retained agent `{}` has no valid thread id",
-                    binding.agent_path
-                ))
-            })?;
+            .ok_or_else(|| retained_agent_without_thread(&binding.agent_path))?;
         if self.state.agent_metadata_for_thread(thread_id).is_some() {
             return Ok(());
         }

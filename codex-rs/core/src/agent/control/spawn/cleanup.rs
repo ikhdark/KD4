@@ -22,6 +22,7 @@ pub(super) struct PendingSpawnCapacity {
 // Bound process-wide custody, including admitted spawns that have not yet
 // exposed a child, queued rollback, and cleanup still waiting for retirement.
 const MAX_ADMITTED_SPAWN_CLEANUPS: usize = 64;
+const CLEANUP_CAPACITY_ADVICE: &str = "wait for an existing cleanup to retire";
 
 static SPAWN_CLEANUP_ADMISSION: tokio::sync::Semaphore =
     tokio::sync::Semaphore::const_new(MAX_ADMITTED_SPAWN_CLEANUPS);
@@ -40,7 +41,7 @@ impl PendingSpawnCleanupAdmission {
     pub(super) fn try_reserve() -> CodexResult<Self> {
         let permit = SPAWN_CLEANUP_ADMISSION.try_acquire().map_err(|_| {
             CodexErr::InvalidRequest(format!(
-                "agent cleanup capacity is full ({MAX_ADMITTED_SPAWN_CLEANUPS} admitted); wait for an existing cleanup to retire"
+                "agent cleanup capacity is full ({MAX_ADMITTED_SPAWN_CLEANUPS} admitted); {CLEANUP_CAPACITY_ADVICE}"
             ))
         })?;
         let mut runtime = SPAWN_CLEANUP_RUNTIME

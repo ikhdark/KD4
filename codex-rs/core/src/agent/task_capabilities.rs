@@ -1,5 +1,32 @@
 use serde::Serialize;
 
+const EDIT_NOT_AUTHORIZED: &str = "the assignment does not authorize that edit.";
+const NO_PERMITTED_ROUTE: &str =
+    "this assignment has no permitted route to that work, so the report may not establish it.";
+const REFUSAL_FOLLOWED_BY_WORK: &str =
+    "permitted work followed, but the report may not cover the refused operation.";
+const NO_PERMITTED_WORK: &str =
+    "and no permitted work followed, so the report may not establish the assignment.";
+const EDIT_TARGETS_OMITTED: &str =
+    "Additional edit targets were refused; target details exceeded the reporting limit.";
+const WORK_TARGETS_OMITTED: &str =
+    "Additional operation targets were refused and no permitted work followed; target details exceeded the reporting limit.";
+const FOLLOWED_TARGETS_OMITTED: &str =
+    "Additional operation targets were refused; permitted work followed, but target details exceeded the reporting limit.";
+const CAPABILITY_REFUSAL_DISPOSITION: &str =
+    "host_capability_refusal; not independent task acceptance";
+const UNBOUND_WRITE_REFUSAL: &str =
+    "unbound subagents are read-only; admit an explicit typed writable assignment";
+const READ_ONLY_WRITE_REFUSAL: &str = "read-only assignments cannot write source";
+const DELEGATION_REFUSAL: &str =
+    "workers cannot delegate execution authority; ask the root to admit the assignment";
+const GATE_REFUSAL: &str =
+    "workers cannot seal acceptance gates; the root must independently review their receipts";
+const CONTRACT_REFUSAL: &str =
+    "subagents cannot create or broaden execution contracts; ask the root to admit work explicitly";
+const EXTERNAL_TOOL_REFUSAL: &str =
+    "this external/IO tool cannot enforce the worker's write contract; use native read/search or scoped apply_patch, with root-owned integration";
+
 /// Coarse capability class used before dispatching a typed-agent tool call.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -137,29 +164,29 @@ impl CapabilityRefusals {
             if refusal.is_edit {
                 if has_task_binding {
                     assessment.advisories.push(format!(
-                        "Refused {refused}; the assignment does not authorize that edit."
+                        "Refused {refused}; {EDIT_NOT_AUTHORIZED}"
                     ));
                 } else {
                     Self::record_gap(
                         assessment,
-                        format!("Refused {refused}; this assignment has no permitted route to that work, so the report may not establish it."),
+                        format!("Refused {refused}; {NO_PERMITTED_ROUTE}"),
                         format!("native:capability_refusal:{tool}"),
                     );
                 }
             } else if refusal.followed_by_work {
                 assessment.advisories.push(format!(
-                    "Refused {refused}; permitted work followed, but the report may not cover the refused operation."
+                    "Refused {refused}; {REFUSAL_FOLLOWED_BY_WORK}"
                 ));
             } else {
                 Self::record_gap(
                     assessment,
-                    format!("Refused {refused} and no permitted work followed, so the report may not establish the assignment."),
+                    format!("Refused {refused} {NO_PERMITTED_WORK}"),
                     format!("native:capability_refusal:{tool}"),
                 );
             }
         }
         if log.undisplayed_edit {
-            let detail = "Additional edit targets were refused; target details exceeded the reporting limit.";
+            let detail = EDIT_TARGETS_OMITTED;
             if has_task_binding {
                 assessment.advisories.push(detail.into());
             } else {
@@ -169,12 +196,12 @@ impl CapabilityRefusals {
         if log.unresolved_undisplayed_work {
             Self::record_gap(
                 assessment,
-                "Additional operation targets were refused and no permitted work followed; target details exceeded the reporting limit.".into(),
+                WORK_TARGETS_OMITTED.into(),
                 "native:capability_refusal:target_overflow".into(),
             );
         } else if log.undisplayed_work_refusal {
             assessment.advisories.push(
-                "Additional operation targets were refused; permitted work followed, but target details exceeded the reporting limit.".into(),
+                FOLLOWED_TARGETS_OMITTED.into(),
             );
         }
     }
@@ -187,7 +214,7 @@ impl CapabilityRefusals {
         assessment.verification_gaps.push(gap);
         let disposition = crate::task_disposition::TaskSettlement::HandoffWithGaps.record(
             &mut assessment.task_disposition,
-            "host_capability_refusal; not independent task acceptance",
+            CAPABILITY_REFUSAL_DISPOSITION,
         );
         if !disposition.evidence_refs.contains(&evidence) {
             disposition.evidence_refs.push(evidence);
@@ -240,14 +267,14 @@ pub(crate) fn require_patch_authority(
     authorization: Option<&codex_agent_task_store::AgentTaskAuthorization>,
 ) -> Result<(), String> {
     let authorization = authorization.ok_or_else(||
-        "unbound subagents are read-only; admit an explicit typed writable assignment".to_string())?;
+        UNBOUND_WRITE_REFUSAL.to_string())?;
     let assignment = &authorization.assignment;
     let amendment = authorization.current_attempt.amendment.as_ref();
     codex_agent_task_store::require_write_contract(assignment, amendment)
         .map_err(|error| error.to_string())?;
     // Read-only attempts intentionally carry no source baseline.
     if assignment.write_scope.is_empty() {
-        return Err("read-only assignments cannot write source".into());
+        return Err(READ_ONLY_WRITE_REFUSAL.into());
     }
     codex_agent_task_store::dispatch_manifest(assignment, amendment)
         .map_err(|error| error.to_string())?;
@@ -266,7 +293,7 @@ pub(crate) fn authorize_assignment_tool(
 ) -> Result<(), CapabilityDenied> {
     let refused = |reason: &str| CapabilityDenied::new(semantic_name, reason);
     if matches!(semantic_name, "spawn_agent" | "followup_task") {
-        return Err(refused("workers cannot delegate execution authority; ask the root to admit the assignment"));
+        return Err(refused(DELEGATION_REFUSAL));
     }
     match class {
         TypedToolClass::ReadSearch | TypedToolClass::Shell | TypedToolClass::AgentCommunication
@@ -280,16 +307,14 @@ pub(crate) fn authorize_assignment_tool(
                 _ => true,
             };
             if semantic_name == "set_agent_gate" || grouped_gate {
-                Err(refused("workers cannot seal acceptance gates; the root must independently review their receipts"))
+                Err(refused(GATE_REFUSAL))
             } else { Ok(()) }
         }
         TypedToolClass::StructuredEdit if semantic_name == "apply_patch" => {
             require_patch_authority(authorization)
                 .map_err(|reason| CapabilityDenied::new(semantic_name, reason))
         }
-        TypedToolClass::RootTaskControl => Err(refused(
-            "subagents cannot create or broaden execution contracts; ask the root to admit work explicitly")),
-        _ => Err(refused(
-            "this external/IO tool cannot enforce the worker's write contract; use native read/search or scoped apply_patch, with root-owned integration")),
+        TypedToolClass::RootTaskControl => Err(refused(CONTRACT_REFUSAL)),
+        _ => Err(refused(EXTERNAL_TOOL_REFUSAL)),
     }
 }

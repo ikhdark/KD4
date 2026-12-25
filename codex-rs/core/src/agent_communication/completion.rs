@@ -19,6 +19,44 @@ use crate::session::turn_execution::WaitOwnerAdapter;
 
 const COMPLETION_MESSAGE_MAX_TOKENS: usize = 4_000;
 pub(crate) const NO_AUTHORED_REPORT: &str = "No authored report was delivered.";
+/// Starts the receipt line of a completion message. Compaction recognizes both labels.
+pub(crate) const TYPED_RECEIPT_LABEL: &str = "Receipt: agent_task(";
+pub(crate) const RESULT_RECOVERY_LABEL: &str = "\nFull result recovery: ";
+const SEE_RECEIPT: &str = "See sealed receipt.";
+const INDEPENDENT_TERMINAL_EVENT: &str =
+    "Independent terminal event: recover /observed_status before integration. It does not override the sealed disposition.";
+const SUMMARY_ONLY_REPORT: &str =
+    "Summary only: findings, errors, diagnostics or unresolved work may be omitted. Retrieve the complete result before accepting or integrating it.";
+const HOST_DIAGNOSTICS_OMITTED: &str =
+    "Material host diagnostics omitted (completion checks, verification gaps, advisories and/or delivery recovery); recover /host_diagnostics and /status from the Full result recovery artifact above.";
+const CHILD_EVIDENCE_RETRIEVAL: &str =
+    "For evidence IDs produced by this child, call read_tool_output with source_thread_id set to this report's source_thread_id; retain that argument on every continuation. Only an ancestor is authorized.";
+const PROJECTED_STATUS_REPORT: &str =
+    "Projected status below; original terminal event retained separately.";
+const SURFACE_NOT_INLINE: &str =
+    "Typed result not inline. Recover /status/completed_with_surface/surfaced_result from Full result recovery before integrating.";
+const COMPLETE_REPORT: &str = "Complete report below.";
+const RECEIPT_NOT_INLINE: &str =
+    " Receipt not inline. Use the pinned agent_task/get for criteria; /receipt in the report is only its text locator.";
+const REPORT_IN_RECEIPT: &str = "Report in sealed receipt.";
+const NEEDS_MAIN_HEADING: &str = "Agent handback — needs main action.";
+const BLOCKED_HEADING: &str = "Agent handback — blocked.";
+const ERROR_REPORT_OMITTED: &str =
+    "Agent errored; authored error omitted. Retrieve the full result before deciding whether to retry. Respect attempt state and delegation policy.";
+const REPORT_MISSING: &str =
+    "No authored report. Retrieve the full result before accepting or integrating it.";
+const REPORT_OMITTED: &str =
+    "Authored report omitted. Retrieve the full result before accepting or integrating it.";
+
+/// Frozen spelling from before receipt locators were pinned to an attempt. Pending deliveries
+/// deduplicate against mailbox entries of that time, so it must not follow `TYPED_RECEIPT_LABEL`.
+fn historical_receipt_identity(binding: &AgentTaskBinding) -> String {
+    format!(
+        "Receipt: get_agent_task({{\"assignment_id\":\"{}\"}})\nProducer attempt: {}",
+        binding.assignment_id, binding.attempt_id,
+    )
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ReportCoverage {
     FullInline,
@@ -49,7 +87,7 @@ pub(crate) async fn inter_agent_completion_communication_with_diagnostics(
     }
     let receipt = binding.map(|binding| {
         format!(
-            "Receipt: agent_task({{\"operation\":\"get\",\"arguments\":{{\"assignment_id\":\"{}\",\"attempt_id\":\"{}\"}}}})\nProducer attempt: {}",
+            "{TYPED_RECEIPT_LABEL}{{\"operation\":\"get\",\"arguments\":{{\"assignment_id\":\"{}\",\"attempt_id\":\"{}\"}}}})\nProducer attempt: {}",
             binding.assignment_id, binding.attempt_id, binding.attempt_id,
         )
     });
@@ -59,7 +97,7 @@ pub(crate) async fn inter_agent_completion_communication_with_diagnostics(
     let mut retained = serde_json::json!({
         "sender": sender, "source_thread_id": sender_thread_id,
         "status": status, "receipt": receipt, "host_diagnostics": protected_host_summary,
-        "evidence_retrieval": "For evidence IDs produced by this child, call read_tool_output with source_thread_id set to this report's source_thread_id; retain that argument on every continuation. Only an ancestor is authorized.",
+        "evidence_retrieval": CHILD_EVIDENCE_RETRIEVAL,
     });
     if !pending_peer_mail.is_empty() {
         retained["pending_peer_mail"] = serde_json::json!(pending_peer_mail);
@@ -92,9 +130,9 @@ pub(crate) async fn inter_agent_completion_communication_with_diagnostics(
     if binding.is_some() {
         recovery["receipt_locator_only"] = "/receipt".into();
     }
-    let recovery = format!("{}\nFull result recovery: {recovery}", receipt.unwrap_or_default());
+    let recovery = format!("{}{RESULT_RECOVERY_LABEL}{recovery}", receipt.unwrap_or_default());
     let recovery = if displaced.is_some() {
-        format!("{recovery}\nIndependent terminal event: recover /observed_status before integration. It does not override the sealed disposition.")
+        format!("{recovery}\n{INDEPENDENT_TERMINAL_EVENT}")
     } else { recovery };
     // A terminal tool may return a value independent of its display text, or
     // no display text at all. Never synthesize prose from that value. A pure
@@ -115,14 +153,14 @@ pub(crate) async fn inter_agent_completion_communication_with_diagnostics(
         _ => false,
     };
     let report = if displaced.is_some() {
-        "Projected status below; original terminal event retained separately."
+        PROJECTED_STATUS_REPORT
     } else if surface_omitted {
-        "Typed result not inline. Recover /status/completed_with_surface/surfaced_result from Full result recovery before integrating."
+        SURFACE_NOT_INLINE
     } else {
-        "Complete report below."
+        COMPLETE_REPORT
     };
     let receipt_note = if binding.is_some() {
-        " Receipt not inline. Use the pinned agent_task/get for criteria; /receipt in the report is only its text locator."
+        RECEIPT_NOT_INLINE
     } else {
         ""
     };
@@ -142,15 +180,15 @@ pub(crate) async fn inter_agent_completion_communication_with_diagnostics(
         // Only the exact host rendering is recoverable from the inline receipt.
         // Independent prose, typed surfaces and protected diagnostics stay intact.
         let generated = !surface_omitted && (snapshot.projected_from.is_some() || snapshot.is_generated_report(status));
-        let report = if generated { "Report in sealed receipt." } else { report };
+        let report = if generated { REPORT_IN_RECEIPT } else { report };
         let candidate = format!(
             "{recovery}\n{COMPLETE_ATTEMPT}\n{attempt}\n{report}"
         );
         let (message, coverage) = if generated {
             let brief = match status {
-                AgentStatus::Errored(_) => AgentStatus::Errored("See sealed receipt.".into()),
+                AgentStatus::Errored(_) => AgentStatus::Errored(SEE_RECEIPT.into()),
                 AgentStatus::Stopped { stop_cause, .. } => AgentStatus::Stopped {
-                    last_agent_message: Some("See sealed receipt.".into()), stop_cause: *stop_cause,
+                    last_agent_message: Some(SEE_RECEIPT.into()), stop_cause: *stop_cause,
                 },
                 _ => AgentStatus::Completed(Some(String::new())),
             };
@@ -184,7 +222,7 @@ pub(crate) async fn inter_agent_completion_communication_with_diagnostics(
         ReportCoverage::FullInline if displaced.is_some() || surface_omitted => (message, ReportCoverage::SummaryOnly),
         ReportCoverage::FullInline => (message, ReportCoverage::FullInline),
         ReportCoverage::SummaryOnly => (
-            render(&format!("{recovery}\nSummary only: findings, errors, diagnostics or unresolved work may be omitted. Retrieve the complete result before accepting or integrating it.{receipt_note}"), status)?.0,
+            render(&format!("{recovery}\n{SUMMARY_ONLY_REPORT}{receipt_note}"), status)?.0,
             ReportCoverage::SummaryOnly,
         ),
     };
@@ -204,14 +242,7 @@ pub(crate) async fn inter_agent_completion_communication_with_diagnostics(
         let mut digest = Sha256::new();
         // Hash the full error, not its bounded display. Length framing avoids
         // ambiguous concatenations; the receipt distinguishes explicit retries.
-        // Keep the historical identity spelling so pending deliveries can
-        // deduplicate against mailbox entries created before locators were pinned.
-        let receipt_identity = binding.map(|binding| {
-            format!(
-                "Receipt: get_agent_task({{\"assignment_id\":\"{}\"}})\nProducer attempt: {}",
-                binding.assignment_id, binding.attempt_id,
-            )
-        });
+        let receipt_identity = binding.map(historical_receipt_identity);
         for part in [
             sender_thread_id.to_string().as_str(),
             communication.author.as_str(),
@@ -269,8 +300,8 @@ fn format_inter_agent_completion_message_with_diagnostics(
         AgentStatus::Errored(error) => {
             if let Some(handoff) = handoff {
                 let heading = match handoff {
-                    AgentHandoff::NeedsMain => "Agent handback — needs main action.",
-                    AgentHandoff::Blocked => "Agent handback — blocked.",
+                    AgentHandoff::NeedsMain => NEEDS_MAIN_HEADING,
+                    AgentHandoff::Blocked => BLOCKED_HEADING,
                 };
                 let protected = with_heading(heading.to_string());
                 return Some(format_bounded_inter_agent_completion_message(
@@ -338,17 +369,17 @@ fn format_bounded_inter_agent_completion_message(
     }
 
     let recovery_notice = if is_error {
-        "Agent errored; authored error omitted. Retrieve the full result before deciding whether to retry. Respect attempt state and delegation policy."
+        ERROR_REPORT_OMITTED
     } else if payload.is_empty() {
-        "No authored report. Retrieve the full result before accepting or integrating it."
+        REPORT_MISSING
     } else {
-        "Authored report omitted. Retrieve the full result before accepting or integrating it."
+        REPORT_OMITTED
     };
     if approx_token_count(&render(recovery_notice, &protected)) >= COMPLETION_MESSAGE_MAX_TOKENS {
         // Preserve an explicit material-omission notice and exact recovery
         // identity rather than silently dropping the tail of host diagnostics.
         protected = format!(
-            "{}\nMaterial host diagnostics omitted (completion checks, verification gaps, advisories and/or delivery recovery); recover /host_diagnostics and /status from the Full result recovery artifact above.",
+            "{}\n{HOST_DIAGNOSTICS_OMITTED}",
             truncate_text(&protected, TruncationPolicy::Tokens(512))
         );
     }

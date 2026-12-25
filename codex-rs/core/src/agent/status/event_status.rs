@@ -3,6 +3,11 @@
 use codex_protocol::protocol::AgentStatus;
 use codex_protocol::protocol::EventMsg;
 
+const TURN_REPLACED: &str = "The turn was replaced by another turn.";
+const REVIEW_ENDED: &str = "The review ended before the agent completed.";
+const TURN_INTERNAL_ERROR: &str = "The turn was aborted because of an internal error.";
+const TURN_PROCESS_LOST: &str = "The process was lost before the turn completed.";
+
 /// Derive the next agent status from a single emitted event.
 /// Returns `None` when the event does not affect status tracking.
 pub(crate) fn agent_status_from_event(msg: &EventMsg) -> Option<AgentStatus> {
@@ -34,18 +39,10 @@ pub(crate) fn agent_status_from_event(msg: &EventMsg) -> Option<AgentStatus> {
             | codex_protocol::protocol::TurnAbortReason::SessionShutdown => {
                 Some(AgentStatus::Interrupted)
             }
-            codex_protocol::protocol::TurnAbortReason::Replaced => Some(AgentStatus::Errored(
-                "The turn was replaced by another turn.".to_string(),
-            )),
-            codex_protocol::protocol::TurnAbortReason::ReviewEnded => Some(AgentStatus::Errored(
-                "The review ended before the agent completed.".to_string(),
-            )),
-            codex_protocol::protocol::TurnAbortReason::InternalError => Some(AgentStatus::Errored(
-                "The turn was aborted because of an internal error.".to_string(),
-            )),
-            codex_protocol::protocol::TurnAbortReason::ProcessLost => Some(AgentStatus::Errored(
-                "The process was lost before the turn completed.".to_string(),
-            )),
+            codex_protocol::protocol::TurnAbortReason::Replaced => Some(AgentStatus::Errored(TURN_REPLACED.to_string())),
+            codex_protocol::protocol::TurnAbortReason::ReviewEnded => Some(AgentStatus::Errored(REVIEW_ENDED.to_string())),
+            codex_protocol::protocol::TurnAbortReason::InternalError => Some(AgentStatus::Errored(TURN_INTERNAL_ERROR.to_string())),
+            codex_protocol::protocol::TurnAbortReason::ProcessLost => Some(AgentStatus::Errored(TURN_PROCESS_LOST.to_string())),
         },
         EventMsg::Error(ev) if ev.affects_turn_status() => {
             Some(AgentStatus::Errored(ev.message.clone()))

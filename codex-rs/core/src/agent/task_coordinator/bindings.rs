@@ -13,6 +13,9 @@ use std::sync::Arc;
 use super::AssignmentUpdate;
 use tracing::warn;
 
+const TURN_WITHOUT_ACTIVE_ATTEMPT: &str =
+    "has no active bound attempt; recover its retained receipt with agent_task/get, or explicitly admit new work before requesting another turn";
+
 impl TypedFollowupAttempt {
     // The store lookup is scoped by assignment. A live path alone cannot
     // authorize an earlier turn after its attempt has been replaced.
@@ -359,7 +362,7 @@ impl AgentTaskCoordinator {
             }
             if !active {
                 return Err(StoreError::InvalidAssignment(format!(
-                    "assignment {} has no active bound attempt; recover its retained receipt with agent_task/get, or explicitly admit new work before requesting another turn",
+                    "assignment {} {TURN_WITHOUT_ACTIVE_ATTEMPT}",
                     binding.assignment_id
                 )));
             }

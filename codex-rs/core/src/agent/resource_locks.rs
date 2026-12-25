@@ -15,6 +15,27 @@ use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+const LOCK_WAIT_ELAPSED: &str =
+    "the lock-wait deadline elapsed; the waiter was removed and no ownership was granted. Retry in a later call; do not busy-loop";
+const DRAINING_ACQUIRE_REFUSAL: &str = "draining agents cannot acquire locks";
+const PENDING_WAIT_REFUSAL: &str =
+    "this runtime has a pending wait:true acquisition; no other acquisition can commit until it returns";
+const LOCK_ORDER_REFUSAL: &str =
+    "acquire new resources in strictly increasing case-sensitive UTF-8 order; release held locks before retrying a lower resource";
+const LOCK_BUSY: &str =
+    "no acquisition was queued; retry acquire with wait:true for a targeted release wakeup. Do not busy-loop or hold resources needed by the owner; finish blocked only if no viable release route exists";
+const LOCK_NOT_OWNER: &str = "only the acquiring runtime may release this lock";
+const LOCK_TOKEN_MISMATCH: &str = "the acquisition token does not match the current lock";
+const LOCK_OWNERSHIP_CHANGED: &str = "ownership has changed; inspect the current lock";
+const LOCK_HOLDER_UNAVAILABLE: &str =
+    "holder runtime is unavailable without a confirmed drain receipt; retain the lock";
+const LOCK_HOLDER_ACTIVE: &str =
+    "holder has not shut down; an idle, interrupted, completed or errored turn is not agent termination";
+const LOCK_DRAIN_UNCONFIRMED: &str =
+    "shutdown/drain is unconfirmed or failed; accepted producers or persistence may still be active; retain the lock until lifecycle cleanup completes";
+const LOCK_CHANGED_DURING_DRAIN_CHECK: &str =
+    "ownership changed while checking drain proof; no lock was removed";
+
 #[derive(Default)]
 pub(crate) struct AgentResourceLocks {
     // Never held across an await, I/O, or another mutex acquisition.
@@ -196,7 +217,7 @@ impl AgentLockResult {
         Self::new(
             AgentLockStatus::TimedOut,
             holder,
-            Some("the lock-wait deadline elapsed; the waiter was removed and no ownership was granted. Retry in a later call; do not busy-loop"),
+            Some(LOCK_WAIT_ELAPSED),
         )
     }
 
@@ -348,7 +369,7 @@ impl AgentResourceLocks {
             return AgentLockResult::new(
                 AgentLockStatus::ShuttingDown,
                 None,
-                Some("draining agents cannot acquire locks"),
+                Some(DRAINING_ACQUIRE_REFUSAL),
             );
         }
         let runtime = Arc::downgrade(session);
@@ -370,9 +391,7 @@ impl AgentResourceLocks {
             return AgentLockResult::new(
                 AgentLockStatus::OrderViolation,
                 None,
-                Some(
-                    "this runtime has a pending wait:true acquisition; no other acquisition can commit until it returns",
-                ),
+                Some(PENDING_WAIT_REFUSAL),
             );
         }
         if locks
@@ -382,18 +401,14 @@ impl AgentResourceLocks {
             return AgentLockResult::new(
                 AgentLockStatus::OrderViolation,
                 None,
-                Some(
-                    "acquire new resources in strictly increasing case-sensitive UTF-8 order; release held locks before retrying a lower resource",
-                ),
+                Some(LOCK_ORDER_REFUSAL),
             );
         }
         if let Some(held) = locks.get(&resource) {
             return AgentLockResult::new(
                 AgentLockStatus::Busy,
                 Some(held.info.clone()),
-                Some(
-                    "no acquisition was queued; retry acquire with wait:true for a targeted release wakeup. Do not busy-loop or hold resources needed by the owner; finish blocked only if no viable release route exists",
-                ),
+                Some(LOCK_BUSY),
             );
         }
         let info = AgentResourceLock {
@@ -426,14 +441,14 @@ impl AgentResourceLocks {
             return AgentLockResult::new(
                 AgentLockStatus::NotOwner,
                 Some(held.info.clone()),
-                Some("only the acquiring runtime may release this lock"),
+                Some(LOCK_NOT_OWNER),
             );
         }
         if held.info.token != token {
             return AgentLockResult::new(
                 AgentLockStatus::StaleToken,
                 Some(held.info.clone()),
-                Some("the acquisition token does not match the current lock"),
+                Some(LOCK_TOKEN_MISMATCH),
             );
         }
         let info = held.info.clone();
@@ -468,7 +483,7 @@ impl AgentResourceLocks {
                 return AgentLockResult::new(
                     AgentLockStatus::StaleToken,
                     Some(held.info.clone()),
-                    Some("ownership has changed; inspect the current lock"),
+                    Some(LOCK_OWNERSHIP_CHANGED),
                 );
             }
             held.clone()
@@ -479,18 +494,14 @@ impl AgentResourceLocks {
             return AgentLockResult::new(
                 AgentLockStatus::RecoveryBlocked,
                 Some(held.info),
-                Some(
-                    "holder runtime is unavailable without a confirmed drain receipt; retain the lock",
-                ),
+                Some(LOCK_HOLDER_UNAVAILABLE),
             );
         };
         if !session.shutting_down.load(Ordering::Acquire) {
             return AgentLockResult::new(
                 AgentLockStatus::HolderActive,
                 Some(held.info),
-                Some(
-                    "holder has not shut down; an idle, interrupted, completed or errored turn is not agent termination",
-                ),
+                Some(LOCK_HOLDER_ACTIVE),
             );
         }
         let retirement = session
@@ -502,9 +513,7 @@ impl AgentResourceLocks {
             return AgentLockResult::new(
                 AgentLockStatus::RecoveryBlocked,
                 Some(held.info),
-                Some(
-                    "shutdown/drain is unconfirmed or failed; accepted producers or persistence may still be active; retain the lock until lifecycle cleanup completes",
-                ),
+                Some(LOCK_DRAIN_UNCONFIRMED),
             );
         }
         let mut state = self.lock();
@@ -520,7 +529,7 @@ impl AgentResourceLocks {
             Some(current) => AgentLockResult::new(
                 AgentLockStatus::StaleToken,
                 Some(current.info.clone()),
-                Some("ownership changed while checking drain proof; no lock was removed"),
+                Some(LOCK_CHANGED_DURING_DRAIN_CHECK),
             ),
         }
     }

@@ -19,6 +19,35 @@ use std::sync::Arc;
 use super::AgentTaskCoordinator;
 use tracing::warn;
 
+const SURFACED_RESULT_SUMMARY: &str = "Agent returned a surfaced result.";
+const SHUTDOWN_SUMMARY: &str = "Agent shut down before returning a final response.";
+const STOPPED_SUMMARY: &str = "Agent stopped without a final response.";
+const CRITERION_NOT_REPORTED: &str =
+    "No criterion report was submitted; acceptance is unverified. Recorded validation calls remain linked separately.";
+const NO_VALID_RECEIPT: &str = "typed agent finished without a valid receipt";
+
+fn unacknowledged_completion(binding: &AgentTaskBinding) -> String {
+    format!(
+        "Completion retained across recovery; parent delivery is unacknowledged. Read agent_task/get for assignment {} attempt {}; do not replay the child.",
+        binding.assignment_id, binding.attempt_id,
+    )
+}
+
+fn missing_receipt_next_action(binding: &AgentTaskBinding) -> String {
+    format!(
+        "Inspect assignment {} attempt {} and the linked validation calls; check evidence freshness and supply the missing criterion report before accepting the result.",
+        binding.assignment_id, binding.attempt_id,
+    )
+}
+
+pub(crate) fn turn_interrupted_boundary(turn_id: &str) -> String {
+    format!("Host terminal boundary for turn {turn_id}: turn interrupted; partial effects may remain.")
+}
+
+fn turn_aborted_boundary(turn_id: &str) -> String {
+    format!("Host terminal boundary for turn {turn_id}: turn aborted; partial effects may remain.")
+}
+
 pub(crate) enum TerminalRecovery {
     SettledOrPending,
     Sealed(AssignmentId),
@@ -190,7 +219,7 @@ impl AgentTaskCoordinator {
             ).await?;
             self.record_host_completion_observation(&binding, thread,
                 &crate::agent::status::parent_delivery_origin(&pending.turn_id),
-                format!("Completion retained across recovery; parent delivery is unacknowledged. Read agent_task/get for assignment {} attempt {}; do not replay the child.", binding.assignment_id, binding.attempt_id), None).await?;
+                unacknowledged_completion(&binding), None).await?;
             // Receipt recovery is not parent delivery. Retain the original
             // event until the delivery owner acknowledges it explicitly.
             Ok(())
@@ -234,7 +263,7 @@ impl AgentTaskCoordinator {
             {
                 self.record_host_completion_observation(
                     &retry.binding, thread_id, &turn_id,
-                    format!("Host terminal boundary for turn {turn_id}: turn interrupted; partial effects may remain."), None,
+                    turn_interrupted_boundary(&turn_id), None,
                 ).await
             } else {
                 Err(StoreError::CorruptData("terminal dispatch retry has no thread".into()))
@@ -630,16 +659,16 @@ impl AgentTaskCoordinator {
                 last_agent_message
                     .clone()
                     .filter(|message| !message.trim().is_empty())
-                    .unwrap_or_else(|| "Agent returned a surfaced result.".to_string()),
+                    .unwrap_or_else(|| SURFACED_RESULT_SUMMARY.to_string()),
             ),
             AgentStatus::Errored(message) => (AgentStatusClaim::Failed, message.clone()),
             AgentStatus::Shutdown => (
                 AgentStatusClaim::Abandoned,
-                "Agent shut down before returning a final response.".to_string(),
+                SHUTDOWN_SUMMARY.to_string(),
             ),
             _ => (
                 AgentStatusClaim::NeedsMain,
-                "Agent stopped without a final response.".to_string(),
+                STOPPED_SUMMARY.to_string(),
             ),
         };
         let receipt = ReceiptDraft {
@@ -655,16 +684,14 @@ impl AgentTaskCoordinator {
                     evidence_ref: None,
                     criterion_id: criterion.id.clone(),
                     status: CriterionStatus::NotRun,
-                    evidence: Some("No criterion report was submitted; acceptance is unverified. Recorded validation calls remain linked separately.".to_string()),
+                    evidence: Some(CRITERION_NOT_REPORTED.to_string()),
                 })
                 .collect(),
             declared_changes: Vec::new(),
             validation_call_ids,
-            blockers: vec!["typed agent finished without a valid receipt".to_string()],
+            blockers: vec![NO_VALID_RECEIPT.to_string()],
             risks: Vec::new(),
-            next_action: Some(
-                format!("Inspect assignment {} attempt {} and the linked validation calls; check evidence freshness and supply the missing criterion report before accepting the result.", binding.assignment_id, binding.attempt_id),
-            ),
+            next_action: Some(missing_receipt_next_action(&binding)),
             host_written_paths: None,
         };
         let result = if let Some(publication) = host_completion {
@@ -737,9 +764,7 @@ pub(crate) fn terminal_completion_diagnostics(turn_id: &str, event: &EventMsg) -
                 .and_then(|assessment| assessment.bounded_summary(&completed.turn_id))
                 .unwrap_or_else(|| crate::agent::status::NO_COMPLETION_DIAGNOSTICS.to_string()),
         ),
-        EventMsg::TurnAborted(_) => Some(format!(
-            "Host terminal boundary for turn {turn_id}: turn aborted; partial effects may remain."
-        )),
+        EventMsg::TurnAborted(_) => Some(turn_aborted_boundary(turn_id)),
         _ => None,
     }
 }

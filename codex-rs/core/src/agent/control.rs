@@ -52,6 +52,11 @@ pub(crate) use spawn::SpawnAgentOptions;
 use path_relations::descendant_suffix;
 use path_relations::paths_overlap;
 
+pub(crate) const THREAD_MANAGER_DROPPED: &str = "thread manager dropped";
+pub(crate) const AGENT_GRAPH_UNAVAILABLE: &str = "durable agent graph backend unavailable";
+const FAILED_RUNTIME_RETIRING: &str =
+    "failed agent runtime is still retiring; preserving registration and residency";
+
 // Only thread-spawn workers participate in execution and residency admission.
 fn is_thread_spawn(source: &SessionSource) -> bool {
     matches!(source, SessionSource::SubAgent(SubAgentSource::ThreadSpawn { .. }))
@@ -231,7 +236,7 @@ impl AgentControl {
                     }
                     Ok(Err(error)) => Err(error),
                     Err(_) => {
-                        warn!(%agent_id, "failed agent runtime is still retiring; preserving registration and residency");
+                        warn!(%agent_id, "{FAILED_RUNTIME_RETIRING}");
                         return result;
                     }
                 };
@@ -249,7 +254,7 @@ impl AgentControl {
                 },
             ).await;
             if !matches!(drained, Ok(Ok(()))) {
-                warn!(%agent_id, "failed agent runtime is still retiring; preserving registration and residency");
+                warn!(%agent_id, "{FAILED_RUNTIME_RETIRING}");
                 return result;
             }
             state
@@ -441,7 +446,7 @@ impl AgentControl {
     fn upgrade(&self) -> CodexResult<Arc<ThreadManagerState>> {
         self.manager
             .upgrade()
-            .ok_or_else(|| CodexErr::UnsupportedOperation("thread manager dropped".to_string()))
+            .ok_or_else(|| CodexErr::UnsupportedOperation(THREAD_MANAGER_DROPPED.to_string()))
     }
 
     fn require_agent_graph(
@@ -449,7 +454,7 @@ impl AgentControl {
     ) -> CodexResult<Arc<codex_state::StateRuntime>> {
         state
             .state_db()
-            .ok_or_else(|| CodexErr::Fatal("durable agent graph backend unavailable".into()))
+            .ok_or_else(|| CodexErr::Fatal(AGENT_GRAPH_UNAVAILABLE.into()))
     }
 
 }

@@ -144,7 +144,7 @@ impl AgentControl {
                 continue;
             }
             let id = ThreadId::from_string(raw_id).map_err(|_| {
-                CodexErr::InvalidRequest(format!("retained agent `{path}` has no valid thread id"))
+                super::recovery::retained_agent_without_thread(path.as_str())
             })?;
             if !known_ids.contains(&id) {
                 candidates.push((id, path, binding));

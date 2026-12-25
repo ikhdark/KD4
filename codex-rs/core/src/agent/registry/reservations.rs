@@ -3,6 +3,10 @@ use rand::prelude::IndexedRandom;
 use rand::prelude::IteratorRandom;
 use std::collections::hash_map::Entry;
 
+fn agent_path_exists(path: &str) -> CodexErr {
+    CodexErr::UnsupportedOperation(format!("agent path `{path}` already exists"))
+}
+
 impl AgentRegistry {
     pub(crate) fn reserve_spawn(self: &Arc<Self>) -> SpawnReservation {
         SpawnReservation {
@@ -66,9 +70,7 @@ impl AgentRegistry {
             .get(&key)
             .is_some_and(|metadata| metadata.agent_id.is_some())
         {
-            return Err(CodexErr::UnsupportedOperation(format!(
-                "agent path `{key}` already exists"
-            )));
+            return Err(agent_path_exists(&key));
         }
         if let Some(agent_nickname) = agent_metadata.agent_nickname.clone() {
             active_agents.used_agent_nicknames.insert(agent_nickname);
@@ -227,9 +229,7 @@ impl AgentRegistry {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         match active_agents.agent_tree.entry(agent_path.to_string()) {
-            Entry::Occupied(_) => Err(CodexErr::UnsupportedOperation(format!(
-                "agent path `{agent_path}` already exists"
-            ))),
+            Entry::Occupied(_) => Err(agent_path_exists(agent_path.as_str())),
             Entry::Vacant(entry) => {
                 entry.insert(AgentMetadata {
                     agent_path: Some(agent_path.clone()),

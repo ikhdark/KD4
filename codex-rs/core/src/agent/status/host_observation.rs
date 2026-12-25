@@ -4,6 +4,7 @@ use codex_agent_task_store::AgentTask;
 use codex_agent_task_store::delivery_recovery_turn;
 
 pub(crate) const NO_COMPLETION_DIAGNOSTICS: &str = "Host terminal boundary: no completion diagnostics recorded; this is not verification evidence.";
+const TERMINAL_PROVENANCE_INCOMPLETE: &str = "Terminal diagnostic provenance is incomplete.";
 
 /// Only the newest terminal origin and its delivery recovery apply. A later
 /// clean terminal marker supersedes older diagnostics even within one attempt.
@@ -11,7 +12,7 @@ pub(crate) fn completion_diagnostics_from_task(task: &AgentTask) -> Option<Strin
     let Some(terminal) = terminal_host_observation(task) else {
         return current_host_completions(task).next_back().map(|observation| {
             format!(
-                "Terminal diagnostic provenance is incomplete. {}",
+                "{TERMINAL_PROVENANCE_INCOMPLETE} {}",
                 observation.summary,
             )
         });

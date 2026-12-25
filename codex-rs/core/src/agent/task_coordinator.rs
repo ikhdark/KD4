@@ -38,6 +38,13 @@ pub(crate) use terminal::terminal_completion_diagnostics;
 use metrics::TaskMetricIndex;
 use terminal::TerminalDispatchRetry;
 
+pub(crate) const TASK_STORE_UNAVAILABLE: &str = "task store unavailable";
+const ASSIGNMENT_SLOT_OWNED: &str = "assignment update slot is owned";
+const UNAVAILABLE_DESCENDANT: &str =
+    "missing_or_archived_thread: retained graph obligation is unresolved; restore storage or explicitly resolve the obligation";
+const CONFLICTING_DESCENDANT_BINDING: &str =
+    "conflicting_binding: retained graph obligation is unresolved; reconcile the binding before restoring this descendant";
+
 #[derive(Default)]
 struct BindingIndex {
     by_agent_path: HashMap<String, AgentTaskBinding>,
@@ -64,7 +71,7 @@ struct AssignmentUpdate {
 
 impl AssignmentUpdate {
     fn slot(&self) -> &Arc<tokio::sync::Mutex<()>> {
-        self.lock.as_ref().unwrap_or_else(|| unreachable!("assignment update slot is owned"))
+        self.lock.as_ref().unwrap_or_else(|| unreachable!("{ASSIGNMENT_SLOT_OWNED}"))
     }
 
     async fn lock(&self) -> tokio::sync::MutexGuard<'_, ()> {
@@ -80,7 +87,7 @@ impl Drop for AssignmentUpdate {
         // With no other caller holding or waiting, only this owner and the
         // index retain the slot. Removal is serialized with slot lookup.
         let Some(lock) = self.lock.take() else {
-            unreachable!("assignment update slot is owned");
+            unreachable!("{ASSIGNMENT_SLOT_OWNED}");
         };
         if Arc::strong_count(&lock) == 2 {
             index.remove(&self.assignment_id);
@@ -187,7 +194,7 @@ impl AgentTaskCoordinator {
     pub(crate) fn record_unavailable_descendant(&self, thread: ThreadId, unavailable: bool) {
         let mut records = self.unavailable_descendants.write().unwrap_or_else(std::sync::PoisonError::into_inner);
         if unavailable {
-            records.insert(thread, "missing_or_archived_thread: retained graph obligation is unresolved; restore storage or explicitly resolve the obligation".into());
+            records.insert(thread, UNAVAILABLE_DESCENDANT.into());
         } else {
             records.remove(&thread);
         }
@@ -197,7 +204,7 @@ impl AgentTaskCoordinator {
         self.unavailable_descendants
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(thread, "conflicting_binding: retained graph obligation is unresolved; reconcile the binding before restoring this descendant".into());
+            .insert(thread, CONFLICTING_DESCENDANT_BINDING.into());
     }
 
     pub(crate) fn unavailable_descendants(&self) -> Vec<(ThreadId, String)> {
@@ -277,7 +284,7 @@ impl AgentTaskCoordinator {
         let initialized = self
             .store
             .get()
-            .ok_or_else(|| StoreError::InvalidAssignment("task store unavailable".into()))?;
+            .ok_or_else(|| StoreError::InvalidAssignment(TASK_STORE_UNAVAILABLE.into()))?;
         self.release_stale_launch_bindings(initialized, Some(&agent_path)).await?;
         let launch_lease = TaskLaunchLease::acquire(initialized.state_runtime.codex_home()).await?;
         let admitted = initialized
