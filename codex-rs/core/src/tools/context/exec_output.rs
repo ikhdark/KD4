@@ -415,13 +415,7 @@ impl ToolOutput for ExecCommandToolOutput {
             output_reference: RawOutputArtifact::output_reference(self.raw_output_artifact.as_ref()),
             environment_receipt: self.environment_receipt.clone(),
             quiet_success: self.quiet_success_applied().then_some(true),
-            // Report the owner's outcome for ordinary and quiet commands alike.
-            // A live handle, unknown exit or shutdown is not a completed check.
-            success: if facts.closed() && facts.drained == Some(true) {
-                facts.success()
-            } else {
-                None
-            },
+            success: Self::reported_success(facts).flatten(),
             current_chunk_display_complete: !output_reduced,
             rendered_view_bytes: output.len(),
             delivered_view_bytes: exact_view_count(model_output.displayed_source_bytes),

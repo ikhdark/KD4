@@ -121,9 +121,11 @@ impl ExecCommandToolOutput {
                 if let Some(search) = self.mixed_search_summary() {
                     metadata["mixed_search"] = search;
                 }
+                if let Some(success) = Self::reported_success(self.command_outcome(self.result_outcome())) {
+                    metadata["success"] = success.into();
+                }
                 if quiet_success {
                     metadata["quiet_success"] = true.into();
-                    metadata["success"] = true.into();
                     metadata["retained_artifact_complete"] = true.into();
                     metadata["output_reduced"] = (!raw_output.is_empty()).into();
                     if let Some(selector) = self.missing_output_selector(
@@ -188,9 +190,11 @@ impl ExecCommandToolOutput {
         if let Some(reference) = &self.criterion_evidence {
             fields.insert("criterion_evidence".into(), serde_json::json!(reference));
         }
+        if let Some(success) = Self::reported_success(self.command_outcome(self.result_outcome())) {
+            fields.insert("success".into(), success.into());
+        }
         if self.quiet_success_applied() {
             fields.insert("quiet_success".into(), true.into());
-            fields.insert("success".into(), true.into());
             fields.insert("retained_artifact_complete".into(), true.into());
         }
         if let Some(code) = self.exit_code {

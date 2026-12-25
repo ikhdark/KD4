@@ -126,6 +126,13 @@ impl ExecCommandToolOutput {
         }
     }
 
+    /// The `success` field of a script or direct result. Absent while a live
+    /// handle or undrained output leaves the verdict open; an unknown exit or
+    /// a shutdown closes it as `Some(None)`.
+    pub(super) fn reported_success(facts: CommandOutcome) -> Option<Option<bool>> {
+        (facts.closed() && facts.drained == Some(true)).then(|| facts.success())
+    }
+
     pub(crate) fn terminal_success(&self) -> Option<bool> {
         self.command_outcome(self.result_outcome()).success()
     }
