@@ -59,6 +59,8 @@ pub use git_path::repository_ignore_case;
 pub use historical::read_historical_file;
 pub use revision::validate_read_revision;
 pub use operations::GIT_REPOSITORY_ROUTING_ENV;
+pub use operations::read::GitReadPrefix;
+pub use operations::read::read_git_prefix;
 pub use info::GitDiffToRemote;
 pub use info::GitInfo;
 pub use info::RepositoryContext;

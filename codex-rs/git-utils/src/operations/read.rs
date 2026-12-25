@@ -2,6 +2,15 @@
 
 use std::process::Command;
 
+use codex_utils_pty::captured_command::BlockingRun;
+use codex_utils_pty::captured_command::CaptureFailure;
+use codex_utils_pty::captured_command::CapturePolicy;
+use codex_utils_pty::captured_command::CapturedStream;
+use codex_utils_pty::captured_command::HelperAdmission;
+use codex_utils_pty::captured_command::HelperConsole;
+use codex_utils_pty::captured_command::HelperDescendants;
+use codex_utils_pty::captured_command::run_blocking;
+
 use crate::operations::GitCommandControl;
 use crate::operations::run_git_output_with_input;
 
@@ -143,6 +152,25 @@ pub(crate) fn read_git_command_with_input(
     control: &GitCommandControl,
     input: Option<&[u8]>,
 ) -> Result<std::process::Output, String> {
+    let command = git_read_command(dir, args, index, config);
+    // The shared owner's cancel/timeout text describes working-file writes.
+    let output = run_git_output_with_input(command, limit, control, input)
+        .map_err(git_read_control_error)?;
+    if crate::info::is_dubious_ownership_stderr(output.status.success(), &output.stderr) {
+        return Err(format!(
+            "Git refused this repository: it is not trusted by Git's safe.directory (dubious ownership), and Git reads never override that. Only the user should add a safe.directory exception, after confirming they trust its owner. Git: {}",
+            git_diagnostic(&output.stderr)
+        ));
+    }
+    Ok(output)
+}
+
+fn git_read_command(
+    dir: &std::path::Path,
+    args: &[&str],
+    index: Option<&std::path::Path>,
+    config: &[(String, &str)],
+) -> Command {
     let mut command = Command::new(crate::git_executable());
     crate::operations::configure_git_read(&mut command, dir, index, config);
     command
@@ -158,14 +186,46 @@ pub(crate) fn read_git_command_with_input(
     // point starts with rev-parse, which fails closed, whereas config,
     // hash-object and diff would silently fall back to non-repository mode.
     command.args(args);
-    // The shared owner's cancel/timeout text describes working-file writes.
-    let output = run_git_output_with_input(command, limit, control, input)
-        .map_err(git_read_control_error)?;
-    if crate::info::is_dubious_ownership_stderr(output.status.success(), &output.stderr) {
-        return Err(format!(
-            "Git refused this repository: it is not trusted by Git's safe.directory (dubious ownership), and Git reads never override that. Only the user should add a safe.directory exception, after confirming they trust its owner. Git: {}",
-            git_diagnostic(&output.stderr)
-        ));
+    command
+}
+
+/// Stdout of a Git read that was allowed to stop at its limit.
+pub enum GitReadPrefix {
+    Complete(Vec<u8>),
+    /// Git was ended after writing more than the limit; these are the first bytes.
+    Truncated(Vec<u8>),
+}
+
+/// One hardened Git read before `deadline`. Short lookups run beside the
+/// managed-root limit. `None` means that Git failed or time ran out.
+pub fn read_git_prefix(
+    dir: &std::path::Path,
+    args: &[&str],
+    input: &[u8],
+    limit: usize,
+    deadline: std::time::Instant,
+) -> Option<GitReadPrefix> {
+    let policy = CapturePolicy {
+        stdout_limit: limit as u64,
+        stderr_limit: None,
+        admission: HelperAdmission::Uncounted,
+        console: HelperConsole::Shared,
+        descendants: HelperDescendants::End,
+    };
+    let run = BlockingRun {
+        input: Some(input),
+        deadline: Some(deadline),
+        ..Default::default()
+    };
+    match run_blocking(&mut git_read_command(dir, args, None, &[]), &policy, run) {
+        Ok(output) => output
+            .status
+            .success()
+            .then_some(GitReadPrefix::Complete(output.stdout)),
+        Err(CaptureFailure::LimitExceeded { captured, .. }) => captured
+            .partial(CapturedStream::Stdout)
+            .ok()
+            .map(GitReadPrefix::Truncated),
+        Err(_) => None,
     }
-    Ok(output)
 }

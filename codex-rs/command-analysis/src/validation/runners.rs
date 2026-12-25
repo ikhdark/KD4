@@ -1,5 +1,8 @@
 //! Commit-bound repository runner discovery, caching and Justfile authentication.
 
+use codex_git_utils::GitReadPrefix;
+use codex_git_utils::read_git_prefix;
+
 use super::ValidationOperation;
 
 #[derive(serde::Deserialize)]
@@ -137,6 +140,8 @@ pub fn repository_runners(cwd: &std::path::Path) -> Runners {
 }
 
 const MAX_RUNNER_DECLARATION_BYTES: usize = 64 * 1024;
+// Commit metadata is one header; declaration and producer are bounded.
+const RUNNER_LOOKUP_LIMIT: usize = MAX_RUNNER_DECLARATION_BYTES * 2 + 1024;
 
 pub(super) fn read_current_justfile(path: &std::path::Path) -> Option<String> {
     use std::io::Read;
@@ -190,21 +195,15 @@ fn load_repository_runner_batch(
     let justfile_command = if read_justfile_body { "contents" } else { "info" };
     let object = format!("{oid}:.codex/test-runners.json");
     let justfile_object = format!("{oid}:justfile");
-    let mut command = std::process::Command::new(codex_git_utils::git_executable());
-    command
-        .arg("--no-replace-objects")
-        .arg("-C")
-        .arg(root)
-        .args(["cat-file", "--batch-command"])
-        .env("GIT_NO_LAZY_FETCH", "1")
-        .env("GIT_TERMINAL_PROMPT", "0");
-    let (bytes, truncated) = match bounded_runner_lookup(
-        command,
+    let (bytes, truncated) = match read_git_prefix(
+        root,
+        &["cat-file", "--batch-command"],
         format!("info {oid}\ncontents {object}\n{justfile_command} {justfile_object}\n").as_bytes(),
+        RUNNER_LOOKUP_LIMIT,
         deadline,
     )? {
-        RunnerLookupOutput::Complete(bytes) => (bytes, false),
-        RunnerLookupOutput::Truncated(bytes) => (bytes, true),
+        GitReadPrefix::Complete(bytes) => (bytes, false),
+        GitReadPrefix::Truncated(bytes) => (bytes, true),
     };
     // First prove the commit exists. A missing/corrupt commit object is a
     // retryable lookup failure, not proof that its optional declaration is absent.
@@ -285,78 +284,6 @@ fn load_repository_runner_batch(
     Some(CachedRepositoryRunners { runners, justfile })
 }
 
-enum RunnerLookupOutput {
-    Complete(Vec<u8>),
-    Truncated(Vec<u8>),
-}
-
-/// Runs only Git plumbing (no hooks, filters or shell). The owning blocking
-/// worker retains/reaps the child even if its async caller is cancelled.
-fn bounded_runner_lookup(
-    mut command: std::process::Command,
-    input: &[u8],
-    deadline: std::time::Instant,
-) -> Option<RunnerLookupOutput> {
-    use std::io::Read;
-    use std::io::Write;
-    use std::process::Stdio;
-    struct ChildGuard(std::process::Child);
-    impl Drop for ChildGuard {
-        fn drop(&mut self) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
-        }
-    }
-    if std::time::Instant::now() >= deadline {
-        return None;
-    }
-    std::thread::scope(|scope| {
-        let mut child = ChildGuard(
-            command
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::null())
-                .spawn()
-                .ok()?,
-        );
-        child.0.stdin.take()?.write_all(input).ok()?;
-        let stdout = child.0.stdout.take()?;
-        let (tx, rx) = std::sync::mpsc::sync_channel(1);
-        // Commit metadata is one header; declaration and producer are bounded.
-        let limit = MAX_RUNNER_DECLARATION_BYTES * 2 + 1024;
-        scope.spawn(move || {
-            let mut bytes = Vec::new();
-            let result = stdout
-                .take((limit + 1) as u64)
-                .read_to_end(&mut bytes)
-                .map(|_| bytes);
-            let _ = tx.send(result);
-        });
-        let bytes = rx
-            .recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
-            .ok()?
-            .ok()?;
-        if std::time::Instant::now() >= deadline {
-            return None;
-        }
-        if bytes.len() > limit {
-            return Some(RunnerLookupOutput::Truncated(bytes));
-        }
-        loop {
-            let status = child.0.try_wait().ok()?;
-            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-            if remaining.is_zero() {
-                return None;
-            }
-            if let Some(status) = status {
-                return status.success().then_some(RunnerLookupOutput::Complete(bytes));
-            }
-            std::thread::sleep(std::time::Duration::from_millis(5).min(remaining));
-        }
-        // ChildGuard drops before the scope joins its reader, also on timeout.
-    })
-}
-
 fn repository_head_oid(root: &std::path::Path) -> Option<String> {
     let root = codex_utils_absolute_path::AbsolutePathBuf::try_from(root).ok()?;
     let (git_dir, common_dir) = crate::git_dirs::resolve_git_directories(&root)?;
@@ -385,13 +312,14 @@ fn repository_head_oid(root: &std::path::Path) -> Option<String> {
         }
         // Unborn branches and alternate ref storage (e.g. reftable) remain
         // Git-owned. Ordinary loose/packed refs need no subprocess here.
-        let mut command = std::process::Command::new(codex_git_utils::git_executable());
-        command
-            .arg("-C")
-            .arg(root.as_path())
-            .args(["rev-parse", "--verify", "HEAD"]);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        let RunnerLookupOutput::Complete(bytes) = bounded_runner_lookup(command, &[], deadline)?
+        let GitReadPrefix::Complete(bytes) = read_git_prefix(
+            root.as_path(),
+            &["rev-parse", "--verify", "HEAD"],
+            &[],
+            RUNNER_LOOKUP_LIMIT,
+            deadline,
+        )?
         else {
             return None;
         };
