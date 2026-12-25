@@ -202,10 +202,13 @@ impl Client {
             .unwrap_or("")
             .to_string();
         if !status.is_success() {
-            let retry_after = codex_http_client::RetryAfter::from_headers(res.headers());
+            let headers = res.headers().clone();
+            let retry_after = codex_http_client::RetryAfter::from_headers(&headers);
             let body = codex_http_client::collect_error_body(res.bytes_stream())
                 .await
                 .unwrap_or_else(|| "[HTTP error body unavailable]".to_string());
+            let credential_rejected =
+                codex_api::is_http_authentication_failure(status, Some(&headers), Some(&body));
             return Err(RequestError::UnexpectedStatus {
                 method: method.to_string(),
                 url: diagnostic_url(url),
@@ -213,6 +216,7 @@ impl Client {
                 content_type,
                 body,
                 retry_after,
+                credential_rejected,
             });
         }
         let body = res

@@ -80,11 +80,13 @@ pub(crate) async fn chatgpt_get_request<T: DeserializeOwned>(
         }
 
         // Callers log the full error chain and return failures over RPC. Drain
-        // small responses for connection reuse, but retain only a bounded count.
+        // small responses for connection reuse, but report only a bounded count.
+        // The text itself may only decide whether the credential was refused.
+        let headers = response.headers().clone();
         let body_deadline = deadline.min(Instant::now() + ERROR_BODY_TIMEOUT);
-        let mut body_bytes = 0;
+        let mut body = Vec::new();
         let limit = loop {
-            if body_bytes == MAX_ERROR_BODY_BYTES {
+            if body.len() == MAX_ERROR_BODY_BYTES {
                 break " [body read limit reached]";
             }
             if Instant::now() >= body_deadline {
@@ -92,7 +94,8 @@ pub(crate) async fn chatgpt_get_request<T: DeserializeOwned>(
             }
             match timeout_at(body_deadline, response.chunk()).await {
                 Ok(Ok(Some(chunk))) => {
-                    body_bytes += chunk.len().min(MAX_ERROR_BODY_BYTES - body_bytes);
+                    let remaining = MAX_ERROR_BODY_BYTES - body.len();
+                    body.extend_from_slice(&chunk[..chunk.len().min(remaining)]);
                 }
                 Ok(Ok(None)) => break "",
                 Ok(Err(error)) if !error.is_timeout() => break " [body read failed]",
@@ -100,8 +103,11 @@ pub(crate) async fn chatgpt_get_request<T: DeserializeOwned>(
             }
         };
         drop(response);
-        if status.as_u16() == 401
-            && let Some(recovery) = &mut recovery
+        if codex_model_provider::is_http_authentication_failure(
+            status,
+            Some(&headers),
+            Some(&String::from_utf8_lossy(&body)),
+        ) && let Some(recovery) = &mut recovery
             && let Some(revision) = provider.auth_recovery_revision()
         {
             // A reload that found the same credentials does not warrant another GET.
@@ -126,7 +132,8 @@ pub(crate) async fn chatgpt_get_request<T: DeserializeOwned>(
             }
         }
         anyhow::bail!(
-            "Request failed with status {status}; diagnostic_body_bytes={body_bytes}{limit}"
+            "Request failed with status {status}; diagnostic_body_bytes={}{limit}",
+            body.len()
         );
     }
 }

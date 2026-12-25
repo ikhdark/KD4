@@ -22,6 +22,8 @@ pub enum RequestError {
         /// Bounded response body for callers that explicitly inspect it. Do not log it.
         body: String,
         retry_after: Option<codex_http_client::RetryAfter>,
+        /// The backend refused the credential, in either spelling it uses.
+        credential_rejected: bool,
     },
     Other(anyhow::Error),
 }
@@ -37,7 +39,7 @@ impl RequestError {
     }
 
     pub fn is_unauthorized(&self) -> bool {
-        self.status() == Some(StatusCode::UNAUTHORIZED)
+        matches!(self, Self::UnexpectedStatus { credential_rejected: true, .. })
     }
 
     pub fn retry_after(&self) -> Option<codex_http_client::RetryAfter> {
@@ -71,6 +73,7 @@ impl fmt::Debug for RequestError {
                 content_type,
                 body,
                 retry_after,
+                credential_rejected,
             } => f
                 .debug_struct("UnexpectedStatus")
                 .field("method", method)
@@ -79,6 +82,7 @@ impl fmt::Debug for RequestError {
                 .field("content_type", content_type)
                 .field("body_bytes", &body.len())
                 .field("retry_after", retry_after)
+                .field("credential_rejected", credential_rejected)
                 .finish(),
         }
     }
