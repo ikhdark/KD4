@@ -82,10 +82,8 @@ pub(super) async fn run_remote_compaction_request_v2(
         drop(model_request_timing_guard);
         sess.bind_rate_limit_account(turn_context, client_session.dispatched_account().cloned())
             .await;
-        if let Err(CodexErr::UsageLimitReached(error)) = &stream_result
-            && let Some(snapshot) = error.rate_limits.as_deref()
-        {
-            sess.update_rate_limits(turn_context, snapshot.clone()).await;
+        if let Err(CodexErr::UsageLimitReached(error)) = &stream_result {
+            sess.record_refusal_quota(turn_context, error).await;
         }
         let result = match stream_result {
             Ok(stream) => {
@@ -170,9 +168,8 @@ pub(super) async fn collect_compaction_output(
                 };
                 if let (Some((sess, turn)), CodexErr::UsageLimitReached(limit)) =
                     (accounting_context, provider_error)
-                    && let Some(snapshot) = limit.rate_limits.as_deref()
                 {
-                    sess.update_rate_limits(turn, snapshot.clone()).await;
+                    sess.record_refusal_quota(turn, limit).await;
                 }
                 return Err(error);
             }

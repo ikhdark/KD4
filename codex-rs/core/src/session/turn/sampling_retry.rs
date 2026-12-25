@@ -327,10 +327,7 @@ pub(super) fn run_sampling_request<'a>(
                     None
                 }
                 Err(CodexErr::UsageLimitReached(e)) => {
-                    let rate_limits = e.rate_limits.clone();
-                    if let Some(rate_limits) = rate_limits {
-                        sess.update_rate_limits(&turn_context, *rate_limits).await;
-                    }
+                    sess.record_refusal_quota(&turn_context, &e).await;
                     // A late quota frame is not a pre-acceptance rejection.
                     // Keep its snapshot, but do not resend after a reset or login.
                     if attempt_progress.response_started {

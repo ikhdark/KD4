@@ -1,5 +1,6 @@
 //! Owns the account quota a session last observed.
 
+use codex_protocol::error::UsageLimitReachedError;
 use codex_protocol::protocol::RateLimitSnapshot;
 use codex_protocol::protocol::TokenCountEvent;
 
@@ -20,6 +21,18 @@ impl Session {
             account_changed,
             state.active_rate_limit_credits(),
         );
+    }
+
+    /// A refused request can report the quota that refused it. Bind the account
+    /// that sent it first: binding clears what was stored for another account.
+    pub(crate) async fn record_refusal_quota(
+        &self,
+        turn_context: &TurnContext,
+        refusal: &UsageLimitReachedError,
+    ) {
+        if let Some(rate_limits) = refusal.rate_limits.as_deref() {
+            self.update_rate_limits(turn_context, rate_limits.clone()).await;
+        }
     }
 
     pub(crate) async fn update_rate_limits(
