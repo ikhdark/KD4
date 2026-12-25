@@ -1,6 +1,8 @@
 //! Coordinate socket reads, command admission, heartbeat and retirement in one task.
 
+mod command_admission;
 mod heartbeat;
+mod inbound;
 mod pending_requests;
 mod socket;
 mod writer;
@@ -10,45 +12,41 @@ use super::RemoteClientCommand;
 use super::events::BudgetedRemoteEvent;
 use super::events::PendingRemoteEvents;
 use super::events::RemoteEventBudget;
-use crate::remote::envelopes::app_server_event_from_notification;
 use super::events::deliver_disconnect;
-use super::events::forward_remote_event;
-use super::invalid_server_request;
-use super::jsonrpc_notification_from_client_notification;
 use socket::RemoteRead;
 use socket::RemoteWebSocket;
 use crate::remote::worker::writer::RemoteWrite;
-use crate::remote::worker::writer::RemoteWriteMessage;
-use crate::remote::worker::writer::queue_remote_frame;
-use crate::remote::worker::writer::queue_remote_write;
 use crate::remote::worker::writer::spawn_writer;
 use std::collections::VecDeque;
 use std::io::Error as IoError;
 use std::io::ErrorKind;
 use std::io::Result as IoResult;
-use std::time::Duration;
 
 use crate::AppServerEvent;
-use crate::command::ClientAction;
-use codex_app_server_protocol_types::JSONRPCError;
-use codex_app_server_protocol_types::JSONRPCMessage;
-use codex_app_server_protocol_types::JSONRPCResponse;
-use codex_app_server_protocol_types::OverloadReason;
-use codex_app_server_protocol_types::ServerRequest;
-use codex_app_server_protocol_types::overloaded_error;
 use futures::StreamExt;
 use tokio::io::AsyncRead;
 use tokio::io::AsyncWrite;
 use tokio::sync::mpsc;
-use tokio::sync::oneshot;
 use tokio_tungstenite::WebSocketStream;
-use tokio_tungstenite::tungstenite::Message;
-use tracing::warn;
+use command_admission::CommandAdmission;
+use heartbeat::Heartbeat;
+use inbound::route_inbound_frame;
 use pending_requests::PendingRemoteRequests;
-use heartbeat::pause_heartbeat;
 
-const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(30);
-const HEARTBEAT_PONG_TIMEOUT: Duration = Duration::from_secs(30);
+/// Why the worker retired the connection.
+type WorkerExit = (ErrorKind, String);
+
+/// The send side of the connection.
+struct RemotePeer {
+    endpoint: String,
+    writer_tx: mpsc::Sender<RemoteWrite>,
+}
+
+/// Events the consumer has no room for yet.
+struct UndeliveredEvents {
+    pending_delivery: PendingRemoteEvents,
+    skipped_events: usize,
+}
 
 pub(super) fn spawn_remote_worker<S>(
     stream: WebSocketStream<S>,
@@ -71,86 +69,41 @@ where
         let (writer_tx, writer_rx) = mpsc::channel::<RemoteWrite>(channel_capacity);
         let mut writer_handle = spawn_writer(sink, writer_rx, endpoint.clone());
         let mut writer_finished = false;
-        let mut closing = false;
         let mut peer_acknowledged_close = false;
-        let mut shutdown_completed_tx = None;
-        let mut staged_command = None;
+        let peer = RemotePeer { endpoint, writer_tx };
+        let mut admission = CommandAdmission::default();
         let mut pending_requests = PendingRemoteRequests::default();
-        let mut pending_delivery = PendingRemoteEvents { events: VecDeque::new(), budget: event_budget };
-        let mut skipped_events = 0usize;
-        let mut worker_exit_error: Option<(ErrorKind, String)> = None;
-        let mut heartbeat_deadline = tokio::time::Instant::now() + HEARTBEAT_INTERVAL;
-        let mut heartbeat_sequence = 0_u64;
-        let mut pending_ping: Option<Vec<u8>> = None;
-        let mut pending_ping_write: Option<oneshot::Receiver<IoResult<()>>> = None;
+        let mut undelivered = UndeliveredEvents {
+            pending_delivery: PendingRemoteEvents { events: VecDeque::new(), budget: event_budget },
+            skipped_events: 0,
+        };
+        let mut worker_exit_error: Option<WorkerExit> = None;
+        let mut heartbeat = Heartbeat::start();
         loop {
-            let awaiting_reply = if pending_delivery.is_empty() {
+            let awaiting_reply = if undelivered.pending_delivery.is_empty() {
                 None
             } else {
                 Some(pending_requests.has_waiter())
             };
             let can_read = awaiting_reply.unwrap_or(true);
-            pause_heartbeat(
-                closing,
-                &mut heartbeat_deadline,
-                &mut pending_ping,
-                &mut pending_ping_write,
-                can_read,
-            );
+            heartbeat.pause(admission.closing, can_read);
             tokio::select! {
                 _ = event_tx.closed() => break,
                 _ = worker_shutdown.cancelled() => {
                     worker_exit_error = Some((ErrorKind::TimedOut, "remote app-server shutdown forced after graceful close deadline".into()));
                     break;
                 }
-                _ = tokio::time::sleep_until(heartbeat_deadline),
-                    if can_read && !closing && pending_ping_write.is_none() => {
-                    if pending_ping.is_some() {
-                        worker_exit_error = Some((ErrorKind::TimedOut, format!(
-                            "remote app server at `{endpoint}` did not acknowledge its transport heartbeat; connection retired"
-                        )));
+                _ = tokio::time::sleep_until(heartbeat.deadline),
+                    if can_read && !admission.closing && !heartbeat.write_pending() => {
+                    if let Err(exit) = heartbeat.probe(&peer) {
+                        worker_exit_error = Some(exit);
                         break;
                     }
-                    // Do not treat a busy local writer queue as a dead peer.
-                    if writer_tx.capacity() == 0 {
-                        heartbeat_deadline = tokio::time::Instant::now() + HEARTBEAT_INTERVAL;
-                        continue;
-                    }
-                    heartbeat_sequence = heartbeat_sequence.wrapping_add(1);
-                    let payload = heartbeat_sequence.to_be_bytes().to_vec();
-                    let (response_tx, response_rx) = oneshot::channel();
-                    if let Err(error) = queue_remote_frame(
-                        &writer_tx,
-                        RemoteWriteMessage::Ping(payload.clone()),
-                        Some(response_tx),
-                    ) {
-                        worker_exit_error = Some((error.kind(), error.to_string()));
-                        break;
-                    }
-                    pending_ping = Some(payload);
-                    pending_ping_write = Some(response_rx);
                 }
-                receipt = async {
-                    match pending_ping_write.as_mut() {
-                        Some(receipt) => receipt.await,
-                        None => std::future::pending().await,
-                    }
-                }, if pending_ping_write.is_some() => {
-                    pending_ping_write = None;
-                    match receipt {
-                        Ok(Ok(())) => {
-                            // Queueing is not a write receipt. Bound only the
-                            // remote acknowledgement wait after actual send.
-                            heartbeat_deadline = tokio::time::Instant::now() + HEARTBEAT_PONG_TIMEOUT;
-                        }
-                        result => {
-                            let error = match result {
-                                Ok(Err(error)) => error,
-                                _ => IoError::new(ErrorKind::BrokenPipe, "remote heartbeat writer closed"),
-                            };
-                            worker_exit_error = Some((error.kind(), error.to_string()));
-                            break;
-                        }
+                receipt = heartbeat.write_receipt(), if heartbeat.write_pending() => {
+                    if let Err(exit) = heartbeat.ping_written(receipt) {
+                        worker_exit_error = Some(exit);
+                        break;
                     }
                 }
                 result = &mut writer_handle => {
@@ -162,100 +115,23 @@ where
                     }
                     break;
                 }
-                permit = event_tx.reserve(), if !pending_delivery.is_empty() || skipped_events > 0 => {
+                permit = event_tx.reserve(), if !undelivered.pending_delivery.is_empty() || undelivered.skipped_events > 0 => {
                     let Ok(permit) = permit else { break; };
-                    if let Some(event) = pending_delivery.pop_front() {
+                    if let Some(event) = undelivered.pending_delivery.pop_front() {
                         permit.send(event);
                     } else {
-                        permit.send(BudgetedRemoteEvent::metadata(AppServerEvent::Lagged { skipped: std::mem::take(&mut skipped_events) }));
+                        permit.send(BudgetedRemoteEvent::metadata(AppServerEvent::Lagged { skipped: std::mem::take(&mut undelivered.skipped_events) }));
                     }
                 }
                 // Wait for writer ownership only as a select branch, never
                 // inside command processing where it would suspend reads.
-                _ = writer_tx.reserve(), if !closing && writer_tx.capacity() == 0 => {}
+                _ = peer.writer_tx.reserve(), if !admission.closing && peer.writer_tx.capacity() == 0 => {}
                 command = async {
-                    if let Some(command) = staged_command.take() { Some(command) } else { command_rx.recv().await }
-                }, if !closing && (staged_command.is_none() || writer_tx.capacity() > 0) => {
-                    let Some(command) = command else {
-                        closing = true;
-                        if let Err(error) = queue_remote_write(&writer_tx, None, None) {
-                            worker_exit_error = Some((error.kind(), error.to_string()));
-                            break;
-                        }
-                        continue;
-                    };
-                    if command.is_abandoned_request() {
-                        continue;
-                    }
-                    // Reject duplicates and overload even when the writer is congested.
-                    // Staged commands pass through the same checks on resumption.
-                    let writer_full = writer_tx.capacity() == 0;
-                    match command {
-                        RemoteClientCommand::Request { request, response_tx } => {
-                            if pending_requests.contains_key(&request.id) {
-                                let _ = response_tx.send(Err(IoError::new(
-                                    ErrorKind::InvalidInput,
-                                    format!("duplicate remote app-server request id `{}`", request.id),
-                                )));
-                                continue;
-                            }
-                            let control = codex_app_server_protocol_types::client_request_is_control(&request.method);
-                            if pending_requests.at_capacity(control, channel_capacity) {
-                                let _ = response_tx.send(Ok(Err(overloaded_error(
-                                    OverloadReason::InFlightTaskCapacity,
-                                    "remote app-server in-flight request capacity reached",
-                                ))));
-                                continue;
-                            }
-                            if writer_full {
-                                staged_command = Some(RemoteClientCommand::Request { request, response_tx });
-                                continue;
-                            }
-                            let request_id = request.id.clone();
-                            pending_requests.insert(request_id.clone(), response_tx, control);
-                            if let Err(err) = queue_remote_write(
-                                &writer_tx,
-                                Some(JSONRPCMessage::Request(*request)),
-                                None,
-                            )
-                            {
-                                let err_message = err.to_string();
-                                let message = format!(
-                                    "remote app server at `{endpoint}` write failed: {err_message}"
-                                );
-                                if let Some(response_tx) = pending_requests.remove(&request_id) {
-                                    let _ = response_tx.send(Err(err));
-                                }
-                                worker_exit_error = Some((ErrorKind::BrokenPipe, message));
-                                break;
-                            }
-                        }
-                        command if writer_full => staged_command = Some(command),
-                        RemoteClientCommand::Action { action, response_tx } => {
-                            let message = match action {
-                                ClientAction::Notify(notification) => JSONRPCMessage::Notification(
-                                    jsonrpc_notification_from_client_notification(notification),
-                                ),
-                                ClientAction::Resolve { request_id, result } => {
-                                    JSONRPCMessage::Response(JSONRPCResponse { id: request_id, result })
-                                }
-                                ClientAction::Reject { request_id, error } => {
-                                    JSONRPCMessage::Error(JSONRPCError { id: request_id, error })
-                                }
-                            };
-                            if let Err(err) = queue_remote_write(&writer_tx, Some(message), Some(response_tx)) {
-                                worker_exit_error = Some((err.kind(), err.to_string()));
-                                break;
-                            }
-                        }
-                        RemoteClientCommand::Shutdown { response_tx } => {
-                            closing = true;
-                            shutdown_completed_tx = Some(response_tx);
-                            if let Err(error) = queue_remote_frame(&writer_tx, RemoteWriteMessage::ShutdownClose, None) {
-                                worker_exit_error = Some((error.kind(), error.to_string()));
-                                break;
-                            }
-                        }
+                    if let Some(command) = admission.staged_command.take() { Some(command) } else { command_rx.recv().await }
+                }, if !admission.closing && (admission.staged_command.is_none() || peer.writer_tx.capacity() > 0) => {
+                    if let Err(exit) = admission.admit(command, channel_capacity, &peer, &mut pending_requests) {
+                        worker_exit_error = Some(exit);
+                        break;
                     }
                 }
                 // Retained lossless events pause reads for backpressure, except while a
@@ -273,182 +149,13 @@ where
                         None => None,
                     };
                     if let Some(Ok(frame)) = &message {
-                        let acknowledged = matches!(frame, Message::Pong(payload)
-                            if pending_ping.as_deref() == Some(payload.as_ref()));
-                        if acknowledged {
-                            pending_ping = None;
-                            pending_ping_write = None;
-                            heartbeat_deadline = tokio::time::Instant::now() + HEARTBEAT_INTERVAL;
-                        }
+                        heartbeat.acknowledge(frame);
                     }
-                    match message {
-                        Some(Ok(Message::Text(text))) => {
-                            // With a live RPC waiter, decode one message at a time under
-                            // the WebSocket's predecode frame/message limits. Replies do
-                            // not depend on event credit held by a blocked consumer.
-                            let awaiting_reply = awaiting_reply
-                                .unwrap_or_else(|| pending_requests.has_waiter());
-                            let wire_credit = if awaiting_reply {
-                                None
-                            } else {
-                                match pending_delivery.budget.try_acquire_wire(text.len()) {
-                                    Ok(credit) => Some(credit),
-                                    Err(error) => { worker_exit_error = Some((error.kind(), error.to_string())); break; }
-                                }
-                            };
-                            let acquire_event_credit = || {
-                                wire_credit.map_or_else(
-                                    || pending_delivery.budget.try_acquire_wire(text.len()),
-                                    Ok,
-                                )
-                            };
-                            match serde_json::from_str::<JSONRPCMessage>(&text) {
-                                Ok(JSONRPCMessage::Response(response)) => {
-                                    if let Some(response_tx) = pending_requests.remove(&response.id) {
-                                        let _ = response_tx.send(Ok(Ok(response.result)));
-                                    }
-                                }
-                                Ok(JSONRPCMessage::Error(error)) => {
-                                    if let Some(response_tx) = pending_requests.remove(&error.id) {
-                                        let _ = response_tx.send(Ok(Err(error.error)));
-                                    }
-                                }
-                                Ok(JSONRPCMessage::Notification(notification)) => {
-                                    let wire_credit = match acquire_event_credit() {
-                                        Ok(credit) => credit,
-                                        Err(error) => { worker_exit_error = Some((error.kind(), error.to_string())); break; }
-                                    };
-                                    let event = match app_server_event_from_notification(notification) {
-                                        Ok(event) => event,
-                                        Err(err) => {
-                                            worker_exit_error = Some((err.kind(), err.to_string()));
-                                            break;
-                                        }
-                                    };
-                                    if let Some(event) = event
-                                        && let Err(err) = forward_remote_event(
-                                            &event_tx,
-                                            &mut pending_delivery,
-                                            &mut skipped_events,
-                                            event,
-                                            wire_credit,
-                                        ) {
-                                            warn!(target: super::REMOTE_LOG_TARGET, %err, "failed to deliver remote app-server event");
-                                            worker_exit_error = Some((err.kind(), err.to_string()));
-                                            break;
-                                    }
-                                }
-                                Ok(JSONRPCMessage::Request(request)) => {
-                                    let wire_credit = match acquire_event_credit() {
-                                        Ok(credit) => credit,
-                                        Err(error) => { worker_exit_error = Some((error.kind(), error.to_string())); break; }
-                                    };
-                                    let request_id = request.id.clone();
-                                    let method = request.method.clone();
-                                    match ServerRequest::try_from(request) {
-                                        Ok(request) => {
-                                            match forward_remote_event(
-                                                &event_tx,
-                                                &mut pending_delivery,
-                                                &mut skipped_events,
-                                                AppServerEvent::ServerRequest(request),
-                                                wire_credit,
-                                            ) {
-                                                Ok(Some(request)) => {
-                                                    let request_id = request.id().clone();
-                                                    if let Err(err) = queue_remote_write(
-                                                        &writer_tx,
-                                                        Some(JSONRPCMessage::Error(JSONRPCError {
-                                                            error: overloaded_error(
-                                                                OverloadReason::RemoteAppServerEventQueue,
-                                                                "remote app-server event queue is full",
-                                                            ),
-                                                            id: request_id,
-                                                        })),
-                                                        None,
-                                                    )
-                                                    {
-                                                        let message = format!(
-                                                            "remote app server at `{endpoint}` failed to reject a saturated server request: {err}"
-                                                        );
-                                                        worker_exit_error =
-                                                            Some((ErrorKind::BrokenPipe, message));
-                                                        break;
-                                                    }
-                                                }
-                                                Ok(None) => {}
-                                                Err(err) => {
-                                                    warn!(target: super::REMOTE_LOG_TARGET, %err, "failed to deliver remote app-server server request");
-                                                    worker_exit_error = Some((err.kind(), err.to_string()));
-                                                    break;
-                                                }
-                                            }
-                                        }
-                                        Err(err) => {
-                                            warn!(target: super::REMOTE_LOG_TARGET, %err, method, "rejecting unsupported or malformed remote app-server request");
-                                            if let Err(reject_err) = queue_remote_write(
-                                                &writer_tx,
-                                                Some(JSONRPCMessage::Error(JSONRPCError {
-                                                    error: invalid_server_request(&method, &err),
-                                                    id: request_id,
-                                                })),
-                                                None,
-                                            )
-                                            {
-                                                let err_message = reject_err.to_string();
-                                                let message = format!(
-                                                    "remote app server at `{endpoint}` write failed: {err_message}"
-                                                );
-                                                worker_exit_error =
-                                                    Some((ErrorKind::BrokenPipe, message));
-                                                break;
-                                            }
-                                        }
-                                    }
-                                }
-                                Err(err) => {
-                                    let message = format!(
-                                        "remote app server at `{endpoint}` sent invalid JSON-RPC: {err}"
-                                    );
-                                    worker_exit_error =
-                                        Some((ErrorKind::InvalidData, message));
-                                    break;
-                                }
-                            }
-                        }
-                        Some(Ok(Message::Close(frame))) => {
-                            let reason = frame
-                                .as_ref()
-                                .map(|frame| frame.reason.to_string())
-                                .filter(|reason| !reason.is_empty())
-                                .unwrap_or_else(|| "connection closed".to_string());
-                            let message = format!(
-                                "remote app server at `{endpoint}` disconnected: {reason}"
-                            );
-                            worker_exit_error = Some((
-                                ErrorKind::ConnectionAborted,
-                                message,
-                            ));
-                            break;
-                        }
-                        Some(Ok(Message::Binary(_)))
-                        | Some(Ok(Message::Ping(_)))
-                        | Some(Ok(Message::Pong(_)))
-                        | Some(Ok(Message::Frame(_))) => {}
-                        Some(Err(err)) => {
-                            let message = format!(
-                                "remote app server at `{endpoint}` transport failed: {err}"
-                            );
-                            worker_exit_error = Some((ErrorKind::InvalidData, message));
-                            break;
-                        }
-                        None => {
-                            let message = format!(
-                                "remote app server at `{endpoint}` closed the connection"
-                            );
-                            worker_exit_error = Some((ErrorKind::UnexpectedEof, message));
-                            break;
-                        }
+                    if let Err(exit) = route_inbound_frame(
+                        message, awaiting_reply, &peer, &mut pending_requests, &event_tx, &mut undelivered,
+                    ) {
+                        worker_exit_error = Some(exit);
+                        break;
                     }
                 }
             }
@@ -459,8 +166,8 @@ where
         command_rx.close();
         drop(command_rx);
         // A staged shutdown can also own the receipt that releases event_rx.
-        drop(staged_command);
-        drop(writer_tx);
+        drop(admission.staged_command);
+        drop(peer.writer_tx);
         if !writer_finished {
             writer_handle.abort();
             let _ = writer_handle.await;
@@ -484,7 +191,7 @@ where
         for response_tx in responses.into_values() {
             let _ = response_tx.send(Err(IoError::new(err_kind, err_message.clone())));
         }
-        if let Some(completed_tx) = shutdown_completed_tx {
+        if let Some(completed_tx) = admission.shutdown_completed_tx {
             // Let the shutdown owner release its event receiver before
             // terminal event delivery; the joined worker carries the result.
             let _ = completed_tx.send(());
@@ -492,8 +199,8 @@ where
         if let Some(message) = disconnect_message {
             let _ = deliver_disconnect(
                 &event_tx,
-                &mut pending_delivery,
-                &mut skipped_events,
+                &mut undelivered.pending_delivery,
+                &mut undelivered.skipped_events,
                 message,
             )
             .await;
