@@ -17,8 +17,6 @@ pub use write_stdin::WriteStdinHandler;
 
 use failure_output::bounded_failure_read;
 use failure_output::nested_failure_return_bound;
-use failure_output::preserve_durability_failure_output;
-use failure_output::retain_nested_failure_output;
 pub(crate) use arguments::ExecCommandArgs;
 pub(crate) use arguments::validate_exec_command_arguments;
 pub(super) use observation_window::DEFAULT_WRITE_STDIN_YIELD_TIME_MS;

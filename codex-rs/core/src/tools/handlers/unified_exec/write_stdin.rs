@@ -4,7 +4,6 @@ use crate::FunctionCallError;
 use crate::tools::context::ToolCallSource;
 use crate::tools::context::ToolInvocation;
 use crate::tools::context::ToolPayload;
-use crate::tools::context::boxed_tool_output;
 use crate::tools::handlers::parse_arguments;
 use crate::tools::hook_names::HookToolName;
 use crate::tools::registry::CoreToolRuntime;
@@ -13,12 +12,7 @@ use crate::tools::registry::PreToolUsePayload;
 use crate::tools::registry::ToolExecutor;
 use crate::unified_exec::DEFAULT_MAX_BACKGROUND_TERMINAL_TIMEOUT_MS;
 use crate::unified_exec::process_manager::interaction::WriteStdinRequest;
-use crate::unified_exec::process_inventory::ObservationStatus;
-use crate::unified_exec::process_inventory::observation_error;
 use codex_async_utils::OrCancelExt;
-use codex_protocol::protocol::Event;
-use codex_protocol::protocol::EventMsg;
-use codex_protocol::protocol::TerminalInteractionEvent;
 use codex_protocol::tool_failure::ToolFailure;
 use codex_protocol::tool_failure::ToolFailureCode;
 use codex_tools::ToolName;
@@ -28,17 +22,27 @@ use std::sync::Arc;
 
 use super::super::shell_spec::create_write_stdin_tool_with_max_timeout;
 use super::post_unified_exec_tool_use_payload;
-use super::search_diagnostics::attach_search_advisories;
 
+mod build_wait;
+mod event_subscription;
+mod handle_authority;
 mod interaction_event;
 mod outcome;
+mod receipt;
 mod retained_receipt;
+mod status;
 
-use crate::tools::handlers::unified_exec::write_stdin::retained_receipt::completed_process_output;
-use crate::tools::handlers::unified_exec::write_stdin::retained_receipt::durable_evidence_note;
-use crate::tools::handlers::unified_exec::write_stdin::interaction_event::publish_interaction;
+use build_wait::acknowledge_build_wait;
+use event_subscription::SubscriptionLimits;
+use event_subscription::subscribe_events;
+use handle_authority::HandleAuthority;
+use handle_authority::authorize_handle;
+use outcome::DispatchedInteraction;
+use outcome::InteractionOutcome;
+use outcome::settle_outcome;
 use outcome::stdin_failure;
-use crate::tools::handlers::unified_exec::write_stdin::interaction_event::unconfirmed_interaction_publication;
+use receipt::finish_receipt;
+use status::observe_status;
 use crate::tools::handlers::unified_exec::observation_window::owner_wait_yield_time_ms;
 
 #[derive(Debug, Deserialize)]
@@ -183,24 +187,7 @@ impl WriteStdinHandler {
             ));
         }
         if args.record_build_wait_timeout {
-            if !matches!(source, ToolCallSource::CodeMode { .. }) {
-                return Err(argument_refusal("build wait acknowledgement is internal to Code Mode"));
-            }
-            let Some(incarnation) = args.incarnation.filter(|_| {
-                args.status_only && !args.has_interaction_options() && args.event_filter.is_none()
-            }) else {
-                return Err(argument_refusal("build wait acknowledgement requires only an owned handle"));
-            };
-            let recorded = session.services.unified_exec_manager
-                .record_managed_build_wait_timeout(&turn.sub_id, args.session_id, incarnation)
-                .await;
-            let result = serde_json::json!({
-                "status_only": true,
-                "build_wait_timeout_recorded": recorded,
-            });
-            return Ok(boxed_tool_output(
-                codex_tools::JsonToolOutput::skipped(result).with_code_mode_failure_as_data(),
-            ));
+            return acknowledge_build_wait(&session, &turn, &source, &args).await;
         }
         if args.acknowledge_only
             && (args.chars.is_empty() || args.chars == "\u{3}" || args.close_stdin || args.terminate
@@ -217,146 +204,22 @@ impl WriteStdinHandler {
             ));
         }
         if args.status_only {
-            if args.has_interaction_options() || args.event_filter.is_some() {
-                return Err(argument_refusal(
-                    "status_only is observation-only; omit chars, terminate, close_stdin, wait_for_output, yield_time_ms, max_output_tokens and event_filter",
-                ));
-            }
-            let incarnation = args.incarnation.ok_or_else(|| {
-                FunctionCallError::structured(ToolFailure::no_effects(
-                    ToolFailureCode::StaleInput,
-                    "status_only requires incarnation from the originating session_capabilities",
-                ))
-            })?;
-            let observed = session.services.unified_exec_manager
-                .process_status(args.session_id, incarnation)
-                .await;
-            let needs_history = observed.as_ref().map_or(true, |(status, _)| {
-                *status == ObservationStatus::Unavailable
-            });
-            let observed = observed.map(|(_, value)| value);
-            let observed = if needs_history {
-                match session.retained_process_result(args.session_id, incarnation).await {
-                    Ok(Some(receipt)) => {
-                        let facts = codex_code_mode::command_outcome::CommandOutcome::from_receipt(&receipt);
-                        Ok(serde_json::json!({
-                            "status_only": true, "session_id": args.session_id, "incarnation": incarnation,
-                            "status": ObservationStatus::retained(facts.exited, facts.shutdown),
-                            "shutdown": facts.shutdown, "exit_code": receipt["exit_code"],
-                            "error": receipt["error"].as_str().map(observation_error),
-                            "completion_provenance": receipt["completion_provenance"],
-                            "output_drained": receipt["output_drained"],
-                            "output_reference": receipt["output_reference"],
-                        }))
-                    }
-                    Ok(None) => observed,
-                    // Unreadable evidence is not an absent receipt: keep the
-                    // owner's observation and say why history was not consulted.
-                    Err(cause) => match observed {
-                        Ok(mut value) => {
-                            value["durable_evidence_error"] = cause.into();
-                            Ok(value)
-                        }
-                        Err(message) => Err(format!("{message}; {}", durable_evidence_note(&cause))),
-                    },
-                }
-            } else { observed };
-            let result = observed
-                .map_err(|message| FunctionCallError::structured(ToolFailure::no_effects(
-                    ToolFailureCode::StaleInput, message,
-                )))?;
-            return Ok(boxed_tool_output(codex_tools::JsonToolOutput::with_success(result, Some(true))));
+            return observe_status(&session, &args).await;
         }
         let turn_handoff = matches!(source, ToolCallSource::CodeMode { .. })
             .then(|| turn.tool_call_acceptance.process_handoff());
         if let Some(filter) = &args.event_filter {
-            if args.has_interaction_options() {
-                return Err(argument_refusal(
-                    "event_filter is observation-only; omit chars, terminate, close_stdin, wait_for_output, yield_time_ms and max_output_tokens",
-                ));
-            }
-            filter.validate(self.max_timeout_ms).map_err(|message| argument_refusal(&message))?;
-            let incarnation = args.incarnation.ok_or_else(|| FunctionCallError::structured(ToolFailure::no_effects(
-                ToolFailureCode::StaleInput,
-                "event_filter requires the originating process incarnation",
-            )))?;
-            let mut durable_error = None;
-            if session.services.unified_exec_manager.process_incarnation(args.session_id).await.is_none() {
-                match session.retained_process_result(args.session_id, incarnation).await {
-                    Ok(Some(receipt)) => {
-                        let result = filter.retained_observation(args.session_id, incarnation, &receipt)
-                            .map_err(FunctionCallError::RespondToModel)?;
-                        return Ok(boxed_tool_output(codex_tools::JsonToolOutput::with_success(result, Some(true))));
-                    }
-                    Ok(None) => {}
-                    Err(cause) => durable_error = Some(cause),
-                }
-            }
-            let result = session.services.unified_exec_manager
-                .filtered_process_events(
-                    args.session_id,
-                    incarnation,
-                    filter,
-                    // Return a timeout result with its cursor before a nested
-                    // wrapper deadline drops the call.
-                    crate::unified_exec::nested_poll_bound(source.nested_deadline()),
-                    turn_handoff,
-                )
-                .or_cancel(&cancellation_token).await
-                ;
-            let mut result = match result {
-                Ok(result) => result.map(|(_, value)| value),
-                Err(_) => return Err(stdin_failure(
-                    &session, ToolFailureCode::Cancelled,
-                    "process event subscription cancelled and closed; process and normal output are unchanged".into(),
-                    args.session_id, incarnation, failure_bound,
-                ).await),
-            }
-                .map_err(|message| FunctionCallError::RespondToModel(match &durable_error {
-                    Some(cause) => format!("{message}; {}", durable_evidence_note(cause)),
-                    None => message,
-                }))?;
-            if let Some(cause) = durable_error {
-                result["durable_evidence_error"] = cause.into();
-            }
-            return Ok(boxed_tool_output(codex_tools::JsonToolOutput::with_success(result, Some(true))));
+            return subscribe_events(&session, &args, filter, SubscriptionLimits {
+                max_timeout_ms: self.max_timeout_ms,
+                nested_deadline: source.nested_deadline(),
+                failure_bound,
+                turn_handoff,
+                cancellation: &cancellation_token,
+            }).await;
         }
-        // Capture the launch turn with the handle, before this interaction
-        // can retire the process. A finished receipt cannot dispatch input.
-        let identity = session
-            .services
-            .unified_exec_manager
-            .process_identity(args.session_id)
-            .await;
-        let live_incarnation = identity.as_ref().map(|(incarnation, _)| *incarnation);
-        let launch_turn_id = identity.and_then(|(_, turn_id)| turn_id);
-        let mut durable_error = None;
-        if live_incarnation.is_none()
-            && args.intent().passive
-            && let Some(incarnation) = args.incarnation
-        {
-            match session.retained_process_result_with_streams(args.session_id, incarnation, args.recover_streams).await {
-                Ok(Some(result)) => return Ok(completed_process_output(result, &args)),
-                Ok(None) => {}
-                Err(cause) => durable_error = Some(cause),
-            }
-        }
-        // Legacy numeric-only handles are readable history, not live authority.
-        // IDs are not reused inside a manager; the creation token additionally
-        // prevents persisted values from controlling another runtime's process.
-        let incarnation = match args.incarnation {
-            Some(incarnation) if live_incarnation == Some(incarnation) => incarnation,
-            _ => {
-                let mut message = "process handle is stale or lacks its creation identity; supply incarnation from the originating session_capabilities. No process was polled, written, or terminated.".to_string();
-                if let Some(cause) = &durable_error {
-                    message.push(' ');
-                    message.push_str(&durable_evidence_note(cause));
-                }
-                return Err(FunctionCallError::structured(ToolFailure::no_effects(
-                    ToolFailureCode::StaleInput,
-                    message,
-                )));
-            }
+        let (incarnation, launch_turn_id) = match authorize_handle(&session, &args).await? {
+            HandleAuthority::Live { incarnation, launch_turn_id } => (incarnation, launch_turn_id),
+            HandleAuthority::Finished(receipt) => return Ok(receipt),
         };
         let wait_for_output = args.intent().waits_for_output();
         if args.terminate && !args.chars.is_empty() {
@@ -457,207 +320,25 @@ impl WriteStdinHandler {
                 break response;
             }
         };
-        // A passive poll remains visible while the process has a live handle.
-        // Attempted input stays visible even on exit, but a recovery-only
-        // receipt must not echo an interaction that was never dispatched.
-        let interaction = |call_id: &str, live_id: Option<u32>| {
-            let turn_id = launch_turn_id.as_ref()?;
-            ((!input_operation || input_dispatched)
-                && (!args.chars.is_empty() || live_id.is_some()))
-            .then(|| Event {
-                id: turn_id.clone(),
-                msg: EventMsg::TerminalInteraction(TerminalInteractionEvent {
-                    call_id: call_id.to_owned(),
-                    process_id: live_id.unwrap_or(args.session_id).to_string(),
-                    stdin: args.chars.clone(),
-                }),
-            })
-        };
         let quiet_on_success = args.quiet_on_success && args.chars.is_empty() && !args.terminate;
-        use crate::unified_exec::UnifiedExecError;
-        let response = match (failure_bound, response) {
-            (Some(bound), Err(UnifiedExecError::ProcessFailedWithOutput { mut output, .. })) => {
-                // The manager returned the original observation, possibly
-                // after acknowledging bytes. Its registered watcher owns
-                // terminal ledger and cumulative artifact publication.
-                output.quiet_on_success = quiet_on_success;
-                if wait_for_output {
-                    output.wall_time = passive_wait_started.elapsed();
-                }
-                if output.process_id.is_none() {
-                    let _ = super::bounded_failure_read(Some(bound), async {
-                        if let Some(cwd) = session.services.command_execution
-                            .process_local_cwd(args.session_id, incarnation).await
-                        {
-                            attach_search_advisories(&mut output, &cwd, &turn, /*workspace*/ None).await;
-                        }
-                    }).await;
-                } else {
-                    output.raw_output_artifact.get_or_insert_with(|| {
-                        crate::tools::command_output_artifact::RawOutputArtifact::pending(
-                            turn.config.codex_home.as_path(), &session.thread_id.to_string(),
-                        )
-                    });
-                }
-                super::retain_nested_failure_output(&mut output, &session, &turn, &call_id, false);
-                if let Some(event) = interaction(&output.event_call_id, output.process_id)
-                    && !publish_interaction(&session, failure_bound, event).await
-                {
-                    super::append_notice(&mut output.repair_notice, "\n", unconfirmed_interaction_publication());
-                }
-                return Ok(boxed_tool_output(*output));
-            }
-            (bound, Err(UnifiedExecError::ToolHistoryPersistence {
-                mut message, output, event_call_id, ..
-            })) => {
-                if let Some(event) = event_call_id.as_deref().and_then(|id| interaction(id, None))
-                    && !publish_interaction(&session, bound, event).await
-                {
-                    message.push('\n');
-                    message.push_str(unconfirmed_interaction_publication());
-                }
-                return Err(FunctionCallError::Fatal(
-                    super::preserve_durability_failure_output(
-                        message, output, &session, &turn, bound.map(|_| call_id.as_str()),
-                    )
-                    .await,
-                ));
-            }
-            (_, response) => response,
+        let interaction = DispatchedInteraction {
+            session: &session,
+            turn: &turn,
+            call_id: &call_id,
+            args: &args,
+            incarnation,
+            launch_turn_id,
+            wait_for_output,
+            passive_wait_started,
+            input_operation,
+            input_dispatched,
+            quiet_on_success,
+            failure_bound,
         };
-        let mut unreadable_history = None;
-        let response = match response {
-            Err(crate::unified_exec::UnifiedExecError::UnknownProcessId { process_id })
-                if args.intent().passive =>
-            {
-                match super::bounded_failure_read(
-                    failure_bound,
-                    session.retained_process_result_with_streams(process_id, incarnation, args.recover_streams),
-                )
-                .await
-                {
-                    Ok(Ok(Some(result))) => return Ok(completed_process_output(result, &args)),
-                    Ok(Ok(None)) => {}
-                    Ok(Err(cause)) => unreadable_history = Some(cause),
-                    Err(_) => unreadable_history = Some("nested handback deadline; receipt availability is unknown".into()),
-                }
-                Err(crate::unified_exec::UnifiedExecError::UnknownProcessId { process_id })
-            }
-            Err(UnifiedExecError::ProcessFailedWithOutput { output, .. }) => Ok(*output),
-            other => other,
-        };
-        let mut response = match response {
-            Ok(response) => response,
-            Err(err @ UnifiedExecError::StdinQueueTimeout) => {
-                return Err(stdin_failure(
-                    &session,
-                    ToolFailureCode::RetryableFailure,
-                    format!("write_stdin failed: {err}"),
-                    args.session_id, incarnation, failure_bound,
-                ).await);
-            }
-            Err(err @ (UnifiedExecError::StdinClosed
-                | UnifiedExecError::StdinInputTooLarge { .. }
-                | UnifiedExecError::StdinProcessExited { .. }
-                | UnifiedExecError::StdinModeRefused { .. })) => {
-                return Err(stdin_failure(
-                    &session,
-                    ToolFailureCode::InvalidInput,
-                    format!("write_stdin failed: {err}"),
-                    args.session_id, incarnation, failure_bound,
-                ).await);
-            }
-            Err(err) => {
-                let mut message = format!("write_stdin failed: {err}");
-                if let Some(cause) = &unreadable_history {
-                    message.push_str("; ");
-                    message.push_str(&durable_evidence_note(cause));
-                }
-                return Err(stdin_failure(
-                    &session,
-                    ToolFailureCode::UncertainEffects,
-                    message,
-                    args.session_id, incarnation, failure_bound,
-                ).await);
-            }
-        };
-
-        if wait_for_output {
-            // A passive wait may span several manager observation windows.
-            // Report the entire owner wait, never just its final window.
-            response.wall_time = passive_wait_started.elapsed();
+        match settle_outcome(&interaction, response).await? {
+            InteractionOutcome::Response(response) => Ok(finish_receipt(&interaction, response).await),
+            InteractionOutcome::Finished(receipt) => Ok(receipt),
         }
-
-        if args.terminate || input_operation {
-            // Proof describes only the originating successful validation, not
-            // a later control request that raced completion.
-            response.validation_receipt_id = None;
-            response.criterion_evidence = None;
-        }
-        if args.recover_streams {
-            response.recover_terminal_streams();
-        }
-
-        if response.process_id.is_none()
-            && let Some(cwd) = session.services.command_execution
-                .process_local_cwd(args.session_id, incarnation).await
-        {
-            attach_search_advisories(
-                &mut response,
-                &cwd,
-                &turn,
-                Some(&session.services.git_workspace),
-            )
-            .await;
-        }
-
-        if let Some(running) = session
-            .services
-            .command_execution
-            .running_process(args.session_id)
-            .await
-            && response.session_capabilities.as_ref()
-                .is_some_and(|capabilities| capabilities.incarnation == running.incarnation)
-        {
-            let artifact = response
-                .raw_output_artifact
-                .clone()
-                .unwrap_or_else(|| running.artifact.clone());
-            response.raw_output_artifact = Some(artifact.clone());
-            session
-                .services
-                .command_execution
-                .update_running_artifact(args.session_id, running.incarnation, artifact)
-                .await;
-            if response.process_id.is_none() {
-                session
-                    .services
-                    .command_execution
-                    .finish_running_process_with_execution_id(
-                        args.session_id,
-                        running.execution_id,
-                        &running.parent_tool_execution_id,
-                        response.exit_code,
-                    )
-                    .await;
-            }
-        }
-
-        if let Some(event) = interaction(&response.event_call_id, response.process_id)
-            && !publish_interaction(&session, failure_bound, event).await
-        {
-            super::append_notice(&mut response.repair_notice, "\n", unconfirmed_interaction_publication());
-        }
-
-        // Presentation is per receipt, not a change to the process or its streams.
-        response.quiet_on_success = quiet_on_success;
-        response
-            .prepare_recovery_artifact(
-                turn.config.codex_home.as_path(),
-                &session.thread_id.to_string(),
-            )
-            .await;
-        Ok(boxed_tool_output(response))
     }
 }
 

@@ -3,6 +3,32 @@
 use std::sync::Arc;
 
 use codex_protocol::protocol::Event;
+use codex_protocol::protocol::EventMsg;
+use codex_protocol::protocol::TerminalInteractionEvent;
+
+use super::outcome::DispatchedInteraction;
+
+/// A passive poll remains visible while the process has a live handle.
+/// Attempted input stays visible even on exit, but a recovery-only
+/// receipt must not echo an interaction that was never dispatched.
+pub(super) fn interaction_event(
+    interaction: &DispatchedInteraction<'_>,
+    call_id: &str,
+    live_id: Option<u32>,
+) -> Option<Event> {
+    let args = interaction.args;
+    let turn_id = interaction.launch_turn_id.as_ref()?;
+    ((!interaction.input_operation || interaction.input_dispatched)
+        && (!args.chars.is_empty() || live_id.is_some()))
+    .then(|| Event {
+        id: turn_id.clone(),
+        msg: EventMsg::TerminalInteraction(TerminalInteractionEvent {
+            call_id: call_id.to_owned(),
+            process_id: live_id.unwrap_or(args.session_id).to_string(),
+            stdin: args.chars.clone(),
+        }),
+    })
+}
 
 /// Transfer the original publication, not the input operation. Dropping this
 /// waiter cannot interrupt an accepted rollout write or replay stdin. The
