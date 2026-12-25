@@ -36,6 +36,10 @@ pub(crate) fn git_command(binary: impl AsRef<std::ffi::OsStr>) -> Command {
     for name in REPOSITORY_LOCAL_GIT_ENVIRONMENT_VARIABLES {
         command.env_remove(name);
     }
+    // The callers capture the output, so nobody could answer a login prompt.
+    command
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .env("GIT_TERMINAL_PROMPT", "0");
     command
 }
 

@@ -390,7 +390,6 @@ fn run_git_with_timeout(
 ) -> Result<std::process::Output, GitPluginCommandError> {
     let mut command = crate::bounded_command::git_command("git");
     command.args(args);
-    command.env("GIT_TERMINAL_PROMPT", "0");
     if let Some(cwd) = cwd {
         command.current_dir(cwd);
     }

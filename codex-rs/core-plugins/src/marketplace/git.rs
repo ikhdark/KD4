@@ -221,11 +221,7 @@ pub(crate) fn is_full_git_sha(value: &str) -> bool {
 }
 
 fn git_command() -> Command {
-    let mut command = crate::bounded_command::git_command("git");
-    command
-        .env("GIT_OPTIONAL_LOCKS", "0")
-        .env("GIT_TERMINAL_PROMPT", "0");
-    command
+    crate::bounded_command::git_command("git")
 }
 
 fn git_path_arg(path: &Path) -> PathBuf {

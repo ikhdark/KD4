@@ -14,6 +14,7 @@ use super::publish_curated_plugins_sha;
 use super::stage_curated_plugins_sha;
 use crate::bounded_command::CommandError;
 use crate::bounded_command::ensure_git_success;
+use crate::bounded_command::git_command;
 use crate::bounded_command::run_command;
 use std::path::Path;
 use std::process::Command;
@@ -249,10 +250,4 @@ fn git_head_sha(repo_path: &Path, git_binary: &Path, deadline: Deadline) -> Resu
         )));
     }
     Ok(sha)
-}
-
-fn git_command(git_binary: &Path) -> Command {
-    let mut command = crate::bounded_command::git_command(git_binary);
-    command.env("GIT_OPTIONAL_LOCKS", "0");
-    command
 }
