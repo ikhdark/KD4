@@ -1,0 +1,70 @@
+//! Owns refusing a correctable assignment before anything is reserved.
+
+use std::sync::Arc;
+
+use codex_agent_task_store::AssignmentKind;
+use codex_agent_task_store::StoreError;
+use codex_agent_task_store::repository_lineage_id;
+use codex_git_utils::get_git_repo_root;
+use codex_utils_absolute_path::AbsolutePathBuf;
+use tokio_util::sync::CancellationToken;
+
+use crate::FunctionCallError;
+use crate::session::session::Session;
+use crate::session::turn_context::TurnContext;
+use crate::tools::handlers::multi_agents_v2::pre_effect_refusal;
+
+use super::admission_metrics::emit_admission_rejection_metric;
+use super::arguments::TypedAssignmentArgs;
+use super::launch::await_spawn_read_only;
+
+/// Durable admission normalizes the assignment again, but only after capacity
+/// reservation and task-store work. Run the same read-only normalization
+/// against the same repository root first so a correctable contract or scope
+/// refusal can report that nothing started. The durable root session id is
+/// known only after store startup; normalization checks only that it is
+/// non-empty, so this probe uses the caller's session id. Other outcomes,
+/// including an unresolvable repository identity, keep the staged path.
+pub(super) async fn refuse_correctable_assignment(
+    session: &Arc<Session>,
+    turn: &TurnContext,
+    assignment: &TypedAssignmentArgs,
+    assignment_kind: AssignmentKind,
+    admission_cwd: &AbsolutePathBuf,
+    cancellation_token: &CancellationToken,
+) -> Result<(), FunctionCallError> {
+    let cwd = admission_cwd.to_path_buf();
+    let draft = assignment
+        .clone()
+        .into_draft(session.thread_id.to_string(), assignment_kind);
+    let stop = cancellation_token.clone();
+    let refusal = await_spawn_read_only(session, cancellation_token, move || {
+        let repo_root = get_git_repo_root(&cwd).unwrap_or(cwd);
+        if stop.is_cancelled()
+            || repository_lineage_id(&repo_root).is_err()
+            || stop.is_cancelled()
+        {
+            return None;
+        }
+        match draft.normalize(&repo_root) {
+            Err(error @ (StoreError::InvalidAssignment(_) | StoreError::InvalidScope(_))) => {
+                Some(error)
+            }
+            _ => None,
+        }
+    })
+    .await?
+    .unwrap_or(None);
+    if let Some(error) = refusal {
+        // Keep the admission rejection count the staged path recorded for
+        // this refusal; no reservation was attempted, so no lifecycle count.
+        emit_admission_rejection_metric(&turn.session_telemetry);
+        let kind = if matches!(error, StoreError::InvalidScope(_)) {
+            "spawn_agent_scope"
+        } else {
+            "spawn_agent_assignment"
+        };
+        return Err(pre_effect_refusal(kind, format!("agent_control/spawn: {error}")));
+    }
+    Ok(())
+}

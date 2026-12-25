@@ -93,3 +93,20 @@ fn typed_task_store_error_message(error: StoreError) -> String {
         format!("agent_control/spawn: {error}")
     }
 }
+
+/// A batch reports each item's durable identity next to its launch failure.
+pub(super) fn batched_launch_failure(
+    error: FunctionCallError,
+    assignment_id: AssignmentId,
+    attempt_id: codex_agent_task_store::AttemptId,
+    coverage_id: &str,
+) -> FunctionCallError {
+    let mut failure = error.failure();
+    failure.details = Some(serde_json::json!({
+        "stage": "launch",
+        "assignment_id": assignment_id,
+        "attempt_id": attempt_id,
+        "coverage_id": coverage_id,
+    }));
+    FunctionCallError::structured(failure)
+}
