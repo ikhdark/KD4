@@ -146,6 +146,13 @@ pub fn rollout_item_affects_thread_metadata(item: &RolloutItem) -> bool {
     }
 }
 
+/// A header can lack a field that an earlier one had. That is no clear.
+fn keep_known<T: Clone>(known: &mut Option<T>, header: &Option<T>) {
+    if header.is_some() {
+        known.clone_from(header);
+    }
+}
+
 fn apply_session_meta_from_item(metadata: &mut ThreadMetadata, meta_line: &SessionMetaLine) {
     if metadata.id != meta_line.meta.id {
         // Ignore session_meta lines that don't match the canonical thread ID,
@@ -157,10 +164,10 @@ fn apply_session_meta_from_item(metadata: &mut ThreadMetadata, meta_line: &Sessi
     metadata.forked_from_id = metadata.forked_from_id.or(meta_line.meta.forked_from_id);
     metadata.rollout_parent_thread_id = metadata.rollout_parent_thread_id.or(meta_line.meta.parent_thread_id);
     metadata.source = thread_metadata_codec::encode(&meta_line.meta.source);
-    metadata.thread_source = meta_line.meta.thread_source.clone();
-    metadata.agent_nickname = meta_line.meta.agent_nickname.clone();
-    metadata.agent_role = meta_line.meta.agent_role.clone();
-    metadata.agent_path = meta_line.meta.agent_path.clone();
+    keep_known(&mut metadata.thread_source, &meta_line.meta.thread_source);
+    keep_known(&mut metadata.agent_nickname, &meta_line.meta.agent_nickname);
+    keep_known(&mut metadata.agent_role, &meta_line.meta.agent_role);
+    keep_known(&mut metadata.agent_path, &meta_line.meta.agent_path);
     if let Some(provider) = meta_line.meta.model_provider.as_deref()
         && !provider.is_empty()
     {
