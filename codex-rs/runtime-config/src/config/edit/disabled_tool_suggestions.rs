@@ -2,6 +2,7 @@
 
 use std::collections::HashSet;
 
+use codex_config::preserve_decor;
 use codex_config::types::ToolSuggestDisabledTool;
 use toml_edit::Item as TomlItem;
 
@@ -77,7 +78,7 @@ impl ConfigDocument {
                 tables.push(entry);
             }
             Some(existing) => {
-                Self::preserve_decor(existing, &mut new_items);
+                preserve_decor(existing, &mut new_items);
                 *existing = new_items;
             }
             None => {

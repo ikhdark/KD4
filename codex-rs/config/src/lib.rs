@@ -114,6 +114,7 @@ pub use edit::mcp::load_global_mcp_server_names;
 pub use edit::mcp::serialize_mcp_server;
 #[doc(hidden)]
 pub use edit::new_implicit_table;
+pub use edit::preserve_decor;
 pub use mcp_requirements::McpServerCommandMatcher;
 pub use mcp_requirements::McpServerIdentity;
 pub use mcp_requirements::McpServerRegex;

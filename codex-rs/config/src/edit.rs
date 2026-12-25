@@ -18,6 +18,38 @@ pub fn new_implicit_table() -> toml_edit::Table {
     table
 }
 
+/// Carry comments and spacing over from the item a replacement takes the place of.
+pub fn preserve_decor(existing: &toml_edit::Item, replacement: &mut toml_edit::Item) {
+    match (existing, replacement) {
+        (toml_edit::Item::Table(existing_table), toml_edit::Item::Table(replacement_table)) => {
+            replacement_table
+                .decor_mut()
+                .clone_from(existing_table.decor());
+            for (key, existing_item) in existing_table.iter() {
+                if let (Some(existing_key), Some(mut replacement_key)) =
+                    (existing_table.key(key), replacement_table.key_mut(key))
+                {
+                    replacement_key
+                        .leaf_decor_mut()
+                        .clone_from(existing_key.leaf_decor());
+                    replacement_key
+                        .dotted_decor_mut()
+                        .clone_from(existing_key.dotted_decor());
+                }
+                if let Some(replacement_item) = replacement_table.get_mut(key) {
+                    preserve_decor(existing_item, replacement_item);
+                }
+            }
+        }
+        (toml_edit::Item::Value(existing_value), toml_edit::Item::Value(replacement_value)) => {
+            replacement_value
+                .decor_mut()
+                .clone_from(existing_value.decor());
+        }
+        _ => {}
+    }
+}
+
 enum ConfigEdit<T> {
     Unchanged(T),
     Write(T),

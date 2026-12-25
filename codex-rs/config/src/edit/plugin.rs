@@ -14,6 +14,7 @@ use crate::CONFIG_TOML_FILE;
 use super::ConfigEdit;
 use super::edit_user_config;
 use super::new_implicit_table;
+use super::preserve_decor;
 use super::read_or_create_config_document;
 
 /// Clear one plugin while the caller owns the uninstall transaction.
@@ -204,14 +205,4 @@ fn invalid_plugin_table() -> std::io::Error {
         std::io::ErrorKind::InvalidData,
         "plugins and plugin entries must be tables or inline tables",
     )
-}
-
-fn preserve_decor(existing: &TomlItem, replacement: &mut TomlItem) {
-    if let (TomlItem::Value(existing_value), TomlItem::Value(replacement_value)) =
-        (existing, replacement)
-    {
-        replacement_value
-            .decor_mut()
-            .clone_from(existing_value.decor());
-    }
 }
