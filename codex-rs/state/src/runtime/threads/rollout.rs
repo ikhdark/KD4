@@ -166,8 +166,9 @@ impl StateRuntime {
                 tx.commit().await?;
                 return Ok(());
             }
-            merged.prefer_existing_git_info(&current);
-            merged.prefer_existing_explicit_title(&current);
+            // The upsert itself keeps explicit names and clears, existing Git
+            // values and the recorded lineage. Only rules it lacks belong here.
+            merged.prefer_existing_inferred_title(&current);
             // A legacy rollout with no model observation cannot clear the last
             // observed model. A known canonical model still takes precedence.
             merged.model = merged.model.or(current.model);

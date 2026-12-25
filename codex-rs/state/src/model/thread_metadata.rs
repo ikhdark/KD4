@@ -290,27 +290,9 @@ impl ThreadMetadata {
         self.legacy_name.as_deref()
     }
 
-    /// Preserve existing non-null Git fields when rollout-derived metadata is reconciled.
-    pub fn prefer_existing_git_info(&mut self, existing: &Self) {
-        if existing.git_sha.is_some() {
-            self.git_sha = existing.git_sha.clone();
-        }
-        if existing.git_branch.is_some() {
-            self.git_branch = existing.git_branch.clone();
-        }
-        if existing.git_origin_url.is_some() {
-            self.git_origin_url = existing.git_origin_url.clone();
-        }
-    }
-
-    /// Preserve explicit names and clears; retain the best-effort legacy title heuristic
-    /// only for rows whose explicit-name authority predates the persisted marker.
-    pub fn prefer_existing_explicit_title(&mut self, existing: &Self) {
-        if existing.title_is_explicit {
-            self.title = existing.title.clone();
-            self.title_is_explicit = true;
-            return;
-        }
+    /// Best-effort legacy title heuristic for rows whose explicit-name authority predates
+    /// the persisted marker. The thread upsert preserves marked names and clears.
+    pub(crate) fn prefer_existing_inferred_title(&mut self, existing: &Self) {
         let existing_title = existing.title.trim();
         if existing_title.is_empty()
             || existing.first_user_message.as_deref().map(str::trim) == Some(existing_title)
