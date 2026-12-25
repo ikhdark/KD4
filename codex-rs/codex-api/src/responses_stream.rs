@@ -31,6 +31,7 @@ mod response_lifecycle;
 mod token_receipts;
 mod upgrade_metadata;
 
+pub(crate) use event_decode::USAGE_NOT_INCLUDED_CODE;
 pub(crate) use event_decode::classify_provider_error;
 use event_decode::parse_required_response_item;
 use event_decode::parse_usage;

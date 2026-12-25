@@ -112,6 +112,9 @@ pub(super) fn parse_usage(value: Option<Value>) -> Option<TokenUsage> {
     })
 }
 
+/// The plan does not include this usage.
+pub(crate) const USAGE_NOT_INCLUDED_CODE: &str = "usage_not_included";
+
 /// Stable error fields are independent of optional provider metadata. HTTP
 /// adapters keep their status-based fallback when both code and type are unknown.
 pub(crate) fn classify_provider_error(value: &Value, allow_generic: bool) -> Option<ApiError> {
@@ -157,7 +160,7 @@ fn classify_provider_error_with_retry_after(
                 | "project_spend_limit_exceeded" | "organization_usage_limit_exceeded" => {
                     ApiError::QuotaExceeded
                 }
-                "usage_not_included" => ApiError::UsageNotIncluded,
+                USAGE_NOT_INCLUDED_CODE => ApiError::UsageNotIncluded,
                 "cyber_policy" => ApiError::CyberPolicy {
                     message: cyber_policy_message(Some(message.to_owned())),
                 },

@@ -6,6 +6,7 @@ use crate::rate_limits::parse_promo_message;
 use crate::rate_limits::parse_rate_limit_for_limit;
 use crate::rate_limits::parse_rate_limit_reached_type;
 use crate::responses_stream::REQUEST_ID_HEADER;
+use crate::responses_stream::USAGE_NOT_INCLUDED_CODE;
 use base64::Engine;
 use chrono::DateTime;
 use chrono::Utc;
@@ -205,7 +206,9 @@ pub fn map_api_error(err: ApiError) -> CodexErr {
                                 promo_message,
                                 rate_limit_reached_type,
                             });
-                        } else if err.error.error_type.as_deref() == Some("usage_not_included") {
+                        } else if err.error.error_type.as_deref() == Some(USAGE_NOT_INCLUDED_CODE) {
+                            // Reached when `code` names a retryable error, which
+                            // is classified before this `type` is looked at.
                             return CodexErr::UsageNotIncluded;
                         }
                     }
