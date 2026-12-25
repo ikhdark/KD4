@@ -7,6 +7,7 @@ use codex_hooks::PostToolUseOutcome;
 
 use crate::FunctionCallError;
 use crate::hook_runtime::run_post_tool_use_hooks;
+use crate::tools::context::ToolDispatchState;
 use crate::tools::context::ToolInvocation;
 use crate::tools::handlers::ParsedFunctionArguments;
 use crate::tools::handlers::with_parsed_function_arguments;
@@ -21,6 +22,7 @@ pub(super) async fn run_post_tool_hook(
     invocation: &ToolInvocation,
     parsed_function_arguments: &Option<ParsedFunctionArguments>,
     result: &mut Result<AnyToolResult, FunctionCallError>,
+    dispatch_state: &ToolDispatchState,
 ) -> (Option<PostToolUseOutcome>, bool) {
     let success = match &*result {
         Ok(result) => result.success_for_logging(),
@@ -37,6 +39,7 @@ pub(super) async fn run_post_tool_hook(
             (!plan.is_empty()).then_some((tool_name, plan))
         });
     let post_tool_use_payload = if let Some((tool_name, plan)) = post_tool_use_plan {
+        dispatch_state.note_post_tool_hook();
         let payload =
             with_parsed_function_arguments(parsed_function_arguments.clone(), async {
                 result.as_mut().ok().and_then(|result| {

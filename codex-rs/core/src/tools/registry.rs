@@ -363,6 +363,7 @@ impl ToolRegistry {
             &invocation,
             &parsed_function_arguments,
             &mut result,
+            &dispatch_state,
         )
         .await;
         let post_hook_ran = post_tool_use_outcome.is_some();

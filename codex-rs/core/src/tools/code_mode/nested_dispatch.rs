@@ -9,6 +9,7 @@ use serde_json::Value as JsonValue;
 
 use crate::FunctionCallError;
 use crate::tools::context::ToolDispatchState;
+use crate::tools::context::ToolPayload;
 use crate::tools::parallel::ToolCallRuntime;
 use crate::tools::router::ToolCall;
 use crate::tools::router::ToolCallSource;
@@ -38,7 +39,7 @@ struct AdmittedCall<'a> {
     cancellation: &'a NestedCancellation,
 }
 
-/// What is known about the selected tool before it runs.
+/// What is known about the selected tool once its dispatch returned.
 #[derive(Clone, Copy)]
 struct SelectedTool {
     no_dispatch_hooks: bool,
@@ -70,12 +71,15 @@ pub(super) async fn call_nested_tool(
         "{PUBLIC_TOOL_NAME}-{}-{runtime_tool_call_id}",
         cell_id.as_str()
     );
-    use codex_protocol::protocol::HookEventName;
-    let no_dispatch_hooks = !exec.session.hooks().has_handler_for(HookEventName::PreToolUse)
-        && !exec.session.hooks().has_handler_for(HookEventName::PostToolUse);
     let native_name = tool_runtime.native_name(&tool_name);
-    let native_read_without_hooks =
-        no_dispatch_hooks && native_name.is_some_and(codex_code_mode::is_read_name);
+    // The payload is built after admission. A native read is no group and its
+    // hooks match by name, so a stand-in answers for it until the dispatch does.
+    let native_read_without_hooks = native_name.is_some_and(codex_code_mode::is_read_name)
+        && !tool_runtime.dispatch_hook_may_run(&ToolCall {
+            tool_name: tool_name.clone(),
+            call_id: nested_call_id.clone(),
+            payload: ToolPayload::Function { arguments: String::new() },
+        });
     let recovery_arguments = (native_read_without_hooks && native_name == Some("read_tool_output"))
         .then_some(input.as_ref()).flatten();
     let dispatch_state = Arc::new(ToolDispatchState::new());
@@ -151,12 +155,6 @@ pub(super) async fn call_nested_tool(
         ..admitted
     };
     let payload = owner.payload.clone();
-    let tool = SelectedTool {
-        no_dispatch_hooks,
-        native_command,
-        native_read,
-        native_read_without_hooks: native_read_without_hooks && native_read,
-    };
     // Filled by dispatch only after workspace admission, including any edits
     // that finish while this nested call waits for its lease.
     let admitted_revision = Arc::new(std::sync::Mutex::new(None));
@@ -183,6 +181,13 @@ pub(super) async fn call_nested_tool(
             Arc::clone(&dispatch_state),
         )
         .await;
+    let no_dispatch_hooks = !dispatch_state.tool_hook_may_run();
+    let tool = SelectedTool {
+        no_dispatch_hooks,
+        native_command,
+        native_read,
+        native_read_without_hooks: native_read_without_hooks && native_read && no_dispatch_hooks,
+    };
     match result {
         Err(error) => Err(failed_call::settle_failed_call(admitted, tool, &payload, dispatch_started_at, error).await),
         Ok(result) => {

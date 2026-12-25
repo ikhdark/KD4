@@ -126,7 +126,7 @@ impl CodeModeService {
                 let observation = pending.dispatch.execution_observation();
                 let mut entry = pending.identity.clone();
                 entry["execution"] = observation.clone();
-                if pending.native_read_without_hooks {
+                if pending.native_read_without_hooks && !pending.dispatch.tool_hook_may_run() {
                     entry["effects"] = serde_json::json!(codex_protocol::tool_failure::ToolEffectsState::None);
                 }
                 if pending.last_observation.as_ref() != Some(&observation) {

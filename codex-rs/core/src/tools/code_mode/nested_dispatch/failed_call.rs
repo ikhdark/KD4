@@ -76,9 +76,7 @@ pub(super) async fn settle_failed_call(
     // The attempted payload is authoritative when no pre-tool hook
     // could replace it. Retain that action for repeated-failure
     // detection; hook-rewritten failures still have unknown arguments.
-    let failure_payload = (!exec.session.hooks().has_handler_for(
-        codex_protocol::protocol::HookEventName::PreToolUse,
-    )).then_some(payload);
+    let failure_payload = (!dispatch_state.pre_tool_hook_may_run()).then_some(payload);
     let delivery_observation = (no_dispatch_hooks && native_name == Some("write_stdin"))
         .then(|| cancelled_passive_delivery_wait(tool_name, payload, &owner_failure))
         .flatten();

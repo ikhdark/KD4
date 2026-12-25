@@ -44,6 +44,7 @@ impl DispatchTask {
             router,
             source,
             timing,
+            dispatch_state,
             admission_cancellation_token,
             direct_workspace_classifications,
             ..
@@ -87,7 +88,7 @@ impl DispatchTask {
                         tool_name: dispatch_call.tool_name,
                         source: source.clone(),
                         payload: dispatch_call.payload,
-                    }),
+                    }, dispatch_state),
                 ),
             ))
             .await?;

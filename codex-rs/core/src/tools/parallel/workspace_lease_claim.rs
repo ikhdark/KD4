@@ -47,6 +47,7 @@ impl DispatchTask {
             router,
             source,
             timing,
+            dispatch_state,
             invocation_cancellation_token,
             ..
         } = self;
@@ -112,6 +113,9 @@ impl DispatchTask {
             source: source.clone(),
             payload: evidence_call.payload.clone(),
         });
+        if post_hook_may_run {
+            dispatch_state.note_post_tool_hook();
+        }
         let hook_lease = if post_hook_may_run
             && !passive_poll
             && !delegates_admission

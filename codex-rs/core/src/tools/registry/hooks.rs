@@ -4,6 +4,7 @@ use codex_utils_output_truncation::truncate_text_to_token_ceiling;
 use crate::FunctionCallError;
 use crate::hook_runtime::PreToolUseHookResult;
 use crate::hook_runtime::run_pre_tool_use_hooks;
+use crate::tools::context::ToolDispatchState;
 use crate::tools::context::ToolInvocation;
 use crate::tools::context::ToolPayload;
 use crate::tools::handlers::ParsedFunctionArguments;
@@ -69,6 +70,7 @@ impl ToolRegistry {
     pub(crate) async fn prepare_hook_input(
         &self,
         mut invocation: ToolInvocation,
+        dispatch_state: &ToolDispatchState,
     ) -> Result<(ToolInvocation, Option<String>), FunctionCallError> {
         check_post_tool_stop(&invocation)?;
         let original_name = invocation.tool_name.clone();
@@ -94,6 +96,7 @@ impl ToolRegistry {
         ) {
             return Ok((invocation, expansion_notice));
         }
+        dispatch_state.note_pre_tool_hook();
         let Some(registered) = self.tools.get(&invocation.tool_name) else {
             return Ok((invocation, expansion_notice));
         };

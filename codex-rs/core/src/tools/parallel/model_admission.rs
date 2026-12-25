@@ -17,7 +17,7 @@ use crate::tools::parallel::workspace_classification::refreshes_native_command_d
 impl ToolCallRuntime {
     /// Reuse must not bypass either phase of a configured tool hook.
     /// Whether a hook before or after this call may see or change it.
-    pub(super) fn dispatch_hook_may_run(&self, call: &ToolCall) -> bool {
+    pub(in crate::tools) fn dispatch_hook_may_run(&self, call: &ToolCall) -> bool {
         let hooks = self.session.hooks();
         match self.step_context.tool_router() {
             Some(router) => {

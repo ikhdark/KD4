@@ -15,6 +15,8 @@ use std::sync::atomic::Ordering;
 pub(crate) struct ToolDispatchState {
     state: AtomicU8,
     retains_nested_deadline_attempt: AtomicBool,
+    pre_tool_hook_may_run: AtomicBool,
+    post_tool_hook_may_run: AtomicBool,
     started_attempt: OnceLock<crate::tools::operation_history::OperationAttempt>,
     settlement: OnceLock<ToolDispatchSettlement>,
 }
@@ -121,6 +123,8 @@ impl ToolDispatchState {
         Self {
             state: AtomicU8::new(ToolDispatchPhase::WaitingForAdmission as u8),
             retains_nested_deadline_attempt: AtomicBool::new(false),
+            pre_tool_hook_may_run: AtomicBool::new(false),
+            post_tool_hook_may_run: AtomicBool::new(false),
             started_attempt: OnceLock::new(),
             settlement: OnceLock::new(),
         }
@@ -204,6 +208,25 @@ impl ToolDispatchState {
                 return outcome;
             }
         }
+    }
+
+    /// The dispatch notes a hook before it can run, for the tool that really
+    /// runs: after groups and expansions are resolved, and for a post hook
+    /// after a rewrite. Until then no hook has had an effect.
+    pub(in crate::tools) fn note_pre_tool_hook(&self) {
+        self.pre_tool_hook_may_run.store(true, Ordering::Release);
+    }
+
+    pub(in crate::tools) fn note_post_tool_hook(&self) {
+        self.post_tool_hook_may_run.store(true, Ordering::Release);
+    }
+
+    pub(in crate::tools) fn pre_tool_hook_may_run(&self) -> bool {
+        self.pre_tool_hook_may_run.load(Ordering::Acquire)
+    }
+
+    pub(in crate::tools) fn tool_hook_may_run(&self) -> bool {
+        self.pre_tool_hook_may_run() || self.post_tool_hook_may_run.load(Ordering::Acquire)
     }
 
     pub(crate) fn retain_nested_deadline_attempt(&self) {

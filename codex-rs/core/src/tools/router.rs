@@ -332,8 +332,9 @@ impl ToolRouter {
     pub(crate) async fn prepare_hook_input(
         &self,
         invocation: ToolInvocation,
+        dispatch_state: &ToolDispatchState,
     ) -> Result<(ToolCall, Option<String>), FunctionCallError> {
-        let (invocation, notice) = self.registry.prepare_hook_input(invocation).await?;
+        let (invocation, notice) = self.registry.prepare_hook_input(invocation, dispatch_state).await?;
         Ok((
             ToolCall {
                 tool_name: invocation.tool_name,
