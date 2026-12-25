@@ -10,14 +10,24 @@ use crate::turn_timing::measurements::TurnTimingState;
 use crate::turn_timing::measurements::u128_to_u64_ms;
 
 impl Capture {
-    pub(in crate::turn_timing) fn tool_relay_delivery_ns(&mut self, execution: &ToolExecutionId, at_ns: u64) {
+    /// Evidence of one dispatch snapshot whose tool row is retained.
+    pub(in crate::turn_timing) fn retained_dispatch(
+        &mut self, execution: &ToolExecutionId, omitted_handler_events: u32, relay_delivered_at_ns: Option<u64>,
+    ) {
+        self.tool_handler_lifecycle_omissions(execution, omitted_handler_events);
+        if let Some(at_ns) = relay_delivered_at_ns {
+            self.tool_relay_delivery_ns(execution, at_ns);
+        }
+    }
+
+    fn tool_relay_delivery_ns(&mut self, execution: &ToolExecutionId, at_ns: u64) {
         if self.tool_relay_deliveries.len() < LIMIT {
             self.enabled = true;
             self.tool_relay_deliveries.entry(execution.0.clone()).or_insert(at_ns);
         }
     }
 
-    pub(in crate::turn_timing) fn tool_handler_lifecycle_omissions(&mut self, execution: &ToolExecutionId, count: u32) {
+    fn tool_handler_lifecycle_omissions(&mut self, execution: &ToolExecutionId, count: u32) {
         if count == 0 {
             return;
         }

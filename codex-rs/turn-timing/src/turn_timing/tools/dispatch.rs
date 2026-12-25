@@ -214,12 +214,8 @@ impl TurnTimingState {
                 handler_lifecycle_events_omitted_count: timing.handler_lifecycle_events_omitted_count,
             });
         } else {
-            state.measurements.tool_handler_lifecycle_omissions(
-                &tool_call.execution_id, timing.handler_lifecycle_events_omitted_count,
-            );
-            if let Some(at_ns) = timing.relay_delivered_at_ns {
-                state.measurements.tool_relay_delivery_ns(&tool_call.execution_id, at_ns);
-            }
+            state.measurements.retained_dispatch(&tool_call.execution_id,
+                timing.handler_lifecycle_events_omitted_count, timing.relay_delivered_at_ns);
             state.tool_calls.push(tool_call);
         }
         drop(state);
@@ -304,12 +300,8 @@ impl TurnTimingState {
             tool_call.duration_ns.exec_spawn_to_delivery = timing.duration_ns.exec_spawn_to_delivery;
         }
         tool_call.output_collected_at_ms = timing.output_collected_at_ms;
-        state.measurements.tool_handler_lifecycle_omissions(
-            execution_id, timing.handler_lifecycle_events_omitted_count,
-        );
-        if let Some(at_ns) = timing.relay_delivered_at_ns {
-            state.measurements.tool_relay_delivery_ns(execution_id, at_ns);
-        }
+        state.measurements.retained_dispatch(execution_id,
+            timing.handler_lifecycle_events_omitted_count, timing.relay_delivered_at_ns);
         true
     }
 
