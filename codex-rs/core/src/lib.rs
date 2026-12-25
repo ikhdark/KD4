@@ -115,7 +115,6 @@ pub use agents_md::project_doc_candidate_filenames;
 mod rollout;
 pub(crate) mod safety;
 pub mod shell;
-pub mod spawn;
 pub use rollout::truncation::truncate_rollout_after_turn_id;
 mod scoped_workspace_gate;
 pub(crate) use codex_conversation::tool_history;

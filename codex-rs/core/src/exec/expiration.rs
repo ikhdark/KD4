@@ -90,19 +90,6 @@ impl ExecExpiration {
         }
     }
 
-    pub(super) fn is_cancelled(&self) -> bool {
-        match self {
-            Self::Timeout(_) | Self::DefaultTimeout => false,
-            Self::Cancellation(cancellation) | Self::TimeoutOrCancellation { cancellation, .. } => {
-                cancellation.is_cancelled()
-            }
-            Self::CancellationSet(cancellations)
-            | Self::TimeoutOrCancellationSet { cancellations, .. } => {
-                cancellations.iter().any(CancellationToken::is_cancelled)
-            }
-        }
-    }
-
     pub fn with_cancellation(self, cancellation: CancellationToken) -> Self {
         match self {
             ExecExpiration::Timeout(timeout) => ExecExpiration::TimeoutOrCancellation {

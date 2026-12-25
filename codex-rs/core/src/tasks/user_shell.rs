@@ -7,12 +7,10 @@ use tokio_util::sync::CancellationToken;
 use tracing::error;
 use uuid::Uuid;
 
-use crate::exec::ExecCapturePolicy;
-use crate::exec::ExecExpiration;
-use crate::exec::StdoutStream;
-use crate::exec::execute_exec_request;
+use crate::exec::CapturedCommand;
+use crate::exec::EXEC_CANCELLED_EXIT_CODE;
+use crate::exec::OutputDeltas;
 use crate::exec_env::create_env;
-use crate::sandboxing::ExecRequest;
 use crate::session::TurnInput;
 use crate::session::turn_context::TurnContext;
 use crate::state::TaskKind;
@@ -34,7 +32,6 @@ use codex_shell_command::powershell::preserve_powershell_native_exit_code;
 use super::SessionTask;
 use super::SessionTaskResult;
 use crate::session::session::Session;
-use codex_protocol::models::PermissionProfile;
 
 const USER_SHELL_TIMEOUT_MS: u64 = 60 * 60 * 1000; // 1 hour
 
@@ -325,7 +322,6 @@ async fn execute_local_user_shell_command(
         Some(session.thread_id),
     );
     let exec_command = preserve_user_shell_native_exit_code(display_command);
-    let permission_profile = PermissionProfile::Disabled;
     if cancellation_token.is_cancelled() {
         return Err(UserShellExecError::Cancelled);
     }
@@ -333,36 +329,20 @@ async fn execute_local_user_shell_command(
     if remaining.is_zero() {
         return Err(UserShellExecError::TimedOut);
     }
-    let exec_env = ExecRequest {
-        command: exec_command,
-        codex_home: turn_context.config.codex_home.clone(),
-        cwd: cwd.clone().into(),
-        env: exec_env_map,
-        // `/shell` is the explicit full-access escape hatch, so it must not
-        // inherit a managed proxy from the surrounding session or turn.
-        expiration: ExecExpiration::Timeout(remaining).with_cancellation(cancellation_token.clone()),
-        capture_policy: ExecCapturePolicy::ShellTool,
-        windows_sandbox_workspace_roots: turn_context.effective_workspace_roots().to_vec(),
-        permission_profile: permission_profile.clone(),
-        file_system_sandbox_policy: permission_profile.file_system_sandbox_policy(),
-        network_sandbox_policy: permission_profile.network_sandbox_policy(),
-        arg0: None,
-    };
-    let stdout_stream = StdoutStream {
-        sub_id: turn_context.sub_id.clone(),
-        call_id: call_id.to_string(),
-        tx_event: session.get_tx_event(),
-    };
-
     // Let the executor own cancellation and drain the captured streams before
     // returning. Dropping its future loses both the bytes and process outcome.
-    let output = match execute_exec_request(exec_env, stdout_stream).await {
-        Ok(output) => output,
-        Err(codex_protocol::error::CodexErr::Sandbox(codex_protocol::error::SandboxErr::Timeout { output })) => *output,
-        Err(err) => return Err(UserShellExecError::Failed(format!("{err:?}"))),
-    };
+    let output = CapturedCommand {
+        command: &exec_command,
+        cwd,
+        env: &exec_env_map,
+        timeout: remaining,
+        cancellation: cancellation_token,
+    }
+    .run(OutputDeltas::new(session, turn_context, call_id))
+    .await
+    .map_err(|err| UserShellExecError::Failed(format!("{err:?}")))?;
     Ok(UserShellOutput {
-        cancelled: output.exit_code == 130 && cancellation_token.is_cancelled(),
+        cancelled: output.exit_code == EXEC_CANCELLED_EXIT_CODE && cancellation_token.is_cancelled(),
         output,
     })
 }

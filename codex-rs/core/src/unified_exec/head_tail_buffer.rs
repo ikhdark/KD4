@@ -417,6 +417,22 @@ impl HeadTailBuffer {
         output
     }
 
+    /// Like `to_bytes_with_loss_notice`, without the partial UTF-8 scalars that the
+    /// omission can leave on both sides of its marker.
+    pub(crate) fn to_text_bytes(&self) -> Vec<u8> {
+        if self.omitted_bytes == 0 {
+            return self.to_bytes_with_loss_notice(&[]);
+        }
+        let mut output = self.head[..complete_utf8_prefix_len(&self.head)].to_vec();
+        output.extend_from_slice(&omitted_output_marker(self.omitted_bytes));
+        let continuation = self.tail.iter().take(3).take_while(|byte| **byte & 0xc0 == 0x80).count();
+        output.extend(self.tail.iter().skip(continuation));
+        if self.capture_incomplete {
+            output.extend_from_slice(INCOMPLETE_CAPTURE_MARKER);
+        }
+        output
+    }
+
     pub(crate) fn display_bytes<'a>(&self, snapshot: &'a [u8]) -> Cow<'a, [u8]> {
         display_bytes(
             snapshot,

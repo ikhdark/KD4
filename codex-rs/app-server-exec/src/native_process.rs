@@ -3,13 +3,12 @@ use std::time::Duration;
 use codex_app_server_protocol_types::JSONRPCErrorError;
 use codex_app_server_protocol_types::PtyTerminalSize;
 use codex_utils_pty::ProcessHandle;
+use codex_core::exec::EXEC_TIMEOUT_EXIT_CODE;
 use codex_core::exec::ExecExpirationOutcome;
 use codex_utils_pty::TerminalSize;
 use tokio::sync::oneshot;
 use codex_app_server_rpc::error_code::invalid_params;
 use codex_app_server_rpc::error_code::invalid_request;
-
-const EXEC_TIMEOUT_EXIT_CODE: i32 = 124;
 
 pub(crate) async fn spawn_native(
     program: &str,

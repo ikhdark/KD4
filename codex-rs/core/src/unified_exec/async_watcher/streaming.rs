@@ -1,18 +1,11 @@
-use codex_protocol::protocol::Event;
-use codex_protocol::protocol::EventMsg;
-use codex_protocol::protocol::ExecCommandOutputDeltaEvent;
-use codex_protocol::protocol::ExecOutputStream;
-use crate::exec::EXEC_OUTPUT_DELTA_CAP_NOTICE;
-use crate::exec::OutputDeltaDecision;
-use crate::exec::OutputDeltaLimiter;
-use crate::session::session::Session;
-use crate::session::turn_context::TurnContext;
+//! Relaying the output of a unified exec process as live deltas until it has drained.
+
+use crate::exec::OutputDeltas;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use super::super::UnifiedExecContext;
 use super::super::UnifiedExecError;
-use crate::unified_exec::utf8_chunks::split_valid_utf8_prefix_with_max;
 use super::super::process::ProcessOutputChunk;
 use super::super::process::UnifiedExecProcess;
 use tokio::time::Duration;
@@ -25,14 +18,6 @@ const TRAILING_OUTPUT_QUIET: Duration = Duration::from_millis(20);
 fn trailing_output_deadline(now: Instant, hard_deadline: Instant) -> Instant {
     (now + TRAILING_OUTPUT_QUIET).min(hard_deadline)
 }
-
-/// Upper bound for a single ExecCommandOutputDelta chunk emitted by unified exec.
-///
-/// The unified exec output buffer already caps *retained* output (see
-/// `UNIFIED_EXEC_OUTPUT_MAX_BYTES`), but we also cap per-event payload size so
-/// downstream event consumers (especially app-server JSON-RPC) don't have to
-/// process arbitrarily large delta payloads.
-const UNIFIED_EXEC_OUTPUT_DELTA_MAX_BYTES: usize = 8192;
 
 struct OutputDrainedGuard {
     token: CancellationToken,
@@ -76,8 +61,7 @@ pub(crate) fn start_streaming_output(
             token: output_drained,
         };
 
-        let mut pending = PendingOutput::default();
-        let emitted_deltas = OutputDeltaLimiter::default();
+        let mut deltas = OutputDeltas::new(&session_ref, &turn_ref, &call_id);
 
         let mut grace_sleep: Option<Pin<Box<Sleep>>> = None;
         let mut finishing = false;
@@ -88,29 +72,14 @@ pub(crate) fn start_streaming_output(
         let output_already_closed = output_closed.load(Ordering::Acquire);
 
         if output_already_closed {
-            drain_queued_output(
-                &mut receiver,
-                &mut pending,
-                &call_id,
-                &session_ref,
-                &turn_ref,
-                &emitted_deltas,
-            )
-            .await;
+            drain_queued_output(&mut receiver, &mut deltas);
         } else {
             loop {
                 tokio::select! {
                         biased;
 
                         _ = &mut output_closed_notification => {
-                            drain_queued_output(
-                                &mut receiver,
-                                &mut pending,
-                                &call_id,
-                                &session_ref,
-                                &turn_ref,
-                                &emitted_deltas,
-                            ).await;
+                            drain_queued_output(&mut receiver, &mut deltas);
                             break;
                         }
 
@@ -130,14 +99,7 @@ pub(crate) fn start_streaming_output(
                         process_ref.finish_termination();
                         finishing = true;
                         grace_sleep = None;
-                        drain_queued_output(
-                            &mut receiver,
-                            &mut pending,
-                            &call_id,
-                            &session_ref,
-                            &turn_ref,
-                            &emitted_deltas,
-                        ).await;
+                        drain_queued_output(&mut receiver, &mut deltas);
                         // finish releases the terminal but the native PTY
                         // producer still owns a bounded EOF drain. Consume its
                         // final chunks before publishing output-drained.
@@ -156,14 +118,7 @@ pub(crate) fn start_streaming_output(
                         let chunk = match received {
                             Ok(chunk) => chunk,
                             Err(RecvError::Lagged(skipped)) => {
-                                handle_lagged_output(
-                                    skipped,
-                                    &mut pending,
-                                    &call_id,
-                                    &session_ref,
-                                    &turn_ref,
-                                    &emitted_deltas,
-                                ).await;
+                                deltas.mark_gap(&lagged_output_marker(skipped));
                                 continue;
                             },
                             Err(RecvError::Closed) => {
@@ -171,258 +126,30 @@ pub(crate) fn start_streaming_output(
                             }
                         };
 
-                        process_chunk(
-                            &mut pending,
-                            &call_id,
-                            &session_ref,
-                            &turn_ref,
-                            &emitted_deltas,
-                            chunk,
-                        ).await;
+                        deltas.push(chunk.stream, &chunk.bytes);
                     }
                 }
             }
         }
-        flush_pending(
-            &mut pending,
-            &call_id,
-            &session_ref,
-            &turn_ref,
-            &emitted_deltas,
-        )
-        .await;
+        deltas.flush();
     });
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn drain_queued_output(
+fn drain_queued_output(
     receiver: &mut tokio::sync::broadcast::Receiver<ProcessOutputChunk>,
-    pending: &mut PendingOutput,
-    call_id: &str,
-    session_ref: &Arc<Session>,
-    turn_ref: &Arc<TurnContext>,
-    emitted_deltas: &OutputDeltaLimiter,
+    deltas: &mut OutputDeltas<'_>,
 ) {
     use tokio::sync::broadcast::error::TryRecvError;
 
     loop {
         match receiver.try_recv() {
-            Ok(chunk) => {
-                process_chunk(
-                    pending,
-                    call_id,
-                    session_ref,
-                    turn_ref,
-                    emitted_deltas,
-                    chunk,
-                )
-                .await;
-            }
-            Err(TryRecvError::Lagged(skipped)) => {
-                handle_lagged_output(
-                    skipped,
-                    pending,
-                    call_id,
-                    session_ref,
-                    turn_ref,
-                    emitted_deltas,
-                )
-                .await;
-            }
+            Ok(chunk) => deltas.push(chunk.stream, &chunk.bytes),
+            Err(TryRecvError::Lagged(skipped)) => deltas.mark_gap(&lagged_output_marker(skipped)),
             Err(TryRecvError::Empty | TryRecvError::Closed) => break,
         }
     }
 }
-
-#[allow(clippy::too_many_arguments)]
-async fn handle_lagged_output(
-    skipped: u64,
-    pending: &mut PendingOutput,
-    call_id: &str,
-    session_ref: &Arc<Session>,
-    turn_ref: &Arc<TurnContext>,
-    emitted_deltas: &OutputDeltaLimiter,
-) {
-    // A lag creates a gap in the byte stream, so an incomplete code point cannot be completed by
-    // a later received chunk.
-    for stream in [ExecOutputStream::Stdout, ExecOutputStream::Stderr] {
-        flush_gap_tail(
-            pending,
-            call_id,
-            session_ref,
-            turn_ref,
-            emitted_deltas,
-            stream,
-        )
-        .await;
-    }
-    emit_output_delta(
-        call_id,
-        session_ref,
-        turn_ref,
-        emitted_deltas,
-        ExecOutputStream::Stdout,
-        &lagged_output_marker(skipped),
-    )
-    .await;
-}
-
-async fn flush_gap_tail(
-    pending: &mut PendingOutput,
-    call_id: &str,
-    session_ref: &Arc<Session>,
-    turn_ref: &Arc<TurnContext>,
-    emitted_deltas: &OutputDeltaLimiter,
-    stream: ExecOutputStream,
-) {
-    let tail = match &stream {
-        ExecOutputStream::Stdout => &mut pending.stdout,
-        ExecOutputStream::Stderr => &mut pending.stderr,
-    };
-    if !tail.is_empty() {
-        // Only an incomplete scalar is retained. Publish its lossy form so
-        // downstream streaming decoders cannot carry it across the same gap.
-        let bytes = std::mem::take(tail);
-        emit_output_delta(
-            call_id,
-            session_ref,
-            turn_ref,
-            emitted_deltas,
-            stream,
-            String::from_utf8_lossy(&bytes).as_bytes(),
-        )
-        .await;
-    }
-}
-
-async fn process_chunk(
-    pending: &mut PendingOutput,
-    call_id: &str,
-    session_ref: &Arc<Session>,
-    turn_ref: &Arc<TurnContext>,
-    emitted_deltas: &OutputDeltaLimiter,
-    chunk: ProcessOutputChunk,
-) {
-    let stream = chunk.stream;
-    let pending = match &stream {
-        ExecOutputStream::Stdout => &mut pending.stdout,
-        ExecOutputStream::Stderr => &mut pending.stderr,
-    };
-    if emitted_deltas.is_suppressed() {
-        pending.clear();
-        return;
-    }
-    pending.extend_from_slice(&chunk.bytes);
-    emit_pending(
-        pending,
-        call_id,
-        session_ref,
-        turn_ref,
-        emitted_deltas,
-        stream.clone(),
-        false,
-    )
-    .await;
-}
-
-async fn flush_pending(
-    pending: &mut PendingOutput,
-    call_id: &str,
-    session_ref: &Arc<Session>,
-    turn_ref: &Arc<TurnContext>,
-    emitted_deltas: &OutputDeltaLimiter,
-) {
-    emit_pending(
-        &mut pending.stdout,
-        call_id,
-        session_ref,
-        turn_ref,
-        emitted_deltas,
-        ExecOutputStream::Stdout,
-        true,
-    )
-    .await;
-    emit_pending(
-        &mut pending.stderr,
-        call_id,
-        session_ref,
-        turn_ref,
-        emitted_deltas,
-        ExecOutputStream::Stderr,
-        true,
-    )
-    .await;
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn emit_pending(
-    pending: &mut Vec<u8>,
-    call_id: &str,
-    session_ref: &Arc<Session>,
-    turn_ref: &Arc<TurnContext>,
-    emitted_deltas: &OutputDeltaLimiter,
-    stream: ExecOutputStream,
-    flush_incomplete: bool,
-) {
-    let mut remaining = pending.as_slice();
-    while !emitted_deltas.is_suppressed() {
-        let Some(prefix) = split_valid_utf8_prefix_with_max(
-            &mut remaining,
-            UNIFIED_EXEC_OUTPUT_DELTA_MAX_BYTES,
-            flush_incomplete,
-        ) else {
-            break;
-        };
-        emit_output_delta(
-            call_id,
-            session_ref,
-            turn_ref,
-            emitted_deltas,
-            stream.clone(),
-            prefix,
-        )
-        .await;
-    }
-    let consumed = pending.len() - remaining.len();
-    if emitted_deltas.is_suppressed() {
-        pending.clear();
-    } else {
-        pending.drain(..consumed);
-    }
-}
-
-async fn emit_output_delta(
-    call_id: &str,
-    session_ref: &Arc<Session>,
-    turn_ref: &Arc<TurnContext>,
-    emitted_deltas: &OutputDeltaLimiter,
-    stream: ExecOutputStream,
-    chunk: &[u8],
-) {
-    let chunk = match emitted_deltas.claim(chunk.len()) {
-        OutputDeltaDecision::Emit => chunk.to_vec(),
-        OutputDeltaDecision::EmitCapNotice => EXEC_OUTPUT_DELTA_CAP_NOTICE.to_vec(),
-        OutputDeltaDecision::Suppress => return,
-    };
-
-    let event = ExecCommandOutputDeltaEvent {
-        call_id: call_id.to_string(),
-        stream,
-        chunk,
-    };
-    session_ref.try_send_live_event(Event {
-        id: turn_ref.sub_id.clone(),
-        msg: EventMsg::ExecCommandOutputDelta(event),
-    });
-}
-
-#[derive(Default)]
-struct PendingOutput {
-    stdout: Vec<u8>,
-    stderr: Vec<u8>,
-}
-
 pub(crate) const TRAILING_OUTPUT_GRACE: Duration = Duration::from_millis(100);
 
 pub(in crate::unified_exec) fn lagged_output_marker(skipped: u64) -> Vec<u8> {

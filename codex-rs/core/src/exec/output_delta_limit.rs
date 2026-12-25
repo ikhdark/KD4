@@ -4,13 +4,13 @@ use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 
-use super::EXEC_OUTPUT_MAX_BYTES;
+use codex_utils_pty::DEFAULT_OUTPUT_BYTES_CAP;
 
 /// Limit both event count and bytes emitted per exec call.
 /// Aggregation still collects full output; only the live event stream is capped.
 pub(crate) const MAX_EXEC_OUTPUT_DELTAS_PER_CALL: usize = 10_000;
 
-const MAX_EXEC_OUTPUT_DELTA_BYTES_PER_CALL: usize = EXEC_OUTPUT_MAX_BYTES;
+const MAX_EXEC_OUTPUT_DELTA_BYTES_PER_CALL: usize = DEFAULT_OUTPUT_BYTES_CAP;
 
 pub(crate) const EXEC_OUTPUT_DELTA_CAP_NOTICE: &[u8] =
     b"\n[command output live updates capped; final output and retained-output recovery continue]\n";
