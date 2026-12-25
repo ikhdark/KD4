@@ -128,38 +128,7 @@ impl From<&ModelUpgrade> for ModelInfoUpgrade {
 // convert ModelInfo to ModelPreset
 impl From<ModelInfo> for ModelPreset {
     fn from(info: ModelInfo) -> Self {
-        let supports_personality = info.supports_personality();
-        let upgrade = info.upgrade.map(|upgrade| ModelUpgrade {
-            id: upgrade.model,
-            migration_config_key: info.slug.clone(),
-            // todo(aibrahim): add the model link here.
-            model_link: None,
-            upgrade_copy: None,
-            migration_markdown: Some(upgrade.migration_markdown),
-            retirement_at: upgrade.retirement_at,
-        });
-        ModelPreset {
-            id: info.slug.clone(),
-            model: info.slug,
-            display_name: info.display_name,
-            model_specialty: info.model_specialty,
-            multi_agent_version: info.multi_agent_version,
-            available_access_programs: info.available_access_programs,
-            description: info.description.unwrap_or_default(),
-            default_reasoning_effort: info
-                .default_reasoning_level
-                .unwrap_or(ReasoningEffort::None),
-            supported_reasoning_efforts: info.supported_reasoning_levels,
-            supports_personality,
-            additional_speed_tiers: info.additional_speed_tiers,
-            service_tiers: info.service_tiers,
-            default_service_tier: info.default_service_tier,
-            is_default: false, // default is the highest priority available model
-            upgrade,
-            show_in_picker: info.visibility == ModelVisibility::List,
-            availability_nux: info.availability_nux,
-            input_modalities: info.input_modalities,
-        }
+        Self::from(&info)
     }
 }
 
@@ -183,10 +152,11 @@ impl From<&ModelInfo> for ModelPreset {
             additional_speed_tiers: info.additional_speed_tiers.clone(),
             service_tiers: info.service_tiers.clone(),
             default_service_tier: info.default_service_tier.clone(),
-            is_default: false,
+            is_default: false, // default is the highest priority available model
             upgrade: info.upgrade.as_ref().map(|upgrade| ModelUpgrade {
                 id: upgrade.model.clone(),
                 migration_config_key: info.slug.clone(),
+                // todo(aibrahim): add the model link here.
                 model_link: None,
                 upgrade_copy: None,
                 migration_markdown: Some(upgrade.migration_markdown.clone()),
