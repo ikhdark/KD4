@@ -3,8 +3,6 @@
 use codex_protocol::models::ContentItem;
 use codex_protocol::models::ResponseItem;
 
-use super::DEVELOPER_INSTRUCTIONS_PRESENT_MARKER;
-use super::MULTI_AGENT_USAGE_HINT_PRESENT_MARKER;
 use super::classification;
 use super::item_identity::is_trusted_stable_context_item;
 use codex_context_fragments::user_context::Markers;
@@ -65,10 +63,7 @@ pub fn retire_replayed_instructions(item: &mut ResponseItem) {
             return true;
         }
         if role == "developer" {
-            payload = matches!(
-                text.trim(),
-                DEVELOPER_INSTRUCTIONS_PRESENT_MARKER | MULTI_AGENT_USAGE_HINT_PRESENT_MARKER
-            );
+            payload = classification::following_text_slot(text).is_some();
             if classification::retired_developer_notice(text) {
                 return false;
             }

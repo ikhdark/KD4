@@ -80,6 +80,16 @@ impl StableTextClassification {
     }
 }
 
+/// The slot of a developer presence marker, which owns the next text part even
+/// when that part resembles another fragment.
+pub(super) fn following_text_slot(text: &str) -> Option<StableContextSlot> {
+    match text.trim() {
+        DEVELOPER_INSTRUCTIONS_PRESENT_MARKER => Some(StableContextSlot::DeveloperInstructions),
+        MULTI_AGENT_USAGE_HINT_PRESENT_MARKER => Some(StableContextSlot::MultiAgentUsageHint),
+        _ => None,
+    }
+}
+
 pub(super) fn classify_stable_text(role: &str, text: &str) -> Option<StableTextClassification> {
     for (expected_role, marker, slot) in [
         (
@@ -148,9 +158,9 @@ pub(super) fn classify_stable_text(role: &str, text: &str) -> Option<StableTextC
             StableContextSlot::RepositoryObservation,
         ));
     }
-    if trimmed == DEVELOPER_INSTRUCTIONS_PRESENT_MARKER {
+    if let Some(slot) = following_text_slot(text) {
         return Some(StableTextClassification {
-            slot: StableContextSlot::DeveloperInstructions,
+            slot,
             payload: StablePayload::FollowingText,
         });
     }
@@ -158,12 +168,6 @@ pub(super) fn classify_stable_text(role: &str, text: &str) -> Option<StableTextC
         return Some(StableTextClassification {
             slot: StableContextSlot::DeveloperInstructions,
             payload: StablePayload::Removed,
-        });
-    }
-    if trimmed == MULTI_AGENT_USAGE_HINT_PRESENT_MARKER {
-        return Some(StableTextClassification {
-            slot: StableContextSlot::MultiAgentUsageHint,
-            payload: StablePayload::FollowingText,
         });
     }
     if trimmed == MULTI_AGENT_USAGE_HINT_REMOVED_MARKER {

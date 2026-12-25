@@ -5,8 +5,7 @@ use codex_protocol::models::ResponseItem;
 use codex_protocol::protocol::MULTI_AGENT_MODE_OPEN_TAG;
 
 use crate::context::MultiAgentModeInstructions;
-use crate::stable_context::DEVELOPER_INSTRUCTIONS_PRESENT_MARKER;
-use crate::stable_context::MULTI_AGENT_USAGE_HINT_PRESENT_MARKER;
+use crate::stable_context::classification::following_text_slot;
 use crate::stable_context::is_trusted_stable_context_item;
 
 /// Only the canonical body is valid in the trusted delegation-policy slot.
@@ -32,10 +31,7 @@ pub(crate) fn retain_current_multi_agent_policy(items: &mut Vec<ResponseItem>) {
             let ContentItem::InputText { text } = part else {
                 return true;
             };
-            following_payload = matches!(
-                text.trim(),
-                DEVELOPER_INSTRUCTIONS_PRESENT_MARKER | MULTI_AGENT_USAGE_HINT_PRESENT_MARKER
-            );
+            following_payload = following_text_slot(text).is_some();
             if !text.trim_start().starts_with(MULTI_AGENT_MODE_OPEN_TAG) {
                 return true;
             }
