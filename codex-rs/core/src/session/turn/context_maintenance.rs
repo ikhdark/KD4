@@ -40,6 +40,7 @@ pub(in crate::session) use pressure_retirement::summary_is_coming;
 pub(super) use proactive_retirement::retire_consumed_tool_outputs_before_limit;
 pub(super) use pending_input_relief::PendingInputMaintenance;
 pub(super) use pending_input_relief::run_pending_input_pre_sampling_compact;
+pub(super) use soft_limit_deferral::SoftLimitWaiver;
 pub(super) use soft_limit_deferral::can_defer_compaction_once;
 use retirement_observation::RetirementAttemptObservation;
 use retirement_observation::RetirementOutcome;

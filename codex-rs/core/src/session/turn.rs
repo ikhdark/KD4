@@ -522,7 +522,7 @@ pub(crate) fn run_turn<'a>(
             match sampling_request_result {
                 Ok((sampling_request_output, _)) => {
                     crate::compact::ahead::confirm(&sess);
-                    state.one_request_soft_limit_waiver = None;
+                    state.soft_limit_waiver.request_completed();
                     state.unsampled_overflow_relief = None;
                     state.unsampled_checkpoint = None;
                     let SamplingRequestResult {

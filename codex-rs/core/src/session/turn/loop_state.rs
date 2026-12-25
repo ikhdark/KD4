@@ -18,6 +18,7 @@ use crate::tools::context::SharedTurnDiffTracker;
 
 use super::answer_delivery::TurnOutputState;
 use super::context_maintenance::ContextPressureRelief;
+use super::context_maintenance::SoftLimitWaiver;
 use super::held_delivery::BlockedNativeDelivery;
 use super::sampling_retry::StreamInterruptionRecovery;
 use super::answer_delivery::NoProseAuthorization;
@@ -35,9 +36,7 @@ pub(super) struct TurnLoopState {
     // completes. A summary leaves no smaller history to summarize.
     pub(super) unsampled_overflow_relief: Option<ContextPressureRelief>,
     pub(super) unsampled_checkpoint: Option<ResponseItemId>,
-    pub(super) soft_compaction_deferred: bool,
-    pub(super) one_request_soft_limit_waiver: Option<(u64, String)>,
-    pub(super) pending_soft_limit_waiver: bool,
+    pub(super) soft_limit_waiver: SoftLimitWaiver,
     pub(super) last_agent_message: Option<String>,
     pub(super) surfaced_result: Option<SurfacedToolResult>,
     pub(super) reconciled_final_epoch: Option<u64>,
@@ -74,9 +73,7 @@ impl TurnLoopState {
             stream_interruption_recovery: StreamInterruptionRecovery::default(),
             unsampled_overflow_relief: None,
             unsampled_checkpoint: None,
-            soft_compaction_deferred: false,
-            one_request_soft_limit_waiver: None,
-            pending_soft_limit_waiver,
+            soft_limit_waiver: SoftLimitWaiver::new(pending_soft_limit_waiver),
             last_agent_message: None,
             surfaced_result: None,
             reconciled_final_epoch: None,
@@ -107,8 +104,7 @@ pub(super) async fn reset_after_manual_compaction(
     state.next_step_context = None;
     state.first_router = None;
     state.blocked_delivery = None;
-    state.pending_soft_limit_waiver = false;
-    state.one_request_soft_limit_waiver = None;
+    state.soft_limit_waiver.revoke();
     state.pending_continuation_cause = Some(ContinuationCause::Compaction);
     state.unsampled_overflow_relief = Some(ContextPressureRelief::Compaction);
     if let Some(id) = state.unsampled_checkpoint.take() {
@@ -128,8 +124,7 @@ pub(super) async fn apply_accepted_input(
     logical_generation_budget: &mut LogicalGenerationBudget,
 ) {
     if recorded_input.accepted_context_input {
-        state.pending_soft_limit_waiver = false;
-        state.one_request_soft_limit_waiver = None;
+        state.soft_limit_waiver.revoke();
         state.seen_stop_repairs.clear();
         state.stop_hook_bookkeeping_revisions = 0;
         state.completion_evidence = None;

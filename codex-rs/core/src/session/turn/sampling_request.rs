@@ -202,8 +202,8 @@ pub(super) async fn dispatch_logical_request(
         window_id,
         CodexResponsesRequestKind::Turn,
     );
-    let pending_waiver = std::mem::take(&mut state.pending_soft_limit_waiver);
-    state.soft_compaction_deferred |= pending_waiver;
+    let soft_limit_waiver = state.soft_limit_waiver
+        .take_for_request(step_context.user_intent_epoch, request_baselines);
     Box::pin(run_sampling_request(
         Arc::clone(sess),
         Arc::clone(step_context),
@@ -217,9 +217,7 @@ pub(super) async fn dispatch_logical_request(
         &base_instructions,
         preparation_timing_guard,
         generation_request.clone(),
-        pending_waiver || state.one_request_soft_limit_waiver.as_ref().is_some_and(|(epoch, fingerprint)|
-            *epoch == step_context.user_intent_epoch
-                && *fingerprint == request_baselines.relevant_state_fingerprint()),
+        soft_limit_waiver,
         generation_id.clone(),
         request_signals.clone(),
         &mut state.pending_continuation_cause,

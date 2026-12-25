@@ -187,7 +187,7 @@ pub(in crate::session::turn) async fn relieve_before_continuation(
     let defer_compaction = needs_follow_up
         && !has_pending_input
         && token_limit_reached
-        && !state.soft_compaction_deferred
+        && !state.soft_limit_waiver.deferral_spent()
         && token_status.as_ref().is_some_and(|token_status| can_defer_compaction_once(
             final_answer_next
                 // Recheck after tool waits. Unknown and replay retain
@@ -197,16 +197,15 @@ pub(in crate::session::turn) async fn relieve_before_continuation(
             token_status.active_context_tokens,
             turn_context.model_context_window(),
         ));
-    state.soft_compaction_deferred |= defer_compaction;
-    if defer_compaction && !has_pending_input {
+    if defer_compaction {
         let tracker = turn_diff_tracker.lock().await;
-        state.one_request_soft_limit_waiver = Some((
+        state.soft_limit_waiver.grant(
             sess.input_queue.incorporated_user_intent_epoch(),
             turn_execution.baselines_with_tool_exposure_revision(
                 tracker.current_mutation_revision(),
                 turn_context.deferred_tool_activation_revision(),
             ).relevant_state_fingerprint(),
-        ));
+        );
     }
     // Automatic compaction verifies that the replacement fits before continuing.
     // A checkpoint that was prepared beside the turn goes in at the first
