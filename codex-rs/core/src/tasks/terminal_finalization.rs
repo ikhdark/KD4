@@ -307,20 +307,15 @@ impl Session {
             });
         let restart_for_terminal_outcome = abort_reason == Some(TurnAbortReason::Interrupted)
             || finalization.outcome.left_input_for_next_turn();
-        let cleared_active_turn = self
-            .publish_terminal_outcome(
-                finalization,
-                event,
-                restart_for_terminal_outcome,
-                /*flush_and_observe_idle*/ false,
-            )
-            .await;
+        self.publish_terminal_outcome(
+            finalization,
+            event,
+            restart_for_terminal_outcome,
+            /*flush_after_publication*/ false,
+        )
+        .await;
         self.emit_post_terminal_metrics(turn_tool_calls, &turn_token_usage)
             .await;
-
-        if cleared_active_turn {
-            self.emit_thread_idle_lifecycle_if_idle().await;
-        }
     }
 
     async fn settle_terminal_task_usage(&self, turn_context: &TurnContext) -> bool {
@@ -416,7 +411,7 @@ impl Session {
             finalization,
             event,
             restart_for_terminal_outcome,
-            /*flush_and_observe_idle*/ true,
+            /*flush_after_publication*/ true,
         )
         .await;
     }

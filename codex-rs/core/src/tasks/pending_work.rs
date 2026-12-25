@@ -77,8 +77,7 @@ impl Session {
             // A detached reservation may still own input, never its successor's slot.
             _ => false,
         };
-        let recovered_work = self
-            .input_queue
+        self.input_queue
             .recover_pending_input_for_turn_state(
                 expected_turn_state.as_ref(),
                 /*suppress_mail_start*/ false,
@@ -87,19 +86,6 @@ impl Session {
         if cleared_placeholder {
             *active = None;
         }
-        drop(active);
-        if cleared_placeholder && !recovered_work {
-            self.notify_taskless_turn_cleared();
-        }
-    }
-
-    pub(super) fn notify_taskless_turn_cleared(self: &Arc<Self>) {
-        // Startup callers may hold admission and extension transaction permits.
-        // Notify asynchronously so idle contributors can reacquire them.
-        let session = Arc::clone(self);
-        self.terminal_tasks.spawn(async move {
-            session.emit_thread_idle_lifecycle_if_idle().await;
-        });
     }
 
     /// Starts a regular turn when the session is idle and pending work is waiting.

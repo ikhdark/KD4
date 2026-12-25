@@ -318,19 +318,13 @@ pub(in crate::request_processors) async fn handle_pending_thread_resume_request(
     let experimental_api_enabled = thread_state_manager
         .connection_supports_experimental_api(connection_id)
         .await;
-    if !outgoing
+    // The resume response may already be on the wire. The replay owner
+    // retires a stalled route rather than retrying a partial publication.
+    let _ = outgoing
         .replay_requests_to_connection_for_thread(
             connection_id,
             conversation_id,
             experimental_api_enabled,
         )
-        .await
-    {
-        // The resume response may already be on the wire. The replay owner
-        // retires a stalled route rather than retrying a partial publication.
-        return;
-    }
-    // App-server owns resume response and snapshot ordering, so wait until
-    // replay completes before letting extensions react to the idle thread.
-    conversation.emit_thread_idle_lifecycle_if_idle().await;
+        .await;
 }

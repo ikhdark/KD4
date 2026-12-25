@@ -19,10 +19,7 @@ pub use mcp::McpServerContribution;
 pub use mcp::McpServerContributionContext;
 pub use prompt::PromptFragment;
 pub use prompt::PromptSlot;
-pub use thread_lifecycle::ThreadIdleInput;
-pub use thread_lifecycle::ThreadResumeInput;
 pub use thread_lifecycle::ThreadStartInput;
-pub use thread_lifecycle::ThreadStopInput;
 pub use turn_input::TurnInputEnvironment;
 pub use world_state::PreviousWorldStateSection;
 pub use world_state::RenderedWorldStateFragment;
@@ -137,8 +134,7 @@ pub trait ContextContributor: Send + Sync {
 
 /// Contributor for host-owned thread lifecycle gates.
 ///
-/// Implementations should use these callbacks to seed, rehydrate, or flush
-/// extension-private thread state. Heavy dependencies belong on the extension
+/// Implementations should use this callback to seed extension-private thread state. Heavy dependencies belong on the extension
 /// value created by the host, not in these inputs.
 pub trait ThreadLifecycleContributor<C: Sync>: Send + Sync {
     /// Called after host startup has initialized the thread-scoped store.
@@ -147,25 +143,6 @@ pub trait ThreadLifecycleContributor<C: Sync>: Send + Sync {
     /// cooperatively and be cancellation safe: timeout or panic fails thread
     /// initialization. Keep external cleanup owned when this future is dropped.
     fn on_thread_start<'a>(&'a self, input: ThreadStartInput<'a, C>) -> ExtensionFuture<'a, ()> {
-        empty_contribution((self, input))
-    }
-
-    /// Called after the host constructs a runtime from persisted history.
-    fn on_thread_resume<'a>(&'a self, input: ThreadResumeInput<'a>) -> ExtensionFuture<'a, ()> {
-        empty_contribution((self, input))
-    }
-
-    /// Called after the host has drained immediately pending thread work.
-    ///
-    /// Implementations may use host capabilities captured by the extension to
-    /// submit follow-up input. The host remains responsible for deciding
-    /// whether that input starts a turn, is queued, or is ignored.
-    fn on_thread_idle<'a>(&'a self, input: ThreadIdleInput<'a>) -> ExtensionFuture<'a, ()> {
-        empty_contribution((self, input))
-    }
-
-    /// Called before the host drops the thread runtime and thread-scoped store.
-    fn on_thread_stop<'a>(&'a self, input: ThreadStopInput<'a>) -> ExtensionFuture<'a, ()> {
         empty_contribution((self, input))
     }
 }

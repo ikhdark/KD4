@@ -263,7 +263,6 @@ pub(in crate::session) async fn submission_loop(
                 "session shutdown after submission channel closed: {error}"
             );
         }
-        sess.emit_thread_stop_lifecycle().await;
         match shutdown_thread_persistence(&sess, runtime).await {
             Ok(()) => {}
             Err(PersistenceShutdownError::Pending(message)) => {

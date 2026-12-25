@@ -304,16 +304,13 @@ impl Session {
                             // Claim a taskless interruption under the same lock
                             // used for installation, without leaving a gap in
                             // which this reservation could become a running task.
-                            let recovered = self.input_queue
+                            self.input_queue
                                 .recover_pending_input_for_turn_state(
                                     &active_turn.turn_state,
                                     /*suppress_mail_start*/ true,
                                 )
                                 .await;
                             *active = None;
-                            if !recovered {
-                                self.notify_taskless_turn_cleared();
-                            }
                             return TerminalSchedule::StartupInterrupted;
                         }
                         return TerminalSchedule::NotFound;

@@ -201,7 +201,6 @@ impl ThreadRequestProcessor {
                     )
                     .await;
                 }
-                codex_thread.emit_thread_idle_lifecycle_if_idle().await;
             })
             .await
             .map_err(|error| {

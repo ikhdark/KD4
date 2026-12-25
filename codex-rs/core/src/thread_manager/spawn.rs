@@ -276,19 +276,14 @@ impl ThreadManagerState {
             attestation_provider: self.attestation_provider.clone(),
         }, fork_origins))
         .await?;
-        let new_thread = self
-            .finalize_thread_spawn(
-                codex,
-                thread_id,
-                tracked_session_source,
-                rollback_persistence_on_finalize_error,
-                resume_setup,
-            )
-            .await?;
-        if is_resumed_thread {
-            new_thread.thread.emit_thread_resume_lifecycle().await;
-        }
-        Ok(new_thread)
+        self.finalize_thread_spawn(
+            codex,
+            thread_id,
+            tracked_session_source,
+            rollback_persistence_on_finalize_error,
+            resume_setup,
+        )
+        .await
     }
 
     async fn finalize_thread_spawn(

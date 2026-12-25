@@ -145,8 +145,8 @@ impl Session {
         finalization: &mut TerminalFinalization,
         mut event: EventMsg,
         restart_for_terminal_outcome: bool,
-        flush_and_observe_idle: bool,
-    ) -> bool {
+        flush_after_publication: bool,
+    ) {
         let turn_context = Arc::clone(&finalization.task.turn_context);
         let worker_error_gap = finalization.worker_error_append_unconfirmed.then_some(
             "Worker error notification was offered live, but its ordered append was not confirmed.",
@@ -228,11 +228,8 @@ impl Session {
                 .await
                 .unwrap_or(false);
             }
-            if flush_and_observe_idle {
+            if flush_after_publication {
                 let _ = self.flush_rollout().await;
-                if cleared_active_turn {
-                    self.emit_thread_idle_lifecycle_if_idle().await;
-                }
             }
         };
         let has_parent_dispatch = matches!(
@@ -243,7 +240,7 @@ impl Session {
             );
         if restart_allowed && !has_parent_dispatch {
             // Independent ready work can use the released interaction slot
-            // without waiting for optional flush or idle bookkeeping.
+            // without waiting for the optional flush.
             let ((), wake_result) = tokio::join!(after_publication, AssertUnwindSafe(wake).catch_unwind());
             if let Err(payload) = wake_result {
                 std::panic::resume_unwind(payload);
@@ -268,6 +265,5 @@ impl Session {
         } else {
             after_publication.await;
         }
-        cleared_active_turn
     }
 }

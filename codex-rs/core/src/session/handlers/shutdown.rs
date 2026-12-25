@@ -464,8 +464,6 @@ pub(super) async fn finish_shutdown(sess: &Arc<Session>, sub_id: String, mut run
         &[],
     );
 
-    sess.emit_thread_stop_lifecycle().await;
-
     // Gracefully flush and shutdown thread persistence on session end so later
     // durable-state reads do not race with the background writer.
     if let Err(outcome) = shutdown_thread_persistence(sess, runtime).await {
