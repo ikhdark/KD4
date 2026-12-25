@@ -8,27 +8,27 @@
 //! the observed scope, not a filesystem snapshot or future concurrency guarantee.
 
 mod analysis;
+mod case_keys;
+mod directory_moves;
+mod endpoint_hash;
 mod filesystem;
+mod notes;
 mod references;
 mod rust_owner;
 
 use analysis::Unrelated;
 use analysis::analyze;
-use filesystem::Inventory;
 use filesystem::Reader;
 use filesystem::eligible;
 pub(super) use filesystem::guarded_metadata;
 use filesystem::inventory;
 use filesystem::pruned;
-use filesystem::read;
 pub(super) use filesystem::reparse;
 pub(super) use filesystem::is_historical;
 use references::Patterns;
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
-use std::fs;
-use std::io::Read;
 use std::path::Path;
 
 use sha2::Digest;
@@ -36,6 +36,20 @@ use sha2::Sha256;
 
 use super::CoverageGap;
 use super::Edit;
+pub(super) use case_keys::CaseKeys;
+pub(super) use case_keys::diagnostic_path;
+pub(super) use endpoint_hash::LARGE_JS_IMAGE_LIMIT;
+pub(super) use endpoint_hash::diagnostic_hash;
+pub(super) use endpoint_hash::diagnostic_program_hash;
+pub(super) use endpoint_hash::diagnostic_read;
+pub(super) use endpoint_hash::endpoint_hash;
+pub(super) use endpoint_hash::is_js_source;
+use case_keys::valid_path;
+use directory_moves::directory_transitions;
+use directory_moves::replace_prefix;
+use notes::Notes;
+use notes::advisory_detail;
+use notes::detail;
 
 const ENTRY_LIMIT: usize = 24_000;
 const DEPTH_LIMIT: usize = 48;
@@ -45,7 +59,6 @@ const BYTE_LIMIT: usize = 128 * 1024 * 1024;
 pub(super) const TRANSITION_LIMIT: usize = 64;
 const TOKEN_LIMIT: usize = 1_024;
 const MATCH_LIMIT: usize = 8_192;
-const DIAGNOSTIC_LIMIT: usize = 48;
 const UNRELATED_PROBE_LIMIT: usize = 256;
 const EDIT_BYTE_LIMIT: usize = 128 * 1024;
 
@@ -198,245 +211,12 @@ impl Scan {
     }
 }
 
-#[derive(Default)]
-struct Notes {
-    entries: Vec<String>,
-    overflow: usize,
-    gap: Option<CoverageGap>,
-    unresolved: bool,
-}
-
-impl Notes {
-    fn valid_projection(&mut self, path: &str) -> bool {
-        if valid_path(path) {
-            return true;
-        }
-        self.gap(path, "projected endpoint is not portable");
-        false
-    }
-
-    fn within_projection_budget(
-        &mut self, path: &str, text: &str, remaining: usize, scope: &SourceScope,
-    ) -> bool {
-        if text.len() <= scope.image_limit(path).min(remaining) {
-            return true;
-        }
-        self.gap(path, "projected postimage exceeds per-file or remaining byte budget");
-        false
-    }
-
-    fn add(&mut self, text: String) {
-        if self.entries.len() < DIAGNOSTIC_LIMIT {
-            self.entries.push(text);
-        } else {
-            self.overflow += 1;
-        }
-    }
-
-    fn at(&mut self, path: &str, detail: &str) {
-        self.unresolved = true;
-        self.notice(path, detail);
-    }
-
-    fn notice(&mut self, path: &str, detail: &str) {
-        fn bounded(value: &str) -> String {
-            const WIDTH: usize = 300;
-            if value.chars().nth(WIDTH).is_none() {
-                value.to_owned()
-            } else {
-                let prefix: String = value.chars().take(WIDTH).collect();
-                format!("{prefix}…")
-            }
-        }
-        let path = bounded(path);
-        let detail = bounded(detail);
-        self.add(format!("{path:?}: {detail}"));
-    }
-
-    fn gap(&mut self, path: &str, detail: &str) {
-        // This survives diagnostic sampling and advisory name matches.
-        self.gap.get_or_insert_with(|| CoverageGap::new(detail));
-        self.at(path, detail);
-    }
-
-    fn finish(mut self) -> Vec<String> {
-        if self.overflow != 0 {
-            self.entries.push(format!(
-                "{} additional reference diagnostics omitted (diagnostic limit {})",
-                self.overflow, DIAGNOSTIC_LIMIT
-            ));
-        }
-        self.entries
-    }
-}
-
 fn hash(bytes: &[u8]) -> Hash {
     Sha256::digest(bytes).into()
 }
 
 fn key(path: &str) -> String {
     path.to_lowercase()
-}
-
-/// Case folding is allowed only in an ordinary directory whose child-name
-/// policy is known to be case-insensitive. Unknown policy never merges proof.
-pub(super) struct CaseKeys<'a> {
-    root: &'a Path,
-    cache: std::cell::RefCell<BTreeMap<String, bool>>,
-}
-
-impl<'a> CaseKeys<'a> {
-    pub(super) fn new(root: &'a Path) -> Self {
-        Self { root, cache: std::cell::RefCell::new(BTreeMap::new()) }
-    }
-
-    fn insensitive(&self, parent: &str) -> bool {
-        if let Some(cached) = self.cache.borrow().get(parent).copied() {
-            return cached;
-        }
-        let insensitive = (parent.is_empty() || valid_path(parent))
-            && codex_file_system::PinnedDirectory::open(&self.root.join(parent))
-                .and_then(|directory| directory.case_sensitive())
-                .ok().flatten() == Some(false);
-        self.cache.borrow_mut().insert(parent.to_owned(), insensitive);
-        insensitive
-    }
-
-    fn observe_ordinary(&self, directory: &str, pinned: &codex_file_system::PinnedDirectory) {
-        self.cache
-            .borrow_mut()
-            .entry(directory.to_owned())
-            .or_insert_with(|| pinned.case_sensitive().ok().flatten() == Some(false));
-    }
-
-    pub(super) fn path(&self, path: &str) -> String {
-        let mut offset: usize = 0;
-        let mut key = String::with_capacity(path.len());
-        for part in path.split('/') {
-            if offset > 0 {
-                key.push('/');
-            }
-            // Do not guess Unicode expansions in a filesystem key.
-            if self.insensitive(&path[..offset.saturating_sub(1)]) {
-                key.push_str(&part.to_ascii_lowercase());
-            } else {
-                key.push_str(part);
-            }
-            offset += part.len() + 1;
-        }
-        key
-    }
-
-    pub(super) fn strip_prefix(&self, path: &str, prefix: &str) -> Option<usize> {
-        let mut offset: usize = 0;
-        let mut parts = path.split('/');
-        for expected in prefix.split('/') {
-            let found = parts.next()?;
-            if found != expected && !(found.eq_ignore_ascii_case(expected)
-                && self.insensitive(&path[..offset.saturating_sub(1)]))
-            {
-                return None;
-            }
-            offset += found.len() + 1;
-        }
-        Some(offset.min(path.len()))
-    }
-
-    fn matches_literal(&self, literal: &str, path: &str) -> bool {
-        let literal = literal.replace('\\', "/");
-        if literal.contains('/') {
-            self.strip_prefix(&literal, path) == Some(literal.len())
-                && literal.split('/').count() == path.split('/').count()
-        } else {
-            let (parent, leaf) = path.rsplit_once('/').unwrap_or(("", path));
-            literal == leaf || (literal.eq_ignore_ascii_case(leaf) && self.insensitive(parent))
-        }
-    }
-}
-
-fn valid_path(path: &str) -> bool {
-    !path.is_empty()
-        && !path.contains(['\\', ':', '\0', '\n', '\r', '*', '?', '"', '<', '>', '|'])
-        && path.split('/').all(|part| {
-            !part.is_empty() && !part.ends_with(['.', ' ']) && part != "." && part != ".."
-        })
-}
-
-pub(super) fn diagnostic_path(path: &str) -> bool {
-    valid_path(path)
-}
-
-pub(super) fn diagnostic_read(root: &Path, path: &str, mut limit: usize) -> Option<Vec<u8>> {
-    if !valid_path(path) {
-        return None;
-    }
-    read(root, path, &mut limit, PER_FILE_LIMIT, &mut Notes::default())
-}
-
-pub(super) fn diagnostic_hash(root: &Path, path: &str) -> Option<Hash> {
-    diagnostic_read(root, path, PER_FILE_LIMIT).map(|bytes| hash(&bytes))
-}
-
-pub(super) const LARGE_JS_IMAGE_LIMIT: usize = 8 * 1024 * 1024;
-
-pub(super) fn is_js_source(path: &str) -> bool {
-    Path::new(path).extension().is_some_and(|extension| {
-        ["js", "mjs", "cjs"]
-            .iter()
-            .any(|candidate| extension.eq_ignore_ascii_case(candidate))
-    })
-}
-
-/// Authenticates an exact managed mutation image without materializing its
-/// bytes or raising the per-file budget for inventory and diagnostic scans.
-pub(super) fn endpoint_hash(root: &Path, path: &str) -> Option<Hash> {
-    if !valid_path(path) {
-        return None;
-    }
-    if !is_js_source(path) {
-        return diagnostic_hash(root, path);
-    }
-    let (file, before) = codex_file_system::open_guarded_file_no_follow(&root.join(path)).ok()?;
-    if before.len() > LARGE_JS_IMAGE_LIMIT as u64 {
-        return None;
-    }
-    let digest = stable_open_file_hash(&file, &before, LARGE_JS_IMAGE_LIMIT as u64)?;
-    // An endpoint must still be the same ordinary path, not just a stable handle.
-    let current = guarded_metadata(root, path).ok()?;
-    (current.is_file()
-        && !reparse(&current)
-        && before.len() == current.len()
-        && before.modified().ok()? == current.modified().ok()?)
-        .then_some(digest)
-}
-
-pub(super) fn diagnostic_program_hash(path: &Path) -> Option<Hash> {
-    const MAX: u64 = 256 * 1024 * 1024;
-    let (file, before) = codex_file_system::open_guarded_file_no_follow(path).ok()?;
-    if before.len() > MAX {
-        return None;
-    }
-    stable_open_file_hash(&file, &before, MAX)
-}
-
-// Both callers bound the preimage before hashing. Read one byte past the
-// limit to reject growth, then compare against the opened file as well.
-fn stable_open_file_hash(file: &fs::File, before: &fs::Metadata, limit: u64) -> Option<Hash> {
-    let mut reader = file.take(limit + 1);
-    let mut digest = Sha256::new();
-    let mut buffer = [0; 64 * 1024];
-    let mut count = 0;
-    loop {
-        let read = reader.read(&mut buffer).ok()?;
-        if read == 0 {
-            break;
-        }
-        count += read as u64;
-        digest.update(&buffer[..read]);
-    }
-    let after = file.metadata().ok()?;
-    (count == before.len() && count == after.len() && before.modified().ok()? == after.modified().ok()?)
-        .then(|| digest.finalize().into())
 }
 
 fn ordinary_target(root: &Path, path: &str) -> bool {
@@ -704,32 +484,6 @@ pub(super) fn scan(
     }
 }
 
-fn replace_prefix(path: &str, offset: usize, new: &str) -> String {
-    if offset == path.len() {
-        new.to_owned()
-    } else {
-        format!("{new}/{}", &path[offset..])
-    }
-}
-
-fn detail(path: &str, source: &str, offset: usize, message: &str, notes: &mut Notes) {
-    notes.unresolved = true;
-    advisory_detail(path, source, offset, message, notes);
-}
-
-fn advisory_detail(path: &str, source: &str, offset: usize, message: &str, notes: &mut Notes) {
-    if notes.entries.len() == DIAGNOSTIC_LIMIT {
-        notes.overflow += 1;
-        return;
-    }
-    let line = source.as_bytes()[..offset]
-        .iter()
-        .filter(|byte| **byte == b'\n')
-        .count()
-        + 1;
-    notes.notice(path, &format!("line {line}: {message}"));
-}
-
 fn projected_only(
     projected: &BTreeMap<String, Option<String>>, case: &CaseKeys<'_>, scope: &SourceScope,
 ) -> Scan {
@@ -771,112 +525,4 @@ fn projected_only(
         unrelated: Vec::new(),
         proven_directories: Vec::new(),
     }
-}
-
-#[derive(Default)]
-struct DirectoryTransitions {
-    proven: Vec<Transition>,
-    uncertain: BTreeSet<String>,
-}
-
-fn directory_transitions(
-    census: &Inventory,
-    transitions: &[Transition],
-    projected: &BTreeMap<String, Option<String>>,
-    complete: bool,
-    case: &CaseKeys<'_>,
-) -> DirectoryTransitions {
-    let mut result = DirectoryTransitions::default();
-    let mut aliases: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    let mut endpoints = BTreeMap::new();
-    if transitions.len() > TRANSITION_LIMIT {
-        return result;
-    }
-    for item in transitions.iter().filter(|item| item.kind == Kind::Path) {
-        let Some(new) = &item.new else { continue };
-        if projected.get(&item.old) != Some(&None)
-            || !projected.get(new).is_some_and(Option::is_some)
-        {
-            continue;
-        }
-        let mut a = item.old.as_str();
-        let mut b = new.as_str();
-        let from = case.path(a);
-        if endpoints.insert(from.clone(), b.to_owned()).is_some() {
-            endpoints.insert(from, String::new()); // Duplicate source evidence is ambiguous.
-        }
-        while let (Some((ad, leaf)), Some((bd, other))) = (a.rsplit_once('/'), b.rsplit_once('/')) {
-            if case.path(ad) == case.path(bd) {
-                break;
-            }
-            result.uncertain.insert(case.path(ad));
-            if leaf != other {
-                break;
-            }
-            if aliases.len() >= TRANSITION_LIMIT && !aliases.contains_key(ad) {
-                break;
-            }
-            aliases
-                .entry(ad.to_owned())
-                .or_default()
-                .insert(bd.to_owned());
-            (a, b) = (ad, bd);
-        }
-    }
-    for (origin, destinations) in aliases {
-        if !complete || destinations.len() != 1 {
-            continue;
-        }
-        let Some(destination) = destinations.into_iter().next() else {
-            unreachable!("one destination");
-        };
-        let old = case.path(&origin);
-        let new = case.path(&destination);
-        if !census.directories.contains(&old)
-            || census.all_entries.contains(&new)
-            || new.starts_with(&format!("{old}/"))
-        {
-            continue;
-        }
-        let prefix = format!("{old}/");
-        let mut has_file = false;
-        let all_moving = census
-            .all_entries
-            .range(prefix.clone()..)
-            .take_while(|entry| entry.starts_with(&prefix))
-            .all(|entry| {
-                if census.ignored.contains(entry) {
-                    return false;
-                }
-                if census.directories.contains(entry) {
-                    let child = format!("{entry}/");
-                    return census
-                        .all_entries
-                        .range(child.clone()..)
-                        .next()
-                        .is_some_and(|path| path.starts_with(&child));
-                }
-                has_file = true;
-                endpoints.get(entry).is_some_and(|target| {
-                    let Some(offset) = case.strip_prefix(target, &destination) else { return false; };
-                    offset != target.len()
-                        && case.path(&replace_prefix(target, offset, &origin)) == *entry
-                })
-            });
-        if all_moving && has_file {
-            result.uncertain.remove(&old);
-            if !transitions
-                .iter()
-                .any(|item| item.kind == Kind::Path && case.path(&item.old) == old)
-            {
-                result.proven.push(Transition {
-                    old: origin,
-                    new: Some(destination),
-                    kind: Kind::Path,
-                    default_key: None,
-                });
-            }
-        }
-    }
-    result
 }

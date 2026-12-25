@@ -5,7 +5,7 @@ use codex_utils_output_truncation::approx_token_count;
 use codex_utils_output_truncation::truncate_text_to_token_ceiling;
 
 use super::CompactedUserMessage;
-use crate::agent::control::completion::AgentAttemptResult;
+use crate::agent::attempt_result::AgentAttemptResult;
 use crate::agent::control::completion::COMPLETE_ATTEMPT;
 use crate::agent::control::completion::PARTIAL_ATTEMPT;
 

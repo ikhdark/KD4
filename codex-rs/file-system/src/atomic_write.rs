@@ -1,6 +1,8 @@
-use codex_utils_absolute_path::AbsolutePathBuf;
-use std::collections::HashSet;
-use std::ffi::OsString;
+//! Replacing one file by staging in the same directory and renaming, including the published-but-uncertain error.
+
+mod symlink_target;
+mod write_lock;
+
 use std::fs::File;
 use std::fs::OpenOptions;
 use std::io;
@@ -8,146 +10,13 @@ use std::io::Write;
 use std::path::Path;
 use std::path::PathBuf;
 use tempfile::NamedTempFile;
-
-pub struct SymlinkWritePaths {
-    pub read_path: Option<PathBuf>,
-    pub write_path: PathBuf,
-}
-
-pub fn resolve_symlink_write_paths(path: &Path) -> io::Result<SymlinkWritePaths> {
-    let mut current = AbsolutePathBuf::from_absolute_path(path)
-        .map(AbsolutePathBuf::into_path_buf)
-        .unwrap_or_else(|_| path.to_path_buf());
-    let mut visited = HashSet::new();
-
-    loop {
-        let metadata = match std::fs::symlink_metadata(&current) {
-            Ok(metadata) => metadata,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                return Ok(SymlinkWritePaths {
-                    read_path: Some(current.clone()),
-                    write_path: current,
-                });
-            }
-            Err(error) => return Err(error),
-        };
-        if !metadata.file_type().is_symlink() {
-            return Ok(SymlinkWritePaths {
-                read_path: Some(current.clone()),
-                write_path: current,
-            });
-        }
-        if !visited.insert(current.clone()) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("symlink cycle while resolving {}", path.display()),
-            ));
-        }
-        let target = std::fs::read_link(&current)?;
-        let next = if target.is_absolute() {
-            AbsolutePathBuf::from_absolute_path(&target)
-        } else if let Some(parent) = current.parent() {
-            AbsolutePathBuf::try_resolve_literal_path_against_base(&target, parent)
-        } else {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("symlink {} has no parent directory", current.display()),
-            ));
-        };
-        current = next?.into_path_buf();
-    }
-}
-
-pub struct AtomicWriteLock {
-    file: File,
-}
-
-impl Drop for AtomicWriteLock {
-    fn drop(&mut self) {
-        let _ = fs2::FileExt::unlock(&self.file);
-    }
-}
-
-pub fn atomic_write_lock_path(write_path: &Path) -> io::Result<PathBuf> {
-    let file_name = write_path.file_name().ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("path {} has no file name", write_path.display()),
-        )
-    })?;
-    let mut lock_name = OsString::from(".");
-    lock_name.push(file_name);
-    lock_name.push(".lock");
-    Ok(write_path.with_file_name(lock_name))
-}
-
-pub fn acquire_atomic_write_lock(write_path: &Path) -> io::Result<AtomicWriteLock> {
-    let file = open_atomic_write_lock(write_path)?;
-    fs2::FileExt::lock_exclusive(&file)?;
-    Ok(AtomicWriteLock { file })
-}
-
-/// Lock the resolved destination, then recheck aliases before reading or writing.
-/// All cooperative config writers must use the same physical target lock.
-pub fn acquire_resolved_atomic_write_lock(
-    path: &Path,
-) -> io::Result<(SymlinkWritePaths, AtomicWriteLock)> {
-    let resolve = || -> io::Result<SymlinkWritePaths> {
-        let mut paths = resolve_symlink_write_paths(path)?;
-        let parent = paths.write_path.parent().ok_or_else(|| {
-            io::Error::new(io::ErrorKind::InvalidInput, "write target has no parent")
-        })?;
-        std::fs::create_dir_all(parent)?;
-        let name = paths.write_path.file_name().ok_or_else(|| {
-            io::Error::new(io::ErrorKind::InvalidInput, "write target has no file name")
-        })?;
-        paths.write_path = std::fs::canonicalize(parent)?.join(name);
-        #[cfg(windows)]
-        match std::fs::canonicalize(&paths.write_path) {
-            Ok(existing) => paths.write_path = existing,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error),
-        }
-        paths.read_path = Some(paths.write_path.clone());
-        Ok(paths)
-    };
-    let paths = resolve()?;
-    let lock = acquire_atomic_write_lock(&paths.write_path)?;
-    if resolve()?.write_path != paths.write_path {
-        return Err(io::Error::other(
-            "write target changed while acquiring its persistence lock; retry the edit",
-        ));
-    }
-    Ok((paths, lock))
-}
-
-/// Attempts the same transaction lock without waiting for another writer.
-/// `None` means contention; filesystem errors are still reported to the caller.
-pub fn try_acquire_atomic_write_lock(write_path: &Path) -> io::Result<Option<AtomicWriteLock>> {
-    let file = open_atomic_write_lock(write_path)?;
-    match fs2::FileExt::try_lock_exclusive(&file) {
-        Ok(()) => Ok(Some(AtomicWriteLock { file })),
-        Err(error) if error.raw_os_error() == fs2::lock_contended_error().raw_os_error() => {
-            Ok(None)
-        }
-        Err(error) => Err(error),
-    }
-}
-
-fn open_atomic_write_lock(write_path: &Path) -> io::Result<File> {
-    let lock_path = atomic_write_lock_path(write_path)?;
-    if let Some(parent) = lock_path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent)?;
-    }
-    OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .open(lock_path)
-}
+pub use symlink_target::SymlinkWritePaths;
+pub use symlink_target::resolve_symlink_write_paths;
+pub use write_lock::AtomicWriteLock;
+pub use write_lock::acquire_atomic_write_lock;
+pub use write_lock::acquire_resolved_atomic_write_lock;
+pub use write_lock::atomic_write_lock_path;
+pub use write_lock::try_acquire_atomic_write_lock;
 
 #[derive(Debug)]
 struct PublishedAtomicWriteError {

@@ -7,8 +7,6 @@ use super::QUEUE_VERSION;
 use super::Queue;
 use super::QueueAttemptError;
 use super::QueueGate;
-use super::QueuePauseSnapshot;
-use super::QueueWriteSnapshot;
 use super::ThreadQueueRequestProcessor;
 use super::queue_error;
 use crate::request_processors::Arc;
@@ -522,4 +520,32 @@ impl ThreadQueueRequestProcessor {
             }
         }
     }
+}
+
+// Retain at most one bounded read-only page projection. Cache epoch changes
+// prevent a reader from repopulating the slot after an owned retirement/write.
+#[derive(Default)]
+pub(super) struct QueueListMemo {
+    epoch: Arc<()>,
+    entry: Option<(ThreadId, [u8; 32], Arc<Queue>)>,
+}
+
+// One budgeted committed write, shared by local admissions and paging. A matching
+// revision is insufficient: an older process can write changed bytes at the
+// same revision (notably for no-op replacement receipts).
+pub(super) struct QueueWriteSnapshot {
+    pub(super) id: ThreadId,
+    payload: String,
+    queue: Arc<Queue>,
+}
+
+#[derive(Default)]
+pub(super) struct QueueWriteMemo {
+    pub(super) epoch: Arc<()>,
+    pub(super) entry: Option<Arc<QueueWriteSnapshot>>,
+}
+
+pub(super) struct QueuePauseSnapshot {
+    pub(super) fingerprint: [u8; 32],
+    pub(super) queue: Queue,
 }

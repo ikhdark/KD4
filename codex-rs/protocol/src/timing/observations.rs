@@ -17,6 +17,8 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 mod async_lanes;
+mod journal_selection;
+mod row_encoding;
 pub mod structural;
 
 pub use async_lanes::{
@@ -26,12 +28,20 @@ pub use async_lanes::{
     record_core_terminal, runtime_async_enabled, terminal_enabled,
 };
 use async_lanes::next_sequence;
+pub use journal_selection::JournalIdentity;
+pub use journal_selection::configure_process;
+pub use journal_selection::journal_directory;
+pub use journal_selection::journal_identity;
+use journal_selection::selection;
+use row_encoding::EventFacts;
+use row_encoding::MAX_ROW_BYTES;
+use row_encoding::PreparedRow;
+use row_encoding::Segment;
 
 const RUNTIME_ASYNC_SUFFIX: &str = "-async";
 const TERMINAL_SUFFIX: &str = "-terminal";
 
 const MAX_BYTES: usize = 32 * 1024 * 1024;
-const MAX_ROW_BYTES: usize = 1024 * 1024;
 const MAX_SEGMENTS: u32 = 128;
 const LANES: [&str; 4] = ["runtime", "mobile", "lifecycle", "request"];
 
@@ -80,83 +90,6 @@ struct LaneTarget<'a> {
     suffix: &'static str,
     limit: usize,
     rollover: bool,
-}
-
-struct JournalSelection {
-    requested: bool,
-    directory: Option<PathBuf>,
-    create_at_home: bool,
-}
-
-static APP_SERVER_SELECTION: OnceLock<JournalSelection> = OnceLock::new();
-
-/// A process owning a single runtime home records automatically. Inherit an
-/// authorized explicit destination; a path alone does not redirect recording.
-/// Shared embedded-runtime handles must not select or drain this process lane.
-pub fn configure_process(codex_home: &Path) {
-    let _ = APP_SERVER_SELECTION.get_or_init(|| {
-        let override_dir = legacy_selection()
-            .directory
-            .as_ref()
-            .filter(|path| path.is_absolute())
-            .cloned();
-        JournalSelection {
-            requested: true,
-            create_at_home: override_dir.is_none(),
-            directory: Some(override_dir.unwrap_or_else(|| codex_home.join("runtime/observations"))),
-        }
-    });
-}
-
-fn legacy_selection() -> &'static JournalSelection {
-    static LEGACY_SELECTION: OnceLock<JournalSelection> = OnceLock::new();
-    LEGACY_SELECTION.get_or_init(|| {
-        let requested = std::env::var("CODEX_RUNTIME_OBSERVATIONS").as_deref() == Ok("1");
-        JournalSelection {
-            requested,
-            directory: requested
-                .then(|| std::env::var_os("CODEX_RUNTIME_OBSERVATIONS_DIR"))
-                .flatten()
-                .map(PathBuf::from),
-            create_at_home: false,
-        }
-    })
-}
-
-fn selection() -> &'static JournalSelection {
-    APP_SERVER_SELECTION.get().unwrap_or_else(|| legacy_selection())
-}
-
-/// Where this process keeps its observation journals, once one is selected.
-pub fn journal_directory() -> Option<&'static Path> {
-    let selection = selection();
-    let directory = selection.directory.as_deref().filter(|path| path.is_absolute())?;
-    static HOME_DIRECTORY_READY: OnceLock<bool> = OnceLock::new();
-    if selection.create_at_home
-        && !*HOME_DIRECTORY_READY.get_or_init(|| std::fs::create_dir_all(directory).is_ok())
-    {
-        return None;
-    }
-    Some(directory)
-}
-
-/// Identifies the local producer, not a particular successful observation.
-#[derive(Clone, Copy, Debug)]
-pub struct JournalIdentity {
-    pub pid: u32,
-    pub clock_id: &'static str,
-    pub home_relative: bool,
-}
-
-/// A path-free locator for the selected journal family. Appending this
-/// identity to a rollout neither opens journal files nor confirms retention.
-pub fn journal_identity() -> Option<JournalIdentity> {
-    journal_directory()?;
-    Some(JournalIdentity {
-        pid: std::process::id(),
-        clock_id: super::process_clock_domain_id(),
-        home_relative: selection().create_at_home,
-    })
 }
 
 fn journal() -> Option<&'static Journal> {
@@ -300,146 +233,6 @@ fn rollover_enabled() -> bool {
 
 fn occurrence_now() -> Option<u64> {
     u64::try_from(super::process_monotonic_ns()).ok()
-}
-
-#[derive(Serialize)]
-struct EventFacts<'a> {
-    kind: &'a str,
-    thread_id: &'a str,
-    turn_id: &'a str,
-    operation_id: &'a str,
-    data: &'a Value,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    unavailable_journal_lanes: Option<&'a [&'static str]>,
-}
-
-impl<'a> EventFacts<'a> {
-    fn new(
-        kind: &'a str,
-        [thread_id, turn_id, operation_id]: [&'a str; 3],
-        data: &'a Value,
-        unavailable_journal_lanes: &'a [&'static str],
-    ) -> Self {
-        Self {
-            kind,
-            thread_id,
-            turn_id,
-            operation_id,
-            data,
-            unavailable_journal_lanes: (!unavailable_journal_lanes.is_empty())
-                .then_some(unavailable_journal_lanes),
-        }
-    }
-}
-
-#[derive(Serialize)]
-struct RowOrder<'a> {
-    version: u8,
-    pid: u32,
-    clock_id: &'static str,
-    id: &'a str,
-    seq: u64,
-    journal_lane: &'static str,
-    lane_seq: u64,
-    // Keep the v1 file-order clock nondecreasing even when concurrent owning
-    // boundaries reach serialization or admission out of occurrence order.
-    at_ns: u64,
-    occurred_at_ns: u64,
-    #[serde(flatten)]
-    segment: Option<Segment<'a>>,
-}
-
-#[derive(Serialize)]
-struct Segment<'a> {
-    journal_segment: u32,
-    previous_segment_last_id: Option<&'a str>,
-}
-
-// Exact JSON encoding, bounded before the serializer can grow the buffer or
-// traverse additional data. The same limit also applies to the assembled row.
-#[derive(Default)]
-struct RowBuffer {
-    bytes: Vec<u8>,
-    too_large: bool,
-}
-
-impl Write for RowBuffer {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        let needed = self.bytes.len().saturating_add(bytes.len());
-        if needed > MAX_ROW_BYTES {
-            self.too_large = true;
-            return Err(std::io::Error::other("observation row exceeds byte limit"));
-        }
-        if needed > self.bytes.capacity() {
-            let target = needed.max(self.bytes.capacity().saturating_mul(2)).min(MAX_ROW_BYTES);
-            self.bytes.reserve_exact(target - self.bytes.len());
-        }
-        self.bytes.extend_from_slice(bytes);
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-struct PreparedRow {
-    buffer: RowBuffer,
-    prefix_len: Option<usize>,
-}
-
-impl PreparedRow {
-    fn new(facts: &EventFacts<'_>) -> Option<Self> {
-        let mut buffer = RowBuffer::default();
-        let prefix_len = match serde_json::to_writer(&mut buffer, facts) {
-            Ok(()) => {
-                // Remove the closing brace so bounded order fields can be
-                // appended as siblings without reencoding the payload.
-                buffer.bytes.pop()?;
-                buffer.bytes.push(b',');
-                Some(buffer.bytes.len())
-            }
-            Err(_) if buffer.too_large => {
-                buffer = RowBuffer::default();
-                None
-            }
-            Err(_) => return None,
-        };
-        Some(Self { buffer, prefix_len })
-    }
-
-    fn finish(
-        &mut self,
-        target: &LaneTarget<'_>,
-        sequence: u64,
-        receipt: &Receipt,
-        lane_seq: u64,
-        segment: Segment<'_>,
-    ) -> Option<()> {
-        let Some(prefix_len) = self.prefix_len else {
-            self.buffer.too_large = true;
-            return Some(());
-        };
-        self.buffer.bytes.truncate(prefix_len);
-        self.buffer.too_large = false;
-        let order = RowOrder {
-            version: 1,
-            pid: std::process::id(),
-            clock_id: super::process_clock_domain_id(),
-            id: &receipt.id,
-            seq: sequence,
-            journal_lane: target.name,
-            lane_seq,
-            at_ns: receipt.ordered_at_ns,
-            occurred_at_ns: receipt.at_ns,
-            segment: target.rollover.then_some(segment),
-        };
-        let fields = serde_json::to_vec(&order).ok()?;
-        if self.buffer.write_all(&fields[1..]).is_err() && !self.buffer.too_large {
-            return None;
-        }
-        Some(())
-    }
 }
 
 impl Lane {

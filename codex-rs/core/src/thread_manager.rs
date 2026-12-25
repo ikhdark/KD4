@@ -1,3 +1,5 @@
+//! The shared thread manager: construction, thread map access, live operations.
+
 mod agent_tree;
 mod registry;
 mod retirement;
@@ -6,11 +8,13 @@ mod spawn;
 mod startup;
 
 use registry::ThreadRegistryLeases;
-pub(crate) use settings::capture_inherited_user_instructions;
-use settings::invalid_reconstructed_setting;
+pub(crate) use crate::thread_manager::inherited_instructions::capture_inherited_user_instructions;
 
 mod fork_history;
 mod removal;
+mod stored_thread;
+mod inherited_instructions;
+mod originator;
 use crate::agent::AgentControl;
 use crate::agent::AgentRegistry;
 use crate::attestation::AttestationProvider;
@@ -43,7 +47,6 @@ use codex_protocol::protocol::DiagnosticOrigins;
 use codex_protocol::protocol::EventMsg;
 use codex_protocol::protocol::InitialHistory;
 use codex_protocol::protocol::Op;
-use codex_protocol::protocol::ResumedHistory;
 use codex_protocol::protocol::RolloutItem;
 use codex_protocol::protocol::SessionConfiguredEvent;
 use codex_protocol::protocol::SessionSource;
@@ -53,7 +56,6 @@ use codex_protocol::protocol::W3cTraceContext;
 use codex_rollout::state_integration::StateDbHandle;
 use codex_thread_store::LocalThreadStore;
 use codex_thread_store::LocalThreadStoreConfig;
-use codex_thread_store::ReadThreadParams;
 use codex_thread_store::StoredThread;
 use codex_thread_store::ThreadMetadataPatch;
 use codex_thread_store::ThreadStore;
@@ -63,12 +65,9 @@ use std::collections::HashMap;
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::Mutex;
 use std::sync::PoisonError;
 use std::sync::Weak;
 use std::time::Duration;
-use tokio::sync::Mutex as AsyncMutex;
-use tokio::sync::OwnedMutexGuard;
 use tokio::sync::RwLock;
 use tokio::sync::broadcast;
 use tracing::warn;
@@ -77,8 +76,14 @@ use fork_history::fork_history_from_snapshot;
 pub use fork_history::ForkSnapshot;
 pub use fork_history::interrupted_fork_history_for_display;
 pub(crate) use fork_history::resumed_rollout_unfinished_turn;
+pub use registry::ThreadCreatedThreadGuard;
+pub(crate) use registry::ThreadRegistryLease;
+pub(crate) use registry::V2ResidencyOwner;
+pub(crate) use registry::V2ResidencyRegistration;
+use registry::THREAD_CREATED_CHANNEL_CAPACITY;
+use stored_thread::stored_thread_to_initial_history;
+use stored_thread::thread_store_rollout_read_error;
 
-const THREAD_CREATED_CHANNEL_CAPACITY: usize = 1024;
 const RESUMED_THREAD_ROLLBACK_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Represents a newly created Codex thread (formerly called a conversation), including the first event
@@ -123,46 +128,6 @@ enum ShutdownOutcome {
 /// them in memory.
 pub struct ThreadManager {
     state: Arc<ThreadManagerState>,
-}
-
-pub(crate) struct ThreadRegistryLease {
-    // Unlock before releasing the entry reference.
-    _guard: OwnedMutexGuard<()>,
-    entry: Arc<ThreadRegistryLeaseEntry>,
-}
-
-pub(crate) trait V2ResidencyOwner: Send + Sync {
-    fn retire_resident_generation(&self, thread_id: ThreadId, expected: &Arc<CodexThread>);
-}
-
-/// Keeps this ID's publication fence alive for a charged residency generation.
-#[derive(Clone)]
-pub(crate) struct V2ResidencyRegistration {
-    _entry: Arc<ThreadRegistryLeaseEntry>,
-}
-
-struct ThreadRegistryLeaseEntry {
-    thread_id: ThreadId,
-    lock: Arc<AsyncMutex<()>>,
-    registry: Weak<ThreadRegistryLeases>,
-    v2_residency_owners: std::sync::Mutex<Vec<Weak<dyn V2ResidencyOwner>>>,
-}
-
-/// Keeps the exact notified thread instance loaded while a consumer registers it.
-pub struct ThreadCreatedThreadGuard {
-    thread_id: ThreadId,
-    thread: Arc<CodexThread>,
-    _thread_registry_lease: ThreadRegistryLease,
-}
-
-impl ThreadCreatedThreadGuard {
-    pub fn thread_id(&self) -> ThreadId {
-        self.thread_id
-    }
-
-    pub fn thread(&self) -> &Arc<CodexThread> {
-        &self.thread
-    }
 }
 
 pub struct StartThreadOptions {
@@ -373,19 +338,6 @@ impl ThreadManager {
         threads.get(&thread_id).cloned()
     }
 
-    /// Resolve a materialized rollout path through the configured thread store.
-    pub async fn resolve_existing_rollout_path(
-        &self,
-        thread_id: ThreadId,
-        include_archived: bool,
-    ) -> CodexResult<Option<PathBuf>> {
-        self.state
-            .thread_store
-            .resolve_existing_rollout_path(thread_id, include_archived)
-            .await
-            .map_err(|err| stored_thread_read_error(thread_id, err))
-    }
-
     /// Atomically replaces the pending MCP refresh config for a set of threads.
     ///
     /// Every thread is validated and every pending-config lock is acquired before the
@@ -561,54 +513,6 @@ impl ThreadManagerState {
         }
     }
 
-    pub(crate) async fn read_stored_thread(
-        &self,
-        params: ReadThreadParams,
-    ) -> CodexResult<StoredThread> {
-        let thread_id = params.thread_id;
-        self.thread_store
-            .read_thread(params)
-            .await
-            .map_err(|err| stored_thread_read_error(thread_id, err))
-    }
-
-    /// Recover an existing routing identity from stored ancestry, not the
-    /// immediate parent's thread ID (which can itself be a legacy child).
-    async fn legacy_worker_session_id(&self, mut thread: StoredThread) -> Option<SessionId> {
-        let mut visited = HashSet::new();
-        // This is a compatibility read, not a reason for unbounded startup
-        // traversals or for joining an unproven session when metadata is missing.
-        for _ in 0..32 {
-            if !visited.insert(thread.thread_id) {
-                return None;
-            }
-            let own_id = SessionId::from(thread.thread_id);
-            let parent = thread
-                .parent_thread_id
-                .or_else(|| thread.source.parent_thread_id());
-            if let Some(id) = thread.session_id
-                && id != own_id
-            {
-                return Some(id);
-            }
-            let Some(parent) = parent else {
-                return (!thread.source.is_non_root_agent()).then_some(own_id);
-            };
-            thread = self
-                .read_stored_thread(ReadThreadParams {
-                    thread_id: parent,
-                    include_archived: true,
-                    include_history: false,
-                })
-                .await
-                .ok()?;
-            if thread.thread_id != parent {
-                return None;
-            }
-        }
-        None
-    }
-
     pub(crate) async fn send_op_with_instance(
         &self,
         thread_id: ThreadId,
@@ -628,45 +532,6 @@ impl ThreadManagerState {
         thread.submit(op).await
     }
 
-}
-
-fn stored_thread_to_initial_history(
-    stored_thread: StoredThread,
-    rollout_path: Option<PathBuf>,
-) -> CodexResult<InitialHistory> {
-    let thread_id = stored_thread.thread_id;
-    let history = stored_thread.history.ok_or_else(|| {
-        CodexErr::Fatal(format!(
-            "thread {thread_id} did not include persisted history"
-        ))
-    })?;
-    Ok(InitialHistory::Resumed(ResumedHistory {
-        conversation_id: thread_id,
-        history: Arc::new(history.items),
-        rollout_path: rollout_path.or(stored_thread.rollout_path),
-        diagnostic_origins: history.diagnostic_origins,
-    }))
-}
-
-fn thread_store_rollout_read_error(err: ThreadStoreError) -> CodexErr {
-    match err {
-        ThreadStoreError::ThreadNotFound { thread_id } => CodexErr::ThreadNotFound(thread_id),
-        err @ ThreadStoreError::RolloutNotMaterialized { .. } => {
-            CodexErr::InvalidRequest(err.to_string())
-        }
-        ThreadStoreError::InvalidRequest { message } => CodexErr::InvalidRequest(message),
-        err => CodexErr::Fatal(format!("failed to read thread by rollout path: {err}")),
-    }
-}
-
-fn stored_thread_read_error(thread_id: ThreadId, err: ThreadStoreError) -> CodexErr {
-    match err {
-        ThreadStoreError::ThreadNotFound { thread_id } => CodexErr::ThreadNotFound(thread_id),
-        ThreadStoreError::InvalidRequest { message } => CodexErr::Fatal(format!(
-            "failed to read stored thread {thread_id}: invalid thread-store request: {message}"
-        )),
-        err => CodexErr::Fatal(format!("failed to read stored thread {thread_id}: {err}")),
-    }
 }
 
 fn thread_store_metadata_update_error(thread_id: ThreadId, err: ThreadStoreError) -> CodexErr {
@@ -690,4 +555,3 @@ fn thread_store_metadata_update_error(thread_id: ThreadId, err: ThreadStoreError
         )),
     }
 }
-

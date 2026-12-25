@@ -2,8 +2,6 @@ use crate::JsonSchema;
 use serde_json::json;
 use std::collections::BTreeMap;
 
-use super::nonblank_text_schema;
-
 pub fn criterion_evidence_policy_schema() -> JsonSchema {
     JsonSchema::object(BTreeMap::from([
         ("kind".into(), JsonSchema::string_enum(vec![json!("report_only"), json!("source_inspection"), json!("validation_execution")], Some("Explicit assurance policy for this criterion, not inferred coverage.".into()))),
@@ -121,5 +119,13 @@ pub(super) fn typed_assignment_schema() -> JsonSchema {
             ], None), Some("Optional repository-relative file or symbol hints within the declared task scopes. The child receives the locators and whether their paths existed at admission. Does not grant read or write authority.".into()))),
             ("dependencies".into(), strings),
         ]), Some(vec!["objective".into(), "acceptance_criteria".into(), "read_scope".into(), "write_scope".into(), "stop_condition".into(), "required_evidence".into()]), Some(false.into()))
+    }
+}
+
+pub(super) fn nonblank_text_schema() -> JsonSchema {
+    JsonSchema {
+        min_length: Some(1),
+        pattern: Some(codex_protocol::validation::nonblank_text_schema_pattern()),
+        ..JsonSchema::string(None)
     }
 }

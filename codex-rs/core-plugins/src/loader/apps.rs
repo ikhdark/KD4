@@ -1,0 +1,137 @@
+//! Owns discovering the app connectors a plugin declares.
+
+use std::collections::HashSet;
+use std::path::Path;
+
+use codex_connectors::parse_plugin_app_config;
+use codex_connectors::parse_plugin_app_config_value;
+use codex_plugin::AppDeclaration;
+use codex_utils_absolute_path::AbsolutePathBuf;
+use serde_json::Value as JsonValue;
+use tracing::warn;
+
+use crate::loader::capabilities::default_config_path;
+use crate::manifest::PluginManifestPaths;
+
+const DEFAULT_APP_CONFIG_FILE: &str = ".app.json";
+
+pub(crate) async fn load_plugin_apps_from_manifest(
+    plugin_root: &Path,
+    manifest_paths: &PluginManifestPaths,
+) -> Vec<AppDeclaration> {
+    discover_plugin_apps_from_manifest(plugin_root, manifest_paths)
+        .await
+        .apps
+}
+
+pub(in crate::loader) async fn discover_plugin_apps_from_manifest(
+    plugin_root: &Path,
+    manifest_paths: &PluginManifestPaths,
+) -> PluginAppDiscovery {
+    let root = plugin_root.to_path_buf();
+    let manifest_paths = manifest_paths.clone();
+    let paths = tokio::task::spawn_blocking(move || {
+        plugin_app_config_paths(&root, &manifest_paths).map_err(|err| err.to_string())
+    })
+    .await
+    .map_err(|err| err.to_string())
+    .and_then(|result| result);
+    let paths = match paths {
+        Ok(paths) => paths,
+        Err(err) => {
+            warn!(
+                target: "codex_core_plugins::loader",
+                error = %err, "failed to inspect plugin app paths"
+            );
+            return PluginAppDiscovery {
+                warnings: vec!["failed to inspect plugin app config paths".to_string()],
+                retryable_failure: true,
+                ..Default::default()
+            };
+        }
+    };
+    load_apps_from_paths(plugin_root, paths).await
+}
+
+pub fn plugin_app_declarations_from_value(value: &JsonValue) -> Vec<AppDeclaration> {
+    let Ok(mut apps) = parse_plugin_app_config_value(value.clone()) else {
+        return Vec::new();
+    };
+    apps.retain(|app| !app.connector_id.0.trim().is_empty());
+    let mut seen_connector_ids = HashSet::new();
+    apps.retain(|app| seen_connector_ids.insert(app.connector_id.0.clone()));
+    apps
+}
+
+fn plugin_app_config_paths(
+    plugin_root: &Path,
+    manifest_paths: &PluginManifestPaths,
+) -> std::io::Result<Vec<AbsolutePathBuf>> {
+    if let Some(path) = &manifest_paths.apps {
+        return Ok(vec![path.clone()]);
+    }
+    default_config_path(plugin_root, DEFAULT_APP_CONFIG_FILE)
+}
+
+async fn load_apps_from_paths(
+    plugin_root: &Path,
+    app_config_paths: Vec<AbsolutePathBuf>,
+) -> PluginAppDiscovery {
+    let mut discovery = PluginAppDiscovery::default();
+    for app_config_path in app_config_paths {
+        let contents = match tokio::fs::read_to_string(app_config_path.as_path()).await {
+            Ok(contents) => contents,
+            Err(err) => {
+                discovery.warnings.push(format!(
+                    "failed to read plugin app config {} ({})",
+                    app_config_path.display(),
+                    err.kind()
+                ));
+                discovery.retryable_failure = true;
+                continue;
+            }
+        };
+        let declarations = match parse_plugin_app_config(&contents) {
+            Ok(declarations) => declarations,
+            Err(err) => {
+                warn!(
+                    target: "codex_core_plugins::loader",
+                    path = %app_config_path.display(),
+                    "failed to parse plugin app config: {err}"
+                );
+                discovery.warnings.push(format!(
+                    "failed to parse plugin app config {} at line {}, column {}",
+                    app_config_path.display(),
+                    err.line(),
+                    err.column()
+                ));
+                continue;
+            }
+        };
+
+        discovery.apps.extend(declarations.into_iter().filter(|app| {
+            if app.connector_id.0.trim().is_empty() {
+                warn!(
+                    target: "codex_core_plugins::loader",
+                    plugin = %plugin_root.display(),
+                    "plugin app config is missing an app id"
+                );
+                discovery.warnings.push(format!(
+                    "plugin app config {} is missing an app id",
+                    app_config_path.display()
+                ));
+                false
+            } else {
+                true
+            }
+        }));
+    }
+    discovery
+}
+
+#[derive(Debug, Default)]
+pub(in crate::loader) struct PluginAppDiscovery {
+    pub(in crate::loader) apps: Vec<AppDeclaration>,
+    pub(in crate::loader) warnings: Vec<String>,
+    pub(in crate::loader) retryable_failure: bool,
+}

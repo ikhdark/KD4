@@ -1,3 +1,5 @@
+//! The command tree and dispatching the selected subcommand.
+
 #![recursion_limit = "256"]
 
 use clap::Parser;
@@ -14,46 +16,11 @@ use codex_exec::Cli as ExecCli;
 use codex_execpolicy::ExecPolicyCheckCommand;
 
 use codex_utils_absolute_path::AbsolutePathBuf;
-use codex_utils_cli::ApprovalModeCliArg;
 use codex_utils_cli::CliConfigOverrides;
-use codex_utils_cli::ProfileV2Name;
-use codex_utils_cli::SharedCliOptions;
 use std::path::PathBuf;
 
-/// Like `println!`, but returns the write error instead of panicking. A reader
-/// such as `head` closing the pipe early is not a failure (see `write_plugin_list`).
-macro_rules! out_println {
-    () => {
-        $crate::write_stdout(format_args!("\n"))
-    };
-    ($($arg:tt)*) => {
-        $crate::write_stdout(format_args!("{}\n", format_args!($($arg)*)))
-    };
-}
-
-/// Like `print!`, with the same closed-pipe handling as `out_println!`.
-macro_rules! out_print {
-    ($($arg:tt)*) => {
-        $crate::write_stdout(format_args!($($arg)*))
-    };
-}
-
-fn write_stdout(args: std::fmt::Arguments<'_>) -> std::io::Result<()> {
-    use std::io::Write as _;
-    write_stdout_with(|stdout| stdout.write_fmt(args))
-}
-
-fn write_stdout_with(
-    write: impl FnOnce(&mut std::io::StdoutLock<'_>) -> std::io::Result<()>,
-) -> std::io::Result<()> {
-    use std::io::Write as _;
-    let mut stdout = std::io::stdout().lock();
-    match write(&mut stdout).and_then(|()| stdout.flush()) {
-        Err(error) if error.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
-        result => result,
-    }
-}
-
+#[macro_use]
+mod stdout;
 mod app_cmd;
 mod app_server_cmd;
 mod completion_cmd;
@@ -65,11 +32,11 @@ mod marketplace_cmd;
 mod mcp_cmd;
 mod parse;
 mod plugin_cmd;
+mod root_options;
 mod sandbox_setup;
 mod task_usage;
 
 use crate::app_server_cmd::AppServerCommand;
-use crate::app_server_cmd::app_server_subcommand_name;
 use crate::completion_cmd::CompletionCommand;
 use crate::completion_cmd::print_completion;
 use crate::debug_cmd::DebugCommand;
@@ -77,7 +44,6 @@ use crate::debug_cmd::DebugSubcommand;
 use crate::debug_cmd::run_debug_models_command;
 use crate::debug_cmd::run_debug_prompt_input_command;
 use crate::features_cmd::FeaturesCli;
-use crate::features_cmd::FeaturesSubcommand;
 use crate::mcp_cmd::McpCli;
 use crate::parse::FeatureToggles;
 use crate::parse::parse_multitool_cli;
@@ -85,9 +51,15 @@ use crate::plugin_cmd::PluginCli;
 use crate::plugin_cmd::PluginSubcommand;
 use doctor::DoctorCommand;
 
-use codex_config::LoaderOverrides;
-use codex_core::config::find_codex_home_async;
-use codex_core::config::resolve_profile_v2_config_path;
+use root_options::RootOptions;
+use root_options::inherit_exec_root_options;
+use root_options::loader_overrides_for_profile;
+use root_options::prepend_config_flags;
+use root_options::profile_v2_for_subcommand;
+use root_options::reject_root_strict_config_for_subcommand;
+use root_options::reject_strict_config_for_unsupported_subcommand;
+use stdout::write_stdout;
+use stdout::write_stdout_with;
 
 /// Codex CLI
 #[derive(Debug, Parser)]
@@ -118,34 +90,6 @@ struct MultitoolCli {
 
     #[clap(subcommand)]
     subcommand: Option<Subcommand>,
-}
-
-/// Runtime options accepted before a subcommand. Each subcommand's routing
-/// policy decides which of them it inherits.
-#[derive(Debug, Parser, Clone, Default)]
-struct RootOptions {
-    /// Error out when config.toml contains fields that are not recognized by this version of Codex.
-    #[arg(long = "strict-config", default_value_t = false)]
-    strict_config: bool,
-
-    #[clap(flatten)]
-    shared: SharedCliOptions,
-
-    /// Attach a literal image path without comma splitting (exec and debug prompt-input).
-    #[arg(long = "image-path", value_name = "FILE", num_args = 1)]
-    image_paths: Vec<PathBuf>,
-
-    /// Render this approval policy in `debug prompt-input`; not an approval switch for exec.
-    #[arg(long = "ask-for-approval", short = 'a')]
-    approval_policy: Option<ApprovalModeCliArg>,
-}
-
-impl std::ops::Deref for RootOptions {
-    type Target = SharedCliOptions;
-
-    fn deref(&self) -> &Self::Target {
-        &self.shared
-    }
 }
 
 #[derive(Debug, clap::Subcommand)]
@@ -214,81 +158,6 @@ enum Subcommand {
 
     /// Inspect feature flags.
     Features(FeaturesCli),
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct SubcommandRoutingPolicy {
-    strict_config_name: &'static str,
-    supports_profile: bool,
-    supports_strict_config: bool,
-}
-
-impl SubcommandRoutingPolicy {
-    const fn new(
-        command_name: &'static str,
-        supports_profile: bool,
-        supports_strict_config: bool,
-    ) -> Self {
-        Self {
-            strict_config_name: command_name,
-            supports_profile,
-            supports_strict_config,
-        }
-    }
-
-    const fn with_strict_config_name(mut self, strict_config_name: &'static str) -> Self {
-        self.strict_config_name = strict_config_name;
-        self
-    }
-}
-
-impl Subcommand {
-    /// Authoritative policy for root-option routing into a selected command.
-    fn routing_policy(&self) -> SubcommandRoutingPolicy {
-        match self {
-            Self::Exec(_) => SubcommandRoutingPolicy::new("exec", true, true),
-            Self::Login(_) => SubcommandRoutingPolicy::new("login", false, false),
-            Self::Logout(_) => SubcommandRoutingPolicy::new("logout", false, false),
-            Self::Mcp(_) => SubcommandRoutingPolicy::new("mcp", true, false),
-            Self::Plugin(_) => SubcommandRoutingPolicy::new("plugin", false, false),
-            Self::AppServer(app_server) => {
-                let name = app_server_subcommand_name(app_server.subcommand.as_ref());
-                SubcommandRoutingPolicy::new(name, false, app_server.subcommand.is_none())
-            }
-            Self::App(_) => SubcommandRoutingPolicy::new("app", false, false),
-            Self::Completion(_) => SubcommandRoutingPolicy::new("completion", false, false),
-            Self::Doctor(_) => SubcommandRoutingPolicy::new("doctor", false, true),
-            Self::TaskUsageRead { .. } => {
-                SubcommandRoutingPolicy::new("task-usage-read", true, true)
-            }
-            Self::Sandbox(_) => SubcommandRoutingPolicy::new("sandbox", true, false),
-            Self::Debug(DebugCommand { subcommand }) => {
-                let (name, supports_profile) = match subcommand {
-                    DebugSubcommand::Models => ("debug models", false),
-                    DebugSubcommand::PromptInput(_) => ("debug prompt-input", true),
-                };
-                SubcommandRoutingPolicy::new(name, supports_profile, false)
-                    .with_strict_config_name("debug")
-            }
-            Self::Execpolicy(ExecpolicyCommand { sub }) => {
-                let name = match sub {
-                    ExecpolicySubcommand::Check(_) => "execpolicy check",
-                };
-                SubcommandRoutingPolicy::new(name, false, false)
-                    .with_strict_config_name("execpolicy")
-            }
-            Self::Apply(_) => SubcommandRoutingPolicy::new("apply", false, false),
-            Self::StdioToUds(_) => SubcommandRoutingPolicy::new("stdio-to-uds", false, false),
-            Self::Features(FeaturesCli { sub }) => {
-                let name = match sub {
-                    FeaturesSubcommand::List => "features list",
-                    FeaturesSubcommand::Enable(_) => "features enable",
-                    FeaturesSubcommand::Disable(_) => "features disable",
-                };
-                SubcommandRoutingPolicy::new(name, false, false).with_strict_config_name("features")
-            }
-        }
-    }
 }
 
 #[derive(Debug, Parser)]
@@ -613,100 +482,5 @@ async fn cli_main(
         }
     }
 
-    Ok(())
-}
-
-fn profile_v2_for_subcommand<'a>(
-    root: &'a RootOptions,
-    subcommand: &Subcommand,
-) -> anyhow::Result<Option<&'a ProfileV2Name>> {
-    let Some(profile_v2) = root.config_profile_v2.as_ref() else {
-        return Ok(None);
-    };
-
-    if subcommand.routing_policy().supports_profile {
-        Ok(Some(profile_v2))
-    } else {
-        anyhow::bail!(
-            "--profile only applies to `codex exec`, `codex mcp`, `codex sandbox`, `codex debug prompt-input`, and `codex task-usage-read`."
-        )
-    }
-}
-
-async fn loader_overrides_for_profile(
-    profile_v2: Option<&ProfileV2Name>,
-) -> anyhow::Result<LoaderOverrides> {
-    match profile_v2 {
-        Some(profile_v2) => {
-            let codex_home = find_codex_home_async().await?;
-            Ok(LoaderOverrides {
-                user_config_path: Some(resolve_profile_v2_config_path(&codex_home, profile_v2)),
-                user_config_profile: Some(profile_v2.clone()),
-                ..Default::default()
-            })
-        }
-        None => Ok(LoaderOverrides::default()),
-    }
-}
-
-fn inherit_exec_root_options(exec: &mut ExecCli, root: &RootOptions) -> anyhow::Result<()> {
-    anyhow::ensure!(
-        root.approval_policy.is_none(),
-        "--ask-for-approval is not supported with exec; headless execution never prompts"
-    );
-    exec.shared.inherit_exec_root_options(&root.shared);
-    Ok(())
-}
-
-/// Prepend root-level overrides so they have lower precedence than
-/// CLI-specific ones specified after the subcommand (if any).
-fn prepend_config_flags(
-    subcommand_config_overrides: &mut CliConfigOverrides,
-    cli_config_overrides: CliConfigOverrides,
-) {
-    subcommand_config_overrides.prepend_root_overrides(cli_config_overrides);
-}
-
-fn reject_root_strict_config_for_subcommand(
-    strict_config: bool,
-    subcommand: &Option<Subcommand>,
-) -> anyhow::Result<()> {
-    if !strict_config {
-        return Ok(());
-    }
-
-    match unsupported_subcommand_name_for_strict_config(subcommand) {
-        Some(subcommand_name) => {
-            reject_strict_config_for_unsupported_subcommand(strict_config, subcommand_name)
-        }
-        None => Ok(()),
-    }
-}
-
-/// Return the selected subcommand name when a root-level `--strict-config`
-/// flag should be rejected after parsing.
-///
-/// `--strict-config` is parsed on the root CLI so wrappers can forward it into
-/// the selected command. Clap accepts that root flag before the dispatcher
-/// knows which subcommand the user selected, so unsupported subcommands need an
-/// explicit post-parse reject path.
-///
-/// `Some(...)` returns the user-facing command name fragment to embed in the
-/// rejection error, such as `mcp` or `app-server proxy`. `None` means the
-/// selected command is allowed to inherit root `--strict-config`.
-fn unsupported_subcommand_name_for_strict_config(
-    subcommand: &Option<Subcommand>,
-) -> Option<&'static str> {
-    let policy = subcommand.as_ref()?.routing_policy();
-    (!policy.supports_strict_config).then_some(policy.strict_config_name)
-}
-
-fn reject_strict_config_for_unsupported_subcommand(
-    strict_config: bool,
-    subcommand: &str,
-) -> anyhow::Result<()> {
-    if strict_config {
-        anyhow::bail!("`--strict-config` is not supported for `codex {subcommand}`");
-    }
     Ok(())
 }

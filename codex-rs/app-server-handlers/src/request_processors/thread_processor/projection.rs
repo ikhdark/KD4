@@ -18,6 +18,10 @@ use crate::request_processors::path_utils;
 use crate::request_processors::strip_user_message_prefix;
 use crate::request_processors::warn;
 use crate::request_processors::with_thread_spawn_agent_metadata;
+use crate::request_processors::Turn;
+use crate::request_processors::build_legacy_api_turns_from_rollout_items;
+use crate::request_processors::resolve_thread_status;
+use crate::request_processors::token_usage_replay::TokenUsageReplaySnapshot;
 
 pub(super) fn set_thread_name_from_title(thread: &mut Thread, title: String) {
     if title.trim().is_empty() || thread.preview.trim() == title.trim() {
@@ -194,4 +198,53 @@ pub(super) fn build_thread_from_loaded_snapshot(
         loaded_thread.rollout_path(),
         loaded_thread,
     )
+}
+
+pub(crate) fn populate_thread_turns_from_history(
+    thread: &mut Thread,
+    items: &[RolloutItem],
+    active_turn: Option<&Turn>,
+) -> std::result::Result<(), String> {
+    codex_rollout::ensure_rollout_source_integrity(items).map_err(|error| error.to_string())?;
+    let mut turns = build_legacy_api_turns_from_rollout_items(items);
+    if let Some(active_turn) = active_turn {
+        merge_turn_history_with_active_turn(&mut turns, active_turn.clone());
+    }
+    thread.turns = turns;
+    Ok(())
+}
+
+pub(in crate::request_processors) fn populate_thread_turns_from_history_with_token_usage(
+    thread: &mut Thread,
+    items: &[RolloutItem],
+) -> Option<TokenUsageReplaySnapshot> {
+    let (turns, token_usage_replay) =
+        crate::request_processors::token_usage_replay::build_turns_with_token_usage_replay(items);
+    let token_usage_snapshot = token_usage_replay.into_snapshot(&turns);
+    thread.turns = turns;
+    token_usage_snapshot
+}
+
+pub(in crate::request_processors) fn merge_turn_history_with_active_turn(turns: &mut Vec<Turn>, active_turn: Turn) {
+    turns.retain(|turn| turn.id != active_turn.id);
+    turns.push(active_turn);
+}
+
+pub(in crate::request_processors) fn set_thread_status_and_interrupt_stale_turns(
+    thread: &mut Thread,
+    loaded_status: ThreadStatus,
+    live_turn_id: Option<&str>,
+) {
+    let has_live_in_progress_turn = live_turn_id.is_some();
+    let loaded_status = match loaded_status {
+        ThreadStatus::Active { active_flags, .. }
+            if !has_live_in_progress_turn && active_flags.is_empty() =>
+        {
+            ThreadStatus::Idle
+        }
+        status => status,
+    };
+    let status = resolve_thread_status(loaded_status, has_live_in_progress_turn);
+    crate::request_processors::thread_processor::normalize_thread_turns_status(&mut thread.turns, live_turn_id);
+    thread.status = status;
 }

@@ -5,6 +5,13 @@ use codex_agent_task_store::Attempt;
 use codex_agent_task_store::AttemptAmendment;
 use codex_protocol::protocol::SessionSource;
 use tokio_util::sync::CancellationToken;
+use codex_agent_task_store::AgentTaskBinding;
+use codex_agent_task_store::AssignmentId;
+use codex_agent_task_store::AttemptId;
+use std::collections::HashMap;
+use std::sync::Arc;
+use super::AssignmentUpdate;
+use tracing::warn;
 
 impl TypedFollowupAttempt {
     // The store lookup is scoped by assignment. A live path alone cannot
@@ -426,4 +433,24 @@ impl AgentTaskCoordinator {
             bindings.by_agent_path.remove(&binding.agent_path);
         }
     }
+}
+
+/// Host-only identity of the typed attempt that authorized a follow-up.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+pub(crate) struct TypedFollowupAttempt {
+    pub(crate) assignment_id: AssignmentId,
+    pub(crate) attempt_id: AttemptId,
+}
+
+impl TypedFollowupAttempt {
+    pub(crate) fn matches(self, binding: &AgentTaskBinding) -> bool {
+        self.assignment_id == binding.assignment_id && self.attempt_id == binding.attempt_id
+    }
+}
+
+pub(crate) struct ActiveTypedFollowup {
+    pub(crate) binding: AgentTaskBinding,
+    // Drop the guard before releasing the indexed slot owner.
+    _guard: tokio::sync::OwnedMutexGuard<()>,
+    _update: AssignmentUpdate,
 }

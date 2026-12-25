@@ -31,6 +31,10 @@ use crate::request_processors::PluginShareUpdateTargetsResponse;
 use crate::request_processors::RemoteCatalogPluginShareSummary;
 use crate::request_processors::Result;
 use crate::request_processors::load_latest_config;
+use crate::error_code::internal_error;
+use super::super::AbsolutePathBuf;
+use super::super::MarketplacePluginSource;
+use super::super::PluginShareContext;
 
 fn validate_share_plugin_id(plugin_id: &str) -> Result<(), JSONRPCErrorError> {
     if !is_valid_remote_plugin_id(plugin_id) {
@@ -360,4 +364,53 @@ impl PluginRequestProcessor {
         let auth = self.auth_manager.auth().await;
         Ok((config, auth))
     }
+}
+
+pub(super) async fn load_shared_plugin_ids_by_local_path(
+    config: &Config,
+) -> Result<std::collections::BTreeMap<AbsolutePathBuf, String>, JSONRPCErrorError> {
+    let codex_home = config.codex_home.clone();
+    tokio::task::spawn_blocking(move || {
+        codex_core_plugins::remote::load_plugin_share_remote_ids_by_local_path(codex_home.as_path())
+    })
+    .await
+    .map_err(|err| internal_error(format!("plugin share mapping worker failed: {err}")))?
+    .map_err(|err| {
+        internal_error(format!(
+            "failed to load plugin share local path mapping: {err}"
+        ))
+    })
+}
+
+pub(super) fn share_context_for_source(
+    source: &MarketplacePluginSource,
+    shared_plugin_ids_by_local_path: &std::collections::BTreeMap<AbsolutePathBuf, String>,
+) -> Option<PluginShareContext> {
+    match source {
+        MarketplacePluginSource::Local { path } => shared_plugin_ids_by_local_path
+            .get(path)
+            .cloned()
+            .map(|remote_plugin_id| PluginShareContext {
+                remote_plugin_id,
+                remote_version: None,
+                discoverability: None,
+                share_url: None,
+                creator_account_user_id: None,
+                creator_name: None,
+                share_principals: None,
+            }),
+        MarketplacePluginSource::Git { .. } | MarketplacePluginSource::Npm { .. } => None,
+    }
+}
+
+pub(super) async fn load_share_context_for_source(
+    config: &Config,
+    source: &MarketplacePluginSource,
+) -> Result<Option<PluginShareContext>, JSONRPCErrorError> {
+    if !matches!(source, MarketplacePluginSource::Local { .. }) {
+        // Git/npm reads do not depend on the local-path mapping or its errors.
+        return Ok(None);
+    }
+    let mappings = load_shared_plugin_ids_by_local_path(config).await?;
+    Ok(share_context_for_source(source, &mappings))
 }

@@ -129,6 +129,7 @@ pub use codex_command_analysis::validation::full_dot_five_argv_refusal;
 mod validation_resources;
 mod validation_task;
 mod workspace_operation_gate;
+mod bounded_path_list;
 pub(crate) use codex_tools::FunctionCallError;
 
 pub async fn init_state_db(config: &config::Config) -> Option<StateDbHandle> {

@@ -13,7 +13,7 @@ use codex_utils_absolute_path::AbsolutePathBuf;
 use serde_json::Value;
 
 use super::common;
-use super::common::DecisionOutput;
+use crate::events::run_entries::DecisionOutput;
 use crate::engine::CommandShell;
 use crate::engine::ConfiguredHandler;
 use crate::engine::OncePerLimit;

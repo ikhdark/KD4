@@ -1,3 +1,5 @@
+//! The process handle: its signals, exit state, output capture and termination.
+
 use core::fmt;
 use std::io;
 
@@ -17,9 +19,21 @@ use tokio::task::AbortHandle;
 use tokio::task::JoinHandle;
 
 mod reconciliation;
+mod released_output;
 
 pub(crate) use reconciliation::retain_blocking_process_reconciliation;
 pub(crate) use reconciliation::retain_process_reconciliation;
+#[cfg(windows)]
+pub(crate) use reconciliation::require_tree_empty;
+pub(crate) use reconciliation::retain_terminator;
+pub(crate) use released_output::RELEASED_OUTPUT_DRAIN_TIMEOUT;
+pub(crate) use released_output::release_pty_handles;
+use reconciliation::reconcile_kill;
+use released_output::drain_released_pipe_readers;
+use released_output::drain_released_pty_reader;
+
+// Child modules log under this module's path, so existing log filters keep matching.
+const LOG_TARGET: &str = module_path!();
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProcessSignal {
@@ -113,71 +127,6 @@ impl fmt::Debug for PtyHandles {
 /// PTY handles shared by a session and the waiter that may release them once
 /// the root process exits.
 pub(crate) type SharedPtyHandles = Arc<StdMutex<Option<PtyHandles>>>;
-
-/// Bounds native output drain after root exit, including inherited write handles
-/// and a consumer that stops reading. An aborted producer leaves capture incomplete.
-pub(crate) const RELEASED_OUTPUT_DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
-
-/// Releases PTY handles without blocking the async executor.
-pub(crate) fn release_pty_handles(pty_handles: &StdMutex<Option<PtyHandles>>) {
-    let handles = pty_handles
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .take();
-    #[cfg(windows)]
-    if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-        // ClosePseudoConsole can wait for output to drain. Leave the async
-        // executor free to run the reader (or complete its cancellation).
-        if let Some(handles) = handles {
-            runtime.spawn_blocking(move || drop(handles));
-        }
-        return;
-    }
-    drop(handles);
-}
-
-/// Keep the authoritative native reader through EOF or an explicit bounded
-/// cutoff. Its producer receipt, not channel closure, certifies complete capture.
-fn drain_released_pty_reader(reader: JoinHandle<()>) {
-    let Ok(runtime) = tokio::runtime::Handle::try_current() else {
-        reader.abort();
-        return;
-    };
-    let abort = reader.abort_handle();
-    runtime.spawn(async move {
-        if tokio::time::timeout(RELEASED_OUTPUT_DRAIN_TIMEOUT, reader)
-            .await
-            .is_err()
-        {
-            abort.abort();
-        }
-    });
-}
-
-/// Reader custody is independent of the Windows job's process accounting:
-/// a tracked descendant may produce the last pipe bytes after the root exits,
-/// and a live descendant need not hold an output handle at all. Let the readers
-/// observe actual EOF within the existing native drain bound. The caller
-/// separately retains job control when descendants may still be alive.
-fn drain_released_pipe_readers(reader: JoinHandle<()>, streams: Vec<AbortHandle>) {
-    let Ok(runtime) = tokio::runtime::Handle::try_current() else {
-        reader.abort();
-        streams.iter().for_each(AbortHandle::abort);
-        return;
-    };
-    let deadline = tokio::time::Instant::now() + RELEASED_OUTPUT_DRAIN_TIMEOUT;
-    let abort = reader.abort_handle();
-    runtime.spawn(async move {
-        if tokio::time::timeout_at(deadline, reader).await.is_err() {
-            abort.abort();
-        }
-        // Keep the same drain deadline for any unfinished sibling stream.
-        if streams.iter().any(|stream| !stream.is_finished()) {
-            tokio::time::sleep_until(deadline).await;
-            streams.iter().for_each(AbortHandle::abort);
-        }
-    });
-}
 
 pub type StdinCloseResult = Result<(), (io::ErrorKind, String)>;
 pub type StdinCloseReceipt = tokio::sync::watch::Receiver<Option<StdinCloseResult>>;
@@ -743,55 +692,6 @@ impl Drop for ProcessHandle {
         }
         self.release_io();
     }
-}
-
-fn reconcile_kill(result: io::Result<()>, reported_failure: &mut bool) -> io::Result<()> {
-    match result {
-        Err(error) if error.kind() == io::ErrorKind::Unsupported => Ok(()),
-        Err(error) => {
-            if error.kind() != io::ErrorKind::WouldBlock && !*reported_failure {
-                log::warn!("process shutdown not confirmed; retaining cleanup owner: {error}");
-                *reported_failure = true;
-            }
-            Err(error)
-        }
-        Ok(()) => Ok(()),
-    }
-}
-
-#[cfg(windows)]
-pub(crate) fn require_tree_empty(result: io::Result<bool>) -> io::Result<()> {
-    if result? {
-        Ok(())
-    } else {
-        Err(io::ErrorKind::WouldBlock.into())
-    }
-}
-
-pub(crate) fn retain_terminator(killer: Box<dyn ChildTerminator>) {
-    let mut killer = Some(killer);
-    let mut reported_failure = false;
-    retain_process_reconciliation(
-        "codex-tree-cleanup",
-        move || {
-            match killer.as_mut().and_then(|killer| killer.try_kill()) {
-                Some(result) => reconcile_kill(result, &mut reported_failure),
-                None => {
-                    if let Some(mut killer) = killer.take() {
-                        retain_blocking_process_reconciliation(
-                            "codex-driver-tree-cleanup",
-                            move || reconcile_kill(killer.kill(), &mut reported_failure),
-                            |error| log::error!("could not schedule driver tree cleanup; terminator retained: {error}"),
-                        );
-                    }
-                    Ok(())
-                }
-            }
-        },
-        |error| log::error!(
-            "could not start tree cleanup reconciliation; shutdown uncertain, terminator retained: {error}"
-        ),
-    );
 }
 
 /// Return value from PTY or pipe spawn helpers.

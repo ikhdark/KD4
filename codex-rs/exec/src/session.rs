@@ -1,5 +1,7 @@
 //! Execute one in-process session, from client startup through interruptible shutdown.
 
+mod interrupts;
+
 use codex_app_server_client::DEFAULT_IN_PROCESS_CHANNEL_CAPACITY;
 use codex_app_server_client::EnvironmentManager;
 use codex_app_server_client::ExecServerRuntimePaths;
@@ -47,6 +49,9 @@ use crate::thread_lifecycle::session_configured_from_thread_resume_response;
 use crate::thread_lifecycle::session_configured_from_thread_start_response;
 use crate::thread_lifecycle::thread_resume_params_from_config;
 use crate::thread_lifecycle::thread_start_params_from_config;
+pub(super) use interrupts::ExecForcedShutdown;
+use interrupts::ExecInterrupts;
+use interrupts::PendingInterrupt;
 
 /// Desktop publish/restart prompt (`publishLocalCodex`) from the app-server's
 /// runtime provenance; exec has no Desktop build to publish.
@@ -67,87 +72,6 @@ fn json_stream_opt_out_methods(json_mode: bool, json_progress: bool) -> Vec<Stri
     ]
     .map(str::to_string)
     .to_vec()
-}
-
-type PendingInterrupt = std::pin::Pin<
-    Box<dyn std::future::Future<Output = Result<TurnInterruptResponse, String>> + Send>,
->;
-
-#[derive(Debug)]
-pub(super) struct ExecForcedShutdown(String);
-
-impl std::fmt::Display for ExecForcedShutdown {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str(&self.0)
-    }
-}
-
-impl std::error::Error for ExecForcedShutdown {}
-
-#[derive(Default)]
-struct ExecInterrupts {
-    requested: bool,
-    channel_closed: bool,
-    interrupt_dispatched: bool,
-    pending: Option<PendingInterrupt>,
-    deadline: Option<tokio::time::Instant>,
-    forced: Option<String>,
-}
-
-impl ExecInterrupts {
-    /// All post-listener waits share the same deadline. If the first signal
-    /// arrives during turn/start, arm the deadline immediately; dispatch
-    /// turn/interrupt once the newly reserved ID is known.
-    async fn wait_for<T>(
-        &mut self,
-        operation: impl std::future::Future<Output = T>,
-        interrupt_rx: &mut mpsc::Receiver<()>,
-        mut request_interrupt: impl FnMut() -> Option<PendingInterrupt>,
-    ) -> Result<T, String> {
-        if let Some(reason) = &self.forced {
-            return Err(reason.clone());
-        }
-        tokio::pin!(operation);
-        let reason = loop {
-            if self.requested && !self.interrupt_dispatched
-                && let Some(request) = request_interrupt()
-            {
-                self.interrupt_dispatched = true;
-                self.pending = Some(request);
-            }
-            tokio::select! {
-                biased;
-                _ = async {
-                    match self.deadline {
-                        Some(deadline) => tokio::time::sleep_until(deadline).await,
-                        None => std::future::pending().await,
-                    }
-                } => break "interruption deadline expired; turn or shutdown settlement remains unconfirmed",
-                signal = interrupt_rx.recv(), if !self.channel_closed => {
-                    if signal.is_none() {
-                        self.channel_closed = true;
-                    } else if self.requested {
-                        break "second interrupt requested forced shutdown; turn or shutdown settlement remains unconfirmed";
-                    } else {
-                        self.requested = true;
-                        self.deadline = Some(tokio::time::Instant::now() + std::time::Duration::from_secs(10));
-                    }
-                }
-                result = async {
-                    match self.pending.as_mut() {
-                        Some(interrupt) => interrupt.await,
-                        None => std::future::pending().await,
-                    }
-                }, if self.pending.is_some() => {
-                    self.pending = None;
-                    if let Err(error) = result { warn!(target: crate::EXEC_LOG_TARGET, "turn/interrupt failed: {error}"); }
-                }
-                result = &mut operation => return Ok(result),
-            }
-        };
-        self.forced = Some(reason.to_owned());
-        Err(reason.to_owned())
-    }
 }
 
 /// Returns whether the turn failed after its failure was reported, so the caller

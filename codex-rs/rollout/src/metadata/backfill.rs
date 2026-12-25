@@ -1,3 +1,11 @@
+//! Runs one leased backfill pass.
+
+pub(super) mod discovery;
+pub(super) mod lease_heartbeat;
+pub(super) mod memo;
+mod pass_metrics;
+pub(super) mod rollout_read;
+
 use crate::state_integration::normalize_cwd_for_state_db;
 use codex_state::BackfillState;
 use codex_state::BackfillStats;
@@ -17,23 +25,23 @@ use tracing::warn;
 
 use super::BackfillDiscovery;
 use super::BackfillHeartbeat;
-use super::BackfillMemo;
+use crate::metadata::backfill::memo::BackfillMemo;
 use super::BackfillMemoEntry;
 use super::BackfillMemoOutcome;
 use super::BackfillMemoStatus;
-use super::BackfillPassReport;
 use super::BackfillRead;
 use super::BackfillReadScope;
 use super::BackfillReadStop;
-use super::PassRemainder;
+use crate::metadata::backfill::memo::PassRemainder;
 use super::apply_backfill_memo_updates;
 use super::backfill_source_version;
 use super::file_modified_time_utc;
 use super::finish_backfill_read;
 use super::prepare_reconciliation_source_fence;
-use super::scan::is_repairable_payload_gap;
-use super::scan::unsupported_rollout_dependencies;
 use super::start_backfill_read;
+use memo::observed_outcome;
+use pass_metrics::BackfillMetricStatus;
+use pass_metrics::finish_backfill_timer;
 
 const BACKFILL_BATCH_SIZE: usize = 200;
 /// Concurrent rollout reads within one pass; capped so a cold corpus scan cannot
@@ -42,66 +50,6 @@ const MAX_CONCURRENT_BACKFILL_READS: usize = 8;
 
 /// How much a killed worker can lose. Short processes must still add up to full coverage.
 const BACKFILL_CHECKPOINT_INTERVAL: std::time::Duration = std::time::Duration::from_secs(2);
-
-enum BackfillMetricStatus {
-    Upserted,
-    Failed,
-    Success,
-    PartialFailure,
-}
-
-impl BackfillMetricStatus {
-    fn tag(self) -> (&'static str, &'static str) {
-        let value = match self {
-            Self::Upserted => "upserted",
-            Self::Failed => "failed",
-            Self::Success => "success",
-            Self::PartialFailure => "partial_failure",
-        };
-        ("status", value)
-    }
-}
-
-fn finish_backfill_timer(timer: codex_otel::Timer, stats: Option<&BackfillStats>) {
-    let tag = stats.map(|stats| {
-        match (stats.failed, stats.upserted) {
-            (0, _) => BackfillMetricStatus::Success,
-            (_, 0) => BackfillMetricStatus::Failed,
-            _ => BackfillMetricStatus::PartialFailure,
-        }
-        .tag()
-    });
-    if let Err(error) = timer.finish(tag.as_slice()) {
-        tracing::error!(target: super::LOG_TARGET, %error, "backfill duration metric failed");
-    }
-}
-
-// Revoke coverage and remember the read from the same classification. A
-// transient I/O error proves no gap and must not become a reusable outcome.
-fn observed_outcome(
-    extraction: Result<&codex_state::ExtractionOutcome, &anyhow::Error>,
-    gap_dependencies: Option<Vec<crate::PayloadDependencyVersion>>,
-) -> Option<BackfillMemoOutcome> {
-    match extraction {
-        Ok(outcome) if outcome.unresolved_payloads != 0 => {
-            Some(BackfillMemoOutcome::PayloadGap(gap_dependencies))
-        }
-        Ok(outcome) if !outcome.has_canonical_session_meta => {
-            Some(BackfillMemoOutcome::MissingCanonicalMetadata)
-        }
-        Ok(_) => Some(BackfillMemoOutcome::Settled),
-        Err(error) if error.downcast_ref::<std::io::Error>()
-            .is_none_or(|error| error.kind() == std::io::ErrorKind::InvalidData) =>
-        {
-            Some(BackfillMemoOutcome::MissingCanonicalMetadata)
-        }
-        Err(error) if is_repairable_payload_gap(error) => {
-            Some(BackfillMemoOutcome::PayloadGap(gap_dependencies))
-        }
-        Err(error) => unsupported_rollout_dependencies(error)
-            .map(|dependencies| BackfillMemoOutcome::Unsupported(dependencies.to_vec())),
-    }
-}
 
 /// Backfill rollout metadata into SQLite under the shared worker lease.
 ///
@@ -620,4 +568,17 @@ pub(crate) async fn backfill_sessions_until(
         .await;
     }
     report
+}
+
+/// The lease normally outlives a bounded pass. Keep it live while that pass owns
+/// the claim, even when a slow operation has not yielded to the pass deadline.
+pub(crate) const BACKFILL_LEASE_SECONDS: i64 = 30;
+
+/// Work done by one backfill pass.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct BackfillPassReport {
+    /// Rollouts whose history this pass read.
+    pub(crate) extracted: usize,
+    /// Rollouts whose earlier outcome was kept because nothing it read changed.
+    pub(crate) unchanged: usize,
 }

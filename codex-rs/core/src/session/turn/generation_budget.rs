@@ -3,7 +3,7 @@
 //! The parent owns sampling and completion; this state distinguishes regular,
 //! explicitly terminal and exhausted requests without imposing a generation cap.
 
-use super::emit_status_affecting_turn_error;
+use crate::session::turn_failure::emit_status_affecting_turn_error;
 use crate::session::session::Session;
 use crate::session::turn_context::TurnContext;
 use crate::session::turn_execution::GenerationRequestDisposition;

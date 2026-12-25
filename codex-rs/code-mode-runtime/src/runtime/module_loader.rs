@@ -1,10 +1,20 @@
+//! Evaluating the cell's main module.
+
+mod compile_errors;
+
 use codex_code_mode_protocol::FunctionCallOutputContentItem;
 use codex_code_mode_protocol::REGEX_ESCAPES_CORRECTED_NOTICE;
-use serde_json::Value as JsonValue;
 
 use super::RuntimeState;
-use super::value::json_to_v8;
 use super::value::value_to_error_text;
+pub(super) use crate::runtime::host_response::resolve_notification_response;
+pub(super) use crate::runtime::host_response::resolve_tool_response;
+use compile_errors::compile_error_hint;
+use compile_errors::compile_error_location;
+use compile_errors::missing_closer;
+
+// Child modules log under this module's path, so existing log filters keep matching.
+pub(super) const LOG_TARGET: &str = module_path!();
 
 const INVALID_REGEX: &str = "SyntaxError: Invalid regular expression: ";
 
@@ -132,244 +142,11 @@ fn compile_with_single_escapes<'s>(
     None
 }
 
-/// Verify a local diagnostic with the same parser, not a bracket counter
-/// (strings, regex literals and template expressions have different rules).
-/// Never instantiate a candidate or silently choose between valid edits.
-fn missing_closer(
-    scope: &mut v8::PinScope<'_, '_>,
-    source: &str,
-    offset: usize,
-    error: &str,
-) -> Option<char> {
-    let token = match error.lines().next()? {
-        "SyntaxError: Unexpected token ')'" => ')',
-        "SyntaxError: Unexpected token ']'" => ']',
-        "SyntaxError: Unexpected token '}'" => '}',
-        _ => return None,
-    };
-    if source.len() > 128 * 1024 {
-        return None;
-    }
-    let mut units = source.encode_utf16().collect::<Vec<_>>();
-    if units.get(offset).copied()? != token as u16 {
-        return None;
-    }
-    units.insert(offset, 0);
-    let mut found = None;
-    for closing in [')', ']', '}'] {
-        if closing == token {
-            continue;
-        }
-        units[offset] = closing as u16;
-        let tc = std::pin::pin!(v8::TryCatch::new(scope));
-        let mut tc = tc.init();
-        let candidate = v8::String::new_from_two_byte(&tc, &units, v8::NewStringType::Normal)?;
-        let origin = script_origin(&mut tc, "exec_main.mjs").ok()?;
-        let mut candidate = v8::script_compiler::Source::new(candidate, Some(&origin));
-        if v8::script_compiler::compile_module(&tc, &mut candidate).is_some()
-            && found.replace(closing).is_some()
-        {
-            return None;
-        }
-    }
-    found
-}
-
-fn compile_error_hint(message: &str) -> Option<&'static str> {
-    if message == "SyntaxError: Illegal return statement" {
-        return Some("This cell is an ES module. Use if/else to guard the remaining work, or return inside an awaited async function.");
-    }
-    // Literals with one possible reading have already compiled. Explain the rest
-    // from V8's diagnostic without rewriting or re-evaluating the cell.
-    let regex = message.strip_prefix(INVALID_REGEX)?;
-    match regex {
-        _ if regex == "missing /" || regex.contains(r"\\[") => Some(
-            r"Check the closing / and any open character class. In a regex literal, \[ matches [; \\[ can open a class that hides the closing /.",
-        ),
-        _ if regex.contains(r"\\(") || regex.contains(r"\\)") => Some(
-            r"In a regex literal, \( and \) match parentheses. Outside a class, \\( matches a backslash and opens a group.",
-        ),
-        _ if regex.ends_with("(/: Unterminated group") => Some(
-            r"Check the / after the opening parenthesis. An unescaped / ends a regex literal; use \/\/ to match //.",
-        ),
-        _ => None,
-    }
-}
-
-/// `exec_main.mjs:line:column` plus a bounded excerpt of the line with a caret.
-fn compile_error_location(line: usize, utf16_column: usize, source: &str) -> String {
-    const CONTEXT_CHARS: usize = 80;
-    // Find the reported line in the existing source using JavaScript line
-    // terminators. CRLF is one terminator. Don't scan past the visible suffix.
-    let is_line_end = |ch| matches!(ch, '\r' | '\n' | '\u{2028}' | '\u{2029}');
-    let mut source_chars = source.chars().peekable();
-    for _ in 1..line {
-        match source_chars.find(|&ch| is_line_end(ch)) {
-            Some('\r') if source_chars.peek() == Some(&'\n') => {
-                source_chars.next();
-            }
-            Some(_) => {}
-            None => break,
-        }
-    }
-    let mut chars = source_chars.take_while(|&ch| !is_line_end(ch)).peekable();
-    // Keep V8's UTF-16 location and align the caret to a complete scalar,
-    // including when the reported column falls inside a surrogate pair.
-    let mut remaining = utf16_column;
-    let mut prefix = std::collections::VecDeque::with_capacity(CONTEXT_CHARS);
-    while let Some(&ch) = chars.peek() {
-        let Some(next) = remaining.checked_sub(ch.len_utf16()) else {
-            break;
-        };
-        remaining = next;
-        chars.next();
-        if prefix.len() == CONTEXT_CHARS {
-            prefix.pop_front();
-        }
-        prefix.push_back(ch);
-    }
-    let caret = " ".repeat(prefix.len());
-    let excerpt: String = prefix.into_iter().chain(chars.take(CONTEXT_CHARS)).collect();
-    format!(
-        "\n    at exec_main.mjs:{line}:{}\n{excerpt}\n{caret}^",
-        utf16_column + 1,
-    )
-}
-
 pub(super) fn exit_requested(scope: &v8::PinScope<'_, '_>) -> bool {
     scope
         .get_slot::<RuntimeState>()
         .map(|state| state.exit_requested)
         .unwrap_or(false)
-}
-
-#[derive(Debug)]
-pub(super) enum ToolResponseSettlement {
-    Completed,
-    Failed,
-    CompletedAfterDeadline,
-}
-
-pub(super) fn resolve_tool_response(
-    scope: &mut v8::PinScope<'_, '_>,
-    id: String,
-    response: Result<JsonValue, String>,
-    completed_result: Option<JsonValue>,
-) -> Result<Option<(String, ToolResponseSettlement)>, String> {
-    let (resolver, tool_name) = {
-        let state = scope
-            .get_slot_mut::<RuntimeState>()
-            .ok_or_else(|| RuntimeState::UNAVAILABLE.to_string())?;
-        state.pending_tool_calls.remove(&id)
-    }
-    .ok_or_else(|| format!("unknown tool call `{id}`"))?;
-    if let Some(state) = scope.get_slot_mut::<RuntimeState>() {
-        state.causal.result_received();
-    }
-    let transport_success = response.is_ok();
-    let completed_after_deadline = completed_result.is_some();
-    tracing::info!(
-        event.name = "codex.code_mode_nested_tool.runtime_receipt",
-        runtime_tool_call_id = %id,
-        tool_name = %tool_name,
-        transport_success,
-        "runtime received nested result before resolving JavaScript promise"
-    );
-
-    let tc = std::pin::pin!(v8::TryCatch::new(scope));
-    let mut tc = tc.init();
-    let resolver = v8::Local::new(&tc, &resolver);
-    let settled = match response {
-        Ok(result) => {
-            let value = super::output_projection::tool_result_to_v8(&mut tc, &result, &tool_name, &id)?;
-            resolver.resolve(&tc, value)
-        }
-        Err(error_text) => {
-            let value = super::value::error_value(&mut tc, &error_text);
-            if let Some(result) = completed_result {
-                // A late receipt is not evidence of rollback. Keep exact
-                // completed evidence on the same canonical Error.results path
-                // used by graph recovery, without reporting timely success.
-                let results = serde_json::json!({"completed": {
-                    "status": super::receipt_status::BatchStatus::Rejected, "value": result,
-                    "reason": "completed after the nested deadline", "retry_safe": false
-                }});
-                let results = json_to_v8(&mut tc, &results)
-                    .ok_or_else(|| "failed to serialize late tool evidence".to_string())?;
-                let key = v8::String::new(&tc, "results")
-                    .ok_or_else(|| "failed to allocate late evidence key".to_string())?;
-                let object = value.to_object(&tc)
-                    .ok_or_else(|| "failed to construct late tool error".to_string())?;
-                if object.create_data_property(&tc, key.into(), results) != Some(true) {
-                    return Err("failed to attach completed evidence to late tool error".to_string());
-                }
-            }
-            resolver.reject(&tc, value)
-        }
-    };
-    if tc.has_caught() {
-        return Err(tc
-            .exception()
-            .map(|exception| value_to_error_text(&mut tc, exception))
-            .unwrap_or_else(|| super::value::UNKNOWN_EXCEPTION.to_string()));
-    }
-    if settled != Some(true) {
-        return Ok(None);
-    }
-    if codex_protocol::timing::observations::enabled() {
-        let _ = codex_protocol::timing::observations::record("nested_promise_settled", "", "", &id,
-            serde_json::json!({"transport_success":transport_success, "completed_after_deadline":completed_after_deadline,
-                "shared_ns":codex_code_mode_protocol::shared_monotonic_now()}));
-    }
-    tracing::info!(
-        event.name = "codex.code_mode_nested_tool.promise_settled",
-        runtime_tool_call_id = %id,
-        tool_name = %tool_name,
-        "nested result promise settled; JavaScript continuation has not yet run"
-    );
-    let outcome = if transport_success {
-        ToolResponseSettlement::Completed
-    } else if completed_after_deadline {
-        ToolResponseSettlement::CompletedAfterDeadline
-    } else {
-        ToolResponseSettlement::Failed
-    };
-    Ok(Some((id, outcome)))
-}
-
-pub(super) fn resolve_notification_response(
-    scope: &mut v8::PinScope<'_, '_>,
-    id: &str,
-    response: Result<(), String>,
-) -> Result<(), String> {
-    let resolver = {
-        let state = scope
-            .get_slot_mut::<RuntimeState>()
-            .ok_or_else(|| RuntimeState::UNAVAILABLE.to_string())?;
-        state.pending_notifications.remove(id)
-    }
-    .ok_or_else(|| format!("unknown notification `{id}`"))?;
-
-    let tc = std::pin::pin!(v8::TryCatch::new(scope));
-    let mut tc = tc.init();
-    let resolver = v8::Local::new(&tc, &resolver);
-    match response {
-        Ok(()) => {
-            let value = v8::undefined(&tc);
-            resolver.resolve(&tc, value.into());
-        }
-        Err(error_text) => {
-            let value = super::value::error_value(&mut tc, &error_text);
-            resolver.reject(&tc, value);
-        }
-    }
-    if tc.has_caught() {
-        return Err(tc
-            .exception()
-            .map(|exception| value_to_error_text(&mut tc, exception))
-            .unwrap_or_else(|| super::value::UNKNOWN_EXCEPTION.to_string()));
-    }
-    Ok(())
 }
 
 fn script_origin<'s>(

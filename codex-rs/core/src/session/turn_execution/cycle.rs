@@ -2,21 +2,16 @@
 
 use std::sync::atomic::Ordering;
 
-use codex_protocol::protocol::TurnTimingGenerationPurpose;
 use serde_json::Value;
 use sha2::Digest;
 use sha2::Sha256;
 
-use super::DeterministicCycle;
-use super::DeterministicCycleKind;
-use super::SamplingRequestBaselines;
-use super::SamplingRequestSettledState;
 use super::SamplingRequestSignalCollector;
 use super::SamplingRequestSignalState;
-use super::SamplingToolOutcome;
 use super::SamplingToolOutcomeKind;
 use super::StructuredActionClass;
 use super::tool_outcomes::serialized_evidence_identity;
+use std::sync::OnceLock;
 
 impl SamplingRequestSignalState {
     /// Count nested actions in place of their direct exec wrappers.
@@ -240,73 +235,6 @@ impl SamplingRequestSignalCollector {
             .is_wait_only()
     }
 
-    pub(super) fn generation_purpose(
-        &self,
-        baselines: &SamplingRequestBaselines,
-        settled: &SamplingRequestSettledState,
-        has_pending_input: bool,
-        deterministic_protocol_fallback: bool,
-    ) -> Option<TurnTimingGenerationPurpose> {
-        let state = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let observed_failure = state
-            .outcomes
-            .iter()
-            .any(SamplingToolOutcome::is_failure_evidence);
-        let observed_new_failure = state
-            .outcomes
-            .iter()
-            .any(|outcome| outcome.is_failure_evidence() && !outcome.failure_diagnosis_reused);
-        // Mixed generations use the protocol's conservative precedence. The
-        // initial/compaction cases are selected by the caller before this
-        // post-tool classifier runs. Commands proven read-only at admission
-        // still advance `mutation_revision` for invalidation, not this label.
-        // Unknown shell effects also invalidate caches without labeling the
-        // following request as implementation or repair.
-        if has_pending_input {
-            Some(TurnTimingGenerationPurpose::InitialReasoning)
-        } else if state.saw_mutation
-            || settled.attributed_mutation_revision > baselines.attributed_mutation_revision
-            || settled.command_mutation_intent_revision > baselines.command_mutation_intent_revision
-        {
-            Some(if observed_failure {
-                TurnTimingGenerationPurpose::Repair
-            } else {
-                TurnTimingGenerationPurpose::ImplementationDecision
-            })
-        } else if state.saw_validation {
-            Some(if observed_new_failure {
-                TurnTimingGenerationPurpose::FailureDiagnosis
-            } else {
-                TurnTimingGenerationPurpose::ValidationInterpretation
-            })
-        } else if state.saw_coordination {
-            Some(TurnTimingGenerationPurpose::Coordination)
-        } else if state.is_wait_only() {
-            Some(TurnTimingGenerationPurpose::Wait)
-        } else if observed_new_failure {
-            Some(TurnTimingGenerationPurpose::FailureDiagnosis)
-        } else if state.saw_artifact_read
-            || state.saw_canonical_artifact_requirement
-            || state
-                .structured_actions
-                .values()
-                .any(|action| action.class == StructuredActionClass::BroadSource)
-        {
-            Some(TurnTimingGenerationPurpose::ArtifactContinuation)
-        } else if state.registered_count > 0 {
-            // Every successful tool result is new model-visible evidence even
-            // when it does not fall into a more specific workflow class.
-            Some(TurnTimingGenerationPurpose::ArtifactContinuation)
-        } else if deterministic_protocol_fallback {
-            Some(TurnTimingGenerationPurpose::TerminalCompletionReasoning)
-        } else {
-            None
-        }
-    }
-
     /// Cardinality is independent of fingerprint presence: a known empty list
     /// has a valid fingerprint, while an incomplete observation is unknown.
     pub(crate) fn has_no_structured_actions(&self) -> bool {
@@ -345,5 +273,63 @@ impl SamplingRequestSignalCollector {
                 .map(|action| action.identity.as_str())
                 .collect::<Vec<_>>(),
         )
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum DeterministicCycleKind {
+    Empty,
+    ToolFailure,
+    NestedToolFailure,
+    ResidualToolContinuation,
+    BroadSourcePass,
+    StructuredToolPass,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct DeterministicCycle {
+    pub(super) key: String,
+    pub(super) kind: DeterministicCycleKind,
+    failure_only: bool,
+    pub(super) failure_fingerprint: Option<String>,
+    pub(super) repeated_failure: Option<(String, String)>,
+    pub(super) failure_recovery: Option<Value>,
+}
+
+/// Shared only while consuming one settled request, never across tool execution.
+pub(crate) struct SamplingRequestAnalysis<'a> {
+    pub(super) collector: &'a SamplingRequestSignalCollector,
+    pub(super) cycle: OnceLock<Option<DeterministicCycle>>,
+}
+
+impl SamplingRequestAnalysis<'_> {
+    pub(super) fn deterministic_cycle(&self) -> Option<&DeterministicCycle> {
+        self.cycle
+            .get_or_init(|| {
+                let mut cycle = self.collector.deterministic_cycle()?;
+                // A failure is evidence about its action, independent of what
+                // else the enclosing script printed. Never hide such a repeat.
+                match cycle.kind {
+                    DeterministicCycleKind::ToolFailure
+                    | DeterministicCycleKind::NestedToolFailure
+                    | DeterministicCycleKind::Empty => return Some(cycle),
+                    DeterministicCycleKind::BroadSourcePass
+                    | DeterministicCycleKind::StructuredToolPass
+                    | DeterministicCycleKind::ResidualToolContinuation => {}
+                }
+                let mut views = self.collector.state.lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .nested_source_views()
+                    .into_values()
+                    .collect::<Option<Vec<_>>>()?;
+                if !views.is_empty() {
+                    // Keep source/view bindings and multiplicity across reordering.
+                    views.sort_unstable();
+                    cycle.key.push_str(":views:");
+                    cycle.key.push_str(&serialized_evidence_identity(&views)?);
+                }
+                Some(cycle)
+            })
+            .as_ref()
     }
 }

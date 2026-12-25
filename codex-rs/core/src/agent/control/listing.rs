@@ -1,5 +1,14 @@
 use super::*;
 use tokio_util::task::AbortOnDropHandle;
+use codex_protocol::ThreadId;
+use codex_protocol::error::Result as CodexResult;
+use crate::agent::AgentStatus;
+use crate::agent::registry::AgentMetadata;
+use serde::Serialize;
+use std::collections::HashMap;
+use std::collections::HashSet;
+use std::sync::Arc;
+use super::AgentControl;
 
 impl AgentControl {
     pub(crate) async fn list_live_agent_subtree_thread_ids(
@@ -256,5 +265,127 @@ impl AgentControl {
         }
 
         Ok((agents, task_snapshots))
+    }
+}
+
+pub(super) const ROOT_LAST_TASK_MESSAGE: &str = "Main thread";
+
+pub(super) fn format_subagent_context_line(
+    agent_reference: &str,
+    agent_nickname: Option<&str>,
+) -> String {
+    match agent_nickname.filter(|nickname| !nickname.is_empty()) {
+        Some(agent_nickname) => format!("- {agent_reference}: {agent_nickname}"),
+        None => format!("- {agent_reference}"),
+    }
+}
+
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub(crate) struct ListedAgent {
+    pub(crate) agent_name: String,
+    pub(crate) agent_status: Arc<AgentStatus>,
+    #[serde(skip)]
+    pub(crate) cold_report_revision: Option<super::super::status::ColdAgentReportRevision>,
+    pub(crate) last_task_message: Option<String>,
+    pub(crate) runtime_loaded: bool,
+}
+
+pub(crate) enum AgentReportIdentity {
+    // Loaded actors already own their immutable status snapshots.
+    Loaded(std::sync::Weak<AgentStatus>),
+    // Store the sealed outcome inputs, not the reconstructed report body.
+    Cold(super::super::status::ColdAgentReportRevision),
+}
+
+impl AgentReportIdentity {
+    pub(crate) fn matches(
+        &self,
+        current: &Arc<AgentStatus>,
+        cold_revision: Option<&super::super::status::ColdAgentReportRevision>,
+    ) -> bool {
+        match self {
+            Self::Loaded(previous) => previous.as_ptr() == Arc::as_ptr(current),
+            Self::Cold(previous) => cold_revision == Some(previous),
+        }
+    }
+}
+
+pub(crate) struct AgentReportSnapshot {
+    pub(crate) reports: Vec<(String, AgentReportIdentity)>,
+    pub(crate) call_id: String,
+    pub(crate) bytes: u64,
+    pub(crate) sha256: String,
+}
+
+impl AgentControl {
+    pub(super) async fn open_thread_spawn_children(
+        &self,
+        parent_thread_id: ThreadId,
+    ) -> CodexResult<Vec<(ThreadId, AgentMetadata)>> {
+        let mut children_by_parent = self
+            .live_thread_spawn_children(Some(parent_thread_id))
+            .await?;
+        Ok(children_by_parent
+            .remove(&parent_thread_id)
+            .unwrap_or_default())
+    }
+
+    async fn live_thread_spawn_children(
+        &self,
+        requested_parent: Option<ThreadId>,
+    ) -> CodexResult<HashMap<ThreadId, Vec<(ThreadId, AgentMetadata)>>> {
+        let state = self.upgrade()?;
+        let mut children_by_parent = HashMap::<ThreadId, Vec<(ThreadId, AgentMetadata)>>::new();
+
+        let mut edges = state
+            .list_live_thread_spawn_edges()
+            .await
+            .into_iter()
+            .collect::<HashSet<_>>();
+        edges.extend(self.state.known_spawn_edges());
+        let edges = edges
+            .into_iter()
+            .filter(|(parent, _)| requested_parent.is_none_or(|requested| requested == *parent))
+            .collect::<Vec<_>>();
+        let child_ids = edges.iter().map(|(_, child)| *child).collect();
+        let mut metadata = self.state.agent_metadata_for_threads(&child_ids);
+        for (parent_thread_id, child_thread_id) in edges {
+            children_by_parent
+                .entry(parent_thread_id)
+                .or_default()
+                .push((
+                    child_thread_id,
+                    metadata.remove(&child_thread_id).unwrap_or(AgentMetadata {
+                        agent_id: Some(child_thread_id),
+                        ..Default::default()
+                    }),
+                ));
+        }
+
+        for children in children_by_parent.values_mut() {
+            children.sort_by(|left, right| {
+                left.1
+                    .agent_path
+                    .as_deref()
+                    .unwrap_or_default()
+                    .cmp(right.1.agent_path.as_deref().unwrap_or_default())
+                    .then_with(|| left.0.to_string().cmp(&right.0.to_string()))
+            });
+        }
+
+        Ok(children_by_parent)
+    }
+
+    pub(super) async fn live_thread_spawn_descendants(
+        &self,
+        root_thread_id: ThreadId,
+    ) -> CodexResult<Vec<ThreadId>> {
+        Ok(self
+            .upgrade()?
+            .reconciled_agent_subtree(root_thread_id, Some(&self.state))
+            .await?
+            .into_iter()
+            .skip(1)
+            .collect())
     }
 }

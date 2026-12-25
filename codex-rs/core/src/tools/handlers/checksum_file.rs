@@ -1,3 +1,7 @@
+//! The checksum_file tool.
+
+mod source_checksum;
+
 use std::collections::BTreeMap;
 
 use codex_protocol::tool_failure::ToolFailure;
@@ -7,7 +11,6 @@ use codex_tools::JsonToolOutput;
 use codex_tools::ResponsesApiTool;
 use codex_tools::ToolName;
 use codex_tools::ToolSpec;
-use codex_utils_path_uri::PathUriParseError;
 use serde::Deserialize;
 use serde_json::json;
 
@@ -16,10 +19,14 @@ use crate::tools::context::ToolInvocation;
 use crate::tools::context::ToolPayload;
 use crate::tools::context::boxed_tool_output;
 use crate::tools::handlers::parse_arguments;
-use crate::tools::handlers::wait_for_file::sharing_violation;
-use crate::tools::handlers::wait_for_tool_environment;
 use crate::tools::registry::CoreToolRuntime;
 use crate::tools::registry::ToolExecutor;
+pub(super) use source_checksum::ChecksumFailure;
+pub(super) use source_checksum::ChecksumFailureReason;
+pub(super) use source_checksum::FileChecksum;
+pub(super) use source_checksum::checksum_source;
+pub(super) use source_checksum::is_sha256_hex;
+pub(super) use source_checksum::stream_source;
 
 pub(crate) struct ChecksumFileHandler;
 
@@ -28,10 +35,6 @@ pub(crate) struct ChecksumFileHandler;
 struct Arguments {
     path: String,
     if_sha256: Option<String>,
-}
-
-pub(super) fn is_sha256_hex(hash: &str) -> bool {
-    hash.len() == 64 && hash.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
 impl ToolExecutor<ToolInvocation> for ChecksumFileHandler {
@@ -110,144 +113,6 @@ impl ToolExecutor<ToolInvocation> for ChecksumFileHandler {
             Ok(boxed_tool_output(result))
         })
     }
-}
-
-pub(super) struct FileChecksum {
-    pub(super) path: String,
-    pub(super) environment_id: String,
-    pub(super) sha256: String,
-    pub(super) bytes_hashed: u64,
-    pub(super) source_identity: String,
-    pub(super) text_diagnostics: Option<codex_file_system::TextDiagnostics>,
-}
-
-pub(super) struct ChecksumFailure {
-    pub(super) reason: ChecksumFailureReason,
-    pub(super) message: String,
-}
-
-#[derive(Clone, Copy, serde::Serialize)]
-#[serde(rename_all = "snake_case")]
-pub(super) enum ChecksumFailureReason {
-    EnvironmentUnavailable,
-    InvalidPath,
-    SourceUnavailable,
-    Cancelled,
-    AccessDenied,
-    UnsupportedBackend,
-    IoFailure,
-    SourceChangedDuringCheck,
-}
-
-impl ChecksumFailure {
-    fn into_tool_error(self) -> FunctionCallError {
-        let code = match self.reason {
-            ChecksumFailureReason::InvalidPath => {
-                return FunctionCallError::structured(ToolFailure::invalid_field_refusal(
-                    self.message,
-                    "invalid_path",
-                    "/path",
-                    "a regular file path resolvable in the selected execution environment",
-                    "Supply an absolute or resolvable cwd-relative file path.",
-                ));
-            }
-            ChecksumFailureReason::AccessDenied => ToolFailureCode::PermissionDenied,
-            ChecksumFailureReason::Cancelled => ToolFailureCode::Cancelled,
-            ChecksumFailureReason::SourceChangedDuringCheck => ToolFailureCode::StaleInput,
-            ChecksumFailureReason::EnvironmentUnavailable
-            | ChecksumFailureReason::SourceUnavailable
-            | ChecksumFailureReason::UnsupportedBackend
-            | ChecksumFailureReason::IoFailure => ToolFailureCode::Failed,
-        };
-        let mut failure = ToolFailure::no_effects(code, self.message).with_completed_execution();
-        failure.details = Some(json!({"checksum_failure_reason": self.reason}));
-        FunctionCallError::structured(failure)
-    }
-}
-
-/// The checksum and freshness tools share the same authorized, revision-guarded
-/// streaming acquisition. No content, retention or inspection receipt escapes.
-pub(super) async fn checksum_source(
-    invocation: &ToolInvocation,
-    path: &str,
-) -> Result<FileChecksum, ChecksumFailure> {
-    stream_source(invocation, path, false).await
-}
-
-pub(super) async fn stream_source(
-    invocation: &ToolInvocation,
-    path: &str,
-    include_text_diagnostics: bool,
-) -> Result<FileChecksum, ChecksumFailure> {
-    let environments = &invocation.step_context.environments;
-    let environment = wait_for_tool_environment(environments, &invocation.cancellation_token)
-        .await
-        .map_err(|failure| ChecksumFailure {
-            reason: ChecksumFailureReason::EnvironmentUnavailable,
-            message: failure.to_string(),
-        })?
-        .ok_or_else(|| ChecksumFailure {
-            reason: ChecksumFailureReason::EnvironmentUnavailable,
-            message: "checksum_file requires a selected execution environment".into(),
-        })?;
-    let path = environment.cwd().join(path).map_err(|error| {
-        // The resolver can reject the selected cwd as well as the supplied path.
-        if matches!(&error, PathUriParseError::InvalidFileUriPath { path: rejected } if rejected == path) {
-            ChecksumFailure {
-                reason: ChecksumFailureReason::InvalidPath,
-                message: "path cannot be resolved in the selected execution environment".into(),
-            }
-        } else {
-            ChecksumFailure {
-                reason: ChecksumFailureReason::SourceUnavailable,
-                message: error.to_string(),
-            }
-        }
-    })?;
-    let sandbox = codex_file_system::FileSystemSandboxContext::default();
-    let filesystem = environment.environment.get_filesystem();
-    let cancelled = || ChecksumFailure {
-        reason: ChecksumFailureReason::Cancelled,
-        message: "checksum_file cancelled; no digest returned".into(),
-    };
-    // One backend operation streams one opened object; a sandboxed or remote
-    // backend hashes every byte within a single helper launch or request.
-    let digest = tokio::select! {
-        biased;
-        _ = invocation.cancellation_token.cancelled() => return Err(cancelled()),
-        result = filesystem.checksum_file(&path, include_text_diagnostics, Some(&sandbox)) => result,
-    }
-    .map_err(|err| ChecksumFailure {
-        reason: match err.kind() {
-            std::io::ErrorKind::PermissionDenied => ChecksumFailureReason::AccessDenied,
-            // Windows sharing/lock violations deny this read even
-            // though std::io does not classify them PermissionDenied.
-            _ if sharing_violation(&err) => ChecksumFailureReason::AccessDenied,
-            std::io::ErrorKind::NotFound => ChecksumFailureReason::SourceUnavailable,
-            std::io::ErrorKind::Unsupported => ChecksumFailureReason::UnsupportedBackend,
-            _ => ChecksumFailureReason::IoFailure,
-        },
-        message: format!(
-            "unable to checksum {}: {err}; no digest returned",
-            path.inferred_native_path_string()
-        ),
-    })?
-    // The backend reports a change or replacement as a typed absence.
-    .ok_or_else(|| ChecksumFailure {
-        reason: ChecksumFailureReason::SourceChangedDuringCheck,
-        message: "file revision changed during checksum acquisition; no digest returned".into(),
-    })?;
-    if invocation.cancellation_token.is_cancelled() {
-        return Err(cancelled());
-    }
-    Ok(FileChecksum {
-        path: path.inferred_native_path_string(),
-        environment_id: environment.environment_id.clone(),
-        sha256: digest.sha256,
-        bytes_hashed: digest.file_bytes,
-        source_identity: digest.revision,
-        text_diagnostics: digest.text_diagnostics,
-    })
 }
 
 impl CoreToolRuntime for ChecksumFileHandler {

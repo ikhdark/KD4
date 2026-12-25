@@ -13,8 +13,8 @@ use super::bounded_warnings;
 use super::check_inspection_argv;
 #[cfg(windows)]
 use super::windows_argument_units;
-use crate::historical::read_git_command;
-use crate::historical::valid_oid;
+use crate::operations::read::read_git_command;
+use crate::revision::valid_oid;
 use crate::operations::GitCommandControl;
 
 /// Git emits raw records, then NUL-delimited numstat. Patch captures add

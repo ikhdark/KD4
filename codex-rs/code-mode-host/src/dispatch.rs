@@ -1,6 +1,8 @@
 //! One connection owns its sessions, request IDs and cancellation tokens.
 //! Prepare catalog turns in wire order before spawning concurrent requests.
 
+mod request_registry;
+
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -36,6 +38,7 @@ use super::catalog::CatalogState;
 use super::catalog::CatalogTurn;
 use super::delegate::RemoteDelegate;
 use super::peer::HostPeer;
+use request_registry::RequestRegistry;
 
 const HOST_SHUTTING_DOWN: &str = "code-mode host is shutting down";
 
@@ -452,60 +455,5 @@ impl HostState {
                 }
             }
         });
-    }
-}
-
-struct ActiveRequest {
-    kind: RequestKind,
-    cancellation: CancellationToken,
-}
-
-#[derive(Default)]
-struct RequestRegistry {
-    active: HashMap<RequestId, ActiveRequest>,
-    // Recent duplicate detection only; clients allocate fresh IDs for the
-    // connection lifetime even after entries leave this bounded history.
-    recent: RecentIds<RequestId>,
-}
-
-impl RequestRegistry {
-    fn start(
-        &mut self,
-        request_id: RequestId,
-        kind: RequestKind,
-    ) -> Result<CancellationToken, anyhow::Error> {
-        if self.active.contains_key(&request_id) || self.recent.contains(&request_id) {
-            anyhow::bail!("duplicate code-mode request ID {request_id:?}");
-        }
-        let cancellation = CancellationToken::new();
-        self.active.insert(
-            request_id,
-            ActiveRequest {
-                kind,
-                cancellation: cancellation.clone(),
-            },
-        );
-        Ok(cancellation)
-    }
-
-    fn cancel(&self, request_id: RequestId) {
-        if let Some(request) = self.active.get(&request_id)
-            && request.kind.is_host_cancellable()
-        {
-            request.cancellation.cancel();
-        }
-    }
-
-    fn finish(&mut self, request_id: RequestId) {
-        if self.active.remove(&request_id).is_none() {
-            return;
-        }
-        self.recent.remember(request_id);
-    }
-
-    fn cancel_all(&self) {
-        for request in self.active.values() {
-            request.cancellation.cancel();
-        }
     }
 }

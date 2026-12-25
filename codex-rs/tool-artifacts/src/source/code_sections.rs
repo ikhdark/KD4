@@ -5,12 +5,14 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::time::Instant;
 
-use codex_protocol::artifact::StructuralExtension;
 use serde::Serialize;
 
 use super::structural_metrics::{CacheRejection, Limit, Mode};
 
+mod compilation_modules;
 mod existing_test_changes;
+mod language;
+mod parsing;
 mod powershell;
 mod projections;
 mod rust_attributes;
@@ -23,6 +25,19 @@ pub use syntax_advisories::{javascript_extra_closer, syntax_regression};
 
 pub use existing_test_changes::ExistingTestAnalysisGap;
 pub use existing_test_changes::existing_tests_changed;
+pub use compilation_modules::CompilationModulePaths;
+pub use compilation_modules::compilation_module_paths;
+pub(super) use language::is_powershell;
+pub(super) use language::source_language;
+use frontend_bindings::javascript_statement;
+use language::SourceKind;
+use language::has_extension;
+use language::is_javascript;
+use language::source_kind;
+use parsing::parse_observed;
+use parsing::parse_source;
+use parsing::reparse_observed;
+use parsing::reparse_source;
 
 #[derive(Clone, Debug, Serialize)]
 pub(crate) struct CodeItem {
@@ -70,237 +85,7 @@ impl CodeItem {
     }
 }
 
-const JAVASCRIPT: &str = "JavaScript";
-
-fn has_extension(path: &str, extension: &str) -> bool {
-    path.rsplit_once('.')
-        .is_some_and(|(_, suffix)| suffix.eq_ignore_ascii_case(extension))
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum SourceKind {
-    Rust,
-    Python,
-    PowerShell,
-    JavaScript,
-    TypeScript,
-    Tsx,
-}
-
-impl SourceKind {
-    fn is_typescript(self) -> bool {
-        matches!(self, Self::TypeScript | Self::Tsx)
-    }
-
-    fn is_javascript(self) -> bool {
-        self.is_typescript() || self == Self::JavaScript
-    }
-}
-
-fn source_kind(path: &str) -> Option<SourceKind> {
-    use StructuralExtension as Ext;
-
-    let (_, suffix) = path.rsplit_once('.')?;
-    let extension = Ext::ALL.iter().find(|ext| suffix.eq_ignore_ascii_case(ext.as_str()))?;
-    Some(match extension {
-        Ext::Rs => SourceKind::Rust,
-        Ext::Py => SourceKind::Python,
-        Ext::Ps1 | Ext::Psm1 => SourceKind::PowerShell,
-        Ext::Js | Ext::Mjs | Ext::Cjs | Ext::Jsx => SourceKind::JavaScript,
-        Ext::Ts | Ext::Mts | Ext::Cts => SourceKind::TypeScript,
-        Ext::Tsx => SourceKind::Tsx,
-    })
-}
-
-pub(super) fn is_powershell(path: &str) -> bool {
-    source_kind(path) == Some(SourceKind::PowerShell)
-}
-
-fn is_javascript(path: &str) -> bool {
-    source_kind(path).is_some_and(SourceKind::is_javascript)
-}
-
-pub(super) fn source_language(path: &str) -> Option<(&'static str, tree_sitter::Language)> {
-    Some(match source_kind(path)? {
-        SourceKind::Rust => ("Rust", tree_sitter_rust::LANGUAGE.into()),
-        SourceKind::Python => ("Python", tree_sitter_python::LANGUAGE.into()),
-        SourceKind::PowerShell => ("PowerShell", tree_sitter_powershell::LANGUAGE.into()),
-        SourceKind::JavaScript => (JAVASCRIPT, tree_sitter_javascript::LANGUAGE.into()),
-        SourceKind::TypeScript => ("TypeScript", tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into()),
-        SourceKind::Tsx => ("TSX", tree_sitter_typescript::LANGUAGE_TSX.into()),
-    })
-}
-
 mod frontend_bindings;
-
-/// The exact JavaScript statement owning an item: the declaration of its only
-/// binding (keyword and terminator included), then a wrapping export.
-/// Decorators already belong to the class, method or export node.
-fn javascript_statement(node: tree_sitter::Node<'_>) -> tree_sitter::Node<'_> {
-    let mut statement = node;
-    if node.kind() == "variable_declarator"
-        && let Some(declaration) = node.parent().filter(|parent| {
-            matches!(parent.kind(), "lexical_declaration" | "variable_declaration")
-                && {
-                    let mut cursor = parent.walk();
-                    parent.named_children(&mut cursor)
-                        .filter(|child| child.kind() == "variable_declarator").take(2).count() == 1
-                }
-        })
-    {
-        statement = declaration;
-    }
-    if let Some(ambient) = statement.parent().filter(|parent| parent.kind() == "ambient_declaration") {
-        statement = ambient;
-    }
-    if let Some(export) = statement
-        .parent()
-        .filter(|parent| parent.kind() == "export_statement")
-    {
-        statement = export;
-    }
-    statement
-}
-
-fn parse_source(path: &str, source: &str, deadline: Instant) -> Option<tree_sitter::Tree> {
-    parse_observed(path, source, deadline, None)
-}
-
-fn parse_observed(
-    path: &str, source: &str, deadline: Instant,
-    mut observation: Option<&mut super::structural_metrics::Observation>,
-) -> Option<tree_sitter::Tree> {
-    if Instant::now() >= deadline {
-        return None;
-    }
-    let initialized = Instant::now();
-    let (_, language) = source_language(path)?;
-    let mut parser = tree_sitter::Parser::new();
-    parser.set_language(&language).ok()?;
-    if let Some(metrics) = observation.as_deref_mut() {
-        *metrics.init_ns.get_or_insert(0) += initialized.elapsed().as_nanos() as u64;
-        metrics.cancelled.get_or_insert(false);
-    }
-    let mut cancelled = |_: &tree_sitter::ParseState| {
-        if Instant::now() >= deadline {
-            if let Some(metrics) = observation.as_deref_mut() {
-                metrics.cancelled = Some(true);
-            }
-            std::ops::ControlFlow::Break(())
-        } else {
-            std::ops::ControlFlow::Continue(())
-        }
-    };
-    parser.parse_with_options(
-        &mut |offset, _| &source.as_bytes()[offset..],
-        None,
-        Some(tree_sitter::ParseOptions::new().progress_callback(&mut cancelled)),
-    )
-}
-
-/// Rows end at `\n` only and columns count bytes, as in the parser's lexer.
-fn advance_point(mut point: tree_sitter::Point, bytes: &[u8]) -> tree_sitter::Point {
-    match memchr::memrchr(b'\n', bytes) {
-        Some(last) => {
-            point.row += memchr::memchr_iter(b'\n', bytes).count();
-            point.column = bytes.len() - last - 1;
-        }
-        None => point.column += bytes.len(),
-    }
-    point
-}
-
-/// The one edit that turns `old` into `new`: everything between their common
-/// byte prefix and suffix. Both ends sit on character boundaries, as an
-/// editor's edits do. Keep the edit aligned to whole characters even when
-/// the lexer's lookahead covers the entire next code point.
-fn spanning_edit(old: &str, new: &str) -> tree_sitter::InputEdit {
-    let (old_bytes, new_bytes) = (old.as_bytes(), new.as_bytes());
-    let shared = old_bytes.iter().zip(new_bytes).take_while(|(a, b)| a == b).count();
-    // The shared bytes are the same text, so one boundary serves both sides.
-    let start = old.floor_char_boundary(shared);
-    let suffix = old_bytes[start..].iter().rev().zip(new_bytes[start..].iter().rev())
-        .take_while(|(a, b)| a == b).count();
-    let old_end = old.ceil_char_boundary(old.len() - suffix);
-    let new_end = new.len() - (old.len() - old_end);
-    let start_position = advance_point(tree_sitter::Point::default(), &old_bytes[..start]);
-    tree_sitter::InputEdit {
-        start_byte: start,
-        old_end_byte: old_end,
-        new_end_byte: new_end,
-        start_position,
-        old_end_position: advance_point(start_position, &old_bytes[start..old_end]),
-        new_end_position: advance_point(start_position, &new_bytes[start..new_end]),
-    }
-}
-
-/// Parse `source` reusing the unchanged subtrees of `old_tree`, an earlier
-/// parse of `old_source` in this path's language. None means the caller parses
-/// from nothing. Only an error-free tree built from an error-free tree is
-/// returned. The parser never reuses an ERROR or MISSING node itself, but it
-/// does reuse an unchanged ancestor that holds one, and recovery weighs its
-/// alternatives against the whole parse stack, so a tree with recovery in it
-/// is not known to equal a parse from nothing.
-fn reparse_source(
-    path: &str,
-    old_source: &str,
-    old_tree: &tree_sitter::Tree,
-    source: &str,
-    deadline: Instant,
-) -> Option<tree_sitter::Tree> {
-    reparse_observed(path, old_source, old_tree, source, deadline, None)
-}
-
-fn reparse_observed(
-    path: &str, old_source: &str, old_tree: &tree_sitter::Tree, source: &str, deadline: Instant,
-    mut observation: Option<&mut super::structural_metrics::Observation>,
-) -> Option<tree_sitter::Tree> {
-    if old_tree.root_node().has_error() || Instant::now() >= deadline {
-        return None;
-    }
-    // Tree coordinates are 32-bit.
-    if u32::try_from(old_source.len().max(source.len())).is_err() {
-        return None;
-    }
-    let edit = spanning_edit(old_source, source);
-    // An edit across most of the file leaves little to reuse, and marking it
-    // copies every old node it touches.
-    let replaced = edit.old_end_byte - edit.start_byte;
-    let inserted = edit.new_end_byte - edit.start_byte;
-    if replaced.max(inserted) > source.len() / 2 {
-        return None;
-    }
-    let initialized = Instant::now();
-    let (_, language) = source_language(path)?;
-    let mut parser = tree_sitter::Parser::new();
-    parser.set_language(&language).ok()?;
-    if let Some(metrics) = observation.as_deref_mut() {
-        *metrics.init_ns.get_or_insert(0) += initialized.elapsed().as_nanos() as u64;
-        metrics.cancelled.get_or_insert(false);
-    }
-    // The copy shares nodes with the caller's tree; the edit rewrites only its
-    // own copies of the nodes it touches.
-    let mut edited = old_tree.clone();
-    edited.edit(&edit);
-    let mut cancelled = |state: &tree_sitter::ParseState| {
-        // Once every candidate parse is recovering, the result holds an error
-        // and would be discarded below.
-        if state.has_error() || Instant::now() >= deadline {
-            if let Some(metrics) = observation.as_deref_mut() {
-                metrics.cancelled = Some(true);
-            }
-            std::ops::ControlFlow::Break(())
-        } else {
-            std::ops::ControlFlow::Continue(())
-        }
-    };
-    let tree = parser.parse_with_options(
-        &mut |offset, _| source.as_bytes().get(offset..).unwrap_or_default(),
-        Some(&edited),
-        Some(tree_sitter::ParseOptions::new().progress_callback(&mut cancelled)),
-    )?;
-    (!tree.root_node().has_error()).then_some(tree)
-}
 
 /// Index the whole file, reusing the earlier `basis` tree and its exact text
 /// when safe. Return the new tree for the next version.
@@ -820,61 +605,4 @@ fn walk_items<'tree>(
             prefixes.pop();
         }
     }
-}
-
-/// Module links derived without evaluating cfg or expanding macros. Syntax
-/// recovery and unresolved path attributes are separate knowledge gaps.
-#[derive(Clone)]
-pub struct CompilationModulePaths {
-    pub paths: Vec<PathBuf>,
-    /// Named for exact edit matching only; never follow these as Rust modules.
-    pub embedded: Vec<PathBuf>,
-    pub syntax_complete: bool,
-    pub discovery_complete: bool,
-}
-
-/// Resolve the parser's context-dependent module candidates when a compilation
-/// owner supplies crate-root context and a shared deadline. No directory
-/// enumeration is performed; missing declared modules remain named inputs.
-pub fn compilation_module_paths(
-    path: &Path,
-    source: &str,
-    crate_root: bool,
-    deadline: Instant,
-) -> Option<CompilationModulePaths> {
-    let filename = path.to_string_lossy();
-    let tree = parse_source(&filename, source, deadline)?;
-    let mut items = Vec::new();
-    let mut embedded = Vec::new();
-    let syntax_complete = walk_items(
-        &filename, source, "compilation-input", deadline, &tree,
-        WalkPurpose::Compilation(&mut embedded), |item, _, _| items.push(item),
-    )?;
-    let use_first = crate_root || path.file_stem().is_some_and(|stem| stem == "mod");
-    let mut paths = Vec::new();
-    let mut discovery_complete = true;
-    for item in items {
-        if Instant::now() >= deadline {
-            return None;
-        }
-        if item.kind != "mod" || item.in_test_cfg {
-            continue;
-        }
-        discovery_complete &= !item.module_discovery_incomplete;
-        if let Some(path) = item.linked_path {
-            paths.push(PathBuf::from(path));
-            continue;
-        }
-        let count = item.module_candidate_group_size.min(item.linked_path_candidates.len());
-        let start = if use_first { 0 } else { item.linked_path_candidates.len() - count };
-        paths.extend(
-            item.linked_path_candidates.into_iter().skip(start).take(count).map(PathBuf::from),
-        );
-    }
-    (Instant::now() < deadline).then_some(CompilationModulePaths {
-        paths,
-        embedded,
-        syntax_complete,
-        discovery_complete,
-    })
 }

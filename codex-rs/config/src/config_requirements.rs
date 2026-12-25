@@ -1,6 +1,10 @@
+//! The requirements.toml schema and its source-annotated twin.
+
 mod network;
 mod permissions;
 mod runtime;
+mod sandbox_mode;
+mod source;
 
 pub use self::network::NetworkConstraints;
 pub use self::network::NetworkRequirementsToml;
@@ -10,22 +14,14 @@ pub use self::permissions::FilesystemRequirementsToml;
 pub use self::permissions::PermissionsRequirementsToml;
 pub use self::runtime::ConfigRequirements;
 pub use self::runtime::ConstrainedWithSource;
-use codex_protocol::config_types::SandboxMode;
-use codex_protocol::models::PermissionProfile;
 use codex_protocol::openai_models::ReasoningEffort;
 use codex_protocol::protocol::AskForApproval;
-use codex_utils_absolute_path::AbsolutePathBuf;
-use indexmap::IndexSet;
 use serde::Deserialize;
-use serde::Serialize;
 use std::collections::BTreeMap;
-use std::fmt;
 use std::path::PathBuf;
-use wildmatch::WildMatchPattern;
 
 use super::requirements_exec_policy::RequirementsExecPolicyToml;
 use crate::ManagedHooksRequirementsToml;
-use crate::host_name::normalize_host_name;
 use crate::mcp_requirements::McpServerRequirement;
 use crate::mcp_types::AppToolApproval;
 pub use crate::permissions_toml::NetworkDomainPermissionToml;
@@ -33,106 +29,10 @@ pub use crate::permissions_toml::NetworkDomainPermissionsToml;
 pub use crate::permissions_toml::NetworkUnixSocketPermissionToml;
 pub use crate::permissions_toml::NetworkUnixSocketPermissionsToml;
 use crate::types::WindowsSandboxModeToml;
-
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub enum RequirementSource {
-    Unknown,
-    /// Multiple requirements layers contributed to the final value. Sources are
-    /// stored highest-priority first, matching the order surfaced in errors.
-    Composite {
-        sources: Vec<RequirementSource>,
-    },
-    /// A backend-delivered enterprise-managed layer. `id` is the stable backend
-    /// identifier; `name` is the admin-facing display name.
-    EnterpriseManaged {
-        id: String,
-        name: String,
-    },
-    CloudBaseline {
-        id: String,
-        name: String,
-    },
-    CloudSystemOverlay {
-        id: String,
-        name: String,
-    },
-    SystemRequirementsToml {
-        file: AbsolutePathBuf,
-    },
-    LegacyManagedConfigTomlFromFile {
-        file: AbsolutePathBuf,
-    },
-}
-
-impl RequirementSource {
-    pub fn composite(sources: impl IntoIterator<Item = RequirementSource>) -> Self {
-        let mut flattened = IndexSet::new();
-        for source in sources {
-            source.append_to_composite(&mut flattened);
-        }
-
-        match flattened.len() {
-            0 => RequirementSource::Unknown,
-            1 => flattened.pop().unwrap_or(RequirementSource::Unknown),
-            _ => RequirementSource::Composite {
-                sources: flattened.into_iter().collect(),
-            },
-        }
-    }
-
-    pub(crate) fn merge_lower_priority(&mut self, incoming: RequirementSource) {
-        if *self != incoming {
-            let previous = std::mem::replace(self, Self::Unknown);
-            *self = Self::composite([previous, incoming]);
-        }
-    }
-
-    fn append_to_composite(self, flattened: &mut IndexSet<RequirementSource>) {
-        match self {
-            RequirementSource::Composite { sources } => {
-                for source in sources {
-                    source.append_to_composite(flattened);
-                }
-            }
-            source => {
-                flattened.insert(source);
-            }
-        }
-    }
-}
-
-impl fmt::Display for RequirementSource {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            RequirementSource::Unknown => write!(f, "<unspecified>"),
-            RequirementSource::Composite { sources } => {
-                write!(f, "requirements layers: ")?;
-                for (index, source) in sources.iter().enumerate() {
-                    if index > 0 {
-                        write!(f, ", ")?;
-                    }
-                    write!(f, "{source}")?;
-                }
-                Ok(())
-            }
-            RequirementSource::EnterpriseManaged { id, name } => {
-                write!(f, "enterprise-managed requirements {name} ({id})")
-            }
-            RequirementSource::CloudBaseline { id, name } => {
-                write!(f, "cloud baseline requirements {name} ({id})")
-            }
-            RequirementSource::CloudSystemOverlay { id, name } => {
-                write!(f, "cloud system overlay requirements {name} ({id})")
-            }
-            RequirementSource::SystemRequirementsToml { file } => {
-                write!(f, "{}", file.as_path().display())
-            }
-            RequirementSource::LegacyManagedConfigTomlFromFile { file } => {
-                write!(f, "{}", file.as_path().display())
-            }
-        }
-    }
-}
+pub use sandbox_mode::SandboxModeRequirement;
+pub use sandbox_mode::sandbox_mode_requirement_for_permission_profile;
+pub use source::RequirementSource;
+pub use source::Sourced;
 
 #[derive(Deserialize, Debug, Clone, Default, PartialEq, Eq)]
 pub struct PluginRequirementsToml {
@@ -328,28 +228,6 @@ pub struct RemoteSandboxConfigToml {
     pub allowed_sandbox_modes: Vec<SandboxModeRequirement>,
 }
 
-/// Value paired with the requirement source it came from, for better error
-/// messages.
-#[derive(Debug, Clone, PartialEq)]
-pub struct Sourced<T> {
-    pub value: T,
-    pub source: RequirementSource,
-}
-
-impl<T> Sourced<T> {
-    pub fn new(value: T, source: RequirementSource) -> Self {
-        Self { value, source }
-    }
-}
-
-impl<T> std::ops::Deref for Sourced<T> {
-    type Target = T;
-
-    fn deref(&self) -> &Self::Target {
-        &self.value
-    }
-}
-
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct ConfigRequirementsWithSources {
     pub allowed_approval_policies: Option<Sourced<Vec<AskForApproval>>>,
@@ -476,41 +354,6 @@ impl ConfigRequirementsWithSources {
     }
 }
 
-fn hostname_matches_any_pattern(hostname: &str, patterns: &[String]) -> bool {
-    patterns.iter().any(|pattern| {
-        normalize_host_name(pattern)
-            .map(|pattern| WildMatchPattern::<'*', '?'>::new_case_insensitive(&pattern))
-            .is_some_and(|pattern| pattern.matches(hostname))
-    })
-}
-
-/// Currently, `external-sandbox` is not supported in config.toml, but it is
-/// supported through programmatic use.
-#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq)]
-pub enum SandboxModeRequirement {
-    #[serde(rename = "read-only")]
-    ReadOnly,
-
-    #[serde(rename = "workspace-write")]
-    WorkspaceWrite,
-
-    #[serde(rename = "danger-full-access")]
-    DangerFullAccess,
-
-    #[serde(rename = "external-sandbox")]
-    ExternalSandbox,
-}
-
-impl From<SandboxMode> for SandboxModeRequirement {
-    fn from(mode: SandboxMode) -> Self {
-        match mode {
-            SandboxMode::ReadOnly => SandboxModeRequirement::ReadOnly,
-            SandboxMode::WorkspaceWrite => SandboxModeRequirement::WorkspaceWrite,
-            SandboxMode::DangerFullAccess => SandboxModeRequirement::DangerFullAccess,
-        }
-    }
-}
-
 #[derive(Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum ResidencyRequirement {
@@ -518,22 +361,6 @@ pub enum ResidencyRequirement {
 }
 
 impl ConfigRequirementsToml {
-    pub fn apply_remote_sandbox_config(&mut self, hostname: Option<&str>) {
-        let Some(remote_sandbox_config) = self.remote_sandbox_config.as_ref() else {
-            return;
-        };
-        let Some(hostname) = hostname.and_then(normalize_host_name) else {
-            return;
-        };
-        let Some(matched_config) = remote_sandbox_config
-            .iter()
-            .find(|config| hostname_matches_any_pattern(&hostname, &config.hostname_patterns))
-        else {
-            return;
-        };
-        self.allowed_sandbox_modes = Some(matched_config.allowed_sandbox_modes.clone());
-    }
-
     pub fn is_empty(&self) -> bool {
         self.allowed_approval_policies.is_none()
             && self.allowed_sandbox_modes.is_none()
@@ -581,28 +408,5 @@ impl ConfigRequirementsToml {
                 .models
                 .as_ref()
                 .is_none_or(ModelsRequirementsToml::is_empty)
-    }
-}
-
-pub fn sandbox_mode_requirement_for_permission_profile(
-    permission_profile: &PermissionProfile,
-) -> SandboxModeRequirement {
-    match permission_profile {
-        PermissionProfile::Disabled => SandboxModeRequirement::DangerFullAccess,
-        PermissionProfile::External { .. } => SandboxModeRequirement::ExternalSandbox,
-        PermissionProfile::Managed { .. } => {
-            let file_system_policy = permission_profile.file_system_sandbox_policy();
-            if file_system_policy.has_full_disk_write_access() {
-                SandboxModeRequirement::DangerFullAccess
-            } else if file_system_policy
-                .entries
-                .iter()
-                .any(|entry| entry.access.can_write())
-            {
-                SandboxModeRequirement::WorkspaceWrite
-            } else {
-                SandboxModeRequirement::ReadOnly
-            }
-        }
     }
 }

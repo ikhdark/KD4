@@ -3,6 +3,7 @@
 
 pub mod common;
 pub mod item_builders;
+mod schema_fragments;
 mod serde_helpers;
 pub mod server_info;
 pub mod v1;

@@ -1,9 +1,12 @@
+pub(crate) mod added_context;
 pub(crate) mod common;
 pub mod compact;
 pub mod interrupt;
 pub mod permission_request;
 pub mod post_tool_use;
 pub mod pre_tool_use;
+pub(crate) mod run_entries;
 pub mod session_start;
 pub mod stop;
+mod tool_use_runs;
 pub mod user_prompt_submit;

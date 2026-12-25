@@ -11,8 +11,6 @@ use crate::session::turn_context::TurnContext;
 use codex_protocol::protocol::CodexErrorInfo;
 use codex_protocol::protocol::ErrorEvent;
 
-use super::FailedTurnStop;
-use super::FailedTurnStops;
 use super::Session;
 use super::TurnTerminalOutcome;
 
@@ -394,4 +392,13 @@ impl Session {
         message.push_str(&queued);
         (interrupted, Some(message), needs_retry)
     }
+}
+
+/// Unsettled targets in failed-turn order; an in-flight entry is owned by a Stop.
+pub(crate) type FailedTurnStops = indexmap::IndexMap<String, FailedTurnStop>;
+
+pub(crate) struct FailedTurnStop {
+    in_flight: bool,
+    followup_owner: Arc<FollowupTurn>,
+    include_spawn_branch: bool,
 }

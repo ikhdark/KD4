@@ -3,6 +3,7 @@ pub(super) mod attach;
 pub(super) mod create;
 pub(super) mod metadata;
 pub(super) mod retention;
+mod shared_backing;
 pub(super) mod staging;
 
 use std::fs::File;
@@ -16,11 +17,13 @@ use sha2::Digest;
 use sha2::Sha256;
 use tokio::sync::OwnedSemaphorePermit;
 
-use crate::{
-    CanonicalOutputArtifact, LOGICAL_ARTIFACT_METADATA_VERSION, LogicalArtifactMetadata,
-    LogicalArtifactSegment, MAX_RETAINED_ARTIFACT_BYTES_PER_THREAD,
-    MAX_RETAINED_ARTIFACT_BYTES_TOTAL, ToolOutputArtifactId, record_slow_artifact_commit_phase,
-};
+use crate::LOGICAL_ARTIFACT_METADATA_VERSION;
+use crate::LogicalArtifactMetadata;
+use crate::LogicalArtifactSegment;
+use crate::MAX_RETAINED_ARTIFACT_BYTES_PER_THREAD;
+use crate::MAX_RETAINED_ARTIFACT_BYTES_TOTAL;
+use crate::ToolOutputArtifactId;
+use crate::record_slow_artifact_commit_phase;
 use crate::canonical::metadata::{CanonicalMetadataBudget, normalized_unavailable_ranges};
 use crate::canonical::staging::{
     ARTIFACT_STAGE_ADMISSION_WAIT, NativeStageSlot, StageAdmission, StageOwner, StagedLogicalSegment,
@@ -367,5 +370,20 @@ pub(super) async fn commit_staged_canonical_output(
             Ok(artifact) => return Ok(artifact),
             Err(retry) => staged = *retry,
         }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CanonicalOutputArtifact {
+    pub id: Option<ToolOutputArtifactId>,
+    pub retained_bytes: u64,
+    pub complete: bool,
+    pub unavailable_ranges: Vec<CanonicalByteRange>,
+    pub error: Option<String>,
+}
+
+impl CanonicalOutputArtifact {
+    pub fn artifact_id(&self) -> Option<String> {
+        self.id.map(|id| id.to_string())
     }
 }

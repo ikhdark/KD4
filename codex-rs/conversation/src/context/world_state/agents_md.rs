@@ -1,3 +1,7 @@
+//! The AGENTS.md section: effective instructions, snapshot and the choice between diff, full body, removal or observation.
+
+mod observation;
+mod retained_history;
 mod updates;
 
 use updates::DIFF_DEADLINE;
@@ -12,18 +16,20 @@ use super::WorldStateSection;
 use crate::instruction_snapshot::AgentsMdFreshness;
 use crate::context::ContextualUserFragment;
 use crate::context::UserInstructions;
-use codex_protocol::models::ContentItem;
 use codex_protocol::models::ResponseItem;
 use serde::Deserialize;
 use serde::Serialize;
-use sha2::Digest;
-use sha2::Sha256;
 use std::borrow::Cow;
 use std::sync::Arc;
+use observation::GLOBAL_SUPERSESSION_NOTICE;
+use observation::observation_text;
+use retained_history::is_substantive_delivery;
+use retained_history::retained_deliveries;
+use retained_history::retained_parts;
+use retained_history::retains_full_instructions;
 
 const REPLACEMENT_NOTICE: &str =
     "These AGENTS.md instructions replace all previously provided AGENTS.md instructions.";
-const GLOBAL_SUPERSESSION_NOTICE: &str = "The current host/global snapshot supersedes any global instructions in the retained aggregate, including when the current snapshot supplies no global instructions. Retained project restrictions keep their original scope.";
 /// The AGENTS.md instructions currently visible to the model.
 #[derive(Clone, Debug)]
 pub struct AgentsMdState {
@@ -459,82 +465,6 @@ impl AgentsMdState {
     }
 }
 
-fn retains_full_instructions(previous: &AgentsMdSnapshot, retained: &str) -> bool {
-    // The native renderer owns scope encoding and framing. Render only the
-    // empty frame, then compare the retained body without copying ordinary text.
-    let frame = UserInstructions {
-        directory: previous.directory.clone(),
-        text: String::new(),
-    }
-    .render();
-    let Some((header, suffix)) = frame.split_once("<INSTRUCTIONS>\n") else {
-        return false;
-    };
-    let Some(actual) = retained
-        .strip_prefix(header)
-        .and_then(|text| text.strip_prefix("<INSTRUCTIONS>\n"))
-        .and_then(|text| text.strip_suffix(suffix))
-    else {
-        return false;
-    };
-    let expected = instruction_body(previous).unwrap_or(AgentsMdState::REMOVAL_NOTICE);
-    let expected_rendered;
-    let expected = if UserInstructions::escaped_text_len(expected) == expected.len() {
-        expected
-    } else {
-        // Embedded markup must match the exact bytes as encoded at delivery.
-        expected_rendered = UserInstructions {
-            directory: None,
-            text: expected.to_owned(),
-        }
-        .render();
-        let Some((_, body)) = expected_rendered.split_once("<INSTRUCTIONS>\n") else {
-            return false;
-        };
-        let Some(body) = body.strip_suffix(suffix) else {
-            return false;
-        };
-        body
-    };
-    actual == expected
-        || actual
-            .strip_prefix(REPLACEMENT_NOTICE)
-            .and_then(|body| body.strip_prefix("\n\n"))
-            == Some(expected)
-}
-
-fn observation_text(snapshot: &AgentsMdSnapshot) -> String {
-    let (open, close) = AgentsMdState::OBSERVATION_MARKERS;
-    const NO_RETRY: &str = "No automatic retry is requested.";
-    if snapshot.text.is_none() && snapshot.freshness == AgentsMdFreshness::Refreshed {
-        const EMPTY_SNAPSHOT: &str = concat!(
-            "The current harness AGENTS.md snapshot supplies no instructions. ",
-            "This is an observed empty snapshot, not a missing discovery result. ",
-            "It does not cover nested directories.",
-        );
-        return format!("{open}\n{EMPTY_SNAPSHOT}\n{close}");
-    }
-    if snapshot.text.is_none() && snapshot.freshness != AgentsMdFreshness::Refreshed {
-        return format!(
-            "{open}\nAGENTS.md observation unavailable: {} This is not an instruction removal. Previously accepted instructions retain their original scope; applicability to a new scope is unverified. {NO_RETRY}\n{close}",
-            snapshot.freshness.model_visible_description(),
-        );
-    }
-    // A tuple of optional strings always serializes.
-    let identity =
-        serde_json::to_vec(&(&snapshot.directory, instruction_body(snapshot))).unwrap_or_default();
-    let global_supersession = if snapshot.has_retained_contributions() {
-        format!(" {GLOBAL_SUPERSESSION_NOTICE}")
-    } else {
-        String::new()
-    };
-    format!(
-        "{open}\nAGENTS.md observation: {} Body/scope sha256: {}. This is not an instruction removal. Previously accepted instructions retain their stated scope.{global_supersession} {NO_RETRY}\n{close}",
-        snapshot.freshness.model_visible_description(),
-        hex::encode(Sha256::digest(identity)),
-    )
-}
-
 fn instruction_body(snapshot: &AgentsMdSnapshot) -> Option<&str> {
     let text = snapshot.text.as_deref()?;
     Some(
@@ -542,33 +472,4 @@ fn instruction_body(snapshot: &AgentsMdSnapshot) -> Option<&str> {
             .strip_model_visible_description(text)
             .unwrap_or(text),
     )
-}
-
-fn is_substantive_delivery(role: &str, text: &str) -> bool {
-    role == "user"
-        && ((UserInstructions::matches_text(text)
-            && !text.contains(UserInstructions::LEGACY_OBSERVATION_BODY))
-            || parse_update(text).is_some())
-}
-
-fn retained_parts(items: &[ResponseItem]) -> impl DoubleEndedIterator<Item = (usize, &str, &str)> {
-    items.iter().enumerate().filter_map(|(index, item)| match item {
-        ResponseItem::Message { role, content, .. } if matches!(role.as_str(), "user" | "developer") => {
-            Some((index, role.as_str(), content))
-        }
-        _ => None,
-    }).flat_map(|(index, role, content)| {
-        content.iter().filter_map(move |part| match part {
-            ContentItem::InputText { text } => Some((index, role, text.as_str())),
-            _ => None,
-        })
-    })
-}
-
-/// Substantive deliveries in history order, with their item index: complete
-/// bodies (not freshness-only notices) and line diffs.
-fn retained_deliveries(items: &[ResponseItem]) -> impl DoubleEndedIterator<Item = (usize, &str)> {
-    retained_parts(items).filter_map(|(index, role, text)| {
-        is_substantive_delivery(role, text).then_some((index, text))
-    })
 }

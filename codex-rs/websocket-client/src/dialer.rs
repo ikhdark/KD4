@@ -1,8 +1,11 @@
+//! The dial sequence: route, TCP, proxy, TLS and upgrade.
+
+mod phase_timing;
+mod proxy_endpoint;
 mod resolver;
 mod tcp;
 mod warm_pool;
 
-use std::future::Future;
 use std::io;
 use std::sync::Arc;
 
@@ -11,13 +14,11 @@ use tokio::io::AsyncWrite;
 
 use codex_http_client::HttpClientFactory;
 use codex_http_client::OutboundProxyRoute;
-use codex_http_client::TransportIntervalObservation;
 use codex_http_client::TransportIntervalObserver;
 use codex_http_client::TransportIntervalOutcome;
 use codex_http_client::build_rustls_client_config_with_custom_ca;
 use codex_http_client::current_transport_interval_observer;
 use rustls::ClientConfig;
-use rustls::pki_types::ServerName;
 use tokio::runtime::Handle;
 use tokio::time::Instant;
 use tokio::time::timeout_at;
@@ -27,13 +28,11 @@ use tokio_tungstenite::proxy::{connect_tcp_via_proxy_with, connect_via_proxy};
 use tokio_tungstenite::tungstenite::Error as WebSocketError;
 use tokio_tungstenite::tungstenite::client::uri_mode;
 use tokio_tungstenite::tungstenite::client::uri_port;
-use tokio_tungstenite::tungstenite::error::TlsError;
 use tokio_tungstenite::tungstenite::error::UrlError;
 use tokio_tungstenite::tungstenite::handshake::client::Request;
 use tokio_tungstenite::tungstenite::handshake::client::Response;
 use tokio_tungstenite::tungstenite::http::Uri;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
-use tokio_tungstenite::tungstenite::proxy::ProxyConfig;
 use tokio_tungstenite::tungstenite::stream::Mode;
 
 use crate::AsyncIo;
@@ -44,6 +43,11 @@ use tcp::connect_tcp;
 use warm_pool::schedule_warm_refill;
 use warm_pool::take_warm_stream;
 use warm_pool::warm_stream_key;
+use phase_timing::DialPhase;
+use phase_timing::observe_dial_interval;
+use proxy_endpoint::ProxyEndpoint;
+use proxy_endpoint::proxy_server_name;
+use proxy_endpoint::redact_proxy_config_error;
 
 pub(crate) async fn connect(
     request: Request,
@@ -261,60 +265,6 @@ async fn connect_route_transport(
     }
 }
 
-
-/// Proxy settings can carry credentials. Never surface rejected configuration values.
-fn redact_proxy_config_error(error: WebSocketError) -> WebSocketError {
-    match error {
-        WebSocketError::Url(UrlError::InvalidProxyConfig(_)) => invalid_proxy_config(),
-        error => error,
-    }
-}
-
-/// `ProxyConfig` keeps the URI brackets around an IPv6 literal, which rustls rejects as a name.
-fn proxy_server_name(host: &str) -> Result<ServerName<'static>, WebSocketError> {
-    let host = host
-        .strip_prefix('[')
-        .and_then(|host| host.strip_suffix(']'))
-        .unwrap_or(host);
-    ServerName::try_from(host.to_string())
-        .map_err(|_| WebSocketError::Tls(TlsError::InvalidDnsName))
-}
-
-#[derive(Debug, PartialEq, Eq)]
-struct ProxyEndpoint {
-    config: ProxyConfig,
-    tls: bool,
-}
-
-impl ProxyEndpoint {
-    fn parse(url: &str) -> Result<Self, WebSocketError> {
-        let mut parsed_url = url::Url::parse(url).map_err(|_| invalid_proxy_config())?;
-        let tls = parsed_url.scheme() == "https";
-        if tls {
-            // Capture the HTTPS default before changing schemes: `Url` normalizes default ports,
-            // so setting 443 before rewriting to HTTP would discard it and later imply port 80.
-            let port = parsed_url
-                .port_or_known_default()
-                .ok_or_else(invalid_proxy_config)?;
-            parsed_url
-                .set_scheme("http")
-                .map_err(|_| invalid_proxy_config())?;
-            parsed_url
-                .set_port(Some(port))
-                .map_err(|_| invalid_proxy_config())?;
-        }
-        let config = ProxyConfig::parse(parsed_url.as_str()).map_err(|error| match error {
-            WebSocketError::Url(UrlError::UnsupportedProxyScheme) => error,
-            _ => invalid_proxy_config(),
-        })?;
-        Ok(Self { config, tls })
-    }
-}
-
-fn invalid_proxy_config() -> WebSocketError {
-    WebSocketError::Url(UrlError::InvalidProxyConfig("<redacted>".to_string()))
-}
-
 fn websocket_host(request: &Request) -> Result<&str, WebSocketError> {
     request
         .uri()
@@ -332,79 +282,4 @@ fn host_port(host: &str, port: u16) -> String {
     } else {
         format!("{host}:{port}")
     }
-}
-
-#[derive(Clone, Copy)]
-enum DialPhase {
-    WarmAcquire,
-    DnsLookup,
-    TcpConnect,
-    ProxyTls,
-    ProxyTunnel,
-    DestinationTls,
-    Upgrade,
-}
-
-impl DialPhase {
-    fn report(
-        self,
-        observer: &TransportIntervalObserver,
-        started_at: std::time::Instant,
-        outcome: TransportIntervalOutcome,
-    ) {
-        let (phase, provenance) = match self {
-            Self::WarmAcquire => (TransportIntervalObservation::WARM_WEBSOCKET_ACQUISITION, "websocket_warm_stream_pool"),
-            Self::DnsLookup => ("dns_lookup", "websocket_host_resolver"),
-            Self::TcpConnect => ("tcp_connect", "websocket_happy_eyeballs_dial"),
-            Self::ProxyTls => ("tls_handshake", "websocket_proxy_tls"),
-            Self::ProxyTunnel => ("proxy_connect", "websocket_proxy_tunnel"),
-            Self::DestinationTls => ("tls_handshake", "websocket_destination_tls"),
-            Self::Upgrade => ("websocket_upgrade", "websocket_http_upgrade"),
-        };
-        observer(TransportIntervalObservation {
-            phase,
-            started_at,
-            completed_at: std::time::Instant::now(),
-            wire_bytes: None,
-            provenance,
-            connection_id: None,
-            connection_scoped: true,
-            outcome: match outcome {
-                TransportIntervalOutcome::Unfinished => "abandoned",
-                TransportIntervalOutcome::Success => "success",
-                TransportIntervalOutcome::Failure => "failed",
-            },
-        });
-    }
-}
-
-async fn observe_dial_interval<T, E>(
-    observer: Option<&TransportIntervalObserver>,
-    phase: DialPhase,
-    future: impl Future<Output = Result<T, E>>,
-) -> Result<T, E> {
-    struct DialInterval<'a> {
-        observer: &'a TransportIntervalObserver,
-        phase: DialPhase,
-        started_at: std::time::Instant,
-        outcome: TransportIntervalOutcome,
-    }
-
-    impl Drop for DialInterval<'_> {
-        fn drop(&mut self) {
-            self.phase.report(self.observer, self.started_at, self.outcome);
-        }
-    }
-
-    let mut interval = observer.map(|observer| DialInterval {
-        observer,
-        phase,
-        started_at: std::time::Instant::now(),
-        outcome: TransportIntervalOutcome::Unfinished,
-    });
-    let result = future.await;
-    if let Some(interval) = &mut interval {
-        interval.outcome = TransportIntervalOutcome::from(&result);
-    }
-    result
 }

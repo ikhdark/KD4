@@ -1,10 +1,13 @@
+//! Encodes captured items into JSONL, choosing inline or artifact storage.
+
+mod stdout_alias;
+
 use std::io::Error as IoError;
 use std::io::ErrorKind;
 use std::io::Write;
 use std::path::Path;
 use std::sync::Arc;
 
-use codex_protocol::ThreadId;
 use codex_protocol::protocol::CURRENT_ROLLOUT_FORMAT_VERSION;
 use codex_protocol::protocol::DiagnosticOrigin;
 use codex_protocol::protocol::RolloutItem;
@@ -16,6 +19,10 @@ use time::macros::format_description;
 use super::CapturedRolloutItem;
 use super::CapturedRolloutPayload;
 use super::JsonlWriter;
+use stdout_alias::AliasedCommandCompletion;
+use stdout_alias::AliasedCommandLine;
+use stdout_alias::CommandWithStdoutAlias;
+use stdout_alias::stdout_alias_saves_bytes;
 
 #[derive(serde::Serialize)]
 pub(super) struct RolloutLineRef<'a> {
@@ -146,106 +153,6 @@ impl<'a> RolloutLineRef<'a> {
             serde_json::to_writer(&mut writer, &self.projected())?;
         }
         writer.write_all(b"\n")
-    }
-}
-
-const STDOUT_ALIAS_KEY: &str = "stdout_from_aggregated_output";
-
-fn stdout_alias_saves_bytes(stdout: &str) -> bool {
-    // Key quotes, colons and separators cost the same. Compare the compact JSON
-    // field with the alias's literal true, counting escapes only near the cutoff.
-    const ALIAS_OVERHEAD: usize =
-        STDOUT_ALIAS_KEY.len() + "true".len() - "stdout".len() - "\"\"".len();
-    stdout.len() > ALIAS_OVERHEAD
-        || stdout
-            .bytes()
-            .map(|byte| match byte {
-                b'"' | b'\\' | b'\x08' | b'\t' | b'\n' | b'\x0c' | b'\r' => 2,
-                0..=0x1f => 6,
-                _ => 1,
-            })
-            .sum::<usize>()
-            > ALIAS_OVERHEAD
-}
-
-// Only the rollout writer substitutes the alias. Keep the aggregate and the
-// canonical event unchanged for raw capture, typed readers and live consumers.
-#[derive(serde::Serialize)]
-struct AliasedCommandLine<'a> {
-    timestamp: &'a str,
-    format_version: u32,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    diagnostic_origin: Option<&'a DiagnosticOrigin>,
-    #[serde(rename = "type")]
-    kind: &'static str,
-    payload: AliasedCommandCompletion<'a>,
-}
-
-#[derive(serde::Serialize)]
-struct AliasedCommandCompletion<'a> {
-    #[serde(rename = "type")]
-    kind: &'static str,
-    thread_id: &'a ThreadId,
-    turn_id: &'a str,
-    item: CommandWithStdoutAlias<'a>,
-    completed_at_ms: i64,
-}
-
-struct CommandWithStdoutAlias<'a> {
-    command: &'a codex_protocol::items::CommandExecutionItem,
-}
-
-impl serde::Serialize for CommandWithStdoutAlias<'_> {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: serde::Serializer,
-    {
-        use codex_protocol::items::CommandExecutionItem;
-        use serde::ser::SerializeMap;
-
-        // Match the canonical fields exhaustively so new metadata must be
-        // accounted for here. Only stdout is replaced; other fields are borrowed.
-        let CommandExecutionItem {
-            id,
-            environment,
-            output_metadata,
-            process_id,
-            parent_call_id,
-            parent_cell_id,
-            runtime_tool_call_id,
-            execution_id,
-            command,
-            cwd,
-            parsed_cmd,
-            source,
-            interaction_input,
-            status,
-            stdout: _,
-            stderr,
-            aggregated_output,
-            exit_code,
-            duration,
-            formatted_output,
-        } = self.command;
-        let mut item = serializer.serialize_map(None)?;
-        item.serialize_entry("type", "CommandExecution")?;
-        item.serialize_entry(STDOUT_ALIAS_KEY, &true)?;
-
-        macro_rules! fields {
-            ($($required:ident),*; $($optional:ident),* $(,)?) => {
-                $(item.serialize_entry(stringify!($required), $required)?;)*
-                $(if let Some(value) = $optional {
-                    item.serialize_entry(stringify!($optional), value)?;
-                })*
-            };
-        }
-        fields!(
-            id, command, cwd, parsed_cmd, source, status;
-            environment, output_metadata, process_id, parent_call_id, parent_cell_id,
-            runtime_tool_call_id, execution_id, interaction_input, stderr, aggregated_output,
-            exit_code, duration, formatted_output,
-        );
-        item.end()
     }
 }
 

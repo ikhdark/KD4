@@ -1,6 +1,7 @@
 //! Launch admission and duplicate selection share one traversal of the command.
 //! Reuse the parent recognizers without treating admission as execution evidence.
 
+mod kda;
 mod tools;
 mod traversal;
 

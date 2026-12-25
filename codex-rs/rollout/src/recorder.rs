@@ -1,20 +1,17 @@
 //! Persist Codex session rollouts (.jsonl) so sessions can be replayed or inspected later.
 
-use std::fs::File;
 use std::io::Error as IoError;
 use std::io::ErrorKind;
 
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
 
 use codex_protocol::SessionId;
 use codex_protocol::ThreadId;
 use codex_protocol::capabilities::SelectedCapabilityRoot;
 use codex_protocol::dynamic_tools::DynamicToolSpec;
 use codex_protocol::models::BaseInstructions;
-use time::OffsetDateTime;
 use time::format_description::FormatItem;
 use time::macros::format_description;
 use tokio::sync::mpsc;
@@ -23,29 +20,26 @@ use tokio::sync::oneshot;
 use tracing::error;
 use tracing::warn;
 
-use super::SESSIONS_SUBDIR;
-use super::compression;
 use crate::config::RolloutConfigView;
-use crate::payload_artifact::AppendPayloadTiming;
 use codex_git_utils::RepositoryContext;
 use codex_protocol::protocol::RolloutItem;
-use codex_protocol::protocol::DiagnosticOrigin;
-use codex_protocol::protocol::DiagnosticOrigins;
 use codex_protocol::protocol::SessionContextWindow;
 use codex_protocol::protocol::SessionMeta;
 use codex_protocol::protocol::SessionSource;
 use codex_protocol::protocol::ThreadSource;
 
-const RECONSTRUCTION_NOTICE_ID_BASE: &str = "msg_rollout_gap";
-
 const LOG_TARGET: &str = module_path!();
 
 mod admission;
 mod append;
+mod captured_item;
 mod checkpointed_append;
 mod encoding;
+mod harness_build;
 mod history;
 mod lifecycle;
+mod new_rollout_file;
+mod source_integrity;
 mod writer;
 
 pub use admission::RolloutBatchAdmissionError;
@@ -63,39 +57,21 @@ use lifecycle::RolloutLeaseCustody;
 pub use lifecycle::RolloutMaintenanceGuard;
 use lifecycle::RolloutWriterTask;
 use writer::rollout_writer;
-
-/// Reserved loader-owned identity; provider output must not claim this namespace.
-pub fn is_rollout_reconstruction_notice_id(id: &str) -> bool {
-    id.starts_with("msg_rollout_gap_")
-}
-
-/// Reconstruction integrity is global source evidence, not a turn-local message.
-/// Text alone (including a quoted gap tag) never grants this lifecycle.
-pub fn is_rollout_reconstruction_notice(item: &codex_protocol::models::ResponseItem) -> bool {
-    matches!(item, codex_protocol::models::ResponseItem::Message { id: Some(id), role, .. }
-        if role == "developer" && is_rollout_reconstruction_notice_id(id))
-}
-
-/// Consumers that cannot represent partial source integrity must fail explicitly,
-/// not project a surviving terminal boundary as a complete history.
-pub fn ensure_rollout_source_integrity(items: &[RolloutItem]) -> std::io::Result<()> {
-    let partial = items.iter().any(|item| match item {
-        RolloutItem::ResponseItem(item) => is_rollout_reconstruction_notice(item),
-        RolloutItem::Compacted(item) => item
-            .replacement_history
-            .iter()
-            .any(is_rollout_reconstruction_notice),
-        _ => false,
-    });
-    if partial {
-        Err(IoError::new(
-            ErrorKind::InvalidData,
-            "rollout history has known reconstruction gaps; partial source integrity cannot be represented by this API view",
-        ))
-    } else {
-        Ok(())
-    }
-}
+pub use captured_item::DiagnosticOriginSource;
+pub use harness_build::current_harness_build_info;
+pub use source_integrity::ensure_rollout_source_integrity;
+pub use source_integrity::is_rollout_reconstruction_notice;
+pub use source_integrity::is_rollout_reconstruction_notice_id;
+use append::JsonlWriter;
+use append::is_unrecoverable_rollout_append_error;
+use captured_item::CapturedRolloutArtifact;
+use captured_item::CapturedRolloutItem;
+use captured_item::CapturedRolloutPayload;
+use crate::recorder::append::opening::AppendWriterTiming;
+use harness_build::initial_harness_build_info;
+use new_rollout_file::LogFileInfo;
+use new_rollout_file::precompute_log_file_info;
+use source_integrity::RECONSTRUCTION_NOTICE_ID_BASE;
 
 /// Writes canonical session rollout items to JSONL.
 ///
@@ -135,100 +111,6 @@ enum RecorderStart {
         manifests: crate::ToolManifestDictionary,
         thread_id: ThreadId,
     },
-}
-
-/// A native append can establish origin; copied (including unattributed)
-/// history must not acquire a new origin at its destination.
-pub enum DiagnosticOriginSource {
-    Fresh(ThreadId),
-    Captured(DiagnosticOrigin),
-    /// Call provenance only; keep normal history admission and timestamps.
-    Sampled(DiagnosticOrigin),
-    Copied(DiagnosticOrigins),
-}
-
-impl DiagnosticOriginSource {
-    pub fn origin_for(
-        &self,
-        index: usize,
-        item: &RolloutItem,
-        timestamp: chrono::DateTime<chrono::Utc>,
-    ) -> Option<DiagnosticOrigin> {
-        if !item.is_origin_diagnostic() {
-            return None;
-        }
-        match self {
-            Self::Fresh(_) if matches!(item, RolloutItem::ResponseItem(_)) => None,
-            Self::Fresh(thread_id) => Some(DiagnosticOrigin::new(*thread_id, timestamp)),
-            Self::Captured(origin) if index == 0 && matches!(item, RolloutItem::EventMsg(_)) => {
-                Some(origin.clone())
-            }
-            Self::Sampled(origin) if index == 0 && matches!(item, RolloutItem::ResponseItem(_)) => {
-                Some(origin.clone())
-            }
-            Self::Captured(_) | Self::Sampled(_) => None,
-            Self::Copied(origins) => origins.get(&index).cloned(),
-        }
-    }
-}
-
-/// A rollout item paired with the instant it was handed to the recorder.
-///
-/// Records are coalesced and flushed in batches, and a batch can be rebased or
-/// retried before it lands. Stamping at write time gave every record in a batch
-/// the flush time instead of its own, so a record's timestamp described when
-/// the writer got around to it rather than when it happened.
-#[derive(Clone, Debug)]
-struct CapturedRolloutItem {
-    captured_at: OffsetDateTime,
-    item: CapturedRolloutPayload,
-    diagnostic_origin: Option<Box<DiagnosticOrigin>>,
-    // Shared batch admission follows canonical records from enqueue through
-    // persistence, including retries and in-place manifest compaction.
-    admission: Option<Arc<tokio::sync::OwnedSemaphorePermit>>,
-}
-
-#[derive(Clone, Debug)]
-enum CapturedRolloutPayload {
-    Canonical(Arc<RolloutItem>),
-    Artifact(Arc<CapturedRolloutArtifact>),
-}
-
-#[derive(Debug)]
-struct CapturedRolloutArtifact {
-    line: Vec<u8>,
-    // Custody covers publication, queueing, retries and terminal durability.
-    _retention: File,
-    _sync_owner: Arc<crate::payload_artifact::PayloadSyncOwner>,
-}
-
-impl CapturedRolloutItem {
-    fn new(item: RolloutItem, captured_at: OffsetDateTime) -> Self {
-        Self {
-            captured_at,
-            item: CapturedRolloutPayload::Canonical(Arc::new(item)),
-            diagnostic_origin: None,
-            admission: None,
-        }
-    }
-
-    fn canonical_item(&self) -> Option<&RolloutItem> {
-        match &self.item {
-            CapturedRolloutPayload::Canonical(item) => Some(item.as_ref()),
-            CapturedRolloutPayload::Artifact(_) => None,
-        }
-    }
-
-    /// Keeps the original capture time while replacing the payload, for the
-    /// manifest encoding that rewrites an item in place.
-    fn with_item(&self, item: RolloutItem) -> Self {
-        Self {
-            captured_at: self.captured_at,
-            item: CapturedRolloutPayload::Canonical(Arc::new(item)),
-            diagnostic_origin: self.diagnostic_origin.clone(),
-            admission: self.admission.clone(),
-        }
-    }
 }
 
 enum RolloutCmd {
@@ -305,75 +187,6 @@ impl RolloutRecorderParams {
         self.initial_window_id = Some(initial_window_id);
         self
     }
-}
-
-
-fn initial_harness_build_info() -> codex_protocol::protocol::SessionBuildInfo {
-    let build = codex_utils_build_info::BuildInfo::current();
-    codex_protocol::protocol::SessionBuildInfo {
-        version: build.version.to_string(),
-        commit: build.commit.to_string(),
-        dirty: build.dirty.to_string(),
-        profile: build.profile.to_string(),
-        built: build.built.to_string(),
-        executable_sha256: None,
-        token_accounting: [
-            (
-                "local_input_estimate",
-                "utf8_bytes_div4_ceil_v1",
-                "complete_serialized_logical_prompt",
-            ),
-            (
-                "logical_category_tokens",
-                "utf8_bytes_div4_ceil_v1",
-                "sum_of_independently_rounded_category_fragments",
-            ),
-            (
-                "canonical_tool_tokens",
-                "utf8_bytes_div4_ceil_v1",
-                "canonical_tool_text_plus_nontext_estimates",
-            ),
-            (
-                "model_facing_tool_tokens",
-                "utf8_bytes_div4_ceil_v1",
-                "rendered_model_packet_plus_nontext_estimates",
-            ),
-            (
-                "projection_text_budget",
-                "o200k_base_count_ordinary_v1",
-                "rendered_text",
-            ),
-            (
-                "provider_input_tokens",
-                "provider_reported_tokenizer_unknown",
-                "provider_request_input",
-            ),
-        ]
-        .into_iter()
-        .map(|(name, estimator, scope)| {
-            (
-                name.to_string(),
-                codex_protocol::protocol::SessionTokenMeasurement {
-                    estimator: estimator.to_string(),
-                    scope: scope.to_string(),
-                },
-            )
-        })
-        .collect(),
-    }
-}
-
-/// Current process identity, not the process that originally created a resumed
-/// rollout. First use can hash the executable; call from a blocking worker.
-pub fn current_harness_build_info() -> codex_protocol::protocol::SessionBuildInfo {
-    static CURRENT: std::sync::LazyLock<codex_protocol::protocol::SessionBuildInfo> =
-        std::sync::LazyLock::new(|| {
-            let mut build = initial_harness_build_info();
-            build.executable_sha256 =
-                codex_utils_build_info::executable_identity_sha256().map(str::to_owned);
-            build
-        });
-    CURRENT.clone()
 }
 
 impl RolloutRecorder {
@@ -577,107 +390,3 @@ impl RolloutRecorder {
         self.rollout_path.as_path()
     }
 }
-
-struct LogFileInfo {
-    /// Full path to the rollout file.
-    path: PathBuf,
-
-    /// Session ID (also embedded in filename).
-    conversation_id: ThreadId,
-
-    /// Timestamp for the start of the session.
-    timestamp: OffsetDateTime,
-}
-
-fn precompute_log_file_info(
-    config: &impl RolloutConfigView,
-    conversation_id: ThreadId,
-) -> std::io::Result<LogFileInfo> {
-    // Use the same UTC instant for the directory, filename, and SessionMeta.
-    // A local wall clock can repeat (or move backwards) without leaving
-    // enough information in a legacy filename to recover the true instant.
-    let timestamp = OffsetDateTime::now_utc();
-    let mut dir = config.codex_home().to_path_buf();
-    dir.push(SESSIONS_SUBDIR);
-    dir.push(timestamp.year().to_string());
-    dir.push(format!("{:02}", u8::from(timestamp.month())));
-    dir.push(format!("{:02}", timestamp.day()));
-
-    // Custom format for YYYY-MM-DDThh-mm-ss. Use `-` instead of `:` for
-    // compatibility with filesystems that do not allow colons in filenames.
-    let format: &[FormatItem] =
-        format_description!("[year]-[month]-[day]T[hour]-[minute]-[second]");
-    let date_str = timestamp
-        .format(format)
-        .map_err(|e| IoError::other(format!("failed to format timestamp: {e}")))?;
-
-    let filename = format!("rollout-{date_str}-{conversation_id}.jsonl");
-
-    let path = dir.join(filename);
-
-    Ok(LogFileInfo {
-        path,
-        conversation_id,
-        timestamp,
-    })
-}
-
-#[derive(Default)]
-struct AppendWriterTiming {
-    payload: AppendPayloadTiming,
-    lock: Duration,
-    preflight: Duration,
-    decode: Duration,
-    replay_discard: Duration,
-    writer_materialize: Duration,
-    source_revision: Option<crate::diagnostic_revision::Revision>,
-}
-
-struct JsonlWriter {
-    path: PathBuf,
-    file: tokio::fs::File,
-    /// End of this handle's last successful append. It was established under
-    /// the rollout write lock, so no other append was in flight and no rollback
-    /// can cut below it. Every append attempt clears it first.
-    settled_end: Option<u64>,
-    /// `settled_end` as covered by the last successful `sync_data` on this
-    /// handle, with no append attempted through it since.
-    synced_end: Option<u64>,
-    /// Normalized index stream observed under the append protocol, paired
-    /// with its physical frontier. Never a proof of payload or SQLite state.
-    index_checkpoint: Option<(u64, crate::diagnostic_revision::Revision)>,
-    _payload_sync_owner: Arc<crate::payload_artifact::PayloadSyncOwner>,
-    _append_lock: Arc<compression::RolloutAppendLock>,
-    _payload_retention: Arc<std::fs::File>,
-}
-
-#[derive(Debug)]
-struct RolloutAppendRecoveryError {
-    path: PathBuf,
-    append_error: IoError,
-    recovery_error: IoError,
-}
-
-impl std::fmt::Display for RolloutAppendRecoveryError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            formatter,
-            "append to {} failed ({}) and its on-disk state could not be recovered ({}); retry is \
-             unsafe",
-            self.path.display(),
-            self.append_error,
-            self.recovery_error
-        )
-    }
-}
-
-impl std::error::Error for RolloutAppendRecoveryError {}
-
-fn is_unrecoverable_rollout_append_error(err: &IoError) -> bool {
-    err.get_ref()
-        .and_then(|source| source.downcast_ref::<RolloutAppendRecoveryError>())
-        .is_some()
-}
-
-
-

@@ -4,10 +4,10 @@ use std::path::{Path, PathBuf};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
-use crate::historical::disabled_filter_config;
-use crate::historical::read_git_command_with;
-use crate::historical::relative_git_paths;
-use crate::historical::spawn_git_read;
+use crate::filter_config::disabled_filter_config;
+use crate::operations::read::read_git_command_with;
+use crate::git_path::relative_git_paths;
+use crate::operations::read::spawn_git_read;
 use crate::inspection::MAX_INSPECTION_ENTRIES;
 use crate::inspection::bounded_warnings;
 use crate::inspection::private_index_copy;

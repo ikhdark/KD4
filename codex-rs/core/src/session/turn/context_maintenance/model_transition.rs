@@ -17,8 +17,7 @@ use crate::session::session::Session;
 use crate::session::turn_context::TurnContext;
 
 use super::ConsumedOutputRetirement;
-use super::PreSamplingCompactionReason;
-use super::proactive_retirement::retire_consumed_tool_outputs_for_model_switch;
+use crate::session::turn::context_maintenance::model_switch_retirement::retire_consumed_tool_outputs_for_model_switch;
 use super::run_auto_compact;
 
 #[instrument(target = "codex_core::session::turn", level = "trace", skip_all)]
@@ -205,4 +204,9 @@ async fn validate_downshift_compaction_budget(
         )));
     }
     Ok(())
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(in crate::session::turn) enum PreSamplingCompactionReason {
+    ModelTransition,
 }

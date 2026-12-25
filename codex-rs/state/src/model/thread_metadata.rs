@@ -503,3 +503,11 @@ pub(crate) fn epoch_seconds_to_datetime(value: i64) -> Result<DateTime<Utc>> {
     DateTime::<Utc>::from_timestamp(value, 0)
         .ok_or_else(|| anyhow::anyhow!("invalid unix timestamp seconds: {value}"))
 }
+
+impl ThreadMetadata {
+    /// Decode canonical and legacy source spellings consistently for listing and direct resume.
+    pub fn session_source(&self) -> codex_protocol::protocol::SessionSource {
+        crate::thread_metadata_codec::decode(&self.source)
+            .unwrap_or(codex_protocol::protocol::SessionSource::Unknown)
+    }
+}

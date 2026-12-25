@@ -3,6 +3,9 @@ use serde_json::Value;
 use super::compact_failed_action_echoes;
 use super::omit_first_attempt_history;
 use crate::PatchChangeKind;
+use crate::output_projection::encoded_json_len;
+use serde_json::Map;
+use serde_json::json;
 
 const VERIFICATION_PREFIX: &str = "apply_patch verification failed: ";
 
@@ -213,4 +216,40 @@ fn names_resolved_path(written: &str, resolved: &str) -> bool {
         && (resolved == written
             || (!written.starts_with('/')
                 && resolved.strip_suffix(written).is_some_and(|head| head.ends_with('/'))))
+}
+
+/// Preserve change order and zero-based diagnostic indexes. Only the outer
+/// display is tabular; JS and canonical recovery still have named fields.
+pub(in crate::output_projection) fn change_columns(printed: &mut Map<String, Value>) {
+    let Some(rows) = printed.get("changes").and_then(Value::as_array) else {
+        return;
+    };
+    if !(2..=64).contains(&rows.len()) || printed.contains_key("change_columns") {
+        return;
+    }
+    let Some(first) = rows[0].as_object().filter(|row| !row.is_empty()) else {
+        return;
+    };
+    if !rows.iter().all(|row| {
+        row.as_object().is_some_and(|fields| fields.keys().eq(first.keys()))
+    }) {
+        return;
+    }
+    // Values and row punctuation are unchanged. Replace N copies of the
+    // quoted keys and their colons with one ordered list and its field name.
+    let columns = json!(first.keys().collect::<Vec<_>>());
+    let list_bytes = encoded_json_len(&columns);
+    let key_bytes = list_bytes.saturating_sub(1);
+    if key_bytes.saturating_mul(rows.len()) <= list_bytes.saturating_add(r#","change_columns":"#.len()) {
+        return;
+    }
+    let Some(Value::Array(rows)) = printed.shift_remove("changes") else {
+        return;
+    };
+    let table = rows.into_iter().map(|row| match row {
+        Value::Object(fields) => Value::Array(fields.into_iter().map(|(_, value)| value).collect()),
+        other => other,
+    });
+    printed.insert("change_columns".into(), columns);
+    printed.insert("changes".into(), Value::Array(table.collect()));
 }

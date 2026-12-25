@@ -1,4 +1,9 @@
+//! Handling one completed model output item: route tool calls, record messages, reject malformed searches. Rename the file to output_item_completion.rs when applying, because the present name states no concern.
+
+mod client_publication;
+mod mailbox_deferral;
 mod recorder;
+mod turn_items;
 
 pub(crate) use recorder::OrderedResponseItemRecorder;
 
@@ -6,14 +11,9 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 use codex_extension_api::ExtensionData;
-use codex_protocol::ResponseItemId;
-use codex_protocol::items::AgentMessageContent;
-use codex_protocol::items::AgentMessageItem;
-use codex_protocol::items::ImageGenerationItem;
 use codex_protocol::items::TurnItem;
 use tokio_util::sync::CancellationToken;
 
-use crate::parse_turn_item;
 use crate::session::session::Session;
 use crate::session::turn::reconcile_turn_progress_event;
 use crate::session::turn_context::TurnContext;
@@ -26,16 +26,26 @@ use crate::tools::tool_dispatch_trace::ToolDispatchTiming;
 use codex_command_analysis::command_mutation::CommandWorkspaceAccess;
 use codex_protocol::error::CodexErr;
 use codex_protocol::error::Result;
-use codex_protocol::models::MessagePhase;
 use codex_protocol::models::ResponseItem;
 use codex_protocol::protocol::ToolExecutionId;
 use codex_protocol::protocol::TurnTimingToolCallSource;
 use futures::Future;
-use tokio::sync::Mutex;
 use tokio::time::Instant;
-use tracing::debug;
 use tracing::instrument;
-use tracing::warn;
+pub(crate) use client_publication::DeferredFinalOutput;
+pub(crate) use client_publication::deferred_final_output;
+pub(crate) use client_publication::emit_synthetic_item_start;
+pub(crate) use client_publication::publish_deferred_final_output;
+pub(crate) use turn_items::FinalizedAssistantOutput;
+pub(crate) use turn_items::FinalizedTurnItemFacts;
+pub(crate) use turn_items::TurnItemContributorPolicy;
+pub(crate) use turn_items::finalize_non_tool_response_item;
+pub(crate) use turn_items::handle_non_tool_response_item;
+pub(crate) use turn_items::last_assistant_message_from_item;
+use mailbox_deferral::completed_item_defers_mailbox_delivery_to_next_turn;
+
+// Child modules log under this module's path, so existing log filters keep matching.
+const LOG_TARGET: &str = module_path!();
 
 fn tool_call_arguments_length(call: &ToolCall) -> usize {
     call.payload.log_payload().len()
@@ -91,51 +101,6 @@ pub(crate) struct OutputItemResult {
     pub eager_read_eligible: bool,
 }
 
-/// Turn-local client publication only. Authored history and finalized facts
-/// retain their existing owner; rejected candidates never become completed UI items.
-#[derive(Default)]
-pub(crate) struct DeferredFinalOutput {
-    items: Mutex<Vec<TurnItem>>,
-}
-
-pub(crate) fn deferred_final_output(
-    turn: &TurnContext,
-    item: &TurnItem,
-) -> Option<Arc<DeferredFinalOutput>> {
-    match item {
-        TurnItem::AgentMessage(message)
-            if !matches!(message.phase, Some(MessagePhase::Commentary | MessagePhase::PartialAnswer)) =>
-        {
-            turn.extension_data.get::<DeferredFinalOutput>()
-        }
-        _ => None,
-    }
-}
-
-pub(crate) async fn publish_deferred_final_output(
-    sess: &Session,
-    turn: &TurnContext,
-    accepted: &codex_protocol::protocol::AcceptedFinalMessage,
-) {
-    let Some(buffer) = turn.extension_data.remove::<DeferredFinalOutput>() else {
-        return;
-    };
-    // Never hold the buffer lock while acquiring session/event locks.
-    let items = std::mem::take(&mut *buffer.items.lock().await);
-    // A repair may reuse the rejected candidate's provider ID. Only the
-    // accepted text and phase may reach the UI, and only once.
-    if let Some(item) = items.into_iter().rev().find(|item| {
-        let TurnItem::AgentMessage(message) = item else { return false };
-        message.id == accepted.item_id
-            && (message.phase == Some(MessagePhase::FinalAnswer))
-                == (accepted.origin == codex_protocol::protocol::AcceptedFinalMessageOrigin::AssistantFinal)
-            && assistant_message_text(message) == accepted.text
-    }) {
-        emit_synthetic_item_start(sess, turn, &item).await;
-        sess.emit_turn_item_completed(turn, item).await;
-    }
-}
-
 pub(crate) struct HandleOutputCtx {
     pub sess: Arc<Session>,
     pub turn_context: Arc<TurnContext>,
@@ -144,103 +109,6 @@ pub(crate) struct HandleOutputCtx {
     pub cancellation_token: CancellationToken,
     pub waiting_tool_cancellation_token: CancellationToken,
     pub response_item_recorder: OrderedResponseItemRecorder,
-}
-
-pub(crate) async fn apply_turn_item_contributors(
-    sess: &Session,
-    turn_store: &ExtensionData,
-    item: &mut TurnItem,
-) {
-    let contributors = sess.services.extensions.turn_item_contributors().to_vec();
-    for contributor in contributors {
-        if let Err(err) = contributor
-            .contribute(&sess.services.thread_extension_data, turn_store, item)
-            .await
-        {
-            warn!("turn item contributor failed: {err}");
-        }
-    }
-}
-
-pub(crate) enum TurnItemContributorPolicy<'a> {
-    Skip,
-    Run(&'a ExtensionData),
-}
-
-#[derive(Debug)]
-pub(crate) struct FinalizedTurnItem {
-    pub(crate) turn_item: TurnItem,
-    pub(crate) facts: FinalizedTurnItemFacts,
-}
-
-#[derive(Clone, Debug, Default)]
-pub(crate) struct FinalizedTurnItemFacts {
-    pub(crate) last_agent_message: Option<String>,
-    pub(crate) assistant_output: Option<FinalizedAssistantOutput>,
-    pub(crate) defers_mailbox_delivery_to_next_turn: bool,
-}
-
-/// Completed, contributed client-visible output, never a streaming prefix.
-#[derive(Clone, Debug)]
-pub(crate) struct FinalizedAssistantOutput {
-    pub(crate) item_id: String,
-    pub(crate) phase: Option<MessagePhase>,
-    pub(crate) text: String,
-}
-
-fn assistant_message_text(message: &AgentMessageItem) -> String {
-    message
-        .content
-        .iter()
-        .map(|part| match part {
-            AgentMessageContent::Text { text } => text.as_str(),
-        })
-        .collect()
-}
-
-fn defers_mailbox_delivery(phase: Option<&MessagePhase>, has_text: impl FnOnce() -> bool) -> bool {
-    match phase {
-        Some(MessagePhase::FinalAnswer) => true,
-        Some(MessagePhase::Commentary | MessagePhase::PartialAnswer) => false,
-        // Providers without explicit phases close delivery only for nonblank text.
-        None => has_text(),
-    }
-}
-
-pub(crate) async fn finalize_non_tool_response_item(
-    sess: &Session,
-    contributor_policy: TurnItemContributorPolicy<'_>,
-    item: &ResponseItem,
-) -> Option<FinalizedTurnItem> {
-    let turn_item = handle_non_tool_response_item(sess, contributor_policy, item).await?;
-    let mut assistant_output = None;
-    let (last_agent_message, defers_mailbox_delivery_to_next_turn) = match &turn_item {
-        TurnItem::AgentMessage(agent_message) => {
-            let combined = assistant_message_text(agent_message);
-            assistant_output = Some(FinalizedAssistantOutput {
-                item_id: agent_message.id.clone(),
-                phase: agent_message.phase.clone(),
-                text: combined.clone(),
-            });
-            let last_agent_message = if combined.trim().is_empty() {
-                None
-            } else {
-                Some(combined)
-            };
-            let defers_mailbox_delivery_to_next_turn =
-                defers_mailbox_delivery(agent_message.phase.as_ref(), || last_agent_message.is_some());
-            (last_agent_message, defers_mailbox_delivery_to_next_turn)
-        }
-        _ => (None, false),
-    };
-    Some(FinalizedTurnItem {
-        turn_item,
-        facts: FinalizedTurnItemFacts {
-            last_agent_message,
-            assistant_output,
-            defers_mailbox_delivery_to_next_turn,
-        },
-    })
 }
 
 #[instrument(level = "trace", skip_all)]
@@ -512,136 +380,4 @@ pub(crate) async fn handle_output_item_done(
     }
 
     Ok(output)
-}
-
-pub(crate) async fn handle_non_tool_response_item(
-    sess: &Session,
-    contributor_policy: TurnItemContributorPolicy<'_>,
-    item: &ResponseItem,
-) -> Option<TurnItem> {
-    let item_type = match item {
-        ResponseItem::AdditionalTools { .. } => "additional_tools",
-        ResponseItem::Message { .. } => "message",
-        ResponseItem::AgentMessage { .. } => "agent_message",
-        ResponseItem::Reasoning { .. } => "reasoning",
-        ResponseItem::FunctionCall { .. } => "function_call",
-        ResponseItem::ToolSearchCall { .. } => "tool_search_call",
-        ResponseItem::FunctionCallOutput { .. } => "function_call_output",
-        ResponseItem::CustomToolCall { .. } => "custom_tool_call",
-        ResponseItem::CustomToolCallOutput { .. } => "custom_tool_call_output",
-        ResponseItem::ToolSearchOutput { .. } => "tool_search_output",
-        ResponseItem::ImageGenerationCall { .. } => "image_generation_call",
-        ResponseItem::Compaction { .. } => "compaction",
-        ResponseItem::ConfigurationUpdate { .. } => "configuration_update",
-        ResponseItem::CompactionTrigger { .. } => "compaction_trigger",
-        ResponseItem::Other => "other",
-    };
-    debug!(
-        item_type,
-        item_id = item.id().map(ResponseItemId::as_str),
-        "Output item"
-    );
-
-    match item {
-        ResponseItem::Message { .. }
-        | ResponseItem::Reasoning { .. }
-        | ResponseItem::ImageGenerationCall { .. } => {
-            let mut turn_item = parse_turn_item(item)?;
-            finalize_turn_item(sess, contributor_policy, &mut turn_item).await;
-            Some(turn_item)
-        }
-        ResponseItem::FunctionCallOutput { .. }
-        | ResponseItem::CustomToolCallOutput { .. }
-        | ResponseItem::ToolSearchOutput { .. } => {
-            debug!("unexpected tool output from stream");
-            None
-        }
-        _ => None,
-    }
-}
-
-/// An item that never streamed (including contributor rewrites) needs a
-/// synthetic start. Clients append the finalized delta to the start, so
-/// never include that same text in both notifications.
-pub(crate) async fn emit_synthetic_item_start(
-    sess: &Session,
-    turn_context: &TurnContext,
-    turn_item: &TurnItem,
-) {
-    let synthetic_start;
-    let started_item = match turn_item {
-        TurnItem::AgentMessage(message) => {
-            synthetic_start = TurnItem::AgentMessage(AgentMessageItem {
-                id: message.id.clone(),
-                phase: message.phase.clone(),
-                interruption: message.interruption.clone(),
-                content: Vec::new(),
-            });
-            &synthetic_start
-        }
-        // Terminal image state belongs only to completion.
-        TurnItem::ImageGeneration(image) => {
-            synthetic_start = TurnItem::ImageGeneration(ImageGenerationItem {
-                id: image.id.clone(),
-                status: codex_protocol::items::ImageGenerationStatus::InProgress.as_str().to_owned(),
-                revised_prompt: None,
-                result: None,
-                error: None,
-                saved_path: None,
-                provider_usage: None,
-            });
-            &synthetic_start
-        }
-        item => item,
-    };
-    sess.emit_turn_item_started(turn_context, started_item).await;
-    let TurnItem::AgentMessage(agent_message) = turn_item else {
-        return;
-    };
-    let text = assistant_message_text(agent_message);
-    if text.is_empty() {
-        return;
-    }
-    sess.send_event(
-        turn_context,
-        codex_protocol::protocol::EventMsg::AgentMessageContentDelta(
-            codex_protocol::protocol::AgentMessageContentDeltaEvent {
-                thread_id: sess.thread_id.to_string(),
-                turn_id: turn_context.sub_id.clone(),
-                item_id: turn_item.id(),
-                delta: text,
-            },
-        ),
-    )
-    .await;
-}
-
-pub(crate) async fn finalize_turn_item(
-    sess: &Session,
-    contributor_policy: TurnItemContributorPolicy<'_>,
-    turn_item: &mut TurnItem,
-) {
-    if let TurnItemContributorPolicy::Run(turn_store) = contributor_policy {
-        apply_turn_item_contributors(sess, turn_store, turn_item).await;
-    }
-    if let TurnItem::AgentMessage(agent_message) = &mut *turn_item {
-        let combined = assistant_message_text(agent_message);
-        agent_message.content = vec![AgentMessageContent::Text { text: combined }];
-    }
-}
-
-pub(crate) fn last_assistant_message_from_item(item: &ResponseItem) -> Option<String> {
-    raw_assistant_output_text_from_item(item).filter(|text| !text.trim().is_empty())
-}
-
-fn completed_item_defers_mailbox_delivery_to_next_turn(item: &ResponseItem) -> bool {
-    match item {
-        ResponseItem::Message { role, phase, .. } => {
-            if role != "assistant" {
-                return false;
-            }
-            defers_mailbox_delivery(phase.as_ref(), || last_assistant_message_from_item(item).is_some())
-        }
-        _ => false,
-    }
 }

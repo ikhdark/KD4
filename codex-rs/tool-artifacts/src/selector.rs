@@ -15,6 +15,8 @@ use crate::{
     ARTIFACT_SEARCH_DEFAULT_MAX_RESULTS, ARTIFACT_TAIL_DEFAULT_BYTES, ARTIFACT_TAIL_DEFAULT_LINES,
     structured,
 };
+use super::read_error::ReadToolOutputError;
+use tokio_util::sync::CancellationToken;
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
@@ -365,4 +367,17 @@ impl Serialize for ReadToolOutputResult {
         result.serialize_field("results", &self.results)?;
         result.end()
     }
+}
+
+pub(super) const RECOVERY_SELECTION_CANCELLED: &str = "artifact recovery cancelled before selection completed";
+
+pub(super) fn selection_cancelled(cancellation: Option<&CancellationToken>) -> bool {
+    cancellation.is_some_and(CancellationToken::is_cancelled)
+}
+
+pub(super) fn check_selection_cancelled(cancellation: Option<&CancellationToken>) -> Result<(), ReadToolOutputError> {
+    if selection_cancelled(cancellation) {
+        return Err(ReadToolOutputError::Io(RECOVERY_SELECTION_CANCELLED.into()));
+    }
+    Ok(())
 }

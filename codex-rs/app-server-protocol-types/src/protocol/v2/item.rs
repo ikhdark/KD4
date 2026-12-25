@@ -1,6 +1,12 @@
 //! Thread item representations and their corresponding streaming notifications.
 
-mod messages;
+mod approvals;
+mod collab_agent;
+mod command_execution;
+mod dynamic_tool_call;
+mod file_change;
+pub(super) mod messages;
+mod user_input_request;
 
 pub use messages::*;
 
@@ -8,85 +14,35 @@ use super::McpToolCallError;
 use super::McpToolCallResult;
 use super::UserInput;
 use super::base64_schema::ExactOutputBase64;
-use super::shared::v2_enum_from_core;
 pub use codex_extension_items::image_generation::ImageGenerationItem;
 pub use codex_extension_items::web_search::WebSearchAction;
 pub use codex_extension_items::web_search::WebSearchItem;
-use codex_protocol::items::CollabAgentTool as CoreCollabAgentTool;
-use codex_protocol::items::CollabAgentToolCallStatus as CoreCollabAgentToolCallStatus;
-use codex_protocol::items::CommandExecutionStatus as CoreCommandExecutionStatus;
 pub use codex_protocol::items::ContextCompactionSource;
 pub use codex_protocol::items::ContextCompactionStatus;
-use codex_protocol::items::DynamicToolCallStatus as CoreDynamicToolCallStatus;
-use codex_protocol::items::McpToolCallStatus as CoreMcpToolCallStatus;
 use codex_protocol::models::MessagePhase;
 use codex_protocol::openai_models::ReasoningEffort;
-use codex_protocol::parse_command::ParsedCommand as CoreParsedCommand;
-use codex_protocol::protocol::AgentStatus as CoreAgentStatus;
-use codex_protocol::protocol::ExecCommandSource as CoreExecCommandSource;
-use codex_protocol::protocol::ExecCommandStatus as CoreExecCommandStatus;
-use codex_protocol::protocol::PatchApplyStatus as CorePatchApplyStatus;
-use codex_protocol::protocol::SubAgentActivityKind as CoreSubAgentActivityKind;
-use codex_protocol::protocol::SurfacedToolResult;
 use codex_utils_path_uri::LegacyAppPathString;
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde::Serialize;
 use serde_json::Value as JsonValue;
 use std::collections::HashMap;
-use std::path::PathBuf;
 use ts_rs::TS;
-
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
-#[serde(tag = "type", rename_all = "camelCase")]
-#[ts(tag = "type")]
-#[ts(export_to = "v2/")]
-pub enum CommandAction {
-    Read {
-        command: String,
-        name: String,
-        /// Absolute path in the executor's native path convention, not the host's.
-        path: LegacyAppPathString,
-    },
-    ListFiles {
-        command: String,
-        path: Option<String>,
-    },
-    Search {
-        command: String,
-        query: Option<String>,
-        path: Option<String>,
-    },
-    Unknown {
-        command: String,
-    },
-}
-
-impl CommandAction {
-    pub fn into_core(self) -> CoreParsedCommand {
-        match self {
-            CommandAction::Read {
-                command: cmd,
-                name,
-                path,
-            } => CoreParsedCommand::Read {
-                cmd,
-                name,
-                path: PathBuf::from(path.into_string()),
-            },
-            CommandAction::ListFiles { command: cmd, path } => {
-                CoreParsedCommand::ListFiles { cmd, path }
-            }
-            CommandAction::Search {
-                command: cmd,
-                query,
-                path,
-            } => CoreParsedCommand::Search { cmd, query, path },
-            CommandAction::Unknown { command: cmd } => CoreParsedCommand::Unknown { cmd },
-        }
-    }
-
-}
+pub use collab_agent::CollabAgentState;
+pub use collab_agent::CollabAgentStatus;
+pub use collab_agent::CollabAgentTool;
+pub use collab_agent::CollabAgentToolCallStatus;
+pub use collab_agent::SubAgentActivityKind;
+pub use command_execution::CommandAction;
+pub use command_execution::CommandExecutionSource;
+pub use command_execution::CommandExecutionStatus;
+pub use crate::protocol::v2::mcp::tool_call::McpToolCallAppContext;
+pub use crate::protocol::v2::mcp::tool_call::McpToolCallStatus;
+pub use dynamic_tool_call::DynamicToolCallOutputContentItem;
+pub use dynamic_tool_call::DynamicToolCallStatus;
+pub use file_change::FileUpdateChange;
+pub use file_change::PatchApplyStatus;
+pub use file_change::PatchChangeKind;
 
 // Historical messages from older peers can include retired selections.
 // Keep this compatibility confined to returned items, never submitted input.
@@ -360,18 +316,6 @@ fn image_generation_item_schema(
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, JsonSchema, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(rename_all = "camelCase", export_to = "v2/")]
-pub struct McpToolCallAppContext {
-    pub connector_id: String,
-    pub link_id: Option<String>,
-    pub resource_uri: Option<String>,
-    pub app_name: Option<String>,
-    pub template_id: Option<String>,
-    pub action_name: Option<String>,
-}
-
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, JsonSchema, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(rename_all = "camelCase", export_to = "v2/")]
 pub struct HookPromptFragment {
     pub text: String,
     pub hook_run_id: String,
@@ -417,315 +361,6 @@ impl From<codex_protocol::items::HookPromptFragment> for HookPromptFragment {
         Self {
             text: value.text,
             hook_run_id: value.hook_run_id,
-        }
-    }
-}
-
-v2_enum_from_core! {
-    project;
-    #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
-    #[serde(rename_all = "camelCase")]
-    #[ts(export_to = "v2/")]
-    pub enum CommandExecutionStatus from CoreCommandExecutionStatus {
-        InProgress,
-        Completed,
-        Failed,
-        Declined,
-    }
-}
-
-impl From<CoreExecCommandStatus> for CommandExecutionStatus {
-    fn from(value: CoreExecCommandStatus) -> Self {
-        Self::from(CoreCommandExecutionStatus::from(value))
-    }
-}
-
-impl From<&CoreExecCommandStatus> for CommandExecutionStatus {
-    fn from(value: &CoreExecCommandStatus) -> Self {
-        Self::from(value.clone())
-    }
-}
-
-v2_enum_from_core! {
-    #[derive(Default)]
-    pub enum CommandExecutionSource from CoreExecCommandSource {
-        #[default]
-        Agent,
-        UserShell,
-        UnifiedExecStartup,
-        UnifiedExecInteraction,
-    }
-}
-
-v2_enum_from_core! {
-    project;
-    #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
-    #[serde(rename_all = "camelCase")]
-    #[ts(export_to = "v2/")]
-    pub enum CollabAgentTool from CoreCollabAgentTool {
-        SpawnAgent,
-        SendInput,
-        ResumeAgent,
-        Wait,
-        CloseAgent,
-    }
-}
-
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export_to = "v2/")]
-pub struct FileUpdateChange {
-    /// Legacy display spelling. Prefer `pathUri` for non-Unicode native paths.
-    pub path: String,
-    /// Lossless identity when native path text cannot be represented in JSON.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub path_uri: Option<codex_utils_path_uri::PathUri>,
-    pub kind: PatchChangeKind,
-    pub diff: String,
-}
-
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
-#[serde(tag = "type", rename_all = "camelCase")]
-#[ts(tag = "type")]
-#[ts(export_to = "v2/")]
-pub enum PatchChangeKind {
-    Add,
-    Delete,
-    Update {
-        /// Legacy display spelling of the rename destination, or null for an in-place update.
-        move_path: Option<PathBuf>,
-        /// Lossless destination identity when `move_path` does not round-trip.
-        #[serde(default, rename = "movePathUri", skip_serializing_if = "Option::is_none")]
-        #[ts(optional)]
-        move_path_uri: Option<codex_utils_path_uri::PathUri>,
-    },
-}
-
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export_to = "v2/")]
-pub enum PatchApplyStatus {
-    InProgress,
-    Completed,
-    Failed,
-    Declined,
-}
-
-impl From<CorePatchApplyStatus> for PatchApplyStatus {
-    fn from(value: CorePatchApplyStatus) -> Self {
-        Self::from(&value)
-    }
-}
-
-impl From<&CorePatchApplyStatus> for PatchApplyStatus {
-    fn from(value: &CorePatchApplyStatus) -> Self {
-        match value {
-            CorePatchApplyStatus::Completed => PatchApplyStatus::Completed,
-            CorePatchApplyStatus::Failed => PatchApplyStatus::Failed,
-            CorePatchApplyStatus::Declined => PatchApplyStatus::Declined,
-        }
-    }
-}
-
-v2_enum_from_core! {
-    project;
-    #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
-    #[serde(rename_all = "camelCase")]
-    #[ts(export_to = "v2/")]
-    pub enum McpToolCallStatus from CoreMcpToolCallStatus {
-        InProgress,
-        Completed,
-        Failed,
-    }
-}
-
-v2_enum_from_core! {
-    project;
-    #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
-    #[serde(rename_all = "camelCase")]
-    #[ts(export_to = "v2/")]
-    pub enum DynamicToolCallStatus from CoreDynamicToolCallStatus {
-        InProgress,
-        Completed,
-        Failed,
-        Cancelled,
-        Unknown,
-    }
-}
-
-v2_enum_from_core! {
-    project;
-    #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, JsonSchema, TS)]
-    #[serde(rename_all = "camelCase")]
-    #[ts(export_to = "v2/")]
-    pub enum CollabAgentToolCallStatus from CoreCollabAgentToolCallStatus {
-        InProgress,
-        Completed,
-        Failed,
-    }
-}
-
-v2_enum_from_core! {
-    project;
-    #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, JsonSchema, TS)]
-    #[serde(rename_all = "camelCase")]
-    #[ts(export_to = "v2/")]
-    pub enum SubAgentActivityKind from CoreSubAgentActivityKind {
-        Started,
-        Interacted,
-        Interrupted,
-    }
-}
-
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, JsonSchema, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export_to = "v2/")]
-pub enum CollabAgentStatus {
-    PendingInit,
-    Running,
-    Interrupted,
-    Completed,
-    Errored,
-    Shutdown,
-    NotFound,
-}
-
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, JsonSchema, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export_to = "v2/")]
-pub struct CollabAgentState {
-    /// Execution scheduling cause, independent of lifecycle and task acceptance.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub stop_cause: Option<codex_protocol::protocol::TurnExecutionStopCause>,
-    pub status: CollabAgentStatus,
-    pub message: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub surfaced_result: Option<SurfacedToolResult>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub last_agent_message: Option<String>,
-}
-
-impl From<CoreAgentStatus> for CollabAgentState {
-    fn from(value: CoreAgentStatus) -> Self {
-        match value {
-            CoreAgentStatus::Stopped {
-                last_agent_message,
-                stop_cause,
-            } => Self {
-                stop_cause: Some(stop_cause),
-                status: CollabAgentStatus::Completed,
-                message: last_agent_message.clone(),
-                surfaced_result: None,
-                last_agent_message,
-            },
-            CoreAgentStatus::PendingInit => Self {
-                stop_cause: None,
-                status: CollabAgentStatus::PendingInit,
-                message: None,
-                surfaced_result: None,
-                last_agent_message: None,
-            },
-            CoreAgentStatus::Running => Self {
-                stop_cause: None,
-                status: CollabAgentStatus::Running,
-                message: None,
-                surfaced_result: None,
-                last_agent_message: None,
-            },
-            CoreAgentStatus::Interrupted => Self {
-                stop_cause: None,
-                status: CollabAgentStatus::Interrupted,
-                message: None,
-                surfaced_result: None,
-                last_agent_message: None,
-            },
-            CoreAgentStatus::Completed(message) => {
-                let last_agent_message = message.clone();
-                Self {
-                    status: CollabAgentStatus::Completed,
-                    message,
-                    surfaced_result: None,
-                    stop_cause: None,
-                    last_agent_message,
-                }
-            }
-            CoreAgentStatus::CompletedWithSurface {
-                last_agent_message,
-                surfaced_result,
-            } => {
-                let message = last_agent_message.clone();
-                Self {
-                    status: CollabAgentStatus::Completed,
-                    message,
-                    surfaced_result: Some(surfaced_result),
-                    stop_cause: None,
-                    last_agent_message,
-                }
-            }
-            CoreAgentStatus::Errored(message) => Self {
-                stop_cause: None,
-                status: CollabAgentStatus::Errored,
-                message: Some(message),
-                surfaced_result: None,
-                last_agent_message: None,
-            },
-            CoreAgentStatus::Shutdown => Self {
-                stop_cause: None,
-                status: CollabAgentStatus::Shutdown,
-                message: None,
-                surfaced_result: None,
-                last_agent_message: None,
-            },
-            CoreAgentStatus::NotFound => Self {
-                stop_cause: None,
-                status: CollabAgentStatus::NotFound,
-                message: None,
-                surfaced_result: None,
-                last_agent_message: None,
-            },
-        }
-    }
-}
-
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
-#[serde(tag = "type", rename_all = "camelCase")]
-#[ts(tag = "type")]
-#[ts(export_to = "v2/")]
-pub enum DynamicToolCallOutputContentItem {
-    #[serde(rename_all = "camelCase")]
-    InputText { text: String },
-    #[serde(rename_all = "camelCase")]
-    InputImage { image_url: String },
-}
-
-impl From<codex_protocol::dynamic_tools::DynamicToolCallOutputContentItem>
-    for DynamicToolCallOutputContentItem
-{
-    fn from(item: codex_protocol::dynamic_tools::DynamicToolCallOutputContentItem) -> Self {
-        match item {
-            codex_protocol::dynamic_tools::DynamicToolCallOutputContentItem::InputText { text } => {
-                Self::InputText { text }
-            }
-            codex_protocol::dynamic_tools::DynamicToolCallOutputContentItem::InputImage {
-                image_url,
-            } => Self::InputImage { image_url },
-        }
-    }
-}
-
-impl From<DynamicToolCallOutputContentItem>
-    for codex_protocol::dynamic_tools::DynamicToolCallOutputContentItem
-{
-    fn from(item: DynamicToolCallOutputContentItem) -> Self {
-        match item {
-            DynamicToolCallOutputContentItem::InputText { text } => Self::InputText { text },
-            DynamicToolCallOutputContentItem::InputImage { image_url } => {
-                Self::InputImage { image_url }
-            }
         }
     }
 }

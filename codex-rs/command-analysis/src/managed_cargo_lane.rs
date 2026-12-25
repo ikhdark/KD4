@@ -1,23 +1,22 @@
 //! Containment for recognizable raw Cargo launches, not an OS sandbox or a
 //! claim about Cargo freshness. Managed Python/Just children are not tool calls.
 use std::collections::HashMap;
-use std::io::Read;
 use std::path::Path;
 use std::path::PathBuf;
 
 use crate::command_syntax::CommandSyntax;
 use crate::command_syntax::argv_commands;
 use crate::command_syntax::direct_shell_syntax;
-use crate::command_syntax::extract_cmd_command;
-use crate::command_syntax::possible_cmd_commands;
-use crate::command_syntax::possible_powershell_commands;
 use crate::command_syntax::program_name;
 use codex_shell_command::validation::cargo_option;
 use codex_shell_command::validation::cargo_option_args;
 use codex_shell_command::validation::is_execution_wrapper;
 
+mod cargo_command;
 mod configuration;
+mod rejection;
 mod source_selection;
+mod visible_build;
 
 use configuration::CargoDirectories;
 use configuration::ConfigDirectory;
@@ -34,72 +33,18 @@ use configuration::read_discovered_config;
 use configuration::workspace_root;
 pub use source_selection::CargoCompilationSources;
 pub use source_selection::compilation_sources;
-
-fn rejection_with_guidance(detail: &str, guidance: impl std::fmt::Display) -> String {
-    format!(
-        "Raw Cargo launch rejected; no build started. {detail} Cargo admission resolves the command's effective target/build directories; {guidance}"
-    )
-}
-
-fn rejected(detail: &str) -> String {
-    rejection_with_guidance(
-        detail,
-        "ordinary Rust workspaces do not require a repository-specific runner.",
-    )
-}
-
-/// Build rejection whose remediation matches the tree the command ran in.
-/// Inside a tree that publishes a lane marker, the neutral "no repository-specific
-/// runner" advice contradicts that tree's own managed entrypoint, so name the
-/// marker instead and let the caller consult its documented runner.
-fn rejected_build(detail: &str, cwd: &Path, allow_native_filesystem_reads: bool) -> String {
-    if !allow_native_filesystem_reads {
-        return rejected("Cannot inspect managed target ownership under restricted filesystem read permissions.");
-    }
-    match managed_target(cwd) {
-        Ok(Some(root)) => rejection_with_guidance(
-            detail,
-            format_args!(
-                "this tree is reserved by a lane marker under {}, so use the managed test/build entrypoint documented for it rather than a raw Cargo command.{}",
-                root.display(),
-                lane_entrypoint(cwd),
-            ),
-        ),
-        _ => rejected(detail),
-    }
-}
-
-/// The lane owner's runner recipe when the checkout publishes one, so a
-/// rejected launch can be reissued directly instead of searching build
-/// scripts for it. Observation only: admission is unchanged, and a checkout
-/// without the recipe keeps the neutral remediation.
-fn lane_entrypoint(cwd: &Path) -> String {
-    const RECIPE: &str = "cargo-lane";
-    const MAX_JUSTFILE_BYTES: u64 = 512 * 1024;
-    for root in cwd.ancestors() {
-        let justfile = root.join("justfile");
-        let Ok(file) = std::fs::File::open(&justfile) else {
-            continue;
-        };
-        let mut text = String::new();
-        if file.take(MAX_JUSTFILE_BYTES).read_to_string(&mut text).is_err() {
-            return String::new();
-        }
-        let published = text.lines().any(|line| {
-            line.strip_prefix(RECIPE)
-                .is_some_and(|rest| rest.starts_with([' ', ':']))
-        });
-        return if published {
-            format!(
-                " This checkout publishes it as a just recipe: from {}, run `just {RECIPE} auto cargo <the same Cargo arguments>`.",
-                root.display()
-            )
-        } else {
-            String::new()
-        };
-    }
-    String::new()
-}
+pub use cargo_command::cargo_operation;
+pub(crate) use cargo_command::requests_source_changes;
+use cargo_command::cargo_builtin;
+use cargo_command::cargo_subcommand;
+use cargo_command::is_cargo_program;
+use cargo_command::raw_build;
+use rejection::lane_entrypoint;
+use rejection::rejected;
+use rejection::rejected_build;
+use visible_build::shell_visibly_builds;
+use visible_build::visibly_builds;
+use visible_build::visibly_builds_argv;
 
 #[derive(Debug)]
 pub enum CargoAdmissionError {
@@ -565,220 +510,4 @@ fn check(
         }
     }
     Ok(())
-}
-
-fn is_cargo_program(program: &str) -> bool {
-    let name = program_name(program);
-    name.eq_ignore_ascii_case("cargo") || name.eq_ignore_ascii_case("cargo-real")
-}
-
-/// Classification for direct launches only. Never persist arbitrary alias,
-/// plugin or user-supplied option strings in diagnostics.
-pub fn cargo_operation(argv: &[String]) -> Option<&'static str> {
-    let (program, args) = argv.split_first()?;
-    if !is_cargo_program(program) { return None; }
-    Some(match cargo_subcommand(args).map(|(_, name)| name) {
-        Some("check" | "c") => "check",
-        Some("build" | "b") => "build",
-        Some("run" | "r") => "run",
-        Some("rustc") => "rustc",
-        Some("clippy") => "clippy",
-        Some("metadata") => "metadata",
-        Some("tree") => "tree",
-        Some("doc" | "d") => "doc",
-        _ => "other",
-    })
-}
-
-/// Explicit source/manifest edits are distinct from compilation artifacts.
-/// Use Cargo's argument boundaries; a plugin operand is not a subcommand.
-pub(crate) fn requests_source_changes(argv: &[String]) -> bool {
-    let Some((program, args)) = argv.split_first() else { return false };
-    if !is_cargo_program(program) { return false; }
-    let Some((index, name)) = cargo_subcommand(args) else { return false };
-    let options = cargo_option_args(args, index);
-    if options.iter().any(|arg| matches!(arg.as_str(), "--help" | "-h" | "--version" | "-V" | "--dry-run")) {
-        return false;
-    }
-    match name {
-        "fix" | "add" | "remove" | "rm" | "init" | "new" | "update" | "generate-lockfile" | "vendor" => true,
-        "clippy" => options.iter().skip(index + 1).any(|arg| arg == "--fix"),
-        "fmt" => !args.iter().any(|arg| arg == "--check"),
-        _ => false,
-    }
-}
-
-fn raw_build(argv: &[String]) -> bool {
-    let Some((program, args)) = argv.split_first() else {
-        return false;
-    };
-    if !is_cargo_program(program) {
-        return false;
-    }
-    let Some((index, subcommand)) = cargo_subcommand(args) else {
-        return false;
-    };
-    let args = cargo_option_args(args, index);
-    // Unlike the global version flag, install --version selects the crate.
-    if args.iter().enumerate().any(|(position, arg)| {
-        matches!(arg.as_str(), "--help" | "-h" | "-V")
-            || arg == "--version" && (position < index || subcommand != "install")
-    }) {
-        return false;
-    }
-    // nextest list compiles too; `cargo test --no-run/-- --list` also compiles.
-    if subcommand == "nextest"
-        && args
-            .iter()
-            .any(|arg| arg == "--binaries-metadata" || arg.starts_with("--binaries-metadata="))
-    {
-        return false;
-    }
-    // Unknown aliases/plugins may build; do not infer read-only from their name.
-    // The existing fmt exception applies only after alias resolution for
-    // direct commands; opaque envelopes remain conservative.
-    cargo_builtin_touches_artifacts(subcommand).unwrap_or(subcommand != "fmt")
-}
-
-fn cargo_subcommand(args: &[String]) -> Option<(usize, &str)> {
-    let mut index = 0;
-    while let Some(arg) = args.get(index) {
-        if arg == "--" {
-            return None;
-        }
-        let (key, inline) = cargo_option(arg);
-        if inline.is_none() && matches!(
-            key,
-            "--config" | "--color" | "-C" | "-Z" | "--manifest-path" | "--target-dir"
-        ) {
-            index += 2;
-        } else if arg.starts_with(['-', '+']) {
-            index += 1;
-        } else {
-            return Some((index, arg));
-        }
-    }
-    None
-}
-
-fn cargo_builtin(name: &str) -> bool {
-    cargo_builtin_touches_artifacts(name).is_some()
-}
-
-fn cargo_builtin_touches_artifacts(name: &str) -> Option<bool> {
-    // Built-ins cannot be redefined. Package/publish can compile to verify a
-    // package (and package writes artifacts); clean mutates the build tree.
-    // Non-building commands may still change manifests, caches or credentials.
-    Some(match name {
-        "bench" | "build" | "check" | "clean" | "doc" | "fix" | "install" | "package"
-        | "publish" | "run" | "rustc" | "rustdoc" | "test" => true,
-        "add" | "config" | "fetch" | "generate-lockfile" | "help" | "info" | "init"
-        | "locate-project" | "login" | "logout" | "metadata" | "new" | "owner" | "pkgid"
-        | "read-manifest" | "remove" | "report" | "search" | "tree" | "uninstall" | "update"
-        | "vendor" | "verify-project" | "version" | "yank" => false,
-        // Shorthands and external commands may be redefined by Cargo aliases.
-        _ => return None,
-    })
-}
-
-fn potential_build(argv: &[String]) -> bool {
-    // Opaque shell commands cannot assume a plugin/help invocation is read-only
-    // until configured aliases have been expanded in a known environment.
-    raw_build(argv)
-        || argv
-            .first()
-            .is_some_and(|program| is_cargo_program(program))
-            && cargo_subcommand(&argv[1..]).is_some_and(|(_, name)| !cargo_builtin(name))
-}
-
-/// Possible-build recognition for a shell envelope whose effective state is not
-/// proved, in that shell's own dialect. CMD owns the complete tail after /c or
-/// /k, not each launch argument separately; Cargo's program and subcommand can
-/// span those arguments. POSIX source uses its AST owner, which sees through
-/// prefix assignments and command substitutions; the established word scan
-/// still applies, so source the AST cannot recover keeps its rejection.
-fn shell_visibly_builds(command: &[String], shell: CommandSyntax, depth: usize) -> bool {
-    let args = command.get(1..).unwrap_or(&[]);
-    match shell {
-        CommandSyntax::Cmd => extract_cmd_command(command).map_or_else(
-            || args.iter().any(|script| visibly_builds_cmd(script, depth)),
-            |script| visibly_builds_cmd(script.as_ref(), depth),
-        ),
-        CommandSyntax::Posix => {
-            let builds = |script: &str| {
-                codex_shell_command::bash::possible_command_argvs(script)
-                    .iter()
-                    .any(|argv| visibly_builds_argv(argv, depth))
-                    || visibly_builds_at_depth(script, depth)
-            };
-            codex_shell_command::bash::extract_bash_command(command).map_or_else(
-                || args.iter().any(|script| builds(script)),
-                |(_, script)| builds(script),
-            )
-        }
-        CommandSyntax::PowerShell => args
-            .iter()
-            .any(|script| visibly_builds_at_depth(script, depth)),
-    }
-}
-
-fn visibly_builds_cmd(script: &str, depth: usize) -> bool {
-    fn possible(argv: &[String], depth: usize) -> bool {
-        if visibly_builds_argv(argv, depth) { return true; }
-        let Some((program, args)) = argv.split_first() else { return false };
-        codex_shell_command::cmd_lexer::conditional_body(program, args)
-            .is_some_and(|body| possible(body, depth + 1))
-    }
-    possible_cmd_commands(script).is_none_or(|commands| {
-        commands.iter().any(|argv| possible(argv, depth))
-    })
-}
-
-fn visibly_builds(script: &str) -> bool {
-    visibly_builds_at_depth(script, 0)
-}
-
-fn visibly_builds_at_depth(script: &str, depth: usize) -> bool {
-    if depth > 4 {
-        return true;
-    }
-    possible_powershell_commands(script)
-        .iter()
-        .any(|argv| visibly_builds_argv(argv, depth))
-}
-
-fn visibly_builds_argv(argv: &[String], depth: usize) -> bool {
-    if depth > 4 {
-        return true;
-    }
-    if potential_build(argv) {
-        return true;
-    }
-    // A nested shell hides its own assignments and cd from the outer
-    // flattening, so a build inside it is as visible as one outside it.
-    if let Some(shell) = direct_shell_syntax(argv) {
-        return shell_visibly_builds(argv, shell, depth + 1);
-    }
-    let Some((program, args)) = argv.split_first() else {
-        return false;
-    };
-    let binary = program_name(program).to_ascii_lowercase();
-    if is_execution_wrapper(&binary) {
-        use codex_shell_command::validation::ExecutionWrapper;
-        use codex_shell_command::validation::decode_execution_wrapper;
-        return match decode_execution_wrapper(&binary, args) {
-            ExecutionWrapper::Child(index) => visibly_builds_argv(&args[index..], depth + 1),
-            ExecutionWrapper::NonExecution | ExecutionWrapper::Opaque => false,
-        };
-    }
-    if binary == "call" {
-        return visibly_builds_argv(
-            args.strip_prefix(&["--".to_string()]).unwrap_or(args),
-            depth + 1,
-        );
-    }
-    matches!(binary.as_str(), "iex" | "invoke-expression")
-        && args
-            .iter()
-            .any(|source| visibly_builds_at_depth(source, depth + 1))
 }

@@ -1,16 +1,21 @@
+//! The per-request signal state with its collector, and the TurnExecutionControl record that the children advance.
+
 mod action_identity;
+mod baselines;
 mod code_mode_signals;
 mod completion;
 mod control;
 mod convergence;
 mod cycle;
 mod dispatch;
+mod generation_request;
 mod obligations;
 mod response_settlement;
+mod stop_assessment;
 mod tool_outcomes;
+mod validation_settlement;
+mod wait_owner;
 
-use action_identity::canonical_tool_action;
-use action_identity::tool_name_matches;
 use action_identity::validation_status_from_arguments;
 use tool_outcomes::bounded_validation_detail;
 use tool_outcomes::serialized_evidence_identity;
@@ -38,455 +43,36 @@ use std::sync::Mutex;
 use std::sync::OnceLock;
 use std::sync::atomic::AtomicU64;
 
-use codex_protocol::plan_tool::UpdatePlanArgs;
-use codex_protocol::protocol::TurnTimingDeterministicContinuationReceipt;
-use codex_protocol::protocol::TurnTimingGenerationPurpose;
 use codex_tools::ToolName;
-use codex_tools::ToolOutputOutcomeContext;
-use codex_tools::ToolOutputSkipDisposition;
-use codex_tools::ToolPayload;
-use serde::Serialize;
 use serde_json::Value;
-use sha2::Digest;
-use sha2::Sha256;
 
 use crate::tool_history::SourceDependencyV1;
-use crate::tools::context::ToolDispatchSettlement;
-use crate::turn_timing::TurnTimingState;
-
-/// Most paths one completion message names; the rest are counted.
-const MAX_LISTED_COMPLETION_PATHS: usize = 10;
-
-/// Joins at most ten paths and counts the rest, so a large change set cannot
-/// flood a completion message.
-pub(crate) fn bounded_path_list(paths: &[String]) -> String {
-    let listed = paths
-        .iter()
-        .take(MAX_LISTED_COMPLETION_PATHS)
-        .map(String::as_str)
-        .collect::<Vec<_>>()
-        .join(", ");
-    match paths.len().saturating_sub(MAX_LISTED_COMPLETION_PATHS) {
-        0 => listed,
-        more => format!("{listed}, and {more} more"),
-    }
-}
-
-
-
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub(crate) enum ContinuationDisposition {
-    #[default]
-    ModelRequired,
-    TerminalCompletionRequired,
-    SurfaceExistingResult,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct GenerationRequestDisposition {
-    pub(crate) purpose: Option<TurnTimingGenerationPurpose>,
-    pub(crate) relevant_state_fingerprint: String,
-    pub(crate) failure_fingerprint: Option<String>,
-    pub(crate) terminal_completion_only: bool,
-}
-
-impl GenerationRequestDisposition {
-    pub(super) fn repair(
-        execution: &TurnExecutionControl,
-        mutation_revision: u64,
-        tool_exposure_revision: u64,
-    ) -> Self {
-        Self {
-            purpose: Some(TurnTimingGenerationPurpose::Repair),
-            relevant_state_fingerprint: execution
-                .baselines_with_tool_exposure_revision(mutation_revision, tool_exposure_revision)
-                .relevant_state_fingerprint(),
-            failure_fingerprint: None,
-            terminal_completion_only: false,
-        }
-    }
-
-    pub(crate) fn require_terminal_completion(mut self) -> Self {
-        self.purpose = Some(TurnTimingGenerationPurpose::TerminalCompletionReasoning);
-        self.terminal_completion_only = true;
-        self
-    }
-
-}
-
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct SamplingRequestBaselines {
-    mutation_revision: u64,
-    attributed_mutation_revision: u64,
-    command_mutation_intent_revision: u64,
-    plan_revision: u64,
-    plan_progress_revision: Option<String>,
-    input_revision: u64,
-    instruction_revision: u64,
-    tool_exposure_revision: u64,
-    evidence_fingerprint: String,
-}
-
-fn dispatch_revision_key(mutation: u64, plan: u64, input: u64, tool_exposure: u64) -> String {
-    format!("mutation={mutation};plan={plan};input={input};tool_exposure={tool_exposure}")
-}
-
-impl SamplingRequestBaselines {
-    pub(crate) fn set_attributed_mutation_revision(&mut self, revision: u64) {
-        self.attributed_mutation_revision = revision;
-    }
-
-    pub(crate) fn has_patch_effect(&self, settled: &SamplingRequestSettledState) -> bool {
-        self.attributed_mutation_revision != settled.attributed_mutation_revision
-    }
-
-    pub(crate) fn set_command_mutation_intent_revision(&mut self, revision: u64) {
-        self.command_mutation_intent_revision = revision;
-    }
-
-    pub(crate) fn same_draft_scope(&self, other: &Self) -> bool {
-        self.mutation_revision == other.mutation_revision
-            && self.attributed_mutation_revision == other.attributed_mutation_revision
-            && self.command_mutation_intent_revision == other.command_mutation_intent_revision
-            && self.input_revision == other.input_revision
-            && self.instruction_revision == other.instruction_revision
-            && self.tool_exposure_revision == other.tool_exposure_revision
-    }
-
-    fn revision_key(&self) -> String {
-        dispatch_revision_key(
-            self.mutation_revision,
-            self.plan_revision,
-            self.input_revision,
-            self.tool_exposure_revision,
-        )
-    }
-
-    pub(crate) fn relevant_state_fingerprint(&self) -> String {
-        // Authority revisions govern admission; observed evidence governs the
-        // next decision too. Do not confuse this semantic identity with an
-        // exact provider-request digest.
-        let state = format!(
-            "v2;{};evidence={}",
-            self.revision_key(),
-            self.evidence_fingerprint,
-        );
-        hex::encode(Sha256::digest(state.as_bytes()))
-    }
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct SamplingRequestSettledState {
-    pub(crate) mutation_revision: u64,
-    pub(crate) attributed_mutation_revision: u64,
-    pub(crate) command_mutation_intent_revision: u64,
-    pub(crate) tool_exposure_revision: u64,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum SamplingToolOutcomeKind {
-    Success,
-    Yielded,
-    Unknown,
-    Failure,
-    Blocked,
-    Timeout,
-    RecoverableCancellation,
-    Skipped,
-}
-
-impl SamplingToolOutcomeKind {
-    pub(crate) const fn from_control_success(success: bool) -> Self {
-        if success { Self::Success } else { Self::Failure }
-    }
-
-    pub(crate) const fn as_str(self) -> &'static str {
-        match self {
-            Self::Success => "success",
-            Self::Yielded => "yielded",
-            Self::Unknown => "unknown",
-            Self::Failure => "failure",
-            Self::Blocked => "blocked",
-            Self::Timeout => "timeout",
-            Self::RecoverableCancellation => "recoverable_cancellation",
-            Self::Skipped => "skipped",
-        }
-    }
-
-    // Only the transport can certify a yield. An unrecognized signal is not
-    // equivalent to an absent signal on a successful transport.
-    pub(crate) fn from_signal(value: &str) -> Self {
-        [
-            Self::Blocked,
-            Self::Timeout,
-            Self::RecoverableCancellation,
-            Self::Failure,
-            Self::Skipped,
-            Self::Success,
-        ]
-        .into_iter()
-        .find(|kind| kind.as_str() == value)
-        .unwrap_or(Self::Unknown)
-    }
-}
-
-#[derive(Clone, Debug)]
-struct SamplingToolOutcome {
-    ordinal: u64,
-    kind: SamplingToolOutcomeKind,
-    skip_disposition: Option<ToolOutputSkipDisposition>,
-    compilation_evidence_reused: bool,
-    plan: Option<UpdatePlanArgs>,
-    plan_status_revision: Option<String>,
-    review_gap: bool,
-    quiet_code_mode_result: bool,
-    source_evidence: Option<Value>,
-    source_artifact_id: Option<String>,
-    failure_fingerprint: Option<String>,
-    failure_recovery: Option<Value>,
-    failure_is_terminal: bool,
-    failure_diagnosis_reused: bool,
-    /// Operation history proves an identical failure of the same operation
-    /// and input against unchanged observed state; not new failure evidence.
-    failure_repeats_unchanged_attempt: bool,
-    canonical_artifact_required: bool,
-    nested_in_code_mode: bool,
-    scoped_artifact_recovery: bool,
-    scoped_wait_recovery: bool,
-    code_mode_cell_id: Option<String>,
-    wraps_nested_terminal: bool,
-    tests_executed: bool,
-    validation_failure_excerpt: Option<String>,
-    command_log_capture_incomplete: bool,
-    process_observation_progress: bool,
-    /// Per-handle observations from a settled group, never proof of collection.
-    settled_process_wait: Vec<String>,
-    validation_mutation_revision: Option<u64>,
-    background_process_id: Option<u64>,
-    observed_process_id: Option<u64>,
-    collected_command_passed: Option<bool>,
-    /// The authoritative wait owner reported its dependency already terminal.
-    owner_wait_terminal: bool,
-}
-
-#[derive(Clone, Debug)]
-struct PendingValidation {
-    execution_order: (u64, u64),
-    check: String,
-    compilation_scope: Option<crate::validation::CompilationCheckScope>,
-}
-
-/// Bind validation settlement to a command owner's definitive collection, never
-/// to successful status/event subscriptions, input acknowledgements or stale handles.
-pub(crate) fn validation_scope_signal(
-    tool_name: &ToolName,
-    payload: &ToolPayload,
-    signal: Option<Value>,
-    _dependencies: Option<&BTreeSet<SourceDependencyV1>>,
-    _default_cwd: &std::path::Path,
-    _environment_id: &str,
-) -> Option<Value> {
-    if !tool_name_matches(tool_name, "write_stdin") {
-        return signal;
-    }
-    let mut signal = signal?;
-    // A collection may carry the original command's public validation
-    // metadata, but cannot register a fresh launch (even across turns).
-    if let Some(fields) = signal.as_object_mut() {
-        fields.remove("command_validation");
-    }
-    if signal["collected_command_passed"].is_boolean()
-        && let Some(process_id) = canonical_tool_action(payload).value["session_id"].as_u64()
-    {
-        signal["observed_process_id"] = serde_json::json!(process_id);
-    }
-    Some(signal)
-}
-
-// PascalCase serialization is part of the existing wait identity digest.
-// The public signal uses lowercase labels instead.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
-pub(crate) enum AuthoritativeWaitDisposition {
-    Blocked,
-    Terminal,
-}
-
-impl AuthoritativeWaitDisposition {
-    pub(crate) const fn as_str(self) -> &'static str {
-        match self {
-            Self::Blocked => "blocked",
-            Self::Terminal => "terminal",
-        }
-    }
-
-    fn from_proof(proof: &Value) -> Option<Self> {
-        let value = proof.get("disposition")?.as_str()?;
-        [Self::Blocked, Self::Terminal]
-            .into_iter()
-            .find(|disposition| disposition.as_str() == value)
-    }
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum WaitOwnerAdapter {
-    MultiAgentV2,
-    CodeModeCell,
-    ArtifactHandoff,
-    AgentReceipt,
-    CodeModeDelivery,
-}
-
-impl WaitOwnerAdapter {
-    pub(crate) const fn as_str(self) -> &'static str {
-        match self {
-            Self::MultiAgentV2 => "multi_agent_v2",
-            Self::CodeModeCell => "code_mode_cell",
-            Self::ArtifactHandoff => "artifact_handoff",
-            Self::AgentReceipt => "agent_receipt",
-            Self::CodeModeDelivery => "code_mode_delivery",
-        }
-    }
-
-    fn is_dependency(self) -> bool {
-        match self {
-            Self::MultiAgentV2 | Self::CodeModeCell => true,
-            Self::ArtifactHandoff | Self::AgentReceipt | Self::CodeModeDelivery => false,
-        }
-    }
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-struct AuthoritativeWaitObservation {
-    disposition: AuthoritativeWaitDisposition,
-    identity: String,
-    owner: String,
-    state_revision: String,
-    action_identity: String,
-    result: AuthoritativeWaitOwnerResult,
-    assignment_ids: Vec<String>,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct AuthoritativeWaitOwnerResult {
-    pub(crate) source_call_id: Option<String>,
-    pub(crate) adapter: WaitOwnerAdapter,
-    pub(crate) value: Value,
-    pub(crate) surfaceable_message: Option<String>,
-    // Set only by Code Mode's native media-aware delivery owner.
-    pub(crate) surfaceable_text_tokens: Option<usize>,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) enum AuthoritativeWaitResolution {
-    Blocked(AuthoritativeWaitOwnerResult),
-    Terminal(AuthoritativeWaitOwnerResult),
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct BlockedWaitGuard {
-    pub(crate) owner: String,
-    pub(crate) state_revision: String,
-    pub(crate) assignment_ids: Vec<String>,
-}
-
-#[derive(Clone, Debug)]
-struct BlockedWaitGate {
-    action_identity: String,
-    guard: BlockedWaitGuard,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct SuppressedFailureGuard {
-    pub(crate) failure_fingerprint: String,
-}
-
-
-
-
-
-
-
-#[derive(Clone, Debug)]
-struct RepeatedFailureGate {
-    state_revision: String,
-    action_identity: String,
-    failure_fingerprint: String,
-    failure_recovery: Option<Value>,
-}
-
-
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum StructuredActionClass {
-    BroadSource,
-    PreciseSource,
-    InvalidArguments,
-    Other,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-struct StructuredActionIdentity {
-    identity: String,
-    evidence_identity: String,
-    class: StructuredActionClass,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum DeterministicCycleKind {
-    Empty,
-    ToolFailure,
-    NestedToolFailure,
-    ResidualToolContinuation,
-    BroadSourcePass,
-    StructuredToolPass,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-struct DeterministicCycle {
-    key: String,
-    kind: DeterministicCycleKind,
-    failure_only: bool,
-    failure_fingerprint: Option<String>,
-    repeated_failure: Option<(String, String)>,
-    failure_recovery: Option<Value>,
-}
-
-struct DeterministicDispatchLedger {
-    blocked_wait_gate: Option<BlockedWaitGate>,
-    repeated_failure_gate: Option<RepeatedFailureGate>,
-    argument_syntax_failures: BTreeMap<String, String>,
-    /// Settled failure call ID -> failure identity. A proven unchanged repeat
-    /// takes its predecessor's identity, so a chain of repeats stays one cycle.
-    failure_identities: BTreeMap<String, String>,
-    /// Failures without an owner signature: (action, failure content, observed
-    /// state at request start) -> first identity. History cannot prove these
-    /// repeats because every command advances its observed-state revision.
-    content_failure_identities: BTreeMap<String, String>,
-
-    timing: Arc<TurnTimingState>,
-}
-
-impl DeterministicDispatchLedger {
-    fn new(timing: Arc<TurnTimingState>) -> Self {
-        Self {
-            blocked_wait_gate: None,
-            repeated_failure_gate: None,
-            argument_syntax_failures: BTreeMap::new(),
-            failure_identities: BTreeMap::new(),
-            content_failure_identities: BTreeMap::new(),
-
-            timing,
-        }
-    }
-}
-
-struct ExplicitCompletion {
-    ordinal: u64,
-    message: String,
-    text_tokens: usize,
-    delivery_verified: bool,
-}
+pub(crate) use baselines::SamplingRequestBaselines;
+pub(crate) use baselines::SamplingRequestSettledState;
+pub(crate) use code_mode_signals::CodeModeToolResult;
+pub(crate) use code_mode_signals::PendingOwnerDrainedContinuation;
+pub(crate) use crate::bounded_path_list::bounded_path_list;
+pub(crate) use cycle::SamplingRequestAnalysis;
+pub(crate) use generation_request::ContinuationDisposition;
+pub(crate) use generation_request::GenerationRequestDisposition;
+pub(crate) use tool_outcomes::SamplingToolOutcomeKind;
+pub(crate) use tool_outcomes::validation_scope_signal;
+pub(crate) use wait_owner::AuthoritativeWaitDisposition;
+pub(crate) use wait_owner::AuthoritativeWaitOwnerResult;
+pub(crate) use wait_owner::AuthoritativeWaitResolution;
+pub(crate) use wait_owner::BlockedWaitGuard;
+pub(crate) use wait_owner::WaitOwnerAdapter;
+use action_identity::StructuredActionClass;
+use action_identity::StructuredActionIdentity;
+use baselines::dispatch_revision_key;
+use completion::ExplicitCompletion;
+use cycle::DeterministicCycleKind;
+use dispatch::BlockedWaitGate;
+use dispatch::DeterministicDispatchLedger;
+use dispatch::RepeatedFailureGate;
+use tool_outcomes::SamplingToolOutcome;
+use validation_settlement::PendingValidation;
+use wait_owner::AuthoritativeWaitObservation;
 
 #[derive(Default)]
 struct SamplingRequestSignalState {
@@ -714,26 +300,6 @@ fn has_visible_projection(items: &[Value]) -> bool {
     })
 }
 
-#[derive(Clone, Debug)]
-pub(crate) struct PendingOwnerDrainedContinuation {
-    pub(crate) preserved_content: Vec<Value>,
-    pub(crate) receipt: TurnTimingDeterministicContinuationReceipt,
-}
-
-pub(crate) struct CodeModeToolResult<'a> {
-    pub(crate) cell_id: &'a str,
-    pub(crate) tool_name: &'a ToolName,
-    pub(crate) payload: &'a ToolPayload,
-    pub(crate) source_dependencies: Option<BTreeSet<SourceDependencyV1>>,
-    pub(crate) outcome_context: ToolOutputOutcomeContext,
-    pub(crate) signal: Option<&'a Value>,
-    pub(crate) result: &'a Value,
-    pub(crate) settlement: Option<&'a ToolDispatchSettlement>,
-    pub(crate) canonical_artifact_required: bool,
-    pub(crate) scoped_artifact_recovery: bool,
-    pub(crate) scoped_wait_recovery: bool,
-}
-
 // A live cell can deliver a nested result after its request was settled.
 // Keep the original ordinal and request-local classification until the next
 // turn settlement. The state does not own this queue.
@@ -750,51 +316,6 @@ pub(crate) struct SamplingRequestSignalCollector {
     /// this request observed; command execution alone does not advance it.
     observed_state: String,
     request_ordinal: u64,
-}
-
-pub(crate) struct SamplingToolCallRegistration {
-    pub(crate) ordinal: u64,
-    pub(crate) blocked_wait_guard: Option<BlockedWaitGuard>,
-    pub(crate) suppressed_failure: Option<SuppressedFailureGuard>,
-
-}
-
-/// Shared only while consuming one settled request, never across tool execution.
-pub(crate) struct SamplingRequestAnalysis<'a> {
-    collector: &'a SamplingRequestSignalCollector,
-    cycle: OnceLock<Option<DeterministicCycle>>,
-}
-
-impl SamplingRequestAnalysis<'_> {
-    fn deterministic_cycle(&self) -> Option<&DeterministicCycle> {
-        self.cycle
-            .get_or_init(|| {
-                let mut cycle = self.collector.deterministic_cycle()?;
-                // A failure is evidence about its action, independent of what
-                // else the enclosing script printed. Never hide such a repeat.
-                match cycle.kind {
-                    DeterministicCycleKind::ToolFailure
-                    | DeterministicCycleKind::NestedToolFailure
-                    | DeterministicCycleKind::Empty => return Some(cycle),
-                    DeterministicCycleKind::BroadSourcePass
-                    | DeterministicCycleKind::StructuredToolPass
-                    | DeterministicCycleKind::ResidualToolContinuation => {}
-                }
-                let mut views = self.collector.state.lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .nested_source_views()
-                    .into_values()
-                    .collect::<Option<Vec<_>>>()?;
-                if !views.is_empty() {
-                    // Keep source/view bindings and multiplicity across reordering.
-                    views.sort_unstable();
-                    cycle.key.push_str(":views:");
-                    cycle.key.push_str(&serialized_evidence_identity(&views)?);
-                }
-                Some(cycle)
-            })
-            .as_ref()
-    }
 }
 
 impl SamplingRequestSignalCollector {
@@ -857,34 +378,6 @@ impl SamplingRequestSignalCollector {
             )
     }
 
-    pub(crate) fn completion_evidence_key(&self) -> Option<String> {
-        let state = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let evidence = state
-            .outcomes
-            .iter()
-
-            // Unrelated reads are not progress against a completion blocker.
-            // The turn owner separately keys the actual candidate and revisions.
-            .filter(|outcome| {
-                state.validation_ordinals.contains(&outcome.ordinal)
-            })
-            .map(|outcome| {
-                format!(
-                    "{:?}:{:?}:{:?}:{}:{:?}",
-                    outcome.kind,
-                    outcome.source_evidence,
-                    outcome.failure_fingerprint,
-                    outcome.tests_executed,
-                    state.evidence_items.get(&outcome.ordinal)
-                )
-            })
-            .collect::<BTreeSet<_>>();
-        (!evidence.is_empty())
-            .then(|| hex::encode(Sha256::digest(format!("{evidence:?}").as_bytes())))
-    }
 }
 
 pub(crate) struct TurnExecutionControl {

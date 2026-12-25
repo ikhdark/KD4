@@ -1,6 +1,7 @@
+//! Admitting input into the running turn.
+
 use super::*;
 use super::input_receipts::ReceiptKind;
-use codex_protocol::models::LocalImagePreparation;
 use codex_protocol::protocol::NonSteerableTurnKind;
 
 #[derive(Debug, PartialEq)]
@@ -114,118 +115,6 @@ impl crate::CodexThread {
 }
 
 impl Session {
-    pub(crate) async fn response_item_from_user_input(
-        &self,
-        input: Vec<UserInput>,
-    ) -> std::io::Result<ResponseItem> {
-        use codex_utils_image::MAX_PROMPT_IMAGE_SOURCE_BYTES;
-        // Local images overlap their read and base64 conversion only while the
-        // sources in flight together fit the single-file limit, so the raw
-        // snapshots alive at once stay within what one maximum-size image
-        // already needs. Each source is charged at its observed size before it
-        // is read and until its conversion returns.
-        const LOCAL_IMAGE_ACQUISITION_WINDOW: usize = 4;
-        const SOURCE_BUDGET_UNIT_BYTES: u64 = 1024;
-        let source_budget_units =
-            (MAX_PROMPT_IMAGE_SOURCE_BYTES as u64).div_ceil(SOURCE_BUDGET_UNIT_BYTES) as u32;
-        let source_budget = tokio::sync::Semaphore::new(source_budget_units as usize);
-        let mut acquisitions = Vec::new();
-        let mut image_index = 0;
-        for item in &input {
-            if matches!(item, UserInput::Image { .. } | UserInput::LocalImage { .. }) {
-                image_index += 1;
-            }
-            if let UserInput::LocalImage { path, detail } = item {
-                let source_budget = &source_budget;
-                acquisitions.push(async move {
-                    let acquired: std::io::Result<_> = async {
-                        let absolute = codex_utils_absolute_path::AbsolutePathBuf::try_from(
-                            std::path::absolute(path)?,
-                        )
-                        .map_err(std::io::Error::other)?;
-                        let uri = codex_utils_path_uri::PathUri::from(absolute);
-                        let fs = codex_exec_server::LOCAL_FS.as_ref();
-                        let metadata = fs.get_metadata(&uri, None).await?;
-                        codex_utils_image::validate_image_source(metadata.is_file, metadata.size)?;
-                        let units = u32::try_from(metadata.size.div_ceil(SOURCE_BUDGET_UNIT_BYTES))
-                            .unwrap_or(source_budget_units)
-                            .clamp(1, source_budget_units);
-                        let charge = source_budget
-                            .acquire_many(units)
-                            .await
-                            .map_err(std::io::Error::other)?;
-                        let bytes = fs
-                            .read_file_bounded(&uri, metadata.size as usize, None)
-                            .await?
-                            .ok_or_else(|| {
-                                std::io::Error::new(
-                                    std::io::ErrorKind::InvalidData,
-                                    "image source changed or exceeded its size limit",
-                                )
-                            })?;
-                        Ok((bytes, charge))
-                    }
-                    .await;
-                    let (acquired, charge) = acquired.map_err(|error| std::io::Error::new(error.kind(),
-                        format!("Required image attachment {image_index} at {} could not be read: {error}", path.display())))?;
-                    let path = path.clone();
-                    let detail = detail.unwrap_or(codex_protocol::models::DEFAULT_IMAGE_DETAIL);
-                    let content = tokio::task::spawn_blocking(move || {
-                        codex_protocol::models::local_image_content_items_from_acquired_bytes(
-                            &path,
-                            Ok(acquired),
-                            image_index,
-                            detail,
-                            LocalImagePreparation::Defer,
-                        )
-                    })
-                    .await
-                    .map_err(std::io::Error::other)?;
-                    drop(charge);
-                    Ok::<_, std::io::Error>(content)
-                });
-            }
-        }
-        // Results are taken in input order, so the first image that fails in
-        // that order still decides the error, as when they were read one by one.
-        let mut images = std::collections::VecDeque::new();
-        {
-            let mut acquired =
-                futures::stream::iter(acquisitions).buffered(LOCAL_IMAGE_ACQUISITION_WINDOW);
-            while let Some(content) = acquired.next().await {
-                images.push_back(content?);
-            }
-        }
-        let response_item = if images.is_empty() {
-            ResponseItem::from(ResponseInputItem::from_user_input(
-                input,
-                LocalImagePreparation::Defer,
-            ))
-        } else {
-        // Keep the original source/detail labels while assembling pure content.
-        ResponseItem::from(
-            ResponseInputItem::from_user_input_with_local_image_content(
-                input,
-                |path, index, detail| {
-                    // The loop above acquires one snapshot per local image, in input
-                    // order; render a missing one as that image's read failure.
-                    images.pop_front().unwrap_or_else(|| {
-                        codex_protocol::models::local_image_content_items_from_acquired_bytes(
-                            path,
-                            Err(std::io::Error::other("local image snapshot is unavailable")),
-                            index,
-                            detail,
-                            LocalImagePreparation::Defer,
-                        )
-                    })
-                },
-            ),
-        )
-        };
-        // A cold decode runs on the bounded blocking stage, not on this task.
-        crate::image_preparation::prepare_required_user_images_async(response_item).await
-    }
-
     /// Inject additional user input into the currently active turn.
     ///
     /// Returns the active turn id when accepted.

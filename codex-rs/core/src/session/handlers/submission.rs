@@ -9,6 +9,14 @@ use codex_otel::set_parent_from_w3c_trace_context;
 use codex_protocol::protocol::Submission;
 use tracing::info_span;
 use tracing::debug;
+use codex_protocol::error::CodexErr;
+use codex_protocol::protocol::Event;
+use codex_protocol::protocol::EventMsg;
+use codex_protocol::protocol::TurnAbortReason;
+use crate::session::session::Session;
+use std::sync::Arc;
+use tracing::Instrument;
+use tracing::warn;
 
 fn is_cancellable_preparation(op: &Op) -> bool {
     matches!(op, Op::UserInput { .. } | Op::Compact)
@@ -443,4 +451,34 @@ pub(in crate::session) fn submission_dispatch_span(sub: &Submission) -> tracing:
         );
     }
     dispatch_span
+}
+
+pub(super) async fn cancel_preparation(
+    sess: &Session,
+    id: String,
+    reason: TurnAbortReason,
+) -> Event {
+    let _permit_cleanup = sess
+        .services
+        .agent_control
+        .execution_permit_cleanup(sess.thread_id, &id);
+    if let Some((admission, _)) = sess
+        .task_start_state
+        .lock()
+        .await
+        .pending_start_only_admissions
+        .remove(&id)
+    {
+        let _ = admission.send(Err(CodexErr::TurnAborted));
+    }
+    Event {
+        id: id.clone(),
+        msg: EventMsg::TurnAborted(codex_protocol::protocol::TurnAbortedEvent {
+            turn_id: Some(id),
+            reason,
+            completed_at: None,
+            duration_ms: None,
+            timing: None,
+        }),
+    }
 }

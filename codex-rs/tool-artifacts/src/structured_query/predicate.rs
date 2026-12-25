@@ -1,0 +1,110 @@
+//! Owns the filter expression of a query.
+
+use std::collections::BTreeMap;
+use std::collections::BTreeSet;
+
+use serde::Deserialize;
+use serde_json::Value;
+
+use crate::structured::Filter;
+use super::MIB;
+use super::Result;
+
+#[derive(Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+pub(super) enum Predicate {
+    All { all: Vec<Self> },
+    Any { any: Vec<Self> },
+    Not { not: Box<Self> },
+    Regex { pointer: String, regex: String },
+    In { pointer: String, r#in: Vec<Value> },
+    Leaf(Filter),
+    Equality {
+        #[serde(deserialize_with = "equality_filter")]
+        eq: Filter,
+    },
+}
+
+fn equality_filter<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Filter, D::Error> {
+    let (pointer, value) = <(String, Value)>::deserialize(deserializer)?;
+    Ok(Filter {
+        pointer,
+        op: crate::structured::Operator::Eq,
+        value: Some(value),
+    })
+}
+
+pub(super) type Patterns = BTreeMap<String, regex::Regex>;
+
+impl Predicate {
+    pub(super) fn prepare(&self, paths: &mut BTreeSet<String>, patterns: &mut Patterns) -> Result<()> {
+        match self {
+            Self::All { all: items } | Self::Any { any: items } => {
+                for p in items {
+                    p.prepare(paths, patterns)?;
+                }
+            }
+            Self::Not { not } => not.prepare(paths, patterns)?,
+            Self::Regex { pointer, regex } => {
+                if regex.len() > 1024 || patterns.len() >= 8 {
+                    return Err("Use at most eight regex filters of at most 1024 bytes each, or use an exact in filter".into());
+                }
+                patterns.insert(
+                    regex.clone(),
+                    regex::RegexBuilder::new(regex)
+                        .size_limit(MIB)
+                        .dfa_size_limit(MIB)
+                        .build()
+                        .map_err(|error| format!("Invalid Rust regex (1 MiB compile limit, no lookaround or backreferences): {error}. Simplify or use an exact in filter."))?,
+                );
+                paths.insert(pointer.clone());
+            }
+            Self::In { pointer, .. } => {
+                paths.insert(pointer.clone());
+            }
+            Self::Leaf(f) | Self::Equality { eq: f } => {
+                if !f.has_valid_operand() {
+                    return Err("invalid filter operand".into());
+                }
+                paths.insert(f.pointer.clone());
+            }
+        }
+        Ok(())
+    }
+    pub(super) fn accepts(&self, row: &Value, patterns: &Patterns) -> Result<bool> {
+        match self {
+            Self::All { all } => {
+                for p in all {
+                    if !p.accepts(row, patterns)? {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            }
+            Self::Any { any } => {
+                for p in any {
+                    if p.accepts(row, patterns)? {
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            }
+            Self::Not { not } => Ok(!not.accepts(row, patterns)?),
+            Self::Regex { pointer, regex } => {
+                let Some(s) = row.pointer(pointer).and_then(Value::as_str) else {
+                    return Ok(false);
+                };
+                if s.len() > crate::ARTIFACT_REGEX_MAX_SEARCH_BYTES {
+                    return Err(format!("Regex field exceeds {} bytes; choose a smaller field or an exact in filter", crate::ARTIFACT_REGEX_MAX_SEARCH_BYTES));
+                }
+                Ok(patterns[regex].is_match(s))
+            }
+            Self::In { pointer, r#in } => {
+                Ok(row.pointer(pointer).is_some_and(|v| r#in.contains(v)))
+            }
+            Self::Leaf(f) | Self::Equality { eq: f } => crate::structured::matches(row, f),
+        }
+    }
+}

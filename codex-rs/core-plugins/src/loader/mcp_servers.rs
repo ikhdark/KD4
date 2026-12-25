@@ -1,0 +1,232 @@
+//! Owns discovering the MCP servers a plugin bundles, with the user's policy applied.
+
+use std::collections::HashMap;
+use std::path::Path;
+
+use codex_config::types::McpServerConfig;
+use codex_config::types::PluginMcpServerConfig;
+use codex_mcp::parse_plugin_mcp_config;
+use codex_utils_absolute_path::AbsolutePathBuf;
+use tracing::warn;
+
+use crate::loader::capabilities::default_config_path;
+use crate::manifest::PluginManifestMcpServers;
+use crate::manifest::PluginManifestPaths;
+
+const DEFAULT_MCP_CONFIG_FILE: &str = ".mcp.json";
+
+fn apply_plugin_mcp_server_policy(config: &mut McpServerConfig, policy: &PluginMcpServerConfig) {
+    config.enabled = policy.enabled;
+    if let Some(approval_mode) = policy.default_tools_approval_mode {
+        config.default_tools_approval_mode = Some(approval_mode);
+    }
+    if let Some(enabled_tools) = &policy.enabled_tools {
+        config.enabled_tools = Some(enabled_tools.clone());
+    }
+    if let Some(disabled_tools) = &policy.disabled_tools {
+        config.disabled_tools = Some(disabled_tools.clone());
+    }
+    for (tool_name, tool_policy) in &policy.tools {
+        let tool_config = config.tools.entry(tool_name.clone()).or_default();
+        if let Some(approval_mode) = tool_policy.approval_mode {
+            tool_config.approval_mode = Some(approval_mode);
+        }
+    }
+}
+
+fn plugin_mcp_config_paths(
+    plugin_root: &Path,
+    manifest_paths: &PluginManifestPaths,
+) -> std::io::Result<Vec<AbsolutePathBuf>> {
+    if let Some(PluginManifestMcpServers::Path(path)) = &manifest_paths.mcp_servers {
+        return Ok(vec![path.clone()]);
+    }
+    default_config_path(plugin_root, DEFAULT_MCP_CONFIG_FILE)
+}
+
+pub(crate) async fn load_plugin_mcp_servers_from_manifest(
+    plugin_root: &Path,
+    manifest_paths: &PluginManifestPaths,
+    plugin_policy: Option<&HashMap<String, PluginMcpServerConfig>>,
+) -> HashMap<String, McpServerConfig> {
+    discover_plugin_mcp_servers_from_manifest(plugin_root, manifest_paths, plugin_policy)
+        .await
+        .mcp_servers
+}
+
+pub(in crate::loader) async fn discover_plugin_mcp_servers_from_manifest(
+    plugin_root: &Path,
+    manifest_paths: &PluginManifestPaths,
+    plugin_policy: Option<&HashMap<String, PluginMcpServerConfig>>,
+) -> PluginMcpDiscovery {
+    let mut discovery = PluginMcpDiscovery::default();
+    let mcp_servers = &mut discovery.mcp_servers;
+    match &manifest_paths.mcp_servers {
+        Some(PluginManifestMcpServers::Object(object_servers)) => {
+            let plugin_mcp = load_mcp_servers_from_manifest_object(plugin_root, object_servers);
+            discovery.warnings.extend(plugin_mcp.warnings);
+            for (name, mut config) in plugin_mcp.mcp_servers {
+                if let Some(policy) = plugin_policy.and_then(|policy| policy.get(&name)) {
+                    apply_plugin_mcp_server_policy(&mut config, policy);
+                }
+                if mcp_servers.insert(name.clone(), config).is_some() {
+                    warn!(
+                        target: "codex_core_plugins::loader",
+                        plugin = %plugin_root.display(),
+                        server = name,
+                        "plugin manifest MCP object overwrote an earlier server definition"
+                    );
+                }
+            }
+        }
+        Some(PluginManifestMcpServers::Path(_)) | None => {
+            let root = plugin_root.to_path_buf();
+            let manifest_paths = manifest_paths.clone();
+            let paths = tokio::task::spawn_blocking(move || {
+                plugin_mcp_config_paths(&root, &manifest_paths).map_err(|err| err.to_string())
+            })
+            .await
+            .map_err(|err| err.to_string())
+            .and_then(|result| result)
+            .unwrap_or_else(|err| {
+                discovery.retryable_failure = true;
+                warn!(
+                    target: "codex_core_plugins::loader",
+                    error = %err, "failed to inspect plugin MCP paths"
+                );
+                discovery
+                    .warnings
+                    .push("failed to inspect plugin MCP config paths".to_string());
+                Vec::new()
+            });
+            for mcp_config_path in paths {
+                let plugin_mcp = load_mcp_servers_from_file(plugin_root, &mcp_config_path).await;
+                discovery.retryable_failure |= plugin_mcp.retryable_failure;
+                discovery.warnings.extend(plugin_mcp.warnings);
+                for (name, mut config) in plugin_mcp.mcp_servers {
+                    if let Some(policy) = plugin_policy.and_then(|policy| policy.get(&name)) {
+                        apply_plugin_mcp_server_policy(&mut config, policy);
+                    }
+                    if mcp_servers.insert(name.clone(), config).is_some() {
+                        warn!(
+                            target: "codex_core_plugins::loader",
+                            plugin = %plugin_root.display(),
+                            path = %mcp_config_path.display(),
+                            server = name,
+                            "plugin MCP file overwrote an earlier server definition"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    discovery
+}
+
+async fn load_mcp_servers_from_file(
+    plugin_root: &Path,
+    mcp_config_path: &AbsolutePathBuf,
+) -> PluginMcpDiscovery {
+    let contents = match tokio::fs::read_to_string(mcp_config_path.as_path()).await {
+        Ok(contents) => contents,
+        Err(err) => {
+            return PluginMcpDiscovery {
+                warnings: vec![format!(
+                    "failed to read plugin MCP config {} ({})",
+                    mcp_config_path.display(),
+                    err.kind()
+                )],
+                retryable_failure: true,
+                ..Default::default()
+            };
+        }
+    };
+    let parsed = match parse_plugin_mcp_config(plugin_root, &contents) {
+        Ok(parsed) => parsed,
+        Err(err) => {
+            warn!(
+                target: "codex_core_plugins::loader",
+                path = %mcp_config_path.display(),
+                "failed to parse plugin MCP config: {err}"
+            );
+            return PluginMcpDiscovery {
+                warnings: vec![format!(
+                    "failed to parse plugin MCP config {} at line {}, column {}",
+                    mcp_config_path.display(),
+                    err.line(),
+                    err.column()
+                )],
+                ..Default::default()
+            };
+        }
+    };
+    let mut warnings = Vec::new();
+    for error in parsed.errors {
+        warnings.push(format!(
+            "invalid plugin MCP server {:?} in {}: {}",
+            error.name,
+            mcp_config_path.display(),
+            error.message
+        ));
+        warn!(
+            target: "codex_core_plugins::loader",
+            plugin = %plugin_root.display(),
+            server = error.name,
+            path = %mcp_config_path.display(),
+            error = error.message,
+            "failed to parse plugin MCP server"
+        );
+    }
+    PluginMcpDiscovery {
+        mcp_servers: parsed.servers.into_iter().collect(),
+        warnings,
+        ..Default::default()
+    }
+}
+
+fn load_mcp_servers_from_manifest_object(
+    plugin_root: &Path,
+    object_config: &str,
+) -> PluginMcpDiscovery {
+    let parsed = match parse_plugin_mcp_config(plugin_root, object_config) {
+        Ok(parsed) => parsed,
+        Err(err) => {
+            warn!(
+                target: "codex_core_plugins::loader",
+                plugin = %plugin_root.display(),
+                "failed to parse plugin manifest MCP object: {err}"
+            );
+            return PluginMcpDiscovery {
+                warnings: vec!["failed to parse plugin manifest MCP object".to_string()],
+                ..Default::default()
+            };
+        }
+    };
+    let mut warnings = Vec::new();
+    for error in parsed.errors {
+        warnings.push(format!(
+            "invalid plugin manifest MCP server {:?}: {}",
+            error.name, error.message
+        ));
+        warn!(
+            target: "codex_core_plugins::loader",
+            plugin = %plugin_root.display(),
+            server = error.name,
+            error = error.message,
+            "failed to parse plugin manifest MCP object server"
+        );
+    }
+    PluginMcpDiscovery {
+        mcp_servers: parsed.servers.into_iter().collect(),
+        warnings,
+        ..Default::default()
+    }
+}
+
+#[derive(Debug, Default)]
+pub(in crate::loader) struct PluginMcpDiscovery {
+    pub(in crate::loader) mcp_servers: HashMap<String, McpServerConfig>,
+    pub(in crate::loader) warnings: Vec<String>,
+    pub(in crate::loader) retryable_failure: bool,
+}

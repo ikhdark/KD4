@@ -1,9 +1,6 @@
 //! Executor filesystem authority, operation defaults and read streams.
 
-use crate::CopyOptions;
-use crate::CreateDirectoryOptions;
 use crate::FileDigest;
-use crate::FileMetadata;
 use crate::FileMutationOutcome;
 use crate::FileMutationRetention;
 use crate::FileRangeRead;
@@ -13,9 +10,8 @@ use crate::ReadDirectoryEntry;
 use crate::ReadDirectoryOutcome;
 use crate::ReadDirectoryPage;
 use crate::ReadDirectoryPageOptions;
-use crate::RemoveOptions;
-use crate::WalkDirectoryEntry;
-use crate::WalkOptions;
+use crate::walk::entry::WalkDirectoryEntry;
+use crate::walk::options::WalkOptions;
 use crate::WalkOutcome;
 use crate::validate_lookup_batch;
 use crate::walk;
@@ -724,4 +720,31 @@ pub trait ExecutorFileSystem: Send + Sync {
         copy_options: CopyOptions,
         sandbox: Option<&'a FileSystemSandboxContext>,
     ) -> ExecutorFileSystemFuture<'a, ()>;
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CreateDirectoryOptions {
+    pub recursive: bool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RemoveOptions {
+    pub recursive: bool,
+    pub force: bool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CopyOptions {
+    pub recursive: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FileMetadata {
+    pub is_directory: bool,
+    pub is_file: bool,
+    pub is_symlink: bool,
+    /// Size in bytes.
+    pub size: u64,
+    pub created_at_ms: i64,
+    pub modified_at_ms: i64,
 }

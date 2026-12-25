@@ -1,4 +1,8 @@
+//! Starting a turn, including what an uncertain submission means.
+
+mod admission;
 mod fingerprint;
+mod replay;
 
 use super::ThreadSettingsBuildParams;
 use super::TurnRequestProcessor;
@@ -7,7 +11,6 @@ use super::input::validate_user_input_image_urls;
 use super::observe_task_boundary;
 use super::settings::remote_project_folder;
 use super::task_wall_time_ms;
-use codex_app_server_protocol_projection::turn_error_from_event;
 use codex_app_server_protocol_projection::turn_start_acknowledgment;
 use codex_protocol::ThreadId;
 use codex_protocol::protocol::AdditionalContextEntry as CoreAdditionalContextEntry;
@@ -16,20 +19,15 @@ use crate::request_processors::Arc;
 use crate::request_processors::CancellationToken;
 use crate::request_processors::ClientResponsePayload;
 use crate::request_processors::CodexErr;
-use crate::request_processors::CodexThread;
 use crate::request_processors::ConnectionRequestId;
 use crate::request_processors::CoreInputItem;
 use crate::request_processors::InputError;
 use crate::request_processors::JSONRPCErrorError;
 use crate::request_processors::Op;
 use crate::request_processors::Result;
-use crate::request_processors::TaskTracker;
 use crate::request_processors::ThreadStateManager;
-use crate::request_processors::Turn;
-use crate::request_processors::TurnItemsView;
 use crate::request_processors::TurnStartParams;
 use crate::request_processors::TurnStartResponse;
-use crate::request_processors::TurnStatus;
 use crate::request_processors::V2UserInput;
 use crate::request_processors::internal_error;
 use crate::request_processors::invalid_request;
@@ -38,13 +36,14 @@ use crate::request_processors::thread_access::set_app_server_client_info;
 use crate::thread_state::DirectTurnStartRegistration;
 use crate::thread_state::PendingDirectTurnStart;
 use indexmap::IndexMap;
-use serde_json::Value;
 use tracing::Instrument;
+use admission::TurnStartAdmission;
+use admission::claim_turn_start_before_connection_updates;
+use admission::direct_turn_start_cancelled_error;
+use admission::validate_turn_start_target;
 
 // Bound only the start request's observation, never the original terminal owner.
 const TURN_START_FINALIZATION_WAIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
-// Bound a re-sent start's wait for the start it repeats to reach core.
-const TURN_START_RESEND_WAIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
 #[derive(serde::Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -54,137 +53,6 @@ enum TurnStartReason {
     TurnStartCancelled,
     SubmissionOutcomeUnknown,
     TurnFinalizationPending,
-}
-
-fn active_turn_in_progress_error(turn_id: Option<&str>) -> JSONRPCErrorError {
-    let mut error = invalid_request(
-        "thread already has an active turn; use turn/steer to add input to that turn",
-    );
-    let mut data = serde_json::json!({ "reason": TurnStartReason::ActiveTurnInProgress });
-    if let (Some(turn_id), Value::Object(data)) = (turn_id, &mut data) {
-        data.insert("turnId".to_string(), Value::String(turn_id.to_string()));
-    }
-    error.data = Some(data);
-    error
-}
-
-fn validate_turn_start_target(active_turn_id: Option<&str>) -> Result<(), JSONRPCErrorError> {
-    if active_turn_id.is_some() {
-        return Err(active_turn_in_progress_error(active_turn_id));
-    }
-    Ok(())
-}
-
-fn identical_task_in_flight_error(
-    existing: &crate::thread_state::InFlightTaskReference,
-) -> JSONRPCErrorError {
-    let mut error = invalid_request(
-        "an identical task is already running; attach to the existing task or wait for it to finish",
-    );
-    error.data = Some(serde_json::json!({
-        "reason": TurnStartReason::IdenticalTaskInFlight,
-        "threadId": existing.thread_id.to_string(),
-        "turnId": existing.turn_id,
-    }));
-    error
-}
-
-fn in_flight_task_capacity_error() -> JSONRPCErrorError {
-    codex_app_server_protocol_types::overloaded_error(
-        codex_app_server_protocol_types::OverloadReason::InFlightTaskCapacity,
-        "too many distinct tasks are already running; retry after an active task completes",
-    )
-}
-
-struct TurnStartPreparationGuard {
-    manager: ThreadStateManager,
-    background_tasks: TaskTracker,
-    thread_id: ThreadId,
-    turn_id: String,
-    armed: bool,
-}
-
-impl TurnStartPreparationGuard {
-    fn disarm(&mut self) { self.armed = false; }
-}
-
-impl Drop for TurnStartPreparationGuard {
-    fn drop(&mut self) {
-        if self.armed {
-            let manager = self.manager.clone();
-            let thread_id = self.thread_id;
-            let turn_id = self.turn_id.clone();
-            self.background_tasks.spawn(async move {
-                manager.release_turn_start(thread_id, &turn_id).await;
-            });
-        }
-    }
-}
-
-enum TurnStartAdmission {
-    Claimed(TurnStartPreparationGuard),
-    Replay(String),
-}
-
-async fn claim_turn_start_before_connection_updates<F, Fut>(
-    (thread_state_manager, background_tasks): (&ThreadStateManager, &TaskTracker),
-    task_fingerprint: Option<&str>,
-    (thread_id, turn_id): (ThreadId, &str),
-    client_submission: Option<(&str, &str)>,
-    request_identity: Option<&str>,
-    pending_direct: Option<&PendingDirectTurnStart>,
-    apply_connection_updates: F,
-) -> Result<TurnStartAdmission, JSONRPCErrorError>
-where
-    F: FnOnce() -> Fut,
-    Fut: std::future::Future<Output = Result<(), JSONRPCErrorError>>,
-{
-    match thread_state_manager
-        .claim_turn_start(task_fingerprint, thread_id, turn_id, client_submission, request_identity, pending_direct)
-        .await
-    {
-        crate::thread_state::TurnStartClaim::Claimed => {}
-        crate::thread_state::TurnStartClaim::Cancelled => return Err(direct_turn_start_cancelled_error()),
-        crate::thread_state::TurnStartClaim::Replay(original) => return Ok(TurnStartAdmission::Replay(original)),
-        crate::thread_state::TurnStartClaim::SubmissionConflict => {
-            return Err(invalid_request("clientUserMessageId was already used with different turn/start contents"));
-        }
-        crate::thread_state::TurnStartClaim::IdenticalTask(existing) => {
-            tracing::info!(target: "codex_task_observation", %thread_id, existing_thread_id = %existing.thread_id,
-                existing_turn_id = %existing.turn_id, "turn/start rejected: identical task in flight");
-            return Err(identical_task_in_flight_error(&existing));
-        }
-        crate::thread_state::TurnStartClaim::ActiveTurn(existing) => {
-            tracing::info!(target: "codex_task_observation", %thread_id, active_turn_id = %existing.turn_id,
-                "turn/start rejected: thread has a turn start in flight");
-            return Err(active_turn_in_progress_error(Some(&existing.turn_id)));
-        }
-        crate::thread_state::TurnStartClaim::CapacityExceeded => {
-            return Err(in_flight_task_capacity_error());
-        }
-    }
-
-    // Until submission begins, a panic or dropped future owns no core turn.
-    // Release only that preparation claim, on the existing shutdown tracker.
-    let mut preparation = TurnStartPreparationGuard {
-        manager: thread_state_manager.clone(), background_tasks: background_tasks.clone(),
-        thread_id, turn_id: turn_id.to_owned(), armed: true,
-    };
-    if let Err(error) = apply_connection_updates().await {
-        preparation.disarm();
-        thread_state_manager
-            .release_turn_start(thread_id, turn_id)
-            .await;
-        return Err(error);
-    }
-
-    Ok(TurnStartAdmission::Claimed(preparation))
-}
-
-fn direct_turn_start_cancelled_error() -> JSONRPCErrorError {
-    let mut error = invalid_request("turn start was cancelled before dispatch");
-    error.data = Some(serde_json::json!({"reason": TurnStartReason::TurnStartCancelled}));
-    error
 }
 
 pub(in crate::request_processors) enum QueuedTurnStartError {
@@ -308,97 +176,6 @@ impl TurnRequestProcessor {
             /*pending_direct*/ None,
         )
         .await
-    }
-
-    pub(in crate::request_processors) async fn replay_turn_start(
-        &self,
-        request_id: &ConnectionRequestId,
-        thread_id: ThreadId,
-        thread: &CodexThread,
-        turn_id: String,
-    ) -> Result<TurnStartResponse, JSONRPCErrorError> {
-        self.replay_turn_start_with_alias(request_id, thread_id, thread, turn_id, None)
-            .await
-    }
-
-    async fn replay_turn_start_with_alias(
-        &self,
-        request_id: &ConnectionRequestId,
-        thread_id: ThreadId,
-        thread: &CodexThread,
-        turn_id: String,
-        client_submission: Option<(&str, &str)>,
-    ) -> Result<TurnStartResponse, JSONRPCErrorError> {
-        self.thread_state_manager
-            .wait_turn_start_answered(thread_id, &turn_id, TURN_START_RESEND_WAIT_TIMEOUT)
-            .await;
-        let turn = self.reconcile_turn_start(thread_id, thread, &turn_id).await
-            .map_err(|error| uncertain_submission(error, Some(&turn_id)))?;
-        if let Some((client_id, fingerprint)) = client_submission {
-            thread.bind_start_input_replay_alias(client_id, fingerprint, &turn_id).await
-                .map_err(|error| match error {
-                    CodexErr::InvalidRequest(message) => invalid_request(message),
-                    error => internal_error(format!("failed to bind turn/start replay alias: {error}")),
-                })
-                .map_err(|error| uncertain_submission(error, Some(&turn_id)))?;
-        }
-        self.outgoing.record_turn_start_scope(request_id, thread_id, &turn_id).await;
-        Ok(TurnStartResponse { turn })
-    }
-
-    async fn reconcile_turn_start(
-        &self,
-        thread_id: ThreadId,
-        thread: &CodexThread,
-        turn_id: &str,
-    ) -> Result<Turn, JSONRPCErrorError> {
-        let terminal = thread.turn_terminal_event(turn_id).await
-            .map_err(|error| internal_error(format!("failed to reconcile original turn: {error}")))?;
-        let active = {
-            let state = self.thread_state_manager.thread_state(thread_id).await;
-            state.lock().await.indexed_turn_snapshot(turn_id)
-        };
-        let mut turn = turn_start_acknowledgment(turn_id.to_owned());
-        if terminal.is_none() && let Some(snapshot) = active.as_ref()
-            && snapshot.status != TurnStatus::InProgress
-        {
-            return Ok(snapshot.clone());
-        }
-        match terminal {
-            Some(codex_protocol::protocol::EventMsg::TurnComplete(event)) => {
-                turn.status = if event.error.is_some() { TurnStatus::Failed } else { TurnStatus::Completed };
-                turn.error = event.error.map(turn_error_from_event);
-                turn.completed_at = event.completed_at;
-                turn.duration_ms = event.duration_ms;
-                turn.timing = event.timing.map(|timing| *timing);
-                turn.surfaced_result = event.surfaced_result;
-            }
-            Some(codex_protocol::protocol::EventMsg::TurnAborted(event)) => {
-                turn.status = codex_app_server_protocol_projection::turn_abort_status(&event.reason);
-                if turn.status == TurnStatus::Failed {
-                    turn.error = active.as_ref().and_then(|snapshot| snapshot.error.clone());
-                    if turn.error.is_none() && thread.rollout_path().is_some() {
-                        // A cold retry may not have a listener projection. The
-                        // terminal event itself does not carry the earlier Error.
-                        match thread.load_history(/*include_archived*/ false).await {
-                            Ok(history) => {
-                                turn.error = codex_app_server_protocol_projection::build_turns_from_rollout_items_with_items_view(
-                                    &history.items, TurnItemsView::NotLoaded,
-                                ).into_iter().find(|snapshot| snapshot.id == turn_id)
-                                    .and_then(|snapshot| snapshot.error);
-                            }
-                            Err(error) => tracing::debug!(target: "codex_app_server_handlers::request_processors::turn_processor", %error, %turn_id, "could not recover aborted turn error detail"),
-                        }
-                    }
-                }
-                turn.completed_at = event.completed_at;
-                turn.duration_ms = event.duration_ms;
-                turn.timing = event.timing.map(|timing| *timing);
-            }
-            _ if active.is_some() || thread.active_turn_id().await.as_deref() == Some(turn_id) => {}
-            _ => return Err(invalid_request("the original submission outcome is uncertain; it was not executed again")),
-        }
-        Ok(turn)
     }
 
     #[allow(clippy::too_many_arguments)]

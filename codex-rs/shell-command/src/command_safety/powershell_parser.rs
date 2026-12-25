@@ -1,7 +1,8 @@
+//! Bounded access to the cached PowerShell parser.
+
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use serde::Serialize;
-use std::fs;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -11,7 +12,6 @@ use std::sync::Mutex;
 use std::sync::MutexGuard;
 use std::sync::PoisonError;
 use std::sync::TryLockError;
-use std::sync::mpsc;
 use std::time::Duration;
 use std::time::Instant;
 
@@ -19,12 +19,21 @@ use crate::shell_detect::installed_pwsh_path;
 use crate::shell_detect::is_pwsh_executable;
 use process::PowershellParserProcess;
 use process::with_cached_process;
+pub use syntax_error::powershell_command_syntax_error;
+pub(crate) use trusted_host::is_trusted_powershell_host;
+pub(crate) use trusted_host::trusted_powershell_host_path;
+use blocking_work::BLOCKING_PARSER_WORK;
+use trusted_host::requested_executable_matches_trusted;
+use trusted_host::windows_path_is_remote_or_device;
 
 mod process;
 
 const POWERSHELL_PARSER_SCRIPT: &str = include_str!("powershell_parser.ps1");
 #[cfg(windows)]
 mod windows_process;
+mod blocking_work;
+mod syntax_error;
+mod trusted_host;
 
 // Each phase has its own admission/response budget. Blocking filesystem and
 // process launch syscalls may outlive their caller, but occupy a bounded lane
@@ -199,87 +208,6 @@ fn wait_for_cached_parser<'a>(
     }
 }
 
-type BlockingJob = Box<dyn FnOnce() + Send>;
-
-#[derive(Default)]
-struct BlockingSlot {
-    tx: Option<mpsc::Sender<BlockingJob>>,
-    busy: bool,
-}
-
-#[derive(Default)]
-struct BlockingParserWork {
-    slots: Mutex<[BlockingSlot; MAX_SPARE_PARSERS + 1]>,
-    available: Condvar,
-}
-
-static BLOCKING_PARSER_WORK: LazyLock<BlockingParserWork> = LazyLock::new(Default::default);
-
-impl BlockingParserWork {
-    fn run<T: Send + 'static>(
-        &'static self,
-        deadline: Instant,
-        work: impl FnOnce() -> T + Send + 'static,
-    ) -> Option<T> {
-        let mut slots = self.slots.lock().unwrap_or_else(PoisonError::into_inner);
-        let index = loop {
-            let remaining = deadline.checked_duration_since(Instant::now())?;
-            if let Some(index) = slots.iter().position(|slot| !slot.busy) {
-                break index;
-            }
-            slots = self
-                .available
-                .wait_timeout(slots, remaining)
-                .unwrap_or_else(PoisonError::into_inner)
-                .0;
-        };
-        let slot = &mut slots[index];
-        if slot.tx.is_none() {
-            let (tx, rx) = mpsc::channel::<BlockingJob>();
-            std::thread::Builder::new()
-                .name("powershell-parser-blocking".to_owned())
-                .spawn(move || {
-                    while let Ok(job) = rx.recv() {
-                        job();
-                    }
-                })
-                .ok()?;
-            slot.tx = Some(tx);
-        }
-
-        // Reserve one slot until the blocking work returns, not just until the
-        // request stops waiting. There is no unbounded queue of abandoned work.
-        let (tx, rx) = mpsc::sync_channel(0);
-        slot.busy = true;
-        let job = Box::new(move || {
-            struct Release(&'static BlockingParserWork, usize);
-            impl Drop for Release {
-                fn drop(&mut self) {
-                    self.0.slots.lock().unwrap_or_else(PoisonError::into_inner)[self.1].busy = false;
-                    self.0.available.notify_one();
-                }
-            }
-            let _release = Release(self, index);
-            if Instant::now() < deadline {
-                let result = work();
-                // A late child is dropped here on the worker; it cannot enter
-                // the process cache of an expired caller.
-                if Instant::now() < deadline {
-                    let _ = tx.send(result);
-                }
-            }
-        });
-        if slot.tx.as_ref()?.send(job).is_err() {
-            slot.tx = None;
-            slot.busy = false;
-            self.available.notify_one();
-            return None;
-        }
-        drop(slots);
-        rx.recv_timeout(deadline.saturating_duration_since(Instant::now())).ok()
-    }
-}
-
 fn discover_host_before(
     executable: &str,
     deadline: Instant,
@@ -411,115 +339,6 @@ pub(super) fn parse_with_powershell_ast(executable: &str, script: &str) -> Power
         return PowershellParseOutcome::Failed;
     };
     syntax_for_host(&host, script, deadline)
-}
-
-/// Bounded diagnostics from the same cached parse used for admission. `None`
-/// means no positive syntax-error report, not proof that execution is safe.
-pub fn powershell_command_syntax_error(command: &[String]) -> Option<String> {
-    let (executable, args) = command.split_first()?;
-    let PowershellInvocation::InlineCommand { script, .. } = parse_powershell_invocation(args)
-    else {
-        return None;
-    };
-    match parse_with_powershell_ast(executable, script) {
-        PowershellParseOutcome::SyntaxError(diagnostic) => {
-            Some(with_brace_expansion_hint(script, diagnostic))
-        }
-        _ => None,
-    }
-}
-
-/// PowerShell has no brace expansion: an unquoted `a/{b,c}` word is not a path
-/// list. When the first parser error falls inside such a word, name that cause;
-/// every other diagnostic is returned unchanged.
-fn with_brace_expansion_hint(script: &str, diagnostic: String) -> String {
-    let chars = script.chars().collect::<Vec<_>>();
-    let in_brace_list = first_error_offset(script, &diagnostic)
-        .and_then(|offset| word_bounds_at(&chars, offset))
-        .is_some_and(|(start, end)| {
-            !matches!(chars[start], '\'' | '"') && contains_brace_list(&chars[start..end])
-        });
-    if in_brace_list {
-        format!(
-            "{diagnostic}\nHint: PowerShell does not expand Bash-style braces such as `a/{{b,c}}`; pass each path separately, for example `a/b a/c`."
-        )
-    } else {
-        diagnostic
-    }
-}
-
-/// Character offset of the first `line L, column C (...)` diagnostic.
-fn first_error_offset(script: &str, diagnostic: &str) -> Option<usize> {
-    let position = diagnostic.lines().next()?.strip_prefix("line ")?;
-    let (line, rest) = position.split_once(", column ")?;
-    let (column, _) = rest.split_once(' ')?;
-    let line = line.parse::<usize>().ok()?;
-    let column = column.parse::<usize>().ok()?;
-    let mut offset = 0;
-    let mut lines = script.split('\n');
-    for _ in 1..line {
-        offset += lines.next()?.chars().count() + 1;
-    }
-    lines.next()?;
-    Some(offset + column.checked_sub(1)?)
-}
-
-/// Bounds of the whitespace-delimited word containing `offset`, treating quoted
-/// spans and backtick escapes as part of a word.
-fn word_bounds_at(chars: &[char], offset: usize) -> Option<(usize, usize)> {
-    let mut index = 0;
-    let mut start: Option<usize> = None;
-    let mut quote: Option<char> = None;
-    while index < chars.len() {
-        let c = chars[index];
-        if c == '`' && quote != Some('\'') {
-            start.get_or_insert(index);
-            index += 2;
-            continue;
-        }
-        if let Some(open) = quote {
-            if c == open {
-                if open == '\'' && chars.get(index + 1) == Some(&'\'') {
-                    index += 2;
-                    continue;
-                }
-                quote = None;
-            }
-            index += 1;
-            continue;
-        }
-        if c == '\'' || c == '"' {
-            quote = Some(c);
-            start.get_or_insert(index);
-        } else if c.is_whitespace() {
-            if let Some(word_start) = start.take()
-                && word_start <= offset
-                && offset <= index
-            {
-                return Some((word_start, index));
-            }
-        } else {
-            start.get_or_insert(index);
-        }
-        index += 1;
-    }
-    start
-        .filter(|word_start| *word_start <= offset)
-        .map(|word_start| (word_start, chars.len()))
-}
-
-/// A `{a,b}` list: braces around a comma, with no whitespace, nested brace,
-/// quote, variable, subexpression, index, separator or pipe inside.
-fn contains_brace_list(word: &[char]) -> bool {
-    let forbidden = |c: char| c.is_whitespace() || "{}$()[]'\"`;|".contains(c);
-    word.iter().enumerate().any(|(index, c)| {
-        if *c != '{' {
-            return false;
-        }
-        let body = &word[index + 1..];
-        let length = body.iter().take_while(|c| !forbidden(**c)).count();
-        body[..length].contains(&',') && body.get(length) == Some(&'}')
-    })
 }
 
 fn syntax_for_host(
@@ -682,19 +501,6 @@ pub(crate) fn try_parse_powershell_ast_analysis_with_resolution(
     Some(analysis)
 }
 
-pub(crate) fn is_trusted_powershell_host(executable: &str) -> bool {
-    trusted_powershell_host_path(executable).is_some()
-}
-
-pub(crate) fn trusted_powershell_host_path(executable: &str) -> Option<PathBuf> {
-    if !is_pwsh_executable(executable) || windows_path_is_remote_or_device(Path::new(executable)) {
-        return None;
-    }
-    let trusted_executable = installed_pwsh_path().ok()?;
-    requested_executable_matches_trusted(executable, &trusted_executable)
-        .then_some(trusted_executable)
-}
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum PowershellParseOutcome {
     Analysis(PowershellParseAnalysis),
@@ -759,90 +565,4 @@ fn encoded_parser_source() -> &'static str {
 fn encoded_parser_bootstrap() -> &'static str {
     static ENCODED: LazyLock<String> = LazyLock::new(|| encode_powershell_base64(PARSER_BOOTSTRAP));
     &ENCODED
-}
-
-fn requested_executable_matches_trusted(executable: &str, trusted: &Path) -> bool {
-    let requested = Path::new(executable);
-    if requested.is_absolute() || requested.components().count() > 1 {
-        return windows_explicit_path_matches_trusted(requested, trusted);
-    }
-
-    {
-        // Windows executable lookup checks the application directory and current directory before
-        // PATH. Reject a same-named shadow executable there even when PATH resolves to the trusted
-        // PowerShell installation.
-        if let Some(application_dir) = std::env::current_exe()
-            .ok()
-            .and_then(|path| path.parent().map(Path::to_path_buf))
-            && let Some(matches) =
-                existing_path_matches_trusted(&application_dir.join(requested), trusted)
-        {
-            return matches;
-        }
-        if let Ok(current_dir) = std::env::current_dir()
-            && let Some(matches) =
-                existing_path_matches_trusted(&current_dir.join(requested), trusted)
-        {
-            return matches;
-        }
-    }
-
-    which::which(executable)
-        .ok()
-        .filter(|path| !windows_path_is_remote_or_device(path))
-        .and_then(|path| fs::canonicalize(path).ok())
-        .is_some_and(|path| path == trusted)
-}
-
-fn windows_explicit_path_matches_trusted(requested: &Path, trusted: &Path) -> bool {
-    if windows_path_is_remote_or_device(requested) {
-        return false;
-    }
-    let requested = if requested.is_absolute() {
-        requested.to_path_buf()
-    } else {
-        let Ok(current_dir) = std::env::current_dir() else {
-            return false;
-        };
-        current_dir.join(requested)
-    };
-    existing_path_matches_trusted(&requested, trusted).unwrap_or(false)
-}
-
-fn windows_path_is_remote_or_device(path: &Path) -> bool {
-    let text = path.as_os_str().to_string_lossy();
-    if !matches!(text.as_bytes(), [b'\\' | b'/', b'\\' | b'/', ..]) {
-        return false;
-    }
-    // An extended-length drive path is local. Reject UNC (including verbatim
-    // UNC), device namespaces, global roots and all non-drive verbatim paths.
-    // Verbatim paths do not normalize forward slashes.
-    !text.strip_prefix(r"\\?\").is_some_and(|path| {
-        matches!(path.as_bytes(), [drive, b':', b'\\', ..] if drive.is_ascii_alphabetic())
-            && !path.contains('/')
-    })
-}
-
-fn existing_path_matches_trusted(path: &Path, trusted: &Path) -> Option<bool> {
-    if windows_path_is_remote_or_device(path) {
-        return Some(false);
-    }
-    let mut candidates = vec![path.to_path_buf()];
-
-    if path.extension().is_none() {
-        let mut with_exe = path.to_path_buf();
-        with_exe.set_extension("exe");
-        candidates.push(with_exe);
-    }
-
-    let canonical_candidates: Vec<PathBuf> = candidates
-        .into_iter()
-        .filter_map(|candidate| fs::canonicalize(candidate).ok())
-        .filter(|candidate| candidate.is_file())
-        .collect();
-    (!canonical_candidates.is_empty()).then(|| {
-        canonical_candidates
-            .iter()
-            .all(|candidate| candidate == trusted)
-    })
 }

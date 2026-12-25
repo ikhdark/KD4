@@ -4,6 +4,7 @@ use serde_json::Value;
 use super::exact_byte_selector_key;
 use crate::RetrievalAvailability;
 use crate::command_outcome::ExecutionState;
+use serde_json::Map;
 
 // A projection may use the declared state without certifying process exit.
 // Checks requiring corroboration must still inspect process_exited separately.
@@ -286,4 +287,28 @@ fn strip_command_sgr(output: &str) -> Option<String> {
     }
     normalized.push_str(&output[last..]);
     Some(normalized)
+}
+
+/// A complete merged display does not by itself identify its nonempty pipes.
+/// Name them without implying any particular ordering of interleaved bytes.
+pub(in crate::output_projection) fn pipe_origin(raw: &Value, printed: &mut Map<String, Value>) {
+    if crate::output_projection::commands::exited_without_handle(raw)
+        && raw["exit_code"].is_number()
+        && raw["process_exited"] == true
+        && raw["output_drained"] == true
+        && raw["output_complete"] == true
+        && raw["output_reduced"] == false
+        && raw["streams_complete"] == true
+        && raw["stream_chunks_complete"] == true
+        && raw["output_decoding_notice"].is_null()
+        && raw["stderr"].as_str().is_some_and(|s| !s.is_empty())
+        && raw["output"].as_str().is_some_and(|s| !s.is_empty())
+        && printed.get("output") == Some(&raw["output"])
+        && !printed.contains_key("stderr")
+        && !printed.contains_key("nonempty_pipes")
+        && let Some(stdout) = raw["stdout"].as_str()
+    {
+        let pipes = if stdout.is_empty() { "stderr" } else { "stdout+stderr" };
+        printed.insert("nonempty_pipes".into(), Value::from(pipes));
+    }
 }

@@ -1,10 +1,14 @@
 //! Native observations on the existing turn clock, without a polling task.
 //! Process accounting includes concurrent turns in this process, not children,
 //! Desktop renderers, session-exclusive CPU, or evidence of contention.
+mod process_resources;
+
 use super::*;
 use super::labels::ConnectorIntervalPhase;
 use codex_protocol::timing::observations;
 use serde_json::{Value, json};
+use process_resources::ResourceSample;
+use process_resources::sample_resources;
 
 const LIMIT: usize = 2048;
 
@@ -58,17 +62,6 @@ impl TransportObserverWindow {
             "delivery": codex_api::transport_observer_health_diagnostics(&self.health),
         })
     }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct ResourceSample {
-    at_ns: u128,
-    lifetime: u64,
-    cpu_100ns: u64,
-    private_bytes: u64,
-    read_bytes: u64,
-    write_bytes: u64,
-    processors: u32,
 }
 
 impl Capture {
@@ -356,55 +349,5 @@ impl TurnTimingState {
                 }
             });
         }
-    }
-}
-
-#[cfg(not(windows))]
-fn sample_resources() -> Option<ResourceSample> {
-    None
-}
-
-#[cfg(windows)]
-fn sample_resources() -> Option<ResourceSample> {
-    use windows_sys::Win32::Foundation::FILETIME;
-    use windows_sys::Win32::System::ProcessStatus::{
-        GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX,
-    };
-    use windows_sys::Win32::System::Threading::{
-        GetActiveProcessorCount, GetCurrentProcess, GetProcessIoCounters, GetProcessTimes, IO_COUNTERS,
-    };
-    fn ticks(time: FILETIME) -> u64 {
-        (u64::from(time.dwHighDateTime) << 32) | u64::from(time.dwLowDateTime)
-    }
-    // All output buffers are correctly sized, initialized, and used only after
-    // successful API returns. The current-process pseudo-handle is not closed.
-    unsafe {
-        let process = GetCurrentProcess();
-        let mut created: FILETIME = std::mem::zeroed();
-        let mut exited: FILETIME = std::mem::zeroed();
-        let mut kernel: FILETIME = std::mem::zeroed();
-        let mut user: FILETIME = std::mem::zeroed();
-        let mut io: IO_COUNTERS = std::mem::zeroed();
-        let mut memory: PROCESS_MEMORY_COUNTERS_EX = std::mem::zeroed();
-        memory.cb = std::mem::size_of_val(&memory) as u32;
-        if GetProcessTimes(process, &mut created, &mut exited, &mut kernel, &mut user) == 0
-            || GetProcessIoCounters(process, &mut io) == 0
-            || GetProcessMemoryInfo(
-                process,
-                (&mut memory as *mut PROCESS_MEMORY_COUNTERS_EX).cast::<PROCESS_MEMORY_COUNTERS>(),
-                memory.cb,
-            ) == 0
-        {
-            return None;
-        }
-        Some(ResourceSample {
-            at_ns: codex_protocol::timing::process_monotonic_ns(),
-            lifetime: ticks(created),
-            cpu_100ns: ticks(kernel).checked_add(ticks(user))?,
-            private_bytes: memory.PrivateUsage as u64,
-            read_bytes: io.ReadTransferCount,
-            write_bytes: io.WriteTransferCount,
-            processors: GetActiveProcessorCount(u16::MAX),
-        })
     }
 }

@@ -1,15 +1,14 @@
+//! The TrackEventRequest envelope, shared client/runtime metadata, thread initialization, hook and turn payloads.
+
+mod compaction;
+mod plugins;
+mod reviews;
+mod tool_items;
+
 use crate::facts::AcceptedLineFingerprint;
-use crate::facts::CodexCompactionEvent;
 use crate::facts::CodexErrKind;
 
-use crate::facts::CompactionPhase;
-use crate::facts::CompactionReason;
-use crate::facts::CompactionStatus;
-use crate::facts::CompactionTrigger;
-
 use crate::facts::HookRunFact;
-use crate::facts::PluginInstallRequested;
-use crate::facts::PluginState;
 use crate::facts::SubAgentThreadStartedInput;
 use crate::facts::ThreadInitializationMode;
 use crate::facts::TrackEventsContext;
@@ -19,15 +18,48 @@ use crate::facts::TurnSteerRejectionReason;
 use crate::facts::TurnSteerResult;
 use crate::facts::TurnSubmissionType;
 use codex_app_server_protocol::CodexErrorInfo;
-use codex_app_server_protocol::CommandExecutionSource;
-use codex_login::default_client::originator;
-use codex_plugin::PluginId;
-use codex_plugin::PluginTelemetryMetadata;
 use codex_protocol::protocol::HookRunStatus;
 use codex_protocol::protocol::SubAgentSource;
 use codex_protocol::protocol::ThreadSource;
 use codex_protocol::protocol::TurnTiming;
 use serde::Serialize;
+pub(crate) use compaction::CodexCompactionEventRequest;
+pub(crate) use compaction::codex_compaction_event_params;
+pub(crate) use plugins::CodexPluginEventRequest;
+pub(crate) use plugins::CodexPluginInstallFailedEventRequest;
+pub(crate) use plugins::CodexPluginInstallFailedMetadata;
+pub(crate) use plugins::CodexPluginInstallRequestedEventRequest;
+pub(crate) use plugins::CodexPluginUsedEventRequest;
+pub(crate) use plugins::codex_plugin_install_requested_metadata;
+pub(crate) use plugins::codex_plugin_metadata;
+pub(crate) use plugins::codex_plugin_used_metadata;
+pub(crate) use plugins::plugin_state_event_type;
+pub(crate) use reviews::CodexReviewEventParams;
+pub(crate) use reviews::CodexReviewEventRequest;
+pub(crate) use reviews::ReviewResolution;
+pub(crate) use reviews::ReviewStatus;
+pub(crate) use reviews::ReviewSubjectKind;
+pub(crate) use reviews::ReviewTrigger;
+pub(crate) use reviews::Reviewer;
+pub(crate) use tool_items::CodexCollabAgentToolCallEventParams;
+pub(crate) use tool_items::CodexCollabAgentToolCallEventRequest;
+pub(crate) use tool_items::CodexCommandExecutionEventParams;
+pub(crate) use tool_items::CodexCommandExecutionEventRequest;
+pub(crate) use tool_items::CodexDynamicToolCallEventParams;
+pub(crate) use tool_items::CodexDynamicToolCallEventRequest;
+pub(crate) use tool_items::CodexFileChangeEventParams;
+pub(crate) use tool_items::CodexFileChangeEventRequest;
+pub(crate) use tool_items::CodexImageGenerationEventParams;
+pub(crate) use tool_items::CodexImageGenerationEventRequest;
+pub(crate) use tool_items::CodexMcpToolCallEventParams;
+pub(crate) use tool_items::CodexMcpToolCallEventRequest;
+pub(crate) use tool_items::CodexToolItemEventBase;
+pub(crate) use tool_items::CodexWebSearchEventParams;
+pub(crate) use tool_items::CodexWebSearchEventRequest;
+pub(crate) use tool_items::FinalApprovalOutcome;
+pub(crate) use tool_items::ToolItemFailureKind;
+pub(crate) use tool_items::ToolItemTerminalStatus;
+pub(crate) use tool_items::WebSearchActionKind;
 
 #[derive(Clone, Copy, Debug, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -126,266 +158,6 @@ pub(crate) struct ThreadInitializedEvent {
     pub(crate) event_params: ThreadInitializedEventParams,
 }
 
-#[derive(Clone, Copy, Debug, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum FinalApprovalOutcome {
-    Unknown,
-    NotNeeded,
-    ConfigAllowed,
-    PolicyForbidden,
-    UserApproved,
-    UserApprovedForSession,
-    UserDenied,
-    UserAborted,
-}
-
-#[derive(Clone, Copy, Debug, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum ToolItemTerminalStatus {
-    Completed,
-    Failed,
-    Rejected,
-    Interrupted,
-    Unknown,
-}
-
-#[derive(Clone, Copy, Debug, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum ToolItemFailureKind {
-    ToolError,
-    ApprovalDenied,
-    ApprovalAborted,
-    SandboxDenied,
-    PolicyForbidden,
-}
-
-#[derive(Serialize)]
-pub(crate) struct CodexToolItemEventBase {
-    pub(crate) thread_id: String,
-    pub(crate) turn_id: String,
-    /// App-server ThreadItem.id. For tool-originated items this generally
-    /// corresponds to the originating core call_id.
-    pub(crate) item_id: String,
-    pub(crate) app_server_client: CodexAppServerClientMetadata,
-    pub(crate) runtime: CodexRuntimeMetadata,
-    pub(crate) thread_source: Option<ThreadSource>,
-    pub(crate) subagent_source: Option<String>,
-    pub(crate) parent_thread_id: Option<String>,
-    pub(crate) tool_name: String,
-    pub(crate) started_at_ms: u64,
-    pub(crate) completed_at_ms: u64,
-    // Observed item lifecycle duration. This may undercount end-to-end execution
-    // for tools where app-server only sees part of the upstream flow.
-    pub(crate) duration_ms: Option<u64>,
-    pub(crate) execution_duration_ms: Option<u64>,
-    /// When false, review counts are observed lower bounds and negative
-    /// permission flags are unknown, not proof that no review occurred.
-    pub(crate) review_history_complete: bool,
-    pub(crate) review_count: u64,
-    pub(crate) user_review_count: u64,
-    pub(crate) final_approval_outcome: FinalApprovalOutcome,
-    pub(crate) terminal_status: ToolItemTerminalStatus,
-    pub(crate) failure_kind: Option<ToolItemFailureKind>,
-    pub(crate) requested_additional_permissions: bool,
-    pub(crate) requested_network_access: bool,
-}
-
-#[derive(Clone, Copy, Debug, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum ReviewSubjectKind {
-    CommandExecution,
-    FileChange,
-    Permissions,
-    NetworkAccess,
-}
-
-#[derive(Clone, Copy, Debug, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum Reviewer {
-    User,
-}
-
-#[derive(Clone, Copy, Debug, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum ReviewTrigger {
-    Initial,
-    SandboxDenial,
-    NetworkPolicyDenial,
-    ExecveIntercept,
-}
-
-#[derive(Clone, Copy, Debug, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum ReviewStatus {
-    Approved,
-    Denied,
-    Aborted,
-}
-
-#[derive(Clone, Copy, Debug, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum ReviewResolution {
-    None,
-    SessionApproval,
-    ExecPolicyAmendment,
-    NetworkPolicyAmendment,
-}
-
-#[derive(Serialize)]
-pub(crate) struct CodexReviewEventParams {
-    pub(crate) thread_id: String,
-    pub(crate) turn_id: String,
-    pub(crate) item_id: Option<String>,
-    pub(crate) review_id: String,
-    pub(crate) app_server_client: CodexAppServerClientMetadata,
-    pub(crate) runtime: CodexRuntimeMetadata,
-    pub(crate) thread_source: Option<ThreadSource>,
-    pub(crate) subagent_source: Option<String>,
-    pub(crate) parent_thread_id: Option<String>,
-    pub(crate) subject_kind: ReviewSubjectKind,
-    pub(crate) subject_name: String,
-    pub(crate) reviewer: Reviewer,
-    pub(crate) trigger: ReviewTrigger,
-    pub(crate) status: ReviewStatus,
-    pub(crate) resolution: ReviewResolution,
-    pub(crate) started_at_ms: u64,
-    pub(crate) completed_at_ms: u64,
-    pub(crate) duration_ms: Option<u64>,
-}
-
-#[derive(Serialize)]
-pub(crate) struct CodexReviewEventRequest {
-    pub(crate) event_type: &'static str,
-    pub(crate) event_params: CodexReviewEventParams,
-}
-
-#[derive(Clone, Copy, Debug, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum WebSearchActionKind {
-    Search,
-    OpenPage,
-    FindInPage,
-    Other,
-}
-
-#[derive(Serialize)]
-pub(crate) struct CodexCommandExecutionEventParams {
-    #[serde(flatten)]
-    pub(crate) base: CodexToolItemEventBase,
-    pub(crate) command_execution_source: CommandExecutionSource,
-    pub(crate) exit_code: Option<i32>,
-    pub(crate) command_total_action_count: u64,
-    pub(crate) command_read_action_count: u64,
-    pub(crate) command_list_files_action_count: u64,
-    pub(crate) command_search_action_count: u64,
-    pub(crate) command_unknown_action_count: u64,
-}
-
-#[derive(Serialize)]
-pub(crate) struct CodexCommandExecutionEventRequest {
-    pub(crate) event_type: &'static str,
-    pub(crate) event_params: CodexCommandExecutionEventParams,
-}
-
-#[derive(Serialize)]
-pub(crate) struct CodexFileChangeEventParams {
-    #[serde(flatten)]
-    pub(crate) base: CodexToolItemEventBase,
-    pub(crate) file_change_count: u64,
-    pub(crate) file_add_count: u64,
-    pub(crate) file_update_count: u64,
-    pub(crate) file_delete_count: u64,
-    pub(crate) file_move_count: u64,
-}
-
-#[derive(Serialize)]
-pub(crate) struct CodexFileChangeEventRequest {
-    pub(crate) event_type: &'static str,
-    pub(crate) event_params: CodexFileChangeEventParams,
-}
-
-#[derive(Serialize)]
-pub(crate) struct CodexMcpToolCallEventParams {
-    #[serde(flatten)]
-    pub(crate) base: CodexToolItemEventBase,
-    pub(crate) mcp_server_name: String,
-    pub(crate) mcp_tool_name: String,
-    pub(crate) mcp_error_present: bool,
-    pub(crate) plugin_id: Option<String>,
-}
-
-#[derive(Serialize)]
-pub(crate) struct CodexMcpToolCallEventRequest {
-    pub(crate) event_type: &'static str,
-    pub(crate) event_params: CodexMcpToolCallEventParams,
-}
-
-#[derive(Serialize)]
-pub(crate) struct CodexDynamicToolCallEventParams {
-    #[serde(flatten)]
-    pub(crate) base: CodexToolItemEventBase,
-    pub(crate) dynamic_tool_name: String,
-    pub(crate) success: Option<bool>,
-    pub(crate) output_content_item_count: Option<u64>,
-    pub(crate) output_text_item_count: Option<u64>,
-    pub(crate) output_image_item_count: Option<u64>,
-}
-
-#[derive(Serialize)]
-pub(crate) struct CodexDynamicToolCallEventRequest {
-    pub(crate) event_type: &'static str,
-    pub(crate) event_params: CodexDynamicToolCallEventParams,
-}
-
-#[derive(Serialize)]
-pub(crate) struct CodexCollabAgentToolCallEventParams {
-    #[serde(flatten)]
-    pub(crate) base: CodexToolItemEventBase,
-    pub(crate) sender_thread_id: String,
-    pub(crate) receiver_thread_count: u64,
-    pub(crate) receiver_thread_ids: Option<Vec<String>>,
-    pub(crate) requested_model: Option<String>,
-    pub(crate) requested_reasoning_effort: Option<String>,
-    pub(crate) agent_state_count: Option<u64>,
-    pub(crate) completed_agent_count: Option<u64>,
-    pub(crate) failed_agent_count: Option<u64>,
-}
-
-#[derive(Serialize)]
-pub(crate) struct CodexCollabAgentToolCallEventRequest {
-    pub(crate) event_type: &'static str,
-    pub(crate) event_params: CodexCollabAgentToolCallEventParams,
-}
-
-#[derive(Serialize)]
-pub(crate) struct CodexWebSearchEventParams {
-    #[serde(flatten)]
-    pub(crate) base: CodexToolItemEventBase,
-    pub(crate) web_search_action: Option<WebSearchActionKind>,
-    pub(crate) query_present: bool,
-    pub(crate) query_count: Option<u64>,
-}
-
-#[derive(Serialize)]
-pub(crate) struct CodexWebSearchEventRequest {
-    pub(crate) event_type: &'static str,
-    pub(crate) event_params: CodexWebSearchEventParams,
-}
-
-#[derive(Serialize)]
-pub(crate) struct CodexImageGenerationEventParams {
-    #[serde(flatten)]
-    pub(crate) base: CodexToolItemEventBase,
-    pub(crate) revised_prompt_present: bool,
-    pub(crate) saved_path_present: bool,
-}
-
-#[derive(Serialize)]
-pub(crate) struct CodexImageGenerationEventRequest {
-    pub(crate) event_type: &'static str,
-    pub(crate) event_params: CodexImageGenerationEventParams,
-}
-
 #[derive(Serialize)]
 pub(crate) struct CodexHookRunMetadata {
     pub(crate) thread_id: Option<String>,
@@ -402,44 +174,6 @@ pub(crate) struct CodexHookRunEventRequest {
     pub(crate) event_type: &'static str,
     pub(crate) event_params: CodexHookRunMetadata,
 }
-
-#[derive(Serialize)]
-pub(crate) struct CodexCompactionEventParams {
-    pub(crate) thread_id: String,
-    pub(crate) session_id: String,
-    pub(crate) turn_id: String,
-    pub(crate) app_server_client: CodexAppServerClientMetadata,
-    pub(crate) runtime: CodexRuntimeMetadata,
-    pub(crate) thread_source: Option<ThreadSource>,
-    pub(crate) subagent_source: Option<String>,
-    pub(crate) parent_thread_id: Option<String>,
-    pub(crate) trigger: CompactionTrigger,
-    pub(crate) reason: CompactionReason,
-    pub(crate) implementation: &'static str,
-    pub(crate) phase: CompactionPhase,
-    pub(crate) strategy: &'static str,
-    pub(crate) status: CompactionStatus,
-    pub(crate) codex_error_kind: Option<CodexErrKind>,
-    pub(crate) codex_error_http_status_code: Option<u16>,
-    pub(crate) active_context_tokens_before: i64,
-    pub(crate) active_context_tokens_after: i64,
-    pub(crate) retained_image_count: Option<usize>,
-    pub(crate) compaction_summary_tokens: Option<i64>,
-    pub(crate) cached_input_tokens: Option<i64>,
-    pub(crate) started_at: u64,
-    pub(crate) completed_at: u64,
-    pub(crate) duration_ms: Option<u64>,
-}
-
-#[derive(Serialize)]
-pub(crate) struct CodexCompactionEventRequest {
-    pub(crate) event_type: &'static str,
-    pub(crate) event_params: CodexCompactionEventParams,
-}
-
-
-
-
 
 #[derive(Serialize)]
 pub(crate) struct CodexTurnEventParams {
@@ -543,208 +277,6 @@ pub(crate) struct CodexTurnSteerEventParams {
 pub(crate) struct CodexTurnSteerEventRequest {
     pub(crate) event_type: &'static str,
     pub(crate) event_params: CodexTurnSteerEventParams,
-}
-
-#[derive(Serialize)]
-pub(crate) struct CodexPluginMetadata {
-    pub(crate) plugin_id: Option<String>,
-    pub(crate) remote_plugin_id: Option<String>,
-    pub(crate) plugin_name: Option<String>,
-    pub(crate) marketplace_name: Option<String>,
-    pub(crate) mcp_server_count: Option<usize>,
-    pub(crate) connector_ids: Option<Vec<String>>,
-    pub(crate) product_client_id: Option<String>,
-}
-
-#[derive(Serialize)]
-pub(crate) struct CodexPluginUsedMetadata {
-    #[serde(flatten)]
-    pub(crate) plugin: CodexPluginMetadata,
-    pub(crate) mcp_server_names: Option<Vec<String>>,
-    pub(crate) thread_id: Option<String>,
-    pub(crate) turn_id: Option<String>,
-    pub(crate) model_slug: Option<String>,
-}
-
-#[derive(Serialize)]
-pub(crate) struct CodexPluginInstallRequestedPluginMetadata {
-    pub(crate) plugin_id: String,
-    pub(crate) remote_plugin_id: Option<String>,
-    pub(crate) plugin_name: String,
-    pub(crate) connector_ids: Vec<String>,
-}
-
-#[derive(Serialize)]
-pub(crate) struct CodexPluginInstallRequestedMetadata {
-    pub(crate) suggestion_id: String,
-    pub(crate) plugins: Vec<CodexPluginInstallRequestedPluginMetadata>,
-    pub(crate) source: crate::facts::PluginInstallRequestSource,
-    pub(crate) thread_id: String,
-    pub(crate) turn_id: String,
-    pub(crate) model_slug: String,
-    pub(crate) product_client_id: Option<String>,
-}
-
-#[derive(Serialize)]
-pub(crate) struct CodexPluginInstallRequestedEventRequest {
-    pub(crate) event_type: &'static str,
-    pub(crate) event_params: CodexPluginInstallRequestedMetadata,
-}
-
-#[derive(Serialize)]
-pub(crate) struct CodexPluginEventRequest {
-    pub(crate) event_type: &'static str,
-    pub(crate) event_params: CodexPluginMetadata,
-}
-
-#[derive(Serialize)]
-pub(crate) struct CodexPluginInstallFailedMetadata {
-    #[serde(flatten)]
-    pub(crate) plugin: CodexPluginMetadata,
-    pub(crate) source: crate::facts::PluginInstallSource,
-    pub(crate) error_type: String,
-}
-
-#[derive(Serialize)]
-pub(crate) struct CodexPluginInstallFailedEventRequest {
-    pub(crate) event_type: &'static str,
-    pub(crate) event_params: CodexPluginInstallFailedMetadata,
-}
-
-
-
-
-
-#[derive(Serialize)]
-pub(crate) struct CodexPluginUsedEventRequest {
-    pub(crate) event_type: &'static str,
-    pub(crate) event_params: CodexPluginUsedMetadata,
-}
-
-pub(crate) fn plugin_state_event_type(state: PluginState) -> &'static str {
-    match state {
-        PluginState::Installed => "codex_plugin_installed",
-        PluginState::Uninstalled => "codex_plugin_uninstalled",
-        PluginState::Enabled => "codex_plugin_enabled",
-        PluginState::Disabled => "codex_plugin_disabled",
-    }
-}
-
-pub(crate) fn codex_plugin_metadata(plugin: PluginTelemetryMetadata) -> CodexPluginMetadata {
-    codex_plugin_metadata_with_product_client_id(plugin, originator().value)
-}
-
-fn codex_plugin_metadata_with_product_client_id(
-    plugin: PluginTelemetryMetadata,
-    product_client_id: String,
-) -> CodexPluginMetadata {
-    let PluginTelemetryMetadata {
-        plugin_id,
-        remote_plugin_id,
-        capability_summary,
-    } = plugin;
-    CodexPluginMetadata {
-        plugin_id: plugin_id.as_ref().map(PluginId::as_key),
-        remote_plugin_id,
-        plugin_name: plugin_id
-            .as_ref()
-            .map(|plugin_id| plugin_id.plugin_name().to_string()),
-        marketplace_name: plugin_id.map(|plugin_id| plugin_id.marketplace_name().to_string()),
-        mcp_server_count: capability_summary
-            .as_ref()
-            .map(|summary| summary.mcp_server_names.len()),
-        connector_ids: capability_summary.map(|summary| {
-            summary
-                .app_connector_ids
-                .into_iter()
-                .map(|connector_id| connector_id.0)
-                .collect()
-        }),
-        product_client_id: Some(product_client_id),
-    }
-}
-
-pub(crate) fn codex_plugin_install_requested_metadata(
-    tracking: &TrackEventsContext,
-    request: PluginInstallRequested,
-) -> CodexPluginInstallRequestedMetadata {
-    CodexPluginInstallRequestedMetadata {
-        suggestion_id: request.suggestion_id,
-        plugins: request
-            .plugins
-            .into_iter()
-            .map(|plugin| CodexPluginInstallRequestedPluginMetadata {
-                plugin_id: plugin.plugin_id,
-                remote_plugin_id: plugin.remote_plugin_id,
-                plugin_name: plugin.plugin_name,
-                connector_ids: plugin.connector_ids,
-            })
-            .collect(),
-        source: request.source,
-        thread_id: tracking.thread_id.clone(),
-        turn_id: tracking.turn_id.clone(),
-        model_slug: tracking.model_slug.clone(),
-        product_client_id: Some(tracking.product_client_id.clone()),
-    }
-}
-
-pub(crate) fn codex_compaction_event_params(
-    input: CodexCompactionEvent,
-    session_id: String,
-    app_server_client: CodexAppServerClientMetadata,
-    runtime: CodexRuntimeMetadata,
-    thread_source: Option<ThreadSource>,
-    subagent_source: Option<String>,
-    parent_thread_id: Option<String>,
-) -> CodexCompactionEventParams {
-    CodexCompactionEventParams {
-        thread_id: input.thread_id,
-        session_id,
-        turn_id: input.turn_id,
-        app_server_client,
-        runtime,
-        thread_source,
-        subagent_source,
-        parent_thread_id,
-        trigger: input.trigger,
-        reason: input.reason,
-        implementation: crate::COMPACTION_IMPLEMENTATION,
-        phase: input.phase,
-        strategy: crate::COMPACTION_STRATEGY,
-        status: input.status,
-        codex_error_kind: input.codex_error_kind,
-        codex_error_http_status_code: input.codex_error_http_status_code,
-        active_context_tokens_before: input.active_context_tokens_before,
-        active_context_tokens_after: input.active_context_tokens_after,
-        retained_image_count: input.retained_image_count,
-        compaction_summary_tokens: input.compaction_summary_tokens,
-        cached_input_tokens: input.cached_input_tokens,
-        started_at: input.started_at,
-        completed_at: input.completed_at,
-        duration_ms: input.duration_ms,
-    }
-}
-
-
-
-pub(crate) fn codex_plugin_used_metadata(
-    tracking: &TrackEventsContext,
-    plugin: PluginTelemetryMetadata,
-) -> CodexPluginUsedMetadata {
-    let mcp_server_names = plugin
-        .capability_summary
-        .as_ref()
-        .map(|summary| summary.mcp_server_names.clone());
-    CodexPluginUsedMetadata {
-        plugin: codex_plugin_metadata_with_product_client_id(
-            plugin,
-            tracking.product_client_id.clone(),
-        ),
-        mcp_server_names,
-        thread_id: Some(tracking.thread_id.clone()),
-        turn_id: Some(tracking.turn_id.clone()),
-        model_slug: Some(tracking.model_slug.clone()),
-    }
 }
 
 pub(crate) fn codex_hook_run_metadata(

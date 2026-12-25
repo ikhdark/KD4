@@ -1,5 +1,7 @@
 //! Recursive launch analysis. Wrappers share the depth budget and the selected leaf list.
 
+mod cmd_script;
+mod just;
 mod python;
 
 use python::policy_python_code;
@@ -7,9 +9,8 @@ use super::ValidationPolicyClassification;
 use super::combine_policy_classifications;
 use super::source_declares_test;
 use super::tools::benchmark_only;
-use super::tools::literal_package_selector;
 use super::tools::policy_cargo;
-use super::tools::policy_kda;
+use crate::validation::policy::kda::policy_kda;
 use super::tools::policy_language_tool;
 use super::tools::policy_lint;
 use super::tools::policy_test_or_check;
@@ -21,7 +22,6 @@ use crate::validation::ValidationExecutionMode;
 use crate::validation::ValidationOperation;
 use crate::validation::arguments::NodeExecChild;
 use crate::validation::arguments::cargo_subcommand_index;
-use crate::validation::arguments::just_option_value_count;
 use crate::validation::arguments::node_exec_arguments;
 use crate::validation::arguments::node_exec_child;
 use crate::validation::arguments::node_project_option_takes_value;
@@ -37,15 +37,15 @@ use crate::validation::decode_execution_wrapper;
 use crate::validation::is_build_or_discovery;
 use crate::validation::is_execution_wrapper;
 use crate::validation::is_python_launcher;
-use crate::validation::just_lane_child;
 use crate::validation::normalized_program_name;
-use crate::validation::operations::execution_mode;
 use crate::validation::python_module;
 use crate::validation::python_script_index;
 use crate::validation::shell::executing_posix_shell_script;
 use crate::validation::shell::grouped_command_body;
-use crate::validation::shell::is_shell_assignment;
 use crate::validation::shell::split_deterministic_script;
+pub(super) use cmd_script::cmd_script_body;
+pub(super) use cmd_script::policy_cmd_script;
+use just::policy_just;
 
 pub(super) fn policy_script(
     script: &str,
@@ -395,108 +395,6 @@ fn powershell_writes_test_source(args: &[String]) -> bool {
     path.zip(source).is_some_and(|(path, source)| source_declares_test(path, source))
 }
 
-fn policy_just(args: &[String], runners: &[RepositoryRunner], depth: usize, leaves: &mut Vec<Vec<String>>,
-) -> ValidationPolicyClassification {
-    use ValidationPolicyClassification as Policy;
-    if depth > MAX_WRAPPER_DEPTH { return Policy::Opaque; }
-    // Reuse the manifest's constrained numeric --set grammar; arbitrary
-    // overrides must not gain compile eligibility through a known recipe.
-    let owner = runners.iter().find(|runner| runner.matches("just", args));
-    let args = owner.and_then(|runner| runner.normalized_args("just", args)).unwrap_or(args);
-    let mut index = 0;
-    let mut changed_owner = false;
-    while let Some(arg) = args.get(index) {
-        if arg == "--command" || arg == "-c" {
-            // Just can select a different recipe cwd even without a flag.
-            // Keep visible child restrictions, but not the launcher's owner.
-            return args[index + 1..].split_first().map_or(Policy::Opaque, |(program, args)| {
-                policy_argv(program, args, &[], depth + 1, leaves)
-            });
-        }
-        if arg == "--shell-command" {
-            return policy_script(&args[index + 1..].join(" "), &[], false, depth + 1, leaves);
-        }
-        if matches!(arg.as_str(), "--help" | "-h" | "--version" | "-V" | "--list" | "-l" | "--summary" | "--show" | "-s" | "--dump" | "--usage" | "--groups" | "--variables" | "--dry-run" | "-n") {
-            return Policy::ReadOnly;
-        }
-        if !arg.starts_with('-') && !is_shell_assignment(arg) { break; }
-        let flag = arg.split_once('=').map_or(arg.as_str(), |(flag, _)| flag);
-        changed_owner |= is_shell_assignment(arg) || matches!(flag, "--set" | "--justfile" | "--file" | "-f" | "--working-directory" | "--directory" | "-d" | "--shell" | "--shell-arg" | "--dotenv-path" | "--dotenv-command");
-        let count = if arg.contains('=') { 0 } else { just_option_value_count(arg) };
-        index += 1 + count;
-    }
-    let tail = args.get(index..).unwrap_or_default();
-    let Some(recipe) = tail.first() else { return Policy::Opaque; };
-    // An owner-changing option forfeits lane privileges, not inspection of the
-    // visible child: its tests and checks still propagate.
-    if let Some(child) = just_lane_child(tail) && let Some((program, args)) = child.split_first() {
-        let policy = policy_argv(program, args, runners, depth + 1, leaves);
-        let owned_lane = !changed_owner && owner.is_some_and(|runner| {
-            runner.is_rust_build_status() && runner.passthrough_args == Some(2)
-        });
-        return policy.through_lane(owned_lane);
-    }
-    if !changed_owner && recipe == "check-lane"
-        && owner.is_some_and(|runner| {
-            runner.is_rust_build_status() && runner.operations.contains(&ValidationOperation::Check)
-        })
-        && tail.get(1).is_some_and(|package| literal_package_selector(package)) {
-        let child = [vec!["check".to_owned(), "-p".to_owned(), tail[1].clone()], tail[2..].to_vec(),
-        ].concat();
-        return policy_argv("cargo", &child, runners, depth + 1, leaves);
-    }
-    if !changed_owner && matches!(recipe.as_str(), "clippy" | "clippy-lane" | "cargo-shear" | "lint-rust") {
-        leaves.push(std::iter::once("just".to_owned()).chain(tail.iter().cloned()).collect(),
-        );
-        return policy_lint(&tail[1..]);
-    }
-    if (matches!(recipe.as_str(), "fmt" | "fmt-full") && tail[1..].iter().any(|arg| arg == "--check"))
-        || matches!(recipe.as_str(), "fmt-check" | "fmt-check-fast" | "generate-config-proto-check"
-        | "generate-exec-server-relay-proto-check" | "protos-check" | "sdk-python-check"
-        | "codex-cli-wrapper-check" | "check-config-schema" | "argument-comment-lint")
-    {
-        leaves.push(std::iter::once("just".to_owned()).chain(tail.iter().cloned()).collect());
-        return Policy::Checks;
-    }
-    if !changed_owner && matches!(recipe.as_str(), "core-test-plan" | "core-test-list") {
-        let arity = if recipe == "core-test-plan" { 2 } else { 1 };
-        if tail.len() > arity {
-            return combine_policy_classifications([
-                policy_just(&tail[..arity], runners, depth + 1, leaves),
-                policy_just(&tail[arity..], runners, depth + 1, leaves),
-            ]);
-        }
-    }
-    if !changed_owner && matches!(recipe.as_str(), "core-test-plan" | "core-test-list" | "core-test-gates-for") {
-        return Policy::ReadOnly;
-    }
-    let classification = classify_argv_with_runners("just", args, runners);
-    if let Some(policy) = policy_test_or_check(&classification) {
-        leaves.push(std::iter::once("just".to_owned()).chain(tail.iter().cloned()).collect(),
-        );
-        return policy;
-    }
-    if matches!(recipe.as_str(),
-        "test" | "test-fast" | "test-fast-nosccache" | "test-timings"
-        | "test-lane" | "test-lane-main" | "test-lane-fast" | "test-lane-package"
-        | "_test-lane-local-reserved" | "_test-lane-fast-reserved" | "_test-lane-package-reserved"
-        | "core-test" | "core-test-fast" | "core-gate" | "hooks-schema-check")
-        && matches!(execution_mode("just", &tail[1..], ValidationOperation::Test), ValidationExecutionMode::Execution | ValidationExecutionMode::Unknown)
-    {
-        leaves.push(std::iter::once("just".to_owned()).chain(tail.iter().cloned()).collect(),
-        );
-        return Policy::Tests;
-    }
-    if matches!(recipe.as_str(), "core-gate" | "check-lane" | "release-lane" | "build" | "test-compile")
-        || matches!(&classification, ValidationClassification::Validation { .. })
-    {
-        leaves.push(std::iter::once("just".to_owned()).chain(tail.iter().cloned()).collect(),
-        );
-        return if !changed_owner && benchmark_only(&classification) { Policy::Benchmark } else { Policy::Restricted };
-    }
-    Policy::Opaque
-}
-
 fn policy_repository_script(script: &str, args: &[String], runners: &[RepositoryRunner], depth: usize, leaves: &mut Vec<Vec<String>>,
 ) -> Option<ValidationPolicyClassification> {
     use ValidationPolicyClassification as Policy;
@@ -551,93 +449,4 @@ fn policy_repository_script(script: &str, args: &[String], runners: &[Repository
         (Script::TestRunner, "check-manifest") | (Script::Maintenance, "lint-python" | "audit-scripts") => Policy::Checks,
         _ => Policy::Opaque,
     })
-}
-
-// Apply the same outer quoting before checking for cwd-changing siblings
-// and classifying the command sequence.
-pub(super) fn cmd_script_body(script: &str) -> &str {
-    let script = script.trim();
-    if script.starts_with('"') && script.ends_with('"') && script.matches('"').count() == 2 {
-        &script[1..script.len() - 1]
-    } else {
-        script
-    }
-}
-
-/// Decode a literal CMD sequence. Partially resolved commands can establish
-/// refusals only: redirection, groups and expansion are not launch authority.
-pub(super) fn policy_cmd_script(
-    script: &str,
-    runners: &[RepositoryRunner],
-    depth: usize,
-    leaves: &mut Vec<Vec<String>>,
-) -> ValidationPolicyClassification {
-    use ValidationPolicyClassification as Policy;
-    let script = cmd_script_body(script);
-    let mut partial = false;
-    let mut quoted = false;
-    let mut skip_arguments = false;
-    let mut word = String::new();
-    let mut argv = Vec::new();
-    let mut commands = Vec::new();
-    let mut chars = script.chars().peekable();
-    while let Some(character) = chars.next() {
-        if character == '"' {
-            quoted = !quoted;
-            continue;
-        }
-        if !quoted && character == '^' {
-            partial = true;
-            if let Some(escaped) = chars.next() && !skip_arguments { word.push(escaped); }
-            continue;
-        }
-        if matches!(character, '%' | '!') {
-            partial = true;
-            word.clear();
-            skip_arguments = true;
-        } else if !quoted && matches!(character, '&' | '|' | '(' | ')' | '\r' | '\n') {
-            partial |= matches!(character, '(' | ')');
-            if !word.is_empty() { argv.push(std::mem::take(&mut word)); }
-            if !argv.is_empty() { commands.push(std::mem::take(&mut argv)); }
-            skip_arguments = false;
-        } else if !skip_arguments {
-            if !quoted && character.is_whitespace() {
-                if !word.is_empty() { argv.push(std::mem::take(&mut word)); }
-            } else if !quoted && matches!(character, '<' | '>') {
-                partial = true;
-                // A trailing fd selector belongs to redirection, not argv.
-                if !word.is_empty() && !word.bytes().all(|byte| byte.is_ascii_digit()) {
-                    argv.push(std::mem::take(&mut word));
-                }
-                word.clear();
-                chars.next_if_eq(&character);
-                skip_arguments = crate::cmd_lexer::skip_cmd_redirection_target(&mut chars).is_none();
-            } else {
-                word.push(character);
-            }
-        }
-    }
-    partial |= quoted;
-    if !word.is_empty() && !quoted { argv.push(word); }
-    if !argv.is_empty() { commands.push(argv); }
-    let policy = combine_policy_classifications(commands.iter().filter_map(|argv| {
-        let (program, args) = argv.split_first()?;
-        let program = program.trim_start_matches('@');
-        if let Some(body) = crate::cmd_lexer::conditional_body(program, args) {
-            return Some(body.split_first().map_or(
-                Policy::Opaque, |(program, args)| {
-                    policy_argv(program, args, &[], depth + 1, leaves).refusal_only()
-                }));
-        }
-        if program.eq_ignore_ascii_case("for") || program.eq_ignore_ascii_case("if") {
-            return Some(Policy::Opaque);
-        }
-        if program.eq_ignore_ascii_case("call") {
-            return Some(args.split_first().map_or(Policy::Opaque, |(program, args)| {
-                policy_argv(program, args, &[], depth + 1, leaves)
-            }));
-        }
-        Some(policy_argv(program, args, if partial { &[] } else { runners }, depth + 1, leaves))
-    }));
-    if partial { policy.refusal_only() } else { policy }
 }

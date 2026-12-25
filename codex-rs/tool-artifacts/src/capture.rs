@@ -1,3 +1,8 @@
+//! The command-log writer: ceiling, prefix digest, live state and finalization.
+
+mod abandoned;
+mod log_handle;
+
 use std::fs::{File, OpenOptions};
 use std::io::{BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
@@ -11,6 +16,13 @@ pub use super::command_log_read::read_command_log;
 pub use super::command_log_read::read_command_log_cancellable;
 pub use super::command_log_read::read_command_log_with_limits;
 pub use super::command_log_read::read_command_log_with_origin;
+use abandoned::AbandonedRawOutput;
+use abandoned::AbandonedRawOutputJob;
+use log_handle::command_log_read_handle;
+use log_handle::discard_unpublished_command_log;
+
+// Child modules log under this module's path, so existing log filters keep matching.
+const LOG_TARGET: &str = module_path!();
 
 pub(super) const COMMAND_STATUS_LIMIT: usize = 4096;
 
@@ -383,190 +395,5 @@ impl Drop for RawOutputArtifactTask {
         } else {
             drop(job);
         }
-    }
-}
-
-struct AbandonedRawOutput {
-    state: Arc<Mutex<RawOutputArtifact>>,
-    ready: CancellationToken,
-    writer: Option<BufWriter<File>>,
-    _read_handle: Option<Arc<File>>,
-    _residency: Option<File>,
-    status: Option<serde_json::Value>,
-    bytes: u64,
-    failed: RawOutputArtifact,
-}
-
-impl AbandonedRawOutput {
-    fn finish(mut self) {
-        // Keep the write handle through status publication so a reader
-        // distinguishes in-flight finalization from an orphan.
-        let (write_handle, prefix_confirmed) = self.writer.take().map_or((None, false), |mut writer| {
-            let flushed = writer.flush().is_ok();
-            // Do not let BufWriter retry writes after the prefix is described.
-            let (file, _) = writer.into_parts();
-            let confirmed =
-                flushed && file.metadata().is_ok_and(|metadata| metadata.len() == self.bytes);
-            (Some(file), confirmed)
-        });
-        if let Some(mut status) = self.status {
-            if !prefix_confirmed {
-                status["sha256"] = serde_json::Value::Null;
-            }
-            if let RawOutputArtifact::Failed { owned_path: Some(path), .. } = &self.failed
-                && let Ok(bytes) = serde_json::to_vec(&status)
-            {
-                let _ = codex_file_system::write_bytes_atomically(&path.with_extension("status"), &bytes);
-            }
-        }
-        drop(write_handle);
-        *self.state.blocking_lock() = self.failed;
-        self.ready.cancel();
-    }
-}
-
-// Use an independent blocking thread when no runtime is available, or when
-// shutdown discards an unstarted Tokio job. Dropping the job must not flush
-// BufWriter on the executor.
-struct AbandonedRawOutputJob(Option<AbandonedRawOutput>);
-
-impl AbandonedRawOutputJob {
-    fn run(mut self) {
-        if let Some(cleanup) = self.0.take() {
-            cleanup.finish();
-        }
-    }
-}
-
-impl Drop for AbandonedRawOutputJob {
-    fn drop(&mut self) {
-        let Some(cleanup) = self.0.take() else { return; };
-        let custody = Arc::new(std::sync::Mutex::new(Some(cleanup)));
-        let worker_custody = Arc::clone(&custody);
-        let worker = std::thread::Builder::new()
-            .name("command-log-cleanup".into())
-            .spawn(move || {
-                let cleanup = worker_custody
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .take();
-                if let Some(cleanup) = cleanup {
-                    cleanup.finish();
-                }
-            });
-        if let Err(error) = worker {
-            tracing::warn!(%error, "could not start abandoned command output cleanup");
-            let cleanup = custody
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .take();
-            if let Some(mut cleanup) = cleanup {
-                // No blocking worker is available. Do not implicitly flush on
-                // this thread or describe an unconfirmed prefix as complete.
-                if let Some(writer) = cleanup.writer.take() {
-                    drop(writer.into_parts());
-                }
-                if let Ok(mut state) = cleanup.state.try_lock() {
-                    *state = cleanup.failed;
-                }
-                cleanup.ready.cancel();
-            }
-        }
-    }
-}
-
-#[cfg(windows)]
-fn discard_unpublished_command_log(file: &File, _path: &Path) -> std::io::Result<()> {
-    use std::os::windows::io::{AsRawHandle, FromRawHandle};
-    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
-    use windows_sys::Win32::Storage::FileSystem::{
-        DELETE, FILE_DISPOSITION_INFO, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-        FileDispositionInfo, ReOpenFile, SetFileInformationByHandle,
-    };
-
-    // Acquire delete access only on failure. Do not make a successful log
-    // write depend on delete permissions, or reopen a mutable pathname.
-    // SAFETY: the original disk handle still pins the created object.
-    let handle = unsafe {
-        ReOpenFile(
-            file.as_raw_handle(),
-            DELETE,
-            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-            0,
-        )
-    };
-    if handle == INVALID_HANDLE_VALUE {
-        return Err(std::io::Error::last_os_error());
-    }
-    // SAFETY: ReOpenFile returned a new owned handle; transfer it once.
-    let rollback = unsafe { File::from_raw_handle(handle) };
-    let mut info = FILE_DISPOSITION_INFO { DeleteFile: 1 };
-    // SAFETY: rollback has DELETE access and the buffer matches the class.
-    let result = unsafe {
-        SetFileInformationByHandle(
-            rollback.as_raw_handle(),
-            FileDispositionInfo,
-            (&mut info as *mut FILE_DISPOSITION_INFO).cast(),
-            std::mem::size_of::<FILE_DISPOSITION_INFO>() as u32,
-        )
-    };
-    if result == 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    Ok(())
-}
-
-#[cfg(not(windows))]
-fn discard_unpublished_command_log(file: &File, path: &Path) -> std::io::Result<()> {
-    // Only remove a path that still names the unpublished object we own.
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        let original = file.metadata()?;
-        let current = std::fs::symlink_metadata(path)?;
-        if current.is_file() && original.dev() == current.dev() && original.ino() == current.ino() {
-            return std::fs::remove_file(path);
-        }
-    }
-    let _ = (file, path);
-    Err(std::io::Error::other("command log path ownership could not be verified"))
-}
-
-#[cfg(not(windows))]
-fn command_log_read_handle(file: &File, path: &Path) -> std::io::Result<File> {
-    let (read, _) = super::open_regular_artifact(path)
-        .map_err(|error| std::io::Error::other(error.for_model()))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        let original = file.metadata()?;
-        let current = read.metadata()?;
-        if original.dev() != current.dev() || original.ino() != current.ino() {
-            return Err(std::io::Error::other("command log path no longer names its writer"));
-        }
-    }
-    let _ = file;
-    Ok(read)
-}
-
-#[cfg(windows)]
-fn command_log_read_handle(file: &File, _path: &Path) -> std::io::Result<File> {
-    use std::os::windows::io::{AsRawHandle, FromRawHandle};
-    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
-    use windows_sys::Win32::Storage::FileSystem::{
-        FILE_GENERIC_READ, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, ReOpenFile,
-    };
-    // Reopen the same object, never the mutable pathname. The producer keeps its
-    // original write handle until finish; all published snapshots get read access.
-    // SAFETY: `file` owns a live synchronous disk handle. A successful reopen
-    // returns a new owned handle, transferred exactly once into File below.
-    let handle = unsafe { ReOpenFile(file.as_raw_handle(), FILE_GENERIC_READ,
-        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, 0) };
-    if handle == INVALID_HANDLE_VALUE {
-        // Unsupported filesystems retain the old capture behavior and simply
-        // miss the optional recovery cache while their write handle is alive.
-        file.try_clone()
-    } else {
-        Ok(unsafe { File::from_raw_handle(handle) })
     }
 }

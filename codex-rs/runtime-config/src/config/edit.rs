@@ -14,7 +14,9 @@ use toml_edit::Item as TomlItem;
 
 use document::ConfigDocument;
 
+mod disabled_tool_suggestions;
 mod document;
+mod project_trust;
 mod toml_values;
 
 /// Discrete config mutations supported by the persistence engine.

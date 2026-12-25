@@ -23,14 +23,14 @@ use super::WatchState;
 use super::backend::effective_native_paths;
 use super::delivery::WatchSender;
 use super::delivery::insert_changed_path;
-use super::paths::EventPathIndex;
+use crate::event_paths::EventPathIndex;
 use super::paths::actual_watch_path;
-use super::paths::changed_path_for_event;
-use super::paths::changed_path_for_matched_path;
-use super::paths::event_may_affect_watch;
+use crate::event_paths::changed_path_for_event;
+use crate::event_paths::changed_path_for_matched_path;
+use crate::event_paths::event_may_affect_watch;
 use super::paths::guard_mapped_event_paths;
 use super::paths::is_strict_descendant;
-use super::paths::subscriber_watch_is_stable;
+use crate::event_paths::subscriber_watch_is_stable;
 use super::request_reconciliation;
 
 impl FileWatcher {

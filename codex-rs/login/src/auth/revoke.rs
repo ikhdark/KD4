@@ -16,7 +16,7 @@ use super::error::try_parse_error_message;
 use crate::auth_body::BoundedAuthBodyError;
 use crate::auth_body::OAUTH_ERROR_BODY_LIMIT;
 use crate::auth_body::bounded_auth_response;
-use crate::default_client::AuthRequestDeadline;
+use crate::auth::request_deadline::AuthRequestDeadline;
 use crate::default_client::create_default_auth_client;
 use crate::outbound_proxy::AuthRouteConfig;
 

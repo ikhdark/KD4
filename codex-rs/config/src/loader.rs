@@ -1,11 +1,15 @@
+//! The order in which config layers are acquired, validated and stacked.
+
 mod layer_io;
+mod managed_requirements;
+pub(crate) mod options;
 mod project;
 mod relative_paths;
 mod system_paths;
 
 use self::layer_io::LoadedConfigLayers;
 use self::layer_io::load_config_toml_for_required_layer;
-pub use self::layer_io::load_requirements_toml;
+pub use crate::loader::managed_requirements::load_requirements_toml;
 use self::layer_io::load_user_config_layer;
 use self::project::load_project_layers;
 use self::project::merge_project_discovery_layer;
@@ -19,9 +23,7 @@ use self::system_paths::system_requirements_toml_file_with_overrides;
 use crate::CONFIG_TOML_FILE;
 use crate::CloudConfigBundleLayers;
 use crate::ConfigLayerSource;
-use crate::RequirementsLayerEntry;
 use crate::compose_requirements;
-use crate::config_requirements::RequirementSource;
 use crate::diagnostics::ConfigPathSegment;
 use crate::diagnostics::config_error_for_layered_path;
 use crate::diagnostics::deserialize_layered_config;
@@ -33,19 +35,18 @@ use crate::project_root_markers::default_project_root_markers;
 use crate::project_root_markers::project_root_markers_from_config;
 use crate::state::ConfigLayerEntry;
 use crate::state::ConfigLayerStack;
-use crate::state::ConfigLoadOptions;
+use crate::loader::options::ConfigLoadOptions;
 use crate::state::ProjectDiscoveryContext;
 use crate::state::insert_layer_by_precedence;
 use crate::thread_config::ThreadConfigContext;
 use crate::thread_config::ThreadConfigLoader;
 use codex_file_system::ExecutorFileSystem;
-use codex_protocol::protocol::AskForApproval;
 use codex_utils_absolute_path::AbsolutePathBuf;
 use codex_utils_absolute_path::AbsolutePathBufGuard;
-use serde::Deserialize;
 use std::io;
 use std::path::Path;
 use toml::Value as TomlValue;
+use managed_requirements::requirements_layers_from_legacy_scheme;
 
 /// To build up the set of admin-enforced constraints, requirements layers are
 /// collected in ascending precedence order, matching config layers, and then
@@ -411,57 +412,4 @@ pub async fn load_config_layers_state(
         Some(startup_warnings) => config_layer_stack.with_startup_warnings(startup_warnings),
         None => config_layer_stack,
     })
-}
-
-fn requirements_layers_from_legacy_scheme(
-    loaded_config_layers: &LoadedConfigLayers,
-) -> io::Result<Vec<RequirementsLayerEntry>> {
-    let Some(config) = &loaded_config_layers.managed_config else {
-        return Ok(Vec::new());
-    };
-    let fields = ["approval_policy"].into_iter()
-        .filter_map(|key| config.managed_config.get(key).map(|value| (key.to_owned(), value.clone())))
-        .collect();
-    let legacy_config: LegacyManagedConfigToml = TomlValue::Table(fields)
-        .try_into().map_err(|err: toml::de::Error| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("Failed to parse config requirements as TOML: {err}"),
-            )
-        })?;
-    Ok(vec![RequirementsLayerEntry::from_toml_value(
-        RequirementSource::LegacyManagedConfigTomlFromFile { file: config.file.clone() },
-        legacy_requirements_to_toml_value(legacy_config)?,
-    )])
-}
-
-fn legacy_requirements_to_toml_value(legacy: LegacyManagedConfigToml) -> io::Result<TomlValue> {
-    let LegacyManagedConfigToml {
-        approval_policy,
-    } = legacy;
-    let mut table = toml::map::Map::new();
-    if let Some(approval_policy) = approval_policy {
-        table.insert(
-            "allowed_approval_policies".to_string(),
-            toml_value_from_serializable(vec![approval_policy])?,
-        );
-    }
-    Ok(TomlValue::Table(table))
-}
-
-fn toml_value_from_serializable<T: serde::Serialize>(value: T) -> io::Result<TomlValue> {
-    TomlValue::try_from(value).map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))
-}
-
-/// The legacy mechanism for specifying admin-enforced configuration is to read
-/// from `%ProgramData%\OpenAI\Codex\managed_config.toml`, which has the same
-/// structure as `config.toml` where fields like `approval_policy` can specify
-/// exactly one value rather than a list of allowed values.
-///
-/// If present, re-interpret `managed_config.toml` as a `requirements.toml`
-/// where each specified field is treated as a constraint. Most fields allow
-/// only the specified value.
-#[derive(Deserialize, Debug, Clone, Default, PartialEq)]
-struct LegacyManagedConfigToml {
-    approval_policy: Option<AskForApproval>,
 }

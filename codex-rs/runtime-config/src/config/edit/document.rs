@@ -1,3 +1,5 @@
+//! Setting or removing a value at a path while preserving comments and layout.
+
 use codex_config::new_implicit_table;
 use codex_config::types::ToolSuggestDisabledTool;
 use std::collections::HashSet;
@@ -11,7 +13,7 @@ use super::toml_values;
 
 pub(super) struct ConfigDocument {
     pub(super) doc: DocumentMut,
-    disabled_tool_index: Option<HashSet<ToolSuggestDisabledTool>>,
+    pub(super) disabled_tool_index: Option<HashSet<ToolSuggestDisabledTool>>,
 }
 
 #[derive(Copy, Clone)]
@@ -49,90 +51,12 @@ impl ConfigDocument {
         }
     }
 
-    fn write_value(&mut self, segments: &[&str], value: TomlItem) -> bool {
+    pub(super) fn write_value(&mut self, segments: &[&str], value: TomlItem) -> bool {
         let resolved = segments
             .iter()
             .map(|segment| (*segment).to_string())
             .collect::<Vec<_>>();
         self.insert(&resolved, value)
-    }
-
-    // Index the current batch's normalized IDs without rewriting stored entries.
-    fn has_tool_suggest_disabled_tool(&mut self, disabled_tool: &ToolSuggestDisabledTool) -> bool {
-        if self.disabled_tool_index.is_none() {
-            let item = self.doc.get("tool_suggest").and_then(TomlItem::as_table_like)
-                .and_then(|table| table.get("disabled_tools"));
-            let entries = match item {
-                Some(TomlItem::Value(toml_edit::Value::Array(array))) => array
-                    .iter()
-                    .filter_map(toml_edit::Value::as_inline_table)
-                    .filter_map(toml_values::parse_tool_suggest_disabled_tool)
-                    .collect(),
-                Some(TomlItem::ArrayOfTables(tables)) => tables
-                    .iter()
-                    .filter_map(toml_values::parse_tool_suggest_disabled_tool)
-                    .collect(),
-                _ => HashSet::new(),
-            };
-            self.disabled_tool_index = Some(entries);
-        }
-        self.disabled_tool_index.as_ref().is_some_and(|index| index.contains(disabled_tool))
-    }
-
-    fn add_tool_suggest_disabled_tool(&mut self, disabled_tool: &ToolSuggestDisabledTool) -> bool {
-        let Some(disabled_tool) = disabled_tool.normalized() else {
-            return false;
-        };
-        if self.has_tool_suggest_disabled_tool(&disabled_tool) {
-            return false;
-        }
-
-        let mut new_items = toml_values::tool_suggest_disabled_tools_value(
-            std::slice::from_ref(&disabled_tool),
-        );
-        let Some(parent) = self
-            .doc
-            .get_mut("tool_suggest")
-            .and_then(TomlItem::as_table_like_mut)
-        else {
-            // Retain the usual creation and malformed-parent handling.
-            let changed = self.write_value(&["tool_suggest", "disabled_tools"], new_items);
-            if changed && let Some(index) = self.disabled_tool_index.as_mut() {
-                index.insert(disabled_tool);
-            }
-            return changed;
-        };
-
-        match parent.get_mut("disabled_tools") {
-            Some(TomlItem::Value(toml_edit::Value::Array(array))) => {
-                let Some(items) = new_items.as_array_mut() else {
-                    return false;
-                };
-                let entry = items.remove(0);
-                array.push(entry);
-            }
-            Some(TomlItem::ArrayOfTables(tables)) => {
-                let Ok(mut items) = new_items.into_array_of_tables() else {
-                    return false;
-                };
-                let mut entry = items.remove(0);
-                // Emit after all parsed tables, including interleaved child tables
-                // of the preceding records, so none attach to the new record.
-                entry.set_position(Some(isize::MAX));
-                tables.push(entry);
-            }
-            Some(existing) => {
-                Self::preserve_decor(existing, &mut new_items);
-                *existing = new_items;
-            }
-            None => {
-                parent.insert("disabled_tools", new_items);
-            }
-        }
-        if let Some(index) = self.disabled_tool_index.as_mut() {
-            index.insert(disabled_tool);
-        }
-        true
     }
 
     fn insert(&mut self, segments: &[String], value: TomlItem) -> bool {
@@ -187,7 +111,7 @@ impl ConfigDocument {
         Some(current)
     }
 
-    fn preserve_decor(existing: &TomlItem, replacement: &mut TomlItem) {
+    pub(super) fn preserve_decor(existing: &TomlItem, replacement: &mut TomlItem) {
         match (existing, replacement) {
             (TomlItem::Table(existing_table), TomlItem::Table(replacement_table)) => {
                 replacement_table

@@ -1,5 +1,11 @@
 use super::*;
 use super::context_contributors::*;
+use codex_protocol::models::ResponseItem;
+use codex_protocol::protocol::ContextFragmentDigest;
+use crate::context::ContextualUserFragment;
+use crate::context::world_state::WorldStateSnapshot;
+use sha2::Digest;
+use sha2::Sha256;
 
 impl Session {
     pub(super) async fn build_context_candidate(
@@ -481,4 +487,12 @@ impl Session {
             fragment_digests,
         }
     }
+}
+
+pub(super) struct InitialContextBuild {
+    pub(super) full_context_required: bool,
+    pub(super) items: Vec<ResponseItem>,
+    pub(super) turn_context_items: Vec<ResponseItem>,
+    pub(super) world_state_snapshot: WorldStateSnapshot,
+    pub(super) fragment_digests: Vec<ContextFragmentDigest>,
 }

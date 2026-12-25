@@ -35,23 +35,27 @@ use codex_exec_server::MAX_STDIN_CHUNK_BYTES;
 use codex_exec_server::ProcessId;
 use codex_exec_server::ProcessOutputChunk;
 use codex_exec_server::WriteStatus;
-use codex_utils_pty::WINDOWS_PROCESS_OPERATION_TIMEOUT;
-use memchr::memchr;
 use rmcp::service::RoleClient;
 use rmcp::service::RxJsonRpcMessage;
 use rmcp::service::TxJsonRpcMessage;
 use rmcp::transport::Transport;
 use serde_json::from_slice;
 use serde_json::to_vec;
-use tokio::sync::Semaphore;
 use tokio::sync::broadcast;
 use tokio::time::Instant;
 use tokio::time::timeout_at;
 use tracing::warn;
 
+mod line_buffer;
+mod process_handle;
 mod stderr;
 
 use stderr::StderrDiagnostics;
+pub(super) use process_handle::StdioServerProcessHandle;
+use line_buffer::LineBuffer;
+
+// Child modules log under this module's path, so existing log filters keep matching.
+const LOG_TARGET: &str = module_path!();
 
 static PROCESS_COUNTER: AtomicUsize = AtomicUsize::new(1);
 /// Longest stdout JSON-RPC message accepted before the transport closes.
@@ -64,73 +68,6 @@ static PROCESS_COUNTER: AtomicUsize = AtomicUsize::new(1);
 const MCP_STDOUT_MAX_MESSAGE_BYTES: usize = 64 * 1024 * 1024;
 /// Observation budget for one gap repair, not for ordinary pushed output.
 const OUTPUT_RECOVERY_TIMEOUT: Duration = Duration::from_secs(30);
-
-#[derive(Default)]
-struct LineBuffer {
-    bytes: BytesMut,
-    /// Prefix already scanned and known not to contain a newline.
-    scanned_len: usize,
-    /// Length of the unterminated line at the end of `bytes`.
-    trailing_line_len: usize,
-}
-
-impl LineBuffer {
-    fn extend_from_slice(
-        &mut self,
-        bytes: &[u8],
-        max_line_bytes: usize,
-    ) -> Result<(), LineLimitExceeded> {
-        let mut trailing_line_len = self.trailing_line_len;
-        let mut remaining = bytes;
-        while let Some(newline_index) = memchr(b'\n', remaining) {
-            if trailing_line_len.saturating_add(newline_index) > max_line_bytes {
-                return Err(LineLimitExceeded);
-            }
-            trailing_line_len = 0;
-            remaining = &remaining[newline_index + 1..];
-        }
-        trailing_line_len = trailing_line_len.saturating_add(remaining.len());
-        if trailing_line_len > max_line_bytes {
-            return Err(LineLimitExceeded);
-        }
-
-        self.bytes.extend_from_slice(bytes);
-        self.trailing_line_len = trailing_line_len;
-        Ok(())
-    }
-
-    fn take_line(&mut self) -> Option<BytesMut> {
-        let Some(relative_index) = memchr(b'\n', &self.bytes[self.scanned_len..]) else {
-            self.scanned_len = self.bytes.len();
-            return None;
-        };
-
-        let newline_index = self.scanned_len + relative_index;
-        let mut line = self.bytes.split_to(newline_index + 1);
-        line.truncate(newline_index);
-        self.scanned_len = 0;
-        Some(line)
-    }
-
-    fn take_remaining(&mut self) -> Option<BytesMut> {
-        if self.bytes.is_empty() {
-            return None;
-        }
-
-        self.scanned_len = 0;
-        self.trailing_line_len = 0;
-        Some(self.bytes.split())
-    }
-
-    fn clear(&mut self) {
-        self.bytes.clear();
-        self.scanned_len = 0;
-        self.trailing_line_len = 0;
-    }
-}
-
-#[derive(Debug)]
-struct LineLimitExceeded;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ReceiveState {
@@ -568,102 +505,5 @@ impl ExecutorProcessTransport {
             line.truncate(line.len() - 1);
         }
         line
-    }
-}
-
-
-// This handle coordinates MCP close, retirement, and drop. All native process
-// control and reaping remain with the same executor process identity.
-#[derive(Clone)]
-pub(super) struct StdioServerProcessHandle {
-    inner: Arc<StdioServerProcessHandleInner>,
-}
-
-struct StdioServerProcessHandleInner {
-    program_name: Arc<str>,
-    process: Arc<dyn ExecProcess>,
-    terminated: AtomicBool,
-    termination_gate: Arc<Semaphore>,
-}
-
-impl StdioServerProcessHandle {
-    fn new(program_name: Arc<str>, process: Arc<dyn ExecProcess>) -> Self {
-        Self {
-            inner: Arc::new(StdioServerProcessHandleInner {
-                program_name,
-                process,
-                terminated: AtomicBool::new(false),
-                termination_gate: Arc::new(Semaphore::new(1)),
-            }),
-        }
-    }
-
-    pub(super) async fn terminate(&self) -> io::Result<()> {
-        let inner = &self.inner;
-        if inner.terminated.load(Ordering::Acquire) {
-            return Ok(());
-        }
-
-        let deadline = Instant::now() + WINDOWS_PROCESS_OPERATION_TIMEOUT;
-        let permit = timeout_at(deadline, Arc::clone(&inner.termination_gate).acquire_owned())
-            .await
-            .map_err(|_| termination_timeout())?
-            .map_err(io::Error::other)?;
-        if inner.terminated.load(Ordering::Acquire) {
-            return Ok(());
-        }
-        if Instant::now() >= deadline {
-            return Err(termination_timeout());
-        }
-
-        // Caller cancellation or deadline does not release termination custody.
-        let inner = Arc::clone(inner);
-        let termination = tokio::spawn(async move {
-            let _permit = permit;
-            match inner.process.terminate().await {
-                Ok(()) => {
-                    inner.terminated.store(true, Ordering::Release);
-                    Ok(())
-                }
-                Err(error) => {
-                    // The original waiter may no longer be observing this task.
-                    warn!(program_name = %inner.program_name, %error,
-                        "MCP stdio process termination was not confirmed");
-                    Err(io::Error::other(error))
-                }
-            }
-        });
-
-        timeout_at(deadline, termination)
-            .await
-            .map_err(|_| termination_timeout())?
-            .map_err(io::Error::other)?
-    }
-}
-
-fn termination_timeout() -> io::Error {
-    io::Error::new(
-        io::ErrorKind::TimedOut,
-        "MCP stdio process termination was not confirmed before the deadline",
-    )
-}
-
-impl Drop for StdioServerProcessHandleInner {
-    fn drop(&mut self) {
-        if self.terminated.load(Ordering::Acquire) {
-            return;
-        }
-
-        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
-            warn!(program_name = %self.program_name, "Could not schedule MCP stdio process termination on drop");
-            return;
-        };
-        let process = Arc::clone(&self.process);
-        let program_name = Arc::clone(&self.program_name);
-        drop(runtime.spawn(async move {
-            if let Err(error) = process.terminate().await {
-                warn!(%program_name, %error, "MCP stdio process termination on drop was not confirmed");
-            }
-        }));
     }
 }

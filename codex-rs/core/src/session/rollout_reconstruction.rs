@@ -1,17 +1,21 @@
+//! The reconstruction result and the order in which its parts are replayed.
+
 use super::*;
 use crate::context::world_state::WorldStateSnapshot;
-use crate::rollout::truncation::InstructionTurnTracker;
+use crate::rollout::instruction_turns::InstructionTurnTracker;
 use codex_protocol::items::TurnItem;
 use codex_protocol::models::ContentItem;
 use codex_conversation::plan_store::RestoredPlanLineage;
 use codex_protocol::plan_tool::UpdatePlanArgs;
-use codex_protocol::protocol::SessionContextWindow;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use uuid::Uuid;
 
+mod plan_replay;
 mod process_invalidation;
 mod reasoning;
+mod reverse_replay;
+mod source_index;
 mod tool_recovery;
 mod window_baseline;
 
@@ -19,15 +23,19 @@ pub(super) use process_invalidation::append_unified_exec_resume_invalidation_wit
 pub(super) use process_invalidation::historical_process_ids;
 pub(crate) use process_invalidation::is_unified_exec_resume_invalidation;
 pub(super) use tool_recovery::*;
-
-const PLAN_GAP_ID: &str = "msg_plan_reconstruction_gap";
-const PLAN_GAP_TEXT: &str = "<plan_reconstruction_gap>Original plan scope could not be fully reconstructed from the surviving owner history. The restored checklist is not a complete original-requirement ledger. Recover the missing durable history before relying on checklist completion.</plan_reconstruction_gap>";
-
-pub(crate) fn is_plan_reconstruction_notice(item: &ResponseItem) -> bool {
-    matches!(item, ResponseItem::Message { id: Some(id), role, .. }
-        if role == "developer" && id.as_str().strip_prefix(PLAN_GAP_ID)
-            .is_some_and(|suffix| suffix.starts_with('_')))
-}
+pub(crate) use plan_replay::is_plan_reconstruction_notice;
+use plan_replay::PLAN_GAP_ID;
+use plan_replay::PLAN_GAP_TEXT;
+use reverse_replay::ActiveReplaySegment;
+use reverse_replay::FinalizedReplayState;
+use reverse_replay::ReconstructedWindow;
+use reverse_replay::ReplacementCheckpoint;
+use reverse_replay::TurnReferenceContextItem;
+use reverse_replay::finalize_active_segment;
+use reverse_replay::parse_uuid_v7;
+use reverse_replay::reconstructed_window_from_session_context_window;
+use reverse_replay::turn_ids_are_compatible;
+use source_index::is_validation_checkpoint;
 
 // Return value of `Session::reconstruct_history_from_rollout`, bundling the rebuilt history with
 // the resume/fork hydration metadata derived from the same replay.
@@ -53,148 +61,6 @@ pub(super) struct RolloutReconstruction {
     pub(super) window_id: Option<Uuid>,
     /// Input tokens of the current window's first metered request.
     pub(super) window_input_tokens: Option<i64>,
-}
-
-#[derive(Debug, Clone, Copy)]
-struct ReconstructedWindow {
-    number: u64,
-    first_id: Option<Uuid>,
-    previous_id: Option<Uuid>,
-    id: Option<Uuid>,
-}
-
-#[derive(Debug, Default)]
-enum TurnReferenceContextItem {
-    /// No `TurnContextItem` has been seen for this replay span yet.
-    ///
-    /// This differs from `Cleared`: `NeverSet` means there is no evidence this turn ever
-    /// established a baseline, while `Cleared` means a baseline existed and a later compaction
-    /// invalidated it. Only the latter must emit an explicit clearing segment for resume/fork
-    /// hydration.
-    #[default]
-    NeverSet,
-    /// A previously established baseline was invalidated by later compaction.
-    Cleared,
-    /// The latest baseline established by this replay span.
-    Latest(Box<TurnContextItem>),
-}
-
-#[derive(Debug, Default)]
-struct ActiveReplaySegment<'a> {
-    turn_id: Option<String>,
-    plan: Option<UpdatePlanArgs>,
-    previous_turn_settings: Option<PreviousTurnSettings>,
-    reference_context_item: TurnReferenceContextItem,
-    world_state_replay: Vec<&'a RolloutItem>,
-    history_effect_indexes: Vec<usize>,
-    replacement_checkpoint: Option<ReplacementCheckpoint<'a>>,
-    window: Option<ReconstructedWindow>,
-}
-
-#[derive(Debug)]
-struct ReplacementCheckpoint<'a> {
-    history: &'a [ResponseItem],
-    suffix: &'a [RolloutItem],
-}
-
-#[derive(Default)]
-struct FinalizedReplayState<'a> {
-    plan: Option<UpdatePlanArgs>,
-    base_replacement_history: Option<ReplacementCheckpoint<'a>>,
-    discarded_history_effect_indexes: HashSet<usize>,
-    previous_turn_settings: Option<PreviousTurnSettings>,
-    reference_context_item: TurnReferenceContextItem,
-    world_state_replay: Vec<&'a RolloutItem>,
-    window: Option<ReconstructedWindow>,
-    pending_rollback_turns: usize,
-}
-
-fn turn_ids_are_compatible(active_turn_id: Option<&str>, item_turn_id: Option<&str>) -> bool {
-    active_turn_id
-        .is_none_or(|turn_id| item_turn_id.is_none_or(|item_turn_id| item_turn_id == turn_id))
-}
-
-fn is_validation_checkpoint(accepted: &TurnContextItem, checkpoint: &TurnContextItem) -> bool {
-    if checkpoint.turn_id.is_none()
-        || checkpoint.validation_mode.is_none()
-        || checkpoint.validation_root_turn.is_none()
-        || checkpoint.validation_attempts.is_empty()
-        || checkpoint.validation_attempts == accepted.validation_attempts
-    {
-        return false;
-    }
-    // Never transfer provenance to a new settings snapshot. Every other
-    // field (including turn and validation owner) must still match.
-    let mut expected = accepted.clone();
-    expected.context_provenance = None;
-    expected.validation_attempts.clone_from(&checkpoint.validation_attempts);
-    &expected == checkpoint
-}
-
-fn finalize_active_segment<'a>(
-    active_segment: ActiveReplaySegment<'a>,
-    is_instruction_turn: bool,
-    state: &mut FinalizedReplayState<'a>,
-) {
-    let FinalizedReplayState {
-        plan,
-        base_replacement_history,
-        discarded_history_effect_indexes,
-        previous_turn_settings,
-        reference_context_item,
-        world_state_replay,
-        window,
-        pending_rollback_turns,
-    } = state;
-    // Rollback drops the newest surviving instruction turns. Skip whole
-    // segments, including steering and records owned by turns being removed.
-    if *pending_rollback_turns > 0 {
-        discarded_history_effect_indexes.extend(active_segment.history_effect_indexes);
-        if is_instruction_turn {
-            *pending_rollback_turns -= 1;
-        }
-        return;
-    }
-    // A full snapshot after the latest compaction still establishes context when
-    // a fork filters out the agent/mail input that originally started this turn.
-    // It must not create an extra user-turn boundary for rollback.
-    let has_context_baseline = is_instruction_turn
-        || active_segment
-            .world_state_replay
-            .iter()
-            .take_while(|item| !matches!(item, RolloutItem::Compacted(_)))
-            .any(|item| matches!(item, RolloutItem::WorldState(state) if state.full));
-    world_state_replay.extend(active_segment.world_state_replay);
-    if plan.is_none() {
-        *plan = active_segment.plan;
-    }
-    // A surviving replacement-history checkpoint is a complete history base. Once we
-    // know the newest surviving one, older rollout items do not affect rebuilt history.
-    if base_replacement_history.is_none()
-        && let Some(checkpoint) = active_segment.replacement_checkpoint
-    {
-        *base_replacement_history = Some(checkpoint);
-    }
-
-    if window.is_none() {
-        *window = active_segment.window;
-    }
-    // Restore settings from the newest surviving context baseline.
-    if previous_turn_settings.is_none() && has_context_baseline {
-        *previous_turn_settings = active_segment.previous_turn_settings;
-    }
-
-    // `reference_context_item` comes from the newest surviving context baseline, or
-    // from a surviving compaction that explicitly cleared that baseline.
-    if matches!(reference_context_item, TurnReferenceContextItem::NeverSet)
-        && (has_context_baseline
-            || matches!(
-                active_segment.reference_context_item,
-                TurnReferenceContextItem::Cleared
-            ))
-    {
-        *reference_context_item = active_segment.reference_context_item;
-    }
 }
 
 impl Session {
@@ -766,22 +632,4 @@ impl Session {
             window_input_tokens: window_baseline::first_observed_input(rollout_suffix),
         }
     }
-}
-
-fn parse_uuid_v7(value: &str) -> Option<Uuid> {
-    Uuid::parse_str(value)
-        .ok()
-        .filter(|uuid| uuid.get_version_num() == 7)
-}
-
-fn reconstructed_window_from_session_context_window(
-    context_window: &SessionContextWindow,
-) -> Option<ReconstructedWindow> {
-    let id = parse_uuid_v7(&context_window.window_id)?;
-    Some(ReconstructedWindow {
-        number: 0,
-        first_id: Some(id),
-        previous_id: None,
-        id: Some(id),
-    })
 }

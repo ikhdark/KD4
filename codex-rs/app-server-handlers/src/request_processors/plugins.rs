@@ -1,12 +1,14 @@
+//! The plugin processor: plugin/read plus the refresh after plugins change.
+
 mod install;
 mod listing;
+mod local_projection;
+mod remote_projection;
 mod sharing;
 
 use super::AbsolutePathBuf;
 use super::AnalyticsEventsClient;
 use super::AppSummary;
-use super::AppTemplateSummary;
-use super::AppTemplateUnavailableReason;
 use super::Arc;
 use super::AuthManager;
 use super::ClientResponsePayload;
@@ -17,24 +19,14 @@ use super::HashMap;
 use super::HashSet;
 use super::JSONRPCErrorError;
 use super::MarketplaceError;
-use super::MarketplacePluginSource;
 use super::Path;
 use super::PluginDetail;
-use super::PluginInterface;
-use super::PluginManifestInterface;
 use super::PluginReadParams;
 use super::PluginReadRequest;
 use super::PluginReadResponse;
 use super::PluginShareContext;
-use super::PluginShareDiscoverability;
-use super::PluginSharePrincipal;
-use super::PluginSharePrincipalType;
 use super::PluginSource;
 use super::PluginSummary;
-use super::RemoteCatalogPluginDetail;
-use super::RemoteCatalogPluginShareContext;
-use super::RemoteCatalogPluginSummary;
-use super::RemotePluginCatalogError;
 use super::RemotePluginServiceConfig;
 use super::Result;
 use super::ThreadManager;
@@ -46,12 +38,24 @@ use crate::error_code::internal_error;
 use crate::error_code::invalid_request;
 use codex_app_server_protocol_types::MarketplaceLoadErrorInfo;
 use codex_app_server_protocol_types::PluginAvailability;
-use codex_app_server_protocol_types::PluginRemoteErrorReason;
-use codex_app_server_protocol_types::PluginSharePrincipalRole;
 use codex_core_plugins::PluginMarketplaceScope;
-use codex_core_plugins::remote::RemoteAppTemplateUnavailableReason;
 use codex_core_plugins::remote::validate_remote_plugin_id;
 use codex_plugin::PluginId;
+use local_projection::local_plugin_interface_to_info;
+use local_projection::marketplace_plugin_source_to_info;
+use remote_projection::plugin_share_principal_from_remote;
+use remote_projection::remote_plugin_catalog_error_ref_to_jsonrpc;
+use remote_projection::remote_plugin_catalog_error_to_jsonrpc;
+use remote_projection::remote_plugin_detail_to_info;
+use remote_projection::remote_plugin_share_context_to_info;
+use remote_projection::remote_plugin_share_discoverability_to_info;
+use remote_projection::remote_plugin_summary_to_info;
+use sharing::load_share_context_for_source;
+use sharing::load_shared_plugin_ids_by_local_path;
+use sharing::share_context_for_source;
+
+// Child modules log under this module's path, so existing log filters keep matching.
+const LOG_TARGET: &str = module_path!();
 
 fn plugin_service_config(config: &Config) -> RemotePluginServiceConfig {
     RemotePluginServiceConfig::new(config.chatgpt_base_url.clone(), config.http_client_factory())
@@ -64,109 +68,6 @@ pub(crate) struct PluginRequestProcessor {
     analytics_events_client: AnalyticsEventsClient,
     config_manager: ConfigManager,
     workspace_settings_cache: Arc<workspace_settings::WorkspaceSettingsCache>,
-}
-
-fn local_plugin_interface_to_info(interface: PluginManifestInterface) -> PluginInterface {
-    PluginInterface {
-        display_name: interface.display_name,
-        short_description: interface.short_description,
-        long_description: interface.long_description,
-        developer_name: interface.developer_name,
-        category: interface.category,
-        capabilities: interface.capabilities,
-        website_url: interface.website_url,
-        privacy_policy_url: interface.privacy_policy_url,
-        terms_of_service_url: interface.terms_of_service_url,
-        default_prompt: interface.default_prompt,
-        brand_color: interface.brand_color,
-        composer_icon: interface.composer_icon,
-        composer_icon_url: None,
-        logo: interface.logo,
-        logo_dark: interface.logo_dark,
-        logo_url: None,
-        logo_url_dark: None,
-        screenshots: interface.screenshots,
-        screenshot_urls: Vec::new(),
-    }
-}
-
-fn marketplace_plugin_source_to_info(source: MarketplacePluginSource) -> PluginSource {
-    match source {
-        MarketplacePluginSource::Local { path } => PluginSource::Local { path },
-        MarketplacePluginSource::Git {
-            url,
-            path,
-            ref_name,
-            sha,
-        } => PluginSource::Git {
-            url,
-            path,
-            ref_name,
-            sha,
-        },
-        MarketplacePluginSource::Npm {
-            package,
-            version,
-            registry,
-        } => PluginSource::Npm {
-            package,
-            version,
-            // Marketplace loading validates the URL but preserves its spelling
-            // for npm. The wire registry field requires a serialized HTTPS URI.
-            registry: registry
-                .and_then(|registry| url::Url::parse(&registry).ok())
-                .map(|registry| registry.to_string()),
-        },
-    }
-}
-
-async fn load_shared_plugin_ids_by_local_path(
-    config: &Config,
-) -> Result<std::collections::BTreeMap<AbsolutePathBuf, String>, JSONRPCErrorError> {
-    let codex_home = config.codex_home.clone();
-    tokio::task::spawn_blocking(move || {
-        codex_core_plugins::remote::load_plugin_share_remote_ids_by_local_path(codex_home.as_path())
-    })
-    .await
-    .map_err(|err| internal_error(format!("plugin share mapping worker failed: {err}")))?
-    .map_err(|err| {
-        internal_error(format!(
-            "failed to load plugin share local path mapping: {err}"
-        ))
-    })
-}
-
-fn share_context_for_source(
-    source: &MarketplacePluginSource,
-    shared_plugin_ids_by_local_path: &std::collections::BTreeMap<AbsolutePathBuf, String>,
-) -> Option<PluginShareContext> {
-    match source {
-        MarketplacePluginSource::Local { path } => shared_plugin_ids_by_local_path
-            .get(path)
-            .cloned()
-            .map(|remote_plugin_id| PluginShareContext {
-                remote_plugin_id,
-                remote_version: None,
-                discoverability: None,
-                share_url: None,
-                creator_account_user_id: None,
-                creator_name: None,
-                share_principals: None,
-            }),
-        MarketplacePluginSource::Git { .. } | MarketplacePluginSource::Npm { .. } => None,
-    }
-}
-
-async fn load_share_context_for_source(
-    config: &Config,
-    source: &MarketplacePluginSource,
-) -> Result<Option<PluginShareContext>, JSONRPCErrorError> {
-    if !matches!(source, MarketplacePluginSource::Local { .. }) {
-        // Git/npm reads do not depend on the local-path mapping or its errors.
-        return Ok(None);
-    }
-    let mappings = load_shared_plugin_ids_by_local_path(config).await?;
-    Ok(share_context_for_source(source, &mappings))
 }
 
 async fn hydrate_remote_plugin_local_versions(
@@ -203,43 +104,6 @@ async fn hydrate_remote_plugin_local_versions(
         plugin.local_version = version;
     }
     Ok(())
-}
-
-fn plugin_share_principal_role_from_remote(
-    role: codex_core_plugins::remote::RemotePluginSharePrincipalRole,
-) -> PluginSharePrincipalRole {
-    match role {
-        codex_core_plugins::remote::RemotePluginSharePrincipalRole::Reader => {
-            PluginSharePrincipalRole::Reader
-        }
-        codex_core_plugins::remote::RemotePluginSharePrincipalRole::Editor => {
-            PluginSharePrincipalRole::Editor
-        }
-        codex_core_plugins::remote::RemotePluginSharePrincipalRole::Owner => {
-            PluginSharePrincipalRole::Owner
-        }
-    }
-}
-
-fn plugin_share_principal_from_remote(
-    principal: codex_core_plugins::remote::RemotePluginSharePrincipal,
-) -> PluginSharePrincipal {
-    PluginSharePrincipal {
-        principal_type: match principal.principal_type {
-            codex_core_plugins::remote::RemotePluginSharePrincipalType::User => {
-                PluginSharePrincipalType::User
-            }
-            codex_core_plugins::remote::RemotePluginSharePrincipalType::Group => {
-                PluginSharePrincipalType::Group
-            }
-            codex_core_plugins::remote::RemotePluginSharePrincipalType::Workspace => {
-                PluginSharePrincipalType::Workspace
-            }
-        },
-        principal_id: principal.principal_id,
-        role: plugin_share_principal_role_from_remote(principal.role),
-        name: principal.name,
-    }
 }
 
 impl PluginRequestProcessor {
@@ -596,134 +460,4 @@ fn plugin_app_category_by_id_from_value(value: &serde_json::Value) -> HashMap<St
             app.category.map(|category| (id, category))
         })
         .collect()
-}
-
-fn remote_plugin_summary_to_info(summary: RemoteCatalogPluginSummary) -> PluginSummary {
-    PluginSummary {
-        id: summary.id,
-        remote_plugin_id: Some(summary.remote_plugin_id),
-        version: summary.version,
-        local_version: summary.local_version,
-        name: summary.name,
-        share_context: summary
-            .share_context
-            .map(remote_plugin_share_context_to_info),
-        source: PluginSource::Remote,
-        installed: summary.installed,
-        enabled: summary.enabled,
-        install_policy: summary.install_policy,
-        install_policy_source: summary.install_policy_source,
-        must_show_installation_interstitial: summary.must_show_installation_interstitial,
-        auth_policy: summary.auth_policy,
-        availability: summary.availability,
-        interface: summary.interface,
-        keywords: summary.keywords,
-    }
-}
-
-fn remote_plugin_share_context_to_info(
-    context: RemoteCatalogPluginShareContext,
-) -> PluginShareContext {
-    PluginShareContext {
-        remote_plugin_id: context.remote_plugin_id,
-        remote_version: context.remote_version,
-        discoverability: Some(remote_plugin_share_discoverability_to_info(
-            context.discoverability,
-        )),
-        share_url: context.share_url,
-        creator_account_user_id: context.creator_account_user_id,
-        creator_name: context.creator_name,
-        share_principals: context.share_principals.map(|principals| {
-            principals
-                .into_iter()
-                .map(plugin_share_principal_from_remote)
-                .collect()
-        }),
-    }
-}
-
-fn remote_plugin_share_discoverability_to_info(
-    discoverability: codex_core_plugins::remote::RemotePluginShareDiscoverability,
-) -> PluginShareDiscoverability {
-    match discoverability {
-        codex_core_plugins::remote::RemotePluginShareDiscoverability::Listed => {
-            PluginShareDiscoverability::Listed
-        }
-        codex_core_plugins::remote::RemotePluginShareDiscoverability::Unlisted => {
-            PluginShareDiscoverability::Unlisted
-        }
-        codex_core_plugins::remote::RemotePluginShareDiscoverability::Private => {
-            PluginShareDiscoverability::Private
-        }
-    }
-}
-
-fn remote_plugin_detail_to_info(
-    detail: RemoteCatalogPluginDetail,
-    apps: Vec<AppSummary>,
-) -> PluginDetail {
-    let app_templates = detail
-        .app_templates
-        .into_iter()
-        .map(|template| AppTemplateSummary {
-            template_id: template.template_id,
-            name: template.name,
-            description: template.description,
-            category: template.category,
-            canonical_connector_id: template.canonical_connector_id,
-            logo_url: template.logo_url,
-            logo_url_dark: template.logo_url_dark,
-            materialized_app_ids: template.materialized_app_ids,
-            reason: template.reason.map(|reason| match reason {
-                RemoteAppTemplateUnavailableReason::NotConfiguredForWorkspace => {
-                    AppTemplateUnavailableReason::NotConfiguredForWorkspace
-                }
-                RemoteAppTemplateUnavailableReason::NoActiveWorkspace => {
-                    AppTemplateUnavailableReason::NoActiveWorkspace
-                }
-            }),
-        })
-        .collect();
-
-    PluginDetail {
-        marketplace_name: detail.marketplace_name,
-        marketplace_path: None,
-        summary: remote_plugin_summary_to_info(detail.summary),
-        share_url: detail.share_url,
-        description: detail.description,
-        hooks: Vec::new(),
-        apps,
-        app_templates,
-        mcp_servers: detail.mcp_servers,
-    }
-}
-
-fn remote_plugin_catalog_error_to_jsonrpc(
-    err: RemotePluginCatalogError,
-    context: &str,
-) -> JSONRPCErrorError {
-    remote_plugin_catalog_error_ref_to_jsonrpc(&err, context)
-}
-
-fn remote_plugin_catalog_error_ref_to_jsonrpc(
-    err: &RemotePluginCatalogError,
-    context: &str,
-) -> JSONRPCErrorError {
-    let message = format!("{context}: {err}");
-    let data = err.error_data();
-    let mut error = match data.reason {
-        PluginRemoteErrorReason::AuthenticationRequired
-
-        | PluginRemoteErrorReason::AccessDenied
-        | PluginRemoteErrorReason::NotFound
-        | PluginRemoteErrorReason::InvalidRequest => invalid_request(message),
-        PluginRemoteErrorReason::Transient
-        | PluginRemoteErrorReason::InvalidResponse
-        | PluginRemoteErrorReason::Internal => internal_error(message),
-    };
-    match serde_json::to_value(data) {
-        Ok(data) => error.data = Some(data),
-        Err(err) => warn!("failed to serialize remote plugin error data: {err}"),
-    }
-    error
 }

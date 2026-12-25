@@ -1,7 +1,7 @@
 //! Provider-native compaction and the durable context it retains.
 
 pub(crate) mod ahead;
-mod analytics;
+pub(crate) mod analytics;
 mod history;
 pub(crate) mod inline;
 pub(crate) mod provenance;

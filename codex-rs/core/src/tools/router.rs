@@ -1,28 +1,28 @@
+//! Routing a resolved call to the registry.
+
+mod assignment_authorization;
+mod extension_surface;
 mod manifest;
+mod model_call;
+mod planning_identity;
 
 use crate::FunctionCallError;
-use crate::agent::task_capabilities::CapabilityDenied;
 use crate::agent::task_capabilities::CapabilityRefusals;
 use crate::agent::task_capabilities::TypedToolClass;
 use crate::client_common::ToolSchemaArtifact;
 use crate::session::session::Session;
 use crate::session::step_context::StepContext;
-use crate::session::turn_context::TurnContext;
 use crate::tools::context::SharedTurnDiffTracker;
 use crate::tools::context::ToolDispatchState;
 use crate::tools::context::ToolInvocation;
-use crate::tools::context::ToolPayload;
 use crate::tools::exposure::ToolExposureIdentity;
 use crate::tools::handlers::ToolSearchHandlerCache;
 use crate::tools::registry::AnyToolResult;
 use crate::tools::registry::ToolRegistry;
 use crate::tools::spec_plan::build_tool_router;
 use crate::tools::tool_dispatch_trace::record_authorization_state_coordination;
-use codex_agent_task_store::AttemptState;
 use codex_mcp::ToolInfo;
 use codex_protocol::dynamic_tools::DynamicToolSpec;
-use codex_protocol::models::ResponseItem;
-use codex_protocol::models::SearchToolCallParams;
 use codex_tools::DiscoverablePluginInfo;
 use codex_tools::ToolCall as ExtensionToolCall;
 use codex_tools::ToolExecutor;
@@ -38,13 +38,12 @@ use tracing::instrument;
 
 use manifest::ToolManifestCache;
 pub use crate::tools::context::ToolCallSource;
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct ToolCall {
-    pub tool_name: ToolName,
-    pub call_id: String,
-    pub payload: ToolPayload,
-}
+pub use model_call::ToolCall;
+pub(crate) use extension_surface::extension_tool_surface_revision;
+pub(crate) use extension_surface::extension_tool_surface_snapshot;
+pub(crate) use model_call::ToolCallBuildError;
+pub(super) use assignment_authorization::authorize_bound_typed_tool_call;
+use planning_identity::ResolvedToolPlanningIdentity;
 
 /// A public registration already resolved to its trusted execution owner.
 pub(crate) struct ResolvedToolCall {
@@ -60,12 +59,6 @@ impl ResolvedToolCall {
     pub(crate) fn into_parts(self) -> (ToolCall, Option<ToolName>) {
         (self.call, self.deferred_name)
     }
-}
-
-#[derive(Debug, thiserror::Error)]
-pub(crate) enum ToolCallBuildError {
-    #[error("{message}")]
-    ToolSearchArguments { call_id: String, message: String },
 }
 
 // Advisory only: schemas carry executable contracts and must not be silently cut.
@@ -88,14 +81,6 @@ pub struct ToolRouter {
     tool_search_handler: Option<Arc<super::handlers::ToolSearchHandler>>,
     manifest_cache: Mutex<ToolManifestCache>,
     deferred_tool_capability_revisions: OnceLock<Arc<HashMap<ToolName, String>>>,
-}
-
-/// Retain the resolved inputs used by the canonical planner, not just the
-/// requested model slug. Catalog refreshes can change either under equal config.
-struct ResolvedToolPlanningIdentity {
-    config: Arc<crate::config::Config>,
-    model_info: codex_protocol::openai_models::ModelInfo,
-    available_models: Arc<Vec<codex_protocol::openai_models::ModelPreset>>,
 }
 
 pub(crate) struct ToolRouterParams<'a> {
@@ -129,27 +114,6 @@ impl ToolRouter {
         tool_search_handler_cache: &ToolSearchHandlerCache,
     ) -> Result<Self, String> {
         build_tool_router(step_context, params, tool_search_handler_cache)
-    }
-
-    pub(crate) fn with_planning_context(mut self, turn: &TurnContext) -> Self {
-        self.resolved_planning_identity = Some(ResolvedToolPlanningIdentity {
-            config: Arc::clone(&turn.config),
-            model_info: turn.model_info.clone(),
-            available_models: Arc::clone(&turn.available_models),
-        });
-        self
-    }
-
-    pub(crate) fn matches_planning_context(&self, turn: &TurnContext) -> bool {
-        self.resolved_planning_identity
-            .as_ref()
-            .is_some_and(|identity| {
-                (Arc::ptr_eq(&identity.config, &turn.config)
-                    || identity.config.as_ref() == turn.config.as_ref())
-                    && identity.model_info == turn.model_info
-                    && (Arc::ptr_eq(&identity.available_models, &turn.available_models)
-                        || identity.available_models.as_ref() == turn.available_models.as_ref())
-            })
     }
 
 
@@ -214,16 +178,6 @@ impl ToolRouter {
 
     pub(crate) fn tool_search_sources(&self) -> &str {
         &self.tool_search_sources
-    }
-
-    /// Reuse the registered search handler only under its original discovery scope.
-    pub(crate) fn matches_tool_search_context(&self, step_context: &StepContext) -> bool {
-        self.tool_search_handler.as_ref().is_none_or(|handler| {
-            handler.matches_cache_context(&super::spec_plan::tool_search_cache_context(
-                step_context,
-                &self.exposure_identity,
-            ))
-        })
     }
 
     /// Tools the deferred Desktop guidance names that this inventory, including
@@ -375,65 +329,6 @@ impl ToolRouter {
             .native_addition_paths(&call.tool_name, &call.payload)
     }
 
-    #[instrument(level = "trace", skip_all, err)]
-    pub fn build_tool_call(item: &ResponseItem) -> Result<Option<ToolCall>, ToolCallBuildError> {
-        match item {
-            ResponseItem::FunctionCall {
-                name,
-                namespace,
-                arguments,
-                call_id,
-                ..
-            } => {
-                let tool_name = ToolName::new(namespace.clone(), name.clone());
-                Ok(Some(ToolCall {
-                    tool_name,
-                    call_id: call_id.clone(),
-                    payload: ToolPayload::Function {
-                        arguments: arguments.clone(),
-                    },
-                }))
-            }
-            ResponseItem::ToolSearchCall {
-                call_id: Some(call_id),
-                execution,
-                arguments,
-                ..
-            } if execution == codex_protocol::models::CLIENT_TOOL_EXECUTION => {
-                let arguments: SearchToolCallParams =
-                    match serde::Deserialize::deserialize(arguments) {
-                        Ok(arguments) => arguments,
-                        Err(err) => {
-                            return Err(ToolCallBuildError::ToolSearchArguments {
-                                call_id: call_id.clone(),
-                                message: format!("failed to parse tool_search arguments: {err}"),
-                            });
-                        }
-                    };
-                Ok(Some(ToolCall {
-                    tool_name: ToolName::plain("tool_search"),
-                    call_id: call_id.clone(),
-                    payload: ToolPayload::ToolSearch { arguments },
-                }))
-            }
-            ResponseItem::ToolSearchCall { .. } => Ok(None),
-            ResponseItem::CustomToolCall {
-                name,
-                namespace,
-                input,
-                call_id,
-                ..
-            } => Ok(Some(ToolCall {
-                tool_name: ToolName::new(namespace.clone(), name.clone()),
-                call_id: call_id.clone(),
-                payload: ToolPayload::Custom {
-                    input: input.clone(),
-                },
-            })),
-            _ => Ok(None),
-        }
-    }
-
     pub(crate) async fn prepare_hook_input(
         &self,
         invocation: ToolInvocation,
@@ -532,121 +427,3 @@ impl ToolRouter {
         result
     }
 }
-
-pub(super) async fn authorize_bound_typed_tool_call(
-    session: &Session,
-    step_context: &StepContext,
-    tool_name: &ToolName,
-    payload: &ToolPayload,
-    class: TypedToolClass,
-    semantic_name: &str,
-    heartbeat: bool,
-) -> Result<(), FunctionCallError> {
-    let coordinator = session.services.agent_control.task_coordinator();
-    let record_refusal = |_: &CapabilityDenied| {
-        step_context
-            .turn
-            .extension_data
-            .get_or_init(CapabilityRefusals::default)
-            .record(semantic_name, class);
-    };
-    let Some(binding) = coordinator.binding_for_turn(&step_context.turn) else {
-        // A deliberately unbound turn cannot acquire authority from a task
-        // attached later (or bound to another thread at turn entry).
-        if coordinator
-            .binding_for_source(&step_context.turn.session_source)
-            .is_some()
-        {
-            return Err(FunctionCallError::RequiredOperationBlocked(format!(
-                "{}: this turn has no bound typed assignment attempt",
-                tool_name.name
-            )));
-        }
-        if step_context.turn.session_source.is_non_root_agent() {
-            crate::agent::task_capabilities::authorize_assignment_tool(None, class, semantic_name, payload)
-                .inspect_err(record_refusal)?;
-        }
-        return Ok(());
-    };
-    let authorization = coordinator
-        .get_agent_task_authorization(binding.assignment_id)
-        .await
-        .map_err(|error| {
-            FunctionCallError::RespondToModel(format!(
-                "{}: typed assignment state is unavailable: {error}",
-                tool_name.name
-            ))
-        })?;
-    let inactive_attempt = || FunctionCallError::RequiredOperationBlocked(format!(
-        "{}: the bound typed assignment attempt is no longer active",
-        tool_name.name
-    ));
-    if authorization.current_attempt.attempt_id != binding.attempt_id
-        || authorization.current_attempt.state != AttemptState::Active
-    {
-        return Err(inactive_attempt());
-    }
-
-    crate::agent::task_capabilities::authorize_assignment_tool(
-        Some(&authorization), class, semantic_name, payload,
-    )
-    .inspect_err(record_refusal)?;
-    if !heartbeat {
-        return Ok(());
-    }
-    // Inherited tool permissions are intersected with the immutable assignment.
-    // An authorized tool call is meaningful progress, not just liveness.
-    let heartbeated = coordinator
-        .heartbeat_typed_actor_binding(&binding, /*progress*/ true)
-        .await
-        .map_err(|error| {
-            FunctionCallError::RespondToModel(format!(
-                "{}: typed assignment heartbeat failed: {error}",
-                tool_name.name
-            ))
-        })?;
-    if !heartbeated {
-        return Err(inactive_attempt());
-    }
-    Ok(())
-}
-
-
-pub(crate) fn extension_tool_surface_snapshot(
-    session: &Session,
-) -> codex_extension_api::ToolSurfaceSnapshot {
-    let mut snapshot = codex_extension_api::ToolSurfaceSnapshot {
-        revision: 0,
-        tools: Vec::new(),
-    };
-    for contributor in session.services.extensions.tool_contributors() {
-        let contribution = contributor.surface_snapshot(
-            &session.services.session_extension_data,
-            &session.services.thread_extension_data,
-        );
-        snapshot.revision = snapshot
-            .revision
-            .rotate_left(7)
-            .wrapping_add(contribution.revision);
-        snapshot.tools.extend(contribution.tools);
-    }
-    snapshot
-}
-
-pub(crate) fn extension_tool_surface_revision(session: &Session) -> u64 {
-    session
-        .services
-        .extensions
-        .tool_contributors()
-        .iter()
-        .fold(0_u64, |revision, contributor| {
-            revision
-                .rotate_left(7)
-                .wrapping_add(contributor.surface_revision(
-                    &session.services.session_extension_data,
-                    &session.services.thread_extension_data,
-                ))
-        })
-}
-
-

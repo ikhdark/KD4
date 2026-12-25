@@ -1,5 +1,5 @@
 use super::*;
-use crate::rollout::truncation::PriorUserTurnTracker;
+use crate::rollout::instruction_turns::PriorUserTurnTracker;
 
 pub(super) async fn thread_title_from_thread_store(live_thread: &LiveThread) -> Option<String> {
     let thread = live_thread

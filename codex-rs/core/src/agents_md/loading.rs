@@ -1,46 +1,7 @@
+//! Reading discovered AGENTS.md files, with fallback to retained sources.
+
 use super::*;
-use crate::environment_selection::TurnEnvironmentSnapshot;
 use tracing::error;
-
-pub(crate) async fn discover_project_instructions_with_markers(
-    config: Arc<Config>,
-    environments: &TurnEnvironmentSnapshot,
-    project_root_markers: &[String],
-) -> ProjectInstructionsDiscovery {
-    if config.project_doc_max_bytes == 0 {
-        return ProjectInstructionsDiscovery {
-            workspace: None,
-            complete: true,
-        };
-    }
-
-    let complete = environments.starting().is_none();
-    let workspace = if let Some(environment) = environments.primary() {
-        let filesystem = environment.environment.get_filesystem();
-        // Discover only applicable ancestors. Optional descendant inventories
-        // must not spawn a repository walk at every sampling boundary.
-        let result = agents_md_paths_with_markers(
-            config.as_ref(),
-            environment.native_cwd(),
-            filesystem.as_ref(),
-            project_root_markers,
-        )
-        .await;
-        Some(EnvironmentProjectInstructionsDiscovery {
-            environment_id: environment.environment_id.clone(),
-            cwd: environment.cwd().clone(),
-            filesystem,
-            result,
-        })
-    } else {
-        None
-    };
-
-    ProjectInstructionsDiscovery {
-        workspace,
-        complete,
-    }
-}
 
 pub(crate) async fn load_project_instructions_with_fallback(
     config: &Config,

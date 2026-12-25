@@ -1,5 +1,5 @@
-use std::future::Future;
-use std::io;
+//! One supervised host connection.
+
 use std::path::Path;
 use std::process::Stdio;
 use std::sync::Arc;
@@ -14,15 +14,11 @@ use codex_code_mode_protocol::host::MAX_IN_FLIGHT_REQUESTS;
 use codex_code_mode_protocol::host::MAX_PENDING_DELEGATE_REQUESTS;
 use codex_utils_pty::ManagedRootProcess;
 use codex_utils_pty::process_observation::ObservedProcess;
-use tokio::io::AsyncBufReadExt;
-use tokio::io::BufReader;
-use tokio::process::Child;
 use tokio::process::Command;
 use tokio::runtime::Handle;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
-use tracing::warn;
 
 use self::driver::ConnectionDriver;
 use self::driver::DriverCommand;
@@ -34,9 +30,19 @@ pub(super) use self::driver::SessionCleanup;
 pub(super) use self::requests::ControlRequestError;
 use self::transport::drive_reader;
 use self::transport::drive_writer;
+use backend_stall::within_host_budget;
+use host_process::HostProcessGuard;
+use host_process::OwnedHostProcess;
+use host_process::drain_host_stderr;
+#[cfg(windows)]
+use host_process::process_has_console;
+
+// Child modules log under this module's path, so existing log filters keep matching.
+const LOG_TARGET: &str = module_path!();
 
 mod backend_stall;
 mod driver;
+mod host_process;
 mod requests;
 mod transport;
 
@@ -68,60 +74,6 @@ struct ConnectionLifecycle {
     alive: AtomicBool,
     failure: std::sync::Mutex<Option<String>>,
     cancellation: CancellationToken,
-}
-
-struct OwnedHostProcess {
-    child: Child,
-    managed: ManagedRootProcess,
-    observation: ObservedProcess,
-    attached: bool,
-}
-
-/// Keep a post-birth cleanup owner through startup and supervision, even if
-/// either future is dropped before its explicit retirement path runs.
-struct HostProcessGuard {
-    owned: Option<OwnedHostProcess>,
-    runtime: Handle,
-}
-
-impl HostProcessGuard {
-    fn owned_mut(&mut self) -> &mut OwnedHostProcess {
-        self.owned.as_mut().unwrap_or_else(|| unreachable!("code-mode host still owned"))
-    }
-
-    fn start_cleanup(&mut self) -> Option<impl Future<Output = io::Result<()>>> {
-        let OwnedHostProcess {
-            child,
-            managed,
-            observation,
-            attached,
-        } = self.owned.take()?;
-        // A caller can drop its pending spawn future outside the process's
-        // runtime context. Dispatch cleanup on the original runtime.
-        let _runtime = self.runtime.enter();
-        Some(managed.cleanup_observed_child(child, observation, attached))
-    }
-
-    async fn cleanup(mut self) {
-        if let Some(cleanup) = self.start_cleanup()
-            && let Err(error) = cleanup.await
-        {
-            warn!("code-mode host cleanup: {error}");
-        }
-    }
-
-    fn record_reaped(mut self) {
-        if let Some(owned) = self.owned.take() {
-            owned.observation.root_reaped();
-        }
-    }
-}
-
-impl Drop for HostProcessGuard {
-    fn drop(&mut self) {
-        // Dispatch is synchronous; only the caller's bounded waiter is dropped.
-        drop(self.start_cleanup());
-    }
 }
 
 struct ConnectionSupervisor {
@@ -359,55 +311,6 @@ impl ConnectionSupervisor {
     }
 }
 
-/// Runs `future` within a host-responsiveness `budget`, returning `None` when
-/// the budget expires. Late scheduler ticks and blocking-pool delays are
-/// evidence of a backend stall, not an unresponsive host. [`backend_stall::can_extend`]
-/// checks the evidence threshold and caps how often the window can be re-armed.
-async fn within_host_budget<F: std::future::Future>(
-    operation: &str,
-    budget: Duration,
-    future: F,
-) -> Option<F::Output> {
-    tokio::pin!(future);
-    let deadline = tokio::time::sleep(budget);
-    tokio::pin!(deadline);
-    let mut ticks = backend_stall::ticks();
-    let mut observed = tokio::time::Instant::now();
-    let mut stalled = Duration::ZERO;
-    let mut extensions = 0;
-    loop {
-        tokio::select! {
-            biased;
-            output = &mut future => return Some(output),
-            _ = ticks.tick() => backend_stall::note_gap(&mut observed, &mut stalled),
-            () = &mut deadline => {
-                backend_stall::note_gap(&mut observed, &mut stalled);
-                // Windows child pipe reads and writes run on the blocking pool.
-                let (probe_started, probe) = backend_stall::start_probe();
-                tokio::select! {
-                    biased;
-                    output = &mut future => return Some(output),
-                    _ = probe => {}
-                }
-                stalled += backend_stall::probe_stall(probe_started.elapsed());
-                observed = tokio::time::Instant::now();
-                if !backend_stall::can_extend(stalled, extensions) {
-                    return None;
-                }
-                extensions += 1;
-                warn!(
-                    operation,
-                    extensions,
-                    stalled = ?stalled,
-                    "code-mode backend stalled during the host response window; re-arming it"
-                );
-                stalled = Duration::ZERO;
-                deadline.as_mut().reset(observed + budget);
-            }
-        }
-    }
-}
-
 async fn drain_host_responses(
     reader_finished: bool,
     reader_task: &mut JoinHandle<Result<(), String>>,
@@ -460,51 +363,4 @@ impl ConnectionLifecycle {
             .clone()
             .unwrap_or_else(|| HOST_CONNECTION_CLOSED.to_string())
     }
-}
-
-async fn drain_host_stderr(stderr: tokio::process::ChildStderr, host_process_id: Option<u32>) {
-    const MAX_LINE_BYTES: usize = 16 * 1024;
-    let mut reader = BufReader::new(stderr);
-    let mut line = Vec::new();
-    let mut truncated = false;
-    loop {
-        let bytes = match reader.fill_buf().await {
-            Ok(bytes) => bytes,
-            Err(error) => {
-                warn!("failed to read code-mode host stderr: {error}");
-                return;
-            }
-        };
-        let newline = bytes.iter().position(|&byte| byte == b'\n');
-        let end = newline.unwrap_or(bytes.len());
-        let kept = end.min(MAX_LINE_BYTES - line.len());
-        line.extend_from_slice(&bytes[..kept]);
-        truncated |= kept != end;
-        let eof = bytes.is_empty();
-        reader.consume(end + usize::from(newline.is_some()));
-        if newline.is_some() || (eof && !line.is_empty()) {
-            let bytes = if truncated { &line[..] } else { line.strip_suffix(b"\r").unwrap_or(&line) };
-            let event = String::from_utf8_lossy(bytes);
-            let lossy_utf8 = matches!(&event, std::borrow::Cow::Owned(_));
-            tracing::info!(
-                event.name = "codex.code_mode_host.observation",
-                ?host_process_id, host_event = %event, truncated, lossy_utf8,
-                "code-mode host stderr observation"
-            );
-            line.clear();
-            truncated = false;
-        }
-        if eof {
-            return;
-        }
-    }
-}
-
-/// Whether this process is attached to a console, with or without a window.
-#[cfg(windows)]
-fn process_has_console() -> bool {
-    let mut process_id = 0;
-    // SAFETY: the buffer is the one u32 its length declares; the call only
-    // reads this process's console attachment.
-    unsafe { windows_sys::Win32::System::Console::GetConsoleProcessList(&mut process_id, 1) != 0 }
 }

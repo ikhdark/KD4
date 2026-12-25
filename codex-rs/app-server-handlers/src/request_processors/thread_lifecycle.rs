@@ -3,6 +3,7 @@
 
 mod idle;
 mod resume;
+mod retirement;
 
 pub(crate) use self::idle::PendingThreadUnloads;
 pub(super) use self::idle::supervise_unsubscribed_thread;
@@ -12,7 +13,6 @@ use self::idle::ThreadConnectionAdmission;
 use self::idle::UnloadingState;
 use self::idle::UnloadingTrigger;
 
-use super::token_usage_replay::TokenUsageReplaySnapshot;
 use super::AgentStatus;
 use super::Arc;
 use super::CancellationToken;
@@ -25,11 +25,8 @@ use super::Mutex;
 use super::OutgoingMessageSender;
 use super::RequestId;
 use super::Result;
-use super::RolloutItem;
 use super::ServerNotification;
 use super::ServerRequestResolvedNotification;
-use super::Thread;
-use super::ThreadClosedNotification;
 use super::ThreadId;
 use super::ThreadListState;
 use super::ThreadListenerCommand;
@@ -38,26 +35,31 @@ use super::ThreadQueueRequestProcessor;
 use super::ThreadScopedOutgoingMessageSender;
 use super::ThreadState;
 use super::ThreadStateManager;
-use super::ThreadStatus;
 use super::ThreadWatchManager;
-use super::Turn;
 use super::apply_bespoke_event_handling;
 use crate::bespoke_event_handling::CommandOutputDecoder;
-use super::build_legacy_api_turns_from_rollout_items;
-use super::info;
 use super::internal_error;
 use super::invalid_request;
-use super::oneshot;
-use super::resolve_thread_status;
 use super::thread_settings_from_config_snapshot;
-use super::warn;
 use codex_protocol::error::CodexErr;
 use futures::FutureExt;
 use futures::future::Either;
 use tokio::sync::mpsc;
+pub(super) use crate::request_processors::thread_processor::projection::populate_thread_turns_from_history_with_token_usage;
+pub(super) use crate::request_processors::thread_processor::projection::set_thread_status_and_interrupt_stale_turns;
+pub(super) use retirement::EvictionCompletion;
+pub(super) use retirement::IdleThreadShutdownResult;
+pub(super) use retirement::THREAD_SHUTDOWN_TIMEOUT;
+pub(super) use retirement::finish_thread_unload;
+pub(super) use retirement::retry_owned_thread_retirement;
+pub(super) use retirement::shutdown_idle_thread_for_resume;
+pub(super) use retirement::unload_thread_without_subscribers;
+pub(super) use retirement::wait_for_thread_shutdown;
+
+// Child modules log under this module's path, so existing log filters keep matching.
+const LOG_TARGET: &str = module_path!();
 
 pub(super) const THREAD_UNLOADING_DELAY: Duration = Duration::from_secs(5 * 60);
-pub(super) const THREAD_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
 pub(super) fn thread_closing_error(thread_id: ThreadId) -> JSONRPCErrorError {
     JSONRPCErrorError {
         // Desktop retries transient unloads using this message; keep every
@@ -86,16 +88,6 @@ async fn release_turn_start_for_event(
     }
 }
 
-pub(super) struct EvictionCompletion(Option<oneshot::Sender<()>>);
-
-impl Drop for EvictionCompletion {
-    fn drop(&mut self) {
-        if let Some(completion) = self.0.take() {
-            let _ = completion.send(());
-        }
-    }
-}
-
 #[derive(Clone)]
 pub(super) struct ListenerTaskContext {
     pub(super) thread_queue_processor: Option<ThreadQueueRequestProcessor>,
@@ -105,12 +97,6 @@ pub(super) struct ListenerTaskContext {
     pub(super) pending_thread_unloads: Arc<PendingThreadUnloads>,
     pub(super) thread_watch_manager: ThreadWatchManager,
     pub(super) thread_list_state_permit: Arc<ThreadListState>,
-}
-
-#[derive(Debug, Eq, PartialEq)]
-pub(super) enum IdleThreadShutdownResult {
-    ReadyForColdResume,
-    Closing,
 }
 
 pub(super) enum EnsureConversationListenerResult {
@@ -568,211 +554,6 @@ async fn process_thread_listener_event(
     }
 }
 
-pub(super) async fn wait_for_thread_shutdown(thread: &CodexThread) -> Result<(), CodexErr> {
-    tokio::time::timeout(THREAD_SHUTDOWN_TIMEOUT, thread.wait_for_orderly_retirement())
-        .await
-        .map_err(|_| CodexErr::Fatal("thread retirement is still pending".to_string()))?
-}
-
-/// Rejection must leave a live retry owner, not just a stranded closing marker.
-/// Only a successful settlement (or a fenced replacement) ends the retry.
-pub(super) async fn retry_owned_thread_retirement<F, Fut>(thread_id: ThreadId, mut retire: F) -> bool
-where
-    F: FnMut() -> Fut,
-    Fut: std::future::Future<Output = Result<bool, CodexErr>>,
-{
-    let mut retry_delay = Duration::from_secs(1);
-    loop {
-        match retire().await {
-            Ok(retired) => return retired,
-            Err(error) => {
-                warn!(%thread_id, %error, "thread retirement is unconfirmed; retaining owner for retry");
-            }
-        }
-        tokio::time::sleep(retry_delay).await;
-        retry_delay = (retry_delay * 2).min(Duration::from_secs(30));
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(super) async fn finish_thread_unload(
-    thread_manager: &Arc<ThreadManager>,
-    outgoing: &Arc<OutgoingMessageSender>,
-    pending_thread_unloads: &Arc<PendingThreadUnloads>,
-    thread_state_manager: &ThreadStateManager,
-    thread_watch_manager: &ThreadWatchManager,
-    thread_queue_processor: Option<&ThreadQueueRequestProcessor>,
-    thread_id: ThreadId,
-    expected_thread: &Arc<CodexThread>,
-    emit_thread_closed: bool,
-    allow_confirmed_loop_failure: bool,
-) -> Result<bool, CodexErr> {
-    thread_manager
-        .retire_thread_with_cleanup(
-            thread_id,
-            expected_thread,
-            THREAD_SHUTDOWN_TIMEOUT,
-            allow_confirmed_loop_failure,
-            |removed_expected, replacement_present| async move {
-                // The manager retains the existing per-ID publication lease through
-                // every await, including release of the old unload marker. No global
-                // thread-map lock is held while consumers or transports retire.
-                if !replacement_present {
-                    if let Some(queue) = thread_queue_processor {
-                        queue.retire_thread(thread_id).await;
-                    }
-                    outgoing.forget_dynamic_tool_owner(thread_id).await;
-                    outgoing.cancel_requests_for_thread(thread_id, /*error*/ None).await;
-                    thread_state_manager.remove_thread_state(thread_id).await;
-                    let deadline = tokio::time::Instant::now()
-                        + crate::outgoing_message::RESOURCE_DELIVERY_TIMEOUT;
-                    let thread_id_string = thread_id.to_string();
-                    if tokio::time::timeout_at(
-                        deadline,
-                        thread_watch_manager.remove_thread(&thread_id_string),
-                    )
-                    .await
-                    .is_err()
-                    {
-                        warn!(%thread_id, "timed out retiring thread watch state");
-                    }
-                    if removed_expected && emit_thread_closed {
-                        // The sender owns the remaining budget and records admission or
-                        // failure before this exact unload marker and registry lease are released.
-                        let outcome = outgoing
-                            .send_terminal_broadcast_until(
-                                ServerNotification::ThreadClosed(ThreadClosedNotification {
-                                    thread_id: thread_id_string,
-                                }),
-                                deadline,
-                            )
-                            .await;
-                        if outcome == crate::outgoing_message::TerminalBroadcastOutcome::FailedBeforeRouteSnapshot {
-                            // Retirement already committed. Do not retry against a
-                            // newer set of routes or undo the thread removal.
-                            warn!(%thread_id, "thread closed without broadcast admission or route retirement");
-                        }
-                    }
-                } else {
-                    warn!("thread {thread_id} was replaced before teardown finalized; preserving and rearming the replacement");
-                }
-                pending_thread_unloads.finish(&thread_id).await;
-            },
-        )
-        .await
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(super) async fn unload_thread_without_subscribers(
-    thread_manager: Arc<ThreadManager>,
-    outgoing: Arc<OutgoingMessageSender>,
-    pending_thread_unloads: Arc<PendingThreadUnloads>,
-    thread_state_manager: ThreadStateManager,
-    thread_watch_manager: ThreadWatchManager,
-    thread_queue_processor: Option<ThreadQueueRequestProcessor>,
-    thread_id: ThreadId,
-    thread: Arc<CodexThread>,
-    eviction_completion: EvictionCompletion,
-) {
-    info!("thread {thread_id} has no subscribers and is idle; shutting down");
-
-    // Any pending app-server -> client requests for this thread can no longer be
-    // answered; cancel their callbacks before shutdown/unload.
-    outgoing
-        .cancel_requests_for_thread(thread_id, /*error*/ None)
-        .await;
-    tokio::spawn(async move {
-        retry_owned_thread_retirement(thread_id, || {
-            finish_thread_unload(
-                &thread_manager,
-                &outgoing,
-                &pending_thread_unloads,
-                &thread_state_manager,
-                &thread_watch_manager,
-                thread_queue_processor.as_ref(),
-                thread_id,
-                &thread,
-                /*emit_thread_closed*/ true,
-                /*allow_confirmed_loop_failure*/ true,
-            )
-        })
-        .await;
-        drop(eviction_completion);
-    });
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(super) async fn shutdown_idle_thread_for_resume(
-    thread_manager: &Arc<ThreadManager>,
-    outgoing: &Arc<OutgoingMessageSender>,
-    pending_thread_unloads: &Arc<PendingThreadUnloads>,
-    thread_state_manager: &ThreadStateManager,
-    thread_watch_manager: &ThreadWatchManager,
-    thread_queue_processor: Option<&ThreadQueueRequestProcessor>,
-    thread_id: ThreadId,
-    thread: Arc<CodexThread>,
-) -> IdleThreadShutdownResult {
-    if !pending_thread_unloads.begin(thread_id).await {
-        return IdleThreadShutdownResult::Closing;
-    }
-    let thread_manager = Arc::clone(thread_manager);
-    let outgoing = Arc::clone(outgoing);
-    let pending_thread_unloads = Arc::clone(pending_thread_unloads);
-    let thread_state_manager = thread_state_manager.clone();
-    let thread_watch_manager = thread_watch_manager.clone();
-    let thread_queue_processor = thread_queue_processor.cloned();
-    // Once the closing marker is published, shutdown and cleanup must outlive
-    // cancellation of the resume request that initiated them.
-    tokio::spawn(async move {
-        match finish_thread_unload(
-            &thread_manager,
-            &outgoing,
-            &pending_thread_unloads,
-            &thread_state_manager,
-            &thread_watch_manager,
-            thread_queue_processor.as_ref(),
-            thread_id,
-            &thread,
-            /*emit_thread_closed*/ false,
-            /*allow_confirmed_loop_failure*/ false,
-        )
-        .await
-        {
-            Ok(true) => return IdleThreadShutdownResult::ReadyForColdResume,
-            Ok(false) => return IdleThreadShutdownResult::Closing,
-            Err(error) => {
-                warn!(%thread_id, %error, "idle-resume shutdown incomplete; retaining retirement owner");
-            }
-        }
-        outgoing
-            .cancel_requests_for_thread(thread_id, /*error*/ None)
-            .await;
-        tokio::spawn(async move {
-            retry_owned_thread_retirement(thread_id, || {
-                finish_thread_unload(
-                    &thread_manager,
-                    &outgoing,
-                    &pending_thread_unloads,
-                    &thread_state_manager,
-                    &thread_watch_manager,
-                    thread_queue_processor.as_ref(),
-                    thread_id,
-                    &thread,
-                    /*emit_thread_closed*/ true,
-                    /*allow_confirmed_loop_failure*/ true,
-                )
-            })
-            .await;
-        });
-        IdleThreadShutdownResult::Closing
-    })
-    .await
-    .unwrap_or_else(|error| {
-        warn!("idle-resume shutdown owner failed for thread {thread_id}: {error}");
-        IdleThreadShutdownResult::Closing
-    })
-}
-
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn handle_thread_listener_command(
     conversation_id: ThreadId,
@@ -820,31 +601,6 @@ fn resume_listener_changed_error(conversation_id: ThreadId) -> JSONRPCErrorError
     ))
 }
 
-pub(crate) fn populate_thread_turns_from_history(
-    thread: &mut Thread,
-    items: &[RolloutItem],
-    active_turn: Option<&Turn>,
-) -> std::result::Result<(), String> {
-    codex_rollout::ensure_rollout_source_integrity(items).map_err(|error| error.to_string())?;
-    let mut turns = build_legacy_api_turns_from_rollout_items(items);
-    if let Some(active_turn) = active_turn {
-        merge_turn_history_with_active_turn(&mut turns, active_turn.clone());
-    }
-    thread.turns = turns;
-    Ok(())
-}
-
-pub(super) fn populate_thread_turns_from_history_with_token_usage(
-    thread: &mut Thread,
-    items: &[RolloutItem],
-) -> Option<TokenUsageReplaySnapshot> {
-    let (turns, token_usage_replay) =
-        super::token_usage_replay::build_turns_with_token_usage_replay(items);
-    let token_usage_snapshot = token_usage_replay.into_snapshot(&turns);
-    thread.turns = turns;
-    token_usage_snapshot
-}
-
 pub(super) async fn resolve_pending_server_request(
     conversation_id: ThreadId,
     thread_state_manager: &ThreadStateManager,
@@ -869,28 +625,3 @@ pub(super) async fn resolve_pending_server_request(
         ))
         .await;
 }
-
-pub(super) fn merge_turn_history_with_active_turn(turns: &mut Vec<Turn>, active_turn: Turn) {
-    turns.retain(|turn| turn.id != active_turn.id);
-    turns.push(active_turn);
-}
-
-pub(super) fn set_thread_status_and_interrupt_stale_turns(
-    thread: &mut Thread,
-    loaded_status: ThreadStatus,
-    live_turn_id: Option<&str>,
-) {
-    let has_live_in_progress_turn = live_turn_id.is_some();
-    let loaded_status = match loaded_status {
-        ThreadStatus::Active { active_flags, .. }
-            if !has_live_in_progress_turn && active_flags.is_empty() =>
-        {
-            ThreadStatus::Idle
-        }
-        status => status,
-    };
-    let status = resolve_thread_status(loaded_status, has_live_in_progress_turn);
-    super::thread_processor::normalize_thread_turns_status(&mut thread.turns, live_turn_id);
-    thread.status = status;
-}
-

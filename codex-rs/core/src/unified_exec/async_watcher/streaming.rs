@@ -10,11 +10,9 @@ use crate::session::turn_context::TurnContext;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use super::TRAILING_OUTPUT_GRACE;
-use super::lagged_output_marker;
 use super::super::UnifiedExecContext;
 use super::super::UnifiedExecError;
-use super::super::head_tail_buffer::split_valid_utf8_prefix_with_max;
+use crate::unified_exec::utf8_chunks::split_valid_utf8_prefix_with_max;
 use super::super::process::ProcessOutputChunk;
 use super::super::process::UnifiedExecProcess;
 use tokio::time::Duration;
@@ -423,4 +421,11 @@ async fn emit_output_delta(
 struct PendingOutput {
     stdout: Vec<u8>,
     stderr: Vec<u8>,
+}
+
+pub(crate) const TRAILING_OUTPUT_GRACE: Duration = Duration::from_millis(100);
+
+pub(in crate::unified_exec) fn lagged_output_marker(skipped: u64) -> Vec<u8> {
+    format!("\n[output unavailable: streaming receiver lagged by {skipped} chunk(s)]\n")
+        .into_bytes()
 }

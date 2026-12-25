@@ -5,6 +5,8 @@
 //! must be declined by policy, or should be surfaced as a Codex protocol event
 //! and later resolved through the stored responder.
 
+mod response_policy;
+
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
@@ -36,6 +38,12 @@ use rmcp::model::RequestId;
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 use tokio_util::sync::DropGuard;
+pub(crate) use response_policy::elicitation_is_rejected_by_policy;
+use response_policy::can_auto_accept_elicitation;
+use response_policy::validate_form_response;
+
+// Child modules log under this module's path, so existing log filters keep matching.
+const LOG_TARGET: &str = module_path!();
 
 static NEXT_ELICITATION_REQUEST_ID: AtomicU64 = AtomicU64::new(0);
 const ROUTED_REQUEST_ID_PREFIX: &str = "codex-mcp-elicitation-";
@@ -468,57 +476,5 @@ impl ElicitationRequestManager {
     }
 }
 
-pub(crate) fn elicitation_is_rejected_by_policy(approval_policy: AskForApproval) -> bool {
-    match approval_policy {
-        AskForApproval::Never => true,
-        AskForApproval::OnRequest => false,
-        AskForApproval::UnlessTrusted => false,
-        AskForApproval::Granular(granular_config) => !granular_config.allows_mcp_elicitations(),
-    }
-}
-
 type ResponderMap =
     HashMap<(String, RequestId), (oneshot::Sender<ElicitationResponse>, CancellationToken)>;
-
-fn validate_form_response(
-    validator: Option<&jsonschema::Validator>,
-    mut response: ElicitationResponse,
-) -> ElicitationResponse {
-    if let Some(validator) = validator
-        && response.action == ElicitationAction::Accept
-    {
-        // Older clients can acknowledge empty forms with an action alone, but
-        // filling in an empty object must not bypass required fields.
-        let content = response
-            .content
-            .take()
-            .filter(|content| !content.is_null())
-            .unwrap_or_else(|| serde_json::Value::Object(Default::default()));
-        if !validator.is_valid(&content) {
-            // The app-server callback is already settled. Decline rather than
-            // leaving a pending interaction or logging the user's field values.
-            tracing::warn!("MCP elicitation form response did not match the requested schema");
-            return ElicitationResponse {
-                action: ElicitationAction::Decline,
-                content: None,
-                meta: None,
-            };
-        }
-        response.content = Some(content);
-    }
-    response
-}
-
-fn can_auto_accept_elicitation(elicitation: &Elicitation) -> bool {
-    match elicitation {
-        Elicitation::Mcp(rmcp::model::ElicitRequestParams::FormElicitationParams {
-            requested_schema,
-            ..
-        }) => {
-            // Auto-accept confirm/approval elicitations without schema requirements.
-            requested_schema.properties.is_empty()
-                && requested_schema.required.as_ref().is_none_or(Vec::is_empty)
-        }
-        Elicitation::Mcp(_) | Elicitation::OpenAiForm { .. } => false,
-    }
-}

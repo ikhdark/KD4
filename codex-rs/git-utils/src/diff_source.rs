@@ -2,7 +2,7 @@
 use serde::Deserialize;
 use serde::Serialize;
 
-use crate::historical::valid_oid;
+use crate::revision::valid_oid;
 use crate::inspection::DiffFile;
 
 #[derive(Deserialize)]

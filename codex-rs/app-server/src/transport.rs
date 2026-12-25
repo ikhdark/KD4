@@ -1,18 +1,15 @@
+//! Routing outgoing messages to each connection's writer.
+
 mod delivery;
+mod notification_filter;
+mod request_ingress;
 
 use self::delivery::StdioDelivery;
 use codex_app_server_rpc::connection_session::ConnectionSessionState;
 use crate::outgoing_message::OutgoingEnvelope;
 use crate::outgoing_message::OutgoingWriteReceipt;
-use codex_app_server_protocol_types::ExperimentalApi;
-use codex_app_server_protocol_types::ServerRequest;
-use codex_app_server_protocol_types::ServerNotification;
-use codex_app_server_protocol_types::JSONRPCRequest;
-use codex_app_server_transport::MAX_CONTROL_REQUEST_BYTES;
 use std::collections::HashMap;
-use std::collections::HashSet;
 use std::sync::Arc;
-use std::sync::RwLock;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 use tokio::sync::mpsc;
@@ -43,6 +40,11 @@ pub(crate) use codex_app_server_transport::start_stdio_connection;
 pub(crate) use codex_app_server_transport::start_websocket_acceptor;
 pub use codex_app_server_transport::take_remote_control_disabled_env;
 pub(crate) use codex_app_server_transport::validate_websocket_listener;
+pub(crate) use notification_filter::OutboundNotificationOptOuts;
+pub(crate) use request_ingress::ConnectionRequestIngress;
+use notification_filter::filter_outgoing_message_for_connection;
+use notification_filter::should_skip_notification;
+use notification_filter::should_skip_notification_for_connection;
 
 pub(crate) struct ConnectionState {
     pub(crate) outbound_initialized: Arc<AtomicBool>,
@@ -51,77 +53,6 @@ pub(crate) struct ConnectionState {
     pub(crate) session: Arc<ConnectionSessionState>,
     pub(crate) request_ingress: Option<ConnectionRequestIngress>,
     pub(crate) disconnect: CancellationToken,
-}
-
-pub(crate) struct QueuedConnectionRequest {
-    pub(crate) request: JSONRPCRequest,
-    pub(crate) _credit: tokio::sync::OwnedSemaphorePermit,
-}
-
-pub(crate) struct ConnectionRequestIngress {
-    sender: mpsc::Sender<QueuedConnectionRequest>,
-    bytes: Arc<tokio::sync::Semaphore>,
-    control_bytes: Arc<tokio::sync::Semaphore>,
-}
-
-const CONNECTION_REQUEST_CAPACITY: usize = 64;
-const CONNECTION_CONTROL_CAPACITY: usize = 8;
-const CONNECTION_REQUEST_BYTES: usize = 16 * 1024 * 1024;
-
-impl ConnectionRequestIngress {
-    pub(crate) fn channel() -> (Self, mpsc::Receiver<QueuedConnectionRequest>) {
-        let (sender, receiver) =
-            mpsc::channel(CONNECTION_REQUEST_CAPACITY + CONNECTION_CONTROL_CAPACITY);
-        (Self {
-            sender,
-            bytes: Arc::new(tokio::sync::Semaphore::new(CONNECTION_REQUEST_BYTES)),
-            control_bytes: Arc::new(tokio::sync::Semaphore::new(
-                CONNECTION_CONTROL_CAPACITY * MAX_CONTROL_REQUEST_BYTES,
-            )),
-        }, receiver)
-    }
-
-    pub(crate) fn try_send(
-        &self,
-        request: JSONRPCRequest,
-    ) -> Result<(), mpsc::error::TrySendError<JSONRPCRequest>> {
-        // Reserve a slot before sizing a payload that may already be rejected.
-        let slot = match self.sender.try_reserve() {
-            Ok(slot) => slot,
-            Err(mpsc::error::TrySendError::Full(())) =>
-                return Err(mpsc::error::TrySendError::Full(request)),
-            Err(mpsc::error::TrySendError::Closed(())) =>
-                return Err(mpsc::error::TrySendError::Closed(request)),
-        };
-        let control_bytes = codex_app_server_protocol_types::client_request_is_control(&request.method)
-            .then(|| codex_app_server_transport::serialized_request_bytes_up_to(
-                &request, MAX_CONTROL_REQUEST_BYTES,
-            ));
-        let control = control_bytes.is_some_and(|bytes| bytes <= MAX_CONTROL_REQUEST_BYTES);
-        if !control && self.sender.capacity() < CONNECTION_CONTROL_CAPACITY {
-            return Err(mpsc::error::TrySendError::Full(request));
-        }
-        let (bytes, budget) = if control {
-            (control_bytes.unwrap_or(MAX_CONTROL_REQUEST_BYTES), &self.control_bytes)
-        } else {
-            (codex_app_server_transport::serialized_request_bytes_up_to(
-                &request, CONNECTION_REQUEST_BYTES,
-            ), &self.bytes)
-        };
-        let limit = if control {
-            MAX_CONTROL_REQUEST_BYTES
-        } else {
-            CONNECTION_REQUEST_BYTES
-        };
-        if bytes > limit {
-            return Err(mpsc::error::TrySendError::Full(request));
-        }
-        let Ok(credit) = Arc::clone(budget).try_acquire_many_owned(bytes.max(1) as u32) else {
-            return Err(mpsc::error::TrySendError::Full(request));
-        };
-        slot.send(QueuedConnectionRequest { request, _credit: credit });
-        Ok(())
-    }
 }
 
 impl ConnectionState {
@@ -139,42 +70,6 @@ impl ConnectionState {
             request_ingress: None,
             disconnect: CancellationToken::new(),
         }
-    }
-}
-
-pub(crate) struct OutboundNotificationOptOuts {
-    methods: RwLock<HashSet<String>>,
-    has_any: AtomicBool,
-}
-
-impl OutboundNotificationOptOuts {
-    pub(crate) fn new(methods: HashSet<String>) -> Self {
-        let has_any = !methods.is_empty();
-        Self {
-            methods: RwLock::new(methods),
-            has_any: AtomicBool::new(has_any),
-        }
-    }
-
-    pub(crate) fn replace(&self, methods: HashSet<String>) -> bool {
-        let Ok(mut current) = self.methods.write() else {
-            return false;
-        };
-        let has_any = !methods.is_empty();
-        *current = methods;
-        self.has_any.store(has_any, Ordering::Release);
-        true
-    }
-
-    fn has_any(&self) -> bool {
-        self.has_any.load(Ordering::Acquire)
-    }
-
-    fn contains(&self, method: &str) -> Option<bool> {
-        self.methods
-            .read()
-            .ok()
-            .map(|methods| methods.contains(method))
     }
 }
 
@@ -328,46 +223,6 @@ impl Drop for OutboundConnectionState {
     }
 }
 
-fn should_skip_notification_for_connection(
-    connection_state: &OutboundConnectionState,
-    message: &OutgoingMessage,
-) -> bool {
-    should_skip_notification(
-        &connection_state.experimental_api_enabled,
-        &connection_state.opted_out_notification_methods,
-        message,
-    )
-}
-
-fn should_skip_notification(
-    experimental_api_enabled: &AtomicBool,
-    opted_out_notification_methods: &OutboundNotificationOptOuts,
-    message: &OutgoingMessage,
-) -> bool {
-    match message {
-        OutgoingMessage::AppServerNotification(notification) => {
-            if notification.experimental_reason().is_some()
-                && !experimental_api_enabled.load(Ordering::Acquire)
-            {
-                return true;
-            }
-            // The common case is an empty set. Check its lock-free summary before taking the
-            // lock or rendering the method name, which allocates for every stream delta.
-            if !opted_out_notification_methods.has_any() {
-                return false;
-            }
-            let method = notification.to_string();
-            let Some(contains_method) = opted_out_notification_methods.contains(method.as_str())
-            else {
-                warn!("failed to read outbound opted-out notifications");
-                return false;
-            };
-            contains_method
-        }
-        _ => false,
-    }
-}
-
 fn disconnect_connection(
     connections: &mut HashMap<ConnectionId, OutboundConnectionState>,
     connection_id: ConnectionId,
@@ -471,36 +326,6 @@ async fn send_message_to_connection(
     }
 }
 
-fn filter_outgoing_message_for_connection(
-    connection_state: &OutboundConnectionState,
-    message: OutgoingMessage,
-) -> OutgoingMessage {
-    let experimental_api_enabled = connection_state
-        .experimental_api_enabled
-        .load(Ordering::Acquire);
-    match message {
-        OutgoingMessage::AppServerNotification(ServerNotification::ThreadStarted(mut notification))
-            if !experimental_api_enabled =>
-        {
-            notification.thread.extra = None;
-            OutgoingMessage::AppServerNotification(ServerNotification::ThreadStarted(notification))
-        }
-        OutgoingMessage::Request(ServerRequest::CommandExecutionRequestApproval {
-            request_id,
-            mut params,
-        }) => {
-            if !experimental_api_enabled {
-                params.strip_experimental_fields();
-            }
-            OutgoingMessage::Request(ServerRequest::CommandExecutionRequestApproval {
-                request_id,
-                params,
-            })
-        }
-        _ => message,
-    }
-}
-
 pub(crate) async fn route_outgoing_envelope(
     connections: &mut HashMap<ConnectionId, OutboundConnectionState>,
     envelope: OutgoingEnvelope,
@@ -565,4 +390,3 @@ fn target_connection_ids(
             .collect(),
     }
 }
-

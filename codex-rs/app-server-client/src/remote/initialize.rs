@@ -2,7 +2,7 @@
 
 use super::events::BudgetedRemoteEvent;
 use super::events::PendingRemoteEvents;
-use super::events::app_server_event_from_notification;
+use crate::remote::envelopes::app_server_event_from_notification;
 use super::invalid_server_request;
 use super::jsonrpc_notification_from_client_notification;
 use super::jsonrpc_request_from_client_request;

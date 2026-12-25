@@ -10,8 +10,8 @@ use super::assistant_stream::emit_streamed_assistant_text_delta;
 use super::prepared_prompt::ProviderReadOffers;
 
 use super::ordered_tool_delivery::drain_in_flight_with_buffer;
-use super::ordered_tool_delivery::hold_sampling_readiness_for_ordered_prefix;
-use super::ordered_tool_delivery::reconcile_turn_progress;
+use crate::session::turn::sample_readiness::hold_sampling_readiness_for_ordered_prefix;
+use crate::session::turn::sample_readiness::reconcile_turn_progress;
 use super::ordered_tool_delivery::start_eager_tool_future;
 use super::prepared_prompt::admit_prepared_prompt;
 use super::prepared_prompt::choose_provider_read_prompt;
@@ -72,9 +72,11 @@ use crate::turn_timing::TurnTimingGuard;
 use crate::turn_timing::record_turn_ttft_metric;
 
 use super::sampling_admission;
-use super::SamplingRequestResult;
-use super::service_tier_for_sampling;
+use crate::session::service_tier::service_tier_for_sampling;
 use super::terminal_read_delivery;
+use crate::tools::parallel::required_terminal::RequiredToolTerminal;
+use futures::FutureExt;
+use crate::session::turn::background_completions::BackgroundCommandCompletion;
 
 #[derive(Default)]
 pub(super) struct SamplingAttemptProgress {
@@ -1078,4 +1080,18 @@ pub(super) fn try_run_sampling_request<'a>(
         attempt_progress.retry_source = stream_failure_source;
         outcome
     })
+}
+
+#[derive(Debug)]
+pub(super) struct SamplingRequestResult {
+    pub(super) needs_follow_up: bool,
+    pub(super) generation_cache_warm: bool,
+    pub(super) last_agent_message: Option<String>,
+    pub(super) assistant_output: Option<FinalizedAssistantOutput>,
+    pub(super) final_message_candidate: Option<codex_protocol::protocol::AcceptedFinalMessage>,
+    pub(super) settled_state: SamplingRequestSettledState,
+    pub(super) tool_result_continuation: bool,
+    pub(super) server_end_turn_false: bool,
+    pub(super) required_tool_terminal: Option<RequiredToolTerminal>,
+    pub(super) background_completions: Vec<BackgroundCommandCompletion>,
 }

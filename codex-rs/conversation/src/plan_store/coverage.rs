@@ -1,5 +1,6 @@
-use super::host_pins::HostEdit;
-use super::DELEGATION_ID_PREFIX;
+//! Delegation custody rows from dispatch to settlement.
+
+use crate::plan_store::host_edits::HostEdit;
 use super::INVENTORY_ID_PREFIX;
 use super::InventoryDisposition;
 use super::InventoryItem;
@@ -8,13 +9,15 @@ use super::InventoryUpdate;
 use super::PlanLineage;
 use super::PlanRequirement;
 use super::PlanScopeInputs;
-use super::PlanSpawnBinding;
 use super::PlanStore;
 use super::StagedPlanUpdate;
 use codex_protocol::plan_tool::StepStatus;
 use sha2::Digest;
 use sha2::Sha256;
 use std::sync::Arc;
+use codex_agent_task_store::AssignmentId;
+use serde::Deserialize;
+use serde::Serialize;
 
 fn delegation_id(turn_id: &str, call_id: &str) -> Result<String, serde_json::Error> {
     let dispatch = serde_json::to_vec(&(turn_id, call_id))?;
@@ -324,28 +327,16 @@ impl PlanStore {
         Ok((id, StagedPlanUpdate::host(current, next, HostEdit::Delegation { settled })))
     }
 
-    /// Stage authentic steering with the existing obligation owner. The caller
-    /// appends the input and resulting plan snapshot in the same history batch.
-    pub async fn stage_steering(
-        &self,
-        inputs: PlanScopeInputs,
-    ) -> Result<Option<StagedPlanUpdate<'_>>, serde_json::Error> {
-        let current = self.current.lock().await;
-        // Steering is conversation input, not a request to create a checklist
-        // or restart a finished one. A later plan or delegation still anchors
-        // all accepted inputs for this turn via PlanScopeInputs::for_turn.
-        let Some(plan) = current.plan.as_ref() else {
-            return Ok(None);
-        };
-        if current.lineage.obligation_summary(plan).unresolved.is_empty() {
-            return Ok(None);
-        }
-        let mut next = current.clone();
-        for pin in inputs.initial_pins {
-            if let Some(source) = pin.source {
-                Arc::make_mut(&mut next.lineage).retain_input(pin.text, source)?;
-            }
-        }
-        Ok(StagedPlanUpdate::host(current, next, HostEdit::Steering))
-    }
+}
+
+pub(super) const DELEGATION_ID_PREFIX: &str = "host-delegation-";
+
+/// Host-only binding of a sender's dispatch to its assignment. Unlike a
+/// follow-up, the parent can reconcile a spawn with a corrected current attempt.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlanSpawnBinding {
+    pub sender_thread_id: String,
+    pub turn_id: String,
+    pub call_id: String,
+    pub assignment_id: AssignmentId,
 }

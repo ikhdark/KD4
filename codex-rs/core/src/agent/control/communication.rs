@@ -1,83 +1,15 @@
+//! Delivering, validating and interrupting by message, including the mailbox admission receipt.
+
 use super::*;
 use crate::agent::task_coordinator::ActiveTypedFollowup;
 use crate::agent_communication::AgentCommunicationContext;
-
-impl FollowupTurn {
-    fn lock(&self) -> std::sync::MutexGuard<'_, FollowupTurnState> {
-        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
-
-    fn track(&self, wake: &Arc<FollowupWake>) {
-        let mut state = self.lock();
-        if !state.sealed {
-            state.wakes.retain(|wake| wake.strong_count() != 0);
-            // A weak in-flight proposal lets ordinary failure remember the
-            // possibility of admission. Only fresh mail may hold/install it.
-            state.wakes.push(Arc::downgrade(wake));
-        }
-    }
-
-    pub(crate) fn has_work(&self) -> bool {
-        self.lock().wakes.iter().any(|wake| wake.strong_count() != 0)
-    }
-
-    pub(crate) fn seal(&self) -> bool {
-        !std::mem::replace(&mut self.lock().sealed, true)
-    }
-
-    pub(crate) fn started_wakes(&self) -> Vec<(ThreadId, String, Arc<FollowupWake>)> {
-        let state = self.lock();
-        debug_assert!(state.sealed);
-        state.wakes.iter().filter_map(Weak::upgrade).filter_map(|wake| {
-            let turn = wake.started_turn.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()?;
-            Some((wake.child, turn, wake))
-        }).collect()
-    }
-}
-
-impl FollowupWake {
-    pub(crate) fn new(
-        owner: Option<Arc<FollowupTurn>>,
-        registry: &Arc<AgentRegistry>,
-        parent: ThreadId,
-        child: ThreadId,
-    ) -> Arc<Self> {
-        let wake = Arc::new(Self {
-            owner,
-            registry: Arc::downgrade(registry),
-            parent,
-            child,
-            started_turn: Default::default(),
-        });
-        if let Some(owner) = &wake.owner {
-            owner.track(&wake);
-        }
-        wake
-    }
-
-    pub(crate) fn is_direct_child(&self) -> bool {
-        self.registry.upgrade().is_some_and(|registry| {
-            registry.is_direct_spawn_child(self.parent, self.child)
-        })
-    }
-
-    pub(crate) fn can_start(&self) -> bool {
-        self.owner.as_ref().is_some_and(|owner| !owner.lock().sealed)
-            && self.is_direct_child()
-    }
-
-    // Keep the guard through actual task installation and validation commit.
-    pub(crate) fn install(&self, turn_id: &str) -> Option<std::sync::MutexGuard<'_, FollowupTurnState>> {
-        let state = self.owner.as_ref()?.lock();
-        if state.sealed || !self.registry.upgrade()?.record_followup_start(self.parent, self.child)
-        {
-            return None;
-        }
-        *self.started_turn.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
-            Some(turn_id.to_owned());
-        Some(state)
-    }
-}
+use codex_protocol::ThreadId;
+use crate::agent::registry::AgentRegistry;
+use crate::agent::task_coordinator::AgentTaskCoordinator;
+use crate::agent::task_coordinator::TypedFollowupAttempt;
+use std::sync::Arc;
+use std::sync::Weak;
+use super::followup_wake::FollowupWake;
 
 impl std::fmt::Debug for MailboxTaskMessage {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -360,4 +292,16 @@ fn last_task_message_from_communication(communication: &InterAgentCommunication)
 
 fn non_empty_task_message(message: String) -> Option<String> {
     (!message.is_empty()).then_some(message)
+}
+
+pub(crate) const ANCESTOR_PROGRESS_REFUSAL: &str = "Sub-agents report to ancestors only at the end. Finish with one final answer, including any blockers; the host delivers the terminal result automatically. This progress message was not queued.";
+
+/// Receiver-owned admission effects. An absent effect preserves the preview;
+/// an effect with no preview explicitly clears it (including encrypted input).
+pub(crate) struct MailboxTaskMessage {
+    registry: Weak<AgentRegistry>,
+    thread_id: ThreadId,
+    preview: Option<String>,
+    followup_wake: Option<Arc<FollowupWake>>,
+    typed_followup: Option<(TypedFollowupAttempt, AgentTaskCoordinator)>,
 }

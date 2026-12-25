@@ -8,7 +8,6 @@ use codex_agent_task_store::WakeEvent;
 use codex_agent_task_store::WakeRead;
 use codex_tools::builtin_specs::WaitAgentTimeoutOptions;
 use codex_tools::builtin_specs::create_wait_agent_tool_v2;
-use codex_agent_task_store::MAX_WAKE_EVENTS_PER_READ;
 use codex_agent_task_store::MAX_WAKE_EVENTS_PER_ROOT;
 use codex_agent_task_store::WakeEventId;
 use codex_protocol::protocol::DeterministicContinuationClass;
@@ -16,14 +15,15 @@ use codex_protocol::protocol::DeterministicContinuationHostAction;
 use codex_protocol::protocol::TurnTimingDeterministicContinuationReceipt;
 use codex_tools::ToolSpec;
 use serde_json::json;
-use sha2::Digest;
-use sha2::Sha256;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::time::Instant;
 
 mod activity;
+mod arguments;
 mod authority;
+mod continuation;
+mod delivery;
 mod receipt_batch;
 mod receivers;
 mod result;
@@ -68,10 +68,12 @@ use wake_pages::WakePageAcceptance;
 use wake_pages::prove_durable_forward_progress;
 use wake_pages::read_next_wake_page;
 use wake_pages::wake_assignment_ids;
+use arguments::WaitArgs;
+use continuation::MAX_WAKE_EVENT_DRAIN_PAGES;
+use continuation::sha256_text;
+use delivery::PendingWakeArtifact;
 
 const WAIT_TRACE_TARGET: &str = module_path!();
-const MAX_WAKE_EVENT_DRAIN_PAGES: usize =
-    MAX_WAKE_EVENTS_PER_ROOT.div_ceil(MAX_WAKE_EVENTS_PER_READ);
 const SELECTED_TARGET_RESOLUTIONS: usize = 8;
 
 #[derive(Default)]
@@ -1215,63 +1217,6 @@ impl Handler {
     }
 }
 
-// A wait may stop observing capture while artifact I/O is still in
-// progress. Keep a guard in the tracked producer and its returned value so
-// a deadline or forced abort cannot strand an unpublished artifact.
-struct PendingWakeArtifact {
-    artifact: crate::tools::command_output_artifact::CanonicalOutputArtifact,
-    cleanup: Option<(tokio_util::task::TaskTracker, std::path::PathBuf, String)>,
-}
-
-impl PendingWakeArtifact {
-    async fn capture(
-        session: &crate::session::session::Session,
-        home: &std::path::Path,
-        canonical: codex_tools::CanonicalToolResult,
-    ) -> Result<Self, tokio::sync::oneshot::error::RecvError> {
-        let tracker = session.terminal_tasks.clone();
-        let home = home.to_path_buf();
-        let thread_id = session.thread_id.to_string();
-        let (captured, receipt) = tokio::sync::oneshot::channel();
-        session.terminal_tasks.spawn(async move {
-            let artifact = crate::tools::command_output_artifact::create_durable_recovery_artifact(
-                &home, &thread_id, &canonical,
-            ).await;
-            // If the receiver is gone, drop the guard before this producer
-            // leaves the tracker so shutdown also owns the cleanup.
-            let _ = captured.send(Self { artifact, cleanup: Some((tracker, home, thread_id)) });
-        });
-        receipt.await
-    }
-
-    fn retain(&mut self) {
-        self.cleanup = None;
-    }
-}
-
-impl Drop for PendingWakeArtifact {
-    fn drop(&mut self) {
-        if !self.artifact.complete {
-            return;
-        }
-        if let Some((tracker, home, thread_id)) = self.cleanup.take()
-            && let Some(id) = self.artifact.id
-        {
-            tracker.spawn(async move {
-                if let Err(error) = crate::tools::command_output_artifact::release_unpublished_durable_receipt_artifact(
-                    &home, &thread_id, id,
-                ).await {
-                    tracing::warn!(%error, "wait_agent abandoned delivery cleanup failed");
-                }
-            });
-        }
-    }
-}
-
-fn sha256_text(value: &str) -> String {
-    hex::encode(Sha256::digest(value.as_bytes()))
-}
-
 impl CoreToolRuntime for Handler {
     fn delegates_workspace_admission(&self) -> bool {
         // AgentControl and the task store own event waiting and cursor commits.
@@ -1291,26 +1236,4 @@ impl CoreToolRuntime for Handler {
     fn matches_kind(&self, payload: &ToolPayload) -> bool {
         matches!(payload, ToolPayload::Function { .. })
     }
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct WaitArgs {
-    acceptance: Option<Vec<codex_agent_task_store::AcceptanceTarget>>,
-    acceptance_cursor: Option<String>,
-    targets: Option<Vec<String>>,
-    completion_mode: Option<crate::agent::control::completion::CompletionMode>,
-    #[serde(default)]
-    mailbox_only: bool,
-    #[serde(default)]
-    dependencies_only: bool,
-    dependency_cursor: Option<String>,
-    timeout_ms: Option<i64>,
-    cursor: Option<String>,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct AuthoritativeWaitSnapshot {
-    pub(crate) owner: String,
-    pub(crate) state_revision: String,
 }

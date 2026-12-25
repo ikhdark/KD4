@@ -10,11 +10,11 @@ use super::bounded_warnings;
 #[cfg(windows)]
 use super::check_inspection_argv;
 use super::repository_root;
-use crate::historical::read_git;
-use crate::historical::read_git_command;
-use crate::historical::relative_git_paths;
-use crate::historical::spawn_git_read;
-use crate::historical::valid_oid;
+use crate::operations::read::read_git;
+use crate::operations::read::read_git_command;
+use crate::git_path::relative_git_paths;
+use crate::operations::read::spawn_git_read;
+use crate::revision::valid_oid;
 use crate::operations::GitCommandControl;
 
 #[derive(Serialize)]

@@ -2,7 +2,7 @@ use crate::decision::Decision;
 use crate::error::Error;
 use crate::error::Result;
 use crate::executable_name::executable_lookup_key;
-use crate::rule::NetworkRule;
+use crate::network_rule::NetworkRule;
 use crate::rule::PatternToken;
 use crate::rule::PrefixPattern;
 use crate::rule::PrefixRule;

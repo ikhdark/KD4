@@ -1,29 +1,24 @@
-use super::APPROVED_PLAN_ID_PREFIX;
+//! Inventory rows: identity, retained binding and disposition admission.
+
+mod views;
+
 use super::DELEGATION_ID_PREFIX;
-use super::PLAN_LINEAGE_GAP_TEXT;
-use super::mapped_requirement_ids;
-use super::INVENTORY_ID_PREFIX;
-use super::InventoryDisposition;
-use super::InventoryDispositionUpdate;
-use super::InventoryEntry;
-use super::InventoryItem;
 use super::InventoryStatus;
-use super::InventoryUpdate;
 use super::PlanLineage;
 use super::PlanRequirement;
 use super::PlanValidationEvidence;
 use super::PlanValidationReceipt;
-use super::WorkerEvidenceRequirement;
-use codex_agent_task_store::FollowupStatus;
 use codex_agent_task_store::PlanWorkerProofTarget;
 use codex_agent_task_store::VerifiedPlanWorkerProof;
 use codex_protocol::plan_tool::StepStatus;
-use codex_protocol::plan_tool::pending::{Kind, NextOperation, Owner};
 use codex_protocol::validation::ValidationTerminalStatus;
-use codex_verification::assurance::EvidenceScope;
 use std::collections::BTreeMap;
-use std::collections::BTreeSet;
 use std::collections::HashSet;
+use codex_agent_task_store::AssignmentId;
+use serde::Deserialize;
+use serde::Serialize;
+use super::coverage::PlanSpawnBinding;
+use super::inventory;
 
 // The plan ledger predates the distinct check result. Keep its durable
 // spelling (and therefore previous checkpoint digests), but expose the
@@ -80,32 +75,6 @@ impl InventoryItem {
         }
     }
 
-    /// Direct, compact, pending and conflict receipts must agree, including
-    /// after replay. Never derive authority from requirement or evidence prose.
-    pub(super) fn display_disposition(
-        &self,
-        id: &str,
-        disposition: &InventoryDisposition,
-    ) -> (serde_json::Value, EvidenceScope) {
-        use serde_json::json;
-        if !disposition.status.closes() {
-            return (json!(disposition.status), EvidenceScope::ReportOnly);
-        }
-        match self.retained_binding(disposition) {
-            RetainedBinding::Check { .. } =>
-                (json!(ValidationTerminalStatus::Succeeded), EvidenceScope::CheckOnly),
-            RetainedBinding::Source(_) =>
-                (json!(disposition.status), EvidenceScope::SourceAcquisition),
-            RetainedBinding::Invalid =>
-                (json!(InventoryStatus::Unverified), EvidenceScope::ReportOnly),
-            RetainedBinding::Unbound if self.unlaunched =>
-                (json!(StepStatus::Completed), EvidenceScope::NotLaunched),
-            RetainedBinding::Unbound if self.native_followup || self.spawn.is_some()
-                || id.strip_prefix(INVENTORY_ID_PREFIX).is_some_and(|key| key.starts_with(DELEGATION_ID_PREFIX)) =>
-                (json!(StepStatus::Completed), EvidenceScope::DeliveryOnly),
-            RetainedBinding::Unbound => (json!(disposition.status), EvidenceScope::ReportOnly),
-        }
-    }
 }
 
 impl WorkerEvidenceRequirement {
@@ -164,86 +133,6 @@ impl PlanLineage {
             .filter(|id| id.starts_with(DELEGATION_ID_PREFIX)).collect()
     }
 
-    /// Receipt-only guidance for an exhausted checklist, including a pin- or
-    /// inventory-only plan. Never treat absence of a row as proof of completion.
-    pub fn pending_with_followups(
-        &self,
-        unresolved: &[String],
-        followups: Option<&BTreeMap<String, FollowupStatus>>,
-    ) -> BTreeMap<String, serde_json::Value> {
-        let mapped = mapped_requirement_ids(&self.step_requirements);
-        unresolved.iter().map(|id| {
-            let Some(row) = self.requirements.get(id) else {
-                return (id.clone(), serde_json::json!({
-                    "kind": Kind::Lineage, "owner": Owner::PlanStore, "source": null,
-                    "required_evidence": PLAN_LINEAGE_GAP_TEXT, "next_operation": NextOperation::RecoverHistory,
-                }));
-            };
-            let detail = if let Some(item) = &row.inventory {
-                // Keep the qualified obligation ID as the disposition key:
-                // external IDs can themselves start with "inventory:".
-                let external = id.strip_prefix(INVENTORY_ID_PREFIX).unwrap_or(id);
-                let mut detail = self.render_inventory_row(id, row, item);
-                let followup = followups.and_then(|rows| rows.get(external));
-                let (kind, owner, evidence, operation) = if item.native_followup || followup.is_some() {
-                    let followup = followup.filter(|status| status.observed());
-                    let (evidence, operation) = match followup {
-                        Some(status) if status.requires_handoff() => (
-                            "Original follow-up cannot settle by waiting. Report the open dispatch and reconcile remaining work separately; successor work cannot certify this attempt.",
-                            NextOperation::ReportGap,
-                        ),
-                        Some(status) if status.needs_gate_review() => (
-                            "Inspect the exact completed attempt and decide the gates listed in pending_gates before native settlement.",
-                            NextOperation::ReviewGates,
-                        ),
-                        Some(_) => ("exact native follow-up settlement", NextOperation::AwaitOwner),
-                        None => ("native follow-up status unavailable; recover the original dispatch", NextOperation::RecoverHistory),
-                    };
-                    if let Some(status) = followup {
-                        detail["followup"] = serde_json::json!(status);
-                    }
-                    let owner = if operation == NextOperation::ReviewGates { Owner::Parent } else { Owner::NativeFollowup };
-                    (Kind::Delegation, owner, evidence, operation)
-                } else if external.starts_with(DELEGATION_ID_PREFIX) && followups.is_none() {
-                    (Kind::Delegation, Owner::PlanStore, "dispatch ownership unavailable; recover the original dispatch", NextOperation::RecoverHistory)
-                } else if external.starts_with(DELEGATION_ID_PREFIX) {
-                    (Kind::Delegation, Owner::Parent, "reconcile assigned and remaining work; native follow-ups require owner settlement", NextOperation::InventoryDispositions)
-                } else if item.validation_argv.is_some() {
-                    (Kind::Inventory, Owner::Agent, "succeeded with matching validation_receipt_id for this check only, not behavioral verification", NextOperation::InventoryDispositions)
-                } else if item.worker_evidence.is_some() {
-                    (Kind::Inventory, Owner::Agent, "verified with matching worker_proof for source acquisition only", NextOperation::InventoryDispositions)
-                } else {
-                    (Kind::Inventory, Owner::Agent, "verified or no_defect with evidence", NextOperation::InventoryDispositions)
-                };
-                detail["kind"] = serde_json::json!(kind);
-                detail["owner"] = serde_json::json!(owner);
-                detail["source"] = external.into();
-                detail["required_evidence"] = evidence.into();
-                detail["next_operation"] = serde_json::json!(operation);
-                detail
-            } else {
-                let kind = if id.starts_with(APPROVED_PLAN_ID_PREFIX) {
-                    Kind::ApprovedPlan
-                } else if row.source.is_some() {
-                    Kind::Pin
-                } else {
-                    Kind::Checklist
-                };
-                let operation = if kind == Kind::Pin || mapped.contains(id.as_str()) {
-                    NextOperation::Resolve
-                } else {
-                    NextOperation::PlanContinues
-                };
-                serde_json::json!({
-                    "kind": kind, "owner": Owner::Agent, "source": row.source, "requirement": row.text,
-                    "required_evidence": "completed requirement and all mapped descendants",
-                    "next_operation": operation,
-                })
-            };
-            (id.clone(), detail)
-        }).collect()
-    }
-
     pub(super) fn completed_validation_receipts(&self) -> impl Iterator<Item = PlanValidationReceipt> {
         self.requirements.iter().filter_map(|(id, requirement)| {
             let item = requirement.inventory.as_ref()?;
@@ -263,56 +152,6 @@ impl PlanLineage {
                 obligation_id: id.clone(), requirement: requirement.text.clone(), evidence,
             })
         })
-    }
-
-    /// Inventory rows are independent of the checklist and returned by exact external ID.
-    pub fn inventory(&self) -> BTreeMap<&str, serde_json::Value> {
-        self.requirements
-            .iter()
-            .filter_map(|(id, requirement)| {
-                let item = requirement.inventory.as_ref()?;
-                let external_id = id.strip_prefix(INVENTORY_ID_PREFIX)?;
-                Some((external_id, self.render_inventory_row(id, requirement, item)))
-            })
-            .collect()
-    }
-
-    /// Select the rows for a targeted direct receipt before rendering their evidence.
-    /// The boolean is true only when at least one real inventory row was omitted.
-    pub fn direct_inventory(
-        &self,
-        required: &BTreeSet<String>,
-        dispositions: &BTreeSet<String>,
-    ) -> (BTreeMap<&str, serde_json::Value>, bool) {
-        // An empty status selection must still recover host delegation coverage.
-        if required.is_empty()
-            && dispositions.is_empty()
-            && self
-                .inventory_entries(&format!("{INVENTORY_ID_PREFIX}{DELEGATION_ID_PREFIX}"))
-                .next()
-                .is_some()
-        {
-            return (self.inventory(), false);
-        }
-
-        let targets = required.iter().map(|id| self.inventory_entry(id))
-            .chain(dispositions.iter().map(|id| {
-                Self::qualified_inventory_entry(&self.requirements, id)
-                    .or_else(|| self.inventory_entry(id))
-            }));
-        let mut selected = BTreeMap::new();
-        for (id, requirement, item) in targets.flatten() {
-            selected
-                .entry(Self::inventory_external_id(id))
-                .or_insert_with(|| self.render_inventory_row(id, requirement, item));
-        }
-        // The selected rows are distinct members of the full view. Look only
-        // for one more inventory row, rather than counting the whole history.
-        let omitted = self
-            .inventory_entries(INVENTORY_ID_PREFIX)
-            .nth(selected.len())
-            .is_some();
-        (selected, omitted)
     }
 
     fn inventory_entries<'a>(
@@ -338,36 +177,6 @@ impl PlanLineage {
     fn inventory_external_id(id: &str) -> &str {
         // Inventory iterators and lookups only return keys with this prefix.
         &id[INVENTORY_ID_PREFIX.len()..]
-    }
-
-    fn render_inventory_row(
-        &self,
-        id: &str,
-        requirement: &PlanRequirement,
-        item: &InventoryItem,
-    ) -> serde_json::Value {
-        let mut row = serde_json::json!({"requirement": requirement.text});
-        if item.native_followup {
-            row["native_followup"] = serde_json::Value::Bool(true);
-        }
-        if let Some(identity) = &item.validation_argv {
-            row["validation_argv"] = serde_json::json!(identity);
-        }
-        if let Some(requirement) = &item.worker_evidence {
-            row["worker_evidence"] = serde_json::json!(requirement);
-        }
-        if let Some(reference) = self.authorized_supersession(id) {
-            row["disposition"] = serde_json::json!({
-                "status": super::lineage::RequirementState::Superseded,
-                "evidence": requirement.superseded_reason, "source": reference["source"],
-            });
-        } else if let Some(disposition) = &item.disposition {
-            let (status, scope) = item.display_disposition(id, disposition);
-            row["disposition"] = serde_json::json!(disposition);
-            row["disposition"]["status"] = status;
-            row["disposition"]["evidence_scope"] = serde_json::json!(scope);
-        }
-        row
     }
 
     // A qualified name wins only if it denotes an actual inventory row.
@@ -504,4 +313,72 @@ impl PlanLineage {
         }
         Ok(())
     }
+}
+
+pub(super) const INVENTORY_ID_PREFIX: &str = "inventory:";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct WorkerEvidenceRequirement {
+    assignment_id: AssignmentId,
+    criterion_id: String,
+    requirement: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct InventoryItem {
+    // The typed follow-up owner, not model-supplied inventory evidence,
+    // settles this row. Persist before accepting the mailbox side effect.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(super) native_followup: bool,
+    /// Set only by the dispatch owner, never by an inventory disposition.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(super) unlaunched: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) spawn: Option<PlanSpawnBinding>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) disposition: Option<InventoryDisposition>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) validation_argv: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) worker_evidence: Option<WorkerEvidenceRequirement>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct InventoryDisposition {
+    pub(super) status: InventoryStatus,
+    pub(super) evidence: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) validation_receipt_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) worker_proof: Option<VerifiedPlanWorkerProof>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct InventoryUpdate {
+    #[serde(default)]
+    pub(super) required: Vec<InventoryEntry>,
+    #[serde(default)]
+    pub(super) dispositions: Vec<InventoryDispositionUpdate>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct InventoryEntry {
+    pub(super) id: String,
+    requirement: String,
+    validation_argv: Option<Vec<String>>,
+    worker_evidence: Option<WorkerEvidenceRequirement>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct InventoryDispositionUpdate {
+    pub(super) id: String,
+    pub(super) status: inventory::DispositionStatus,
+    evidence: String,
+    validation_receipt_id: Option<String>,
+    worker_proof: Option<PlanWorkerProofTarget>,
 }

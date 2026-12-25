@@ -10,7 +10,6 @@ use codex_tools::ToolOutput;
 use codex_tools::ToolPayload;
 
 use super::function_tool_response;
-use super::failed_patch_text;
 
 pub struct ApplyPatchToolOutput {
     pub text: String,
@@ -562,5 +561,14 @@ impl ToolOutput for ApplyPatchToolOutput {
 
     fn code_mode_result(&self, _payload: &ToolPayload) -> JsonValue {
         self.structured_result()
+    }
+}
+
+/// Text-only projections carry the retry receipt inline. The structured result
+/// already has it as `retry`, so embedding it in `text` too would repeat it.
+pub(crate) fn failed_patch_text(text: &str, retry: Option<&JsonValue>) -> String {
+    match retry {
+        Some(receipt) => format!("{text}\nRetained patch retry: {receipt}"),
+        None => text.to_string(),
     }
 }

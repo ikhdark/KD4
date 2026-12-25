@@ -1,5 +1,5 @@
 use super::*;
-use crate::rollout::truncation::rollback_target_turn_id;
+use crate::rollout::instruction_turns::rollback_target_turn_id;
 use codex_protocol::protocol::CompactedItem;
 use codex_protocol::protocol::ThreadRolledBackEvent;
 use std::sync::atomic::AtomicBool;

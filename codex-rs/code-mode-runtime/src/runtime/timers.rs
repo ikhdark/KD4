@@ -12,6 +12,8 @@ use super::RuntimeCommand;
 use super::RuntimeState;
 use super::module_loader::exit_requested;
 use super::value::value_to_error_text;
+use crate::runtime::timers;
+use crate::runtime::value::throw_type_error;
 
 const MAX_PENDING_TIMEOUTS_PER_CELL: usize = 128;
 
@@ -296,4 +298,34 @@ fn normalize_delay_ms(delay_ms: f64) -> u64 {
     } else {
         delay_ms.trunc().min(u64::MAX as f64) as u64
     }
+}
+
+pub(in crate::runtime) fn set_timeout_callback(
+    scope: &mut v8::PinScope<'_, '_>,
+    args: v8::FunctionCallbackArguments,
+    mut retval: v8::ReturnValue<v8::Value>,
+) {
+    let timeout_id = match timers::schedule_timeout(scope, args) {
+        Ok(Some(timeout_id)) => timeout_id,
+        Ok(None) => return,
+        Err(error_text) => {
+            throw_type_error(scope, &error_text);
+            return;
+        }
+    };
+
+    retval.set(v8::Number::new(scope, timeout_id as f64).into());
+}
+
+pub(in crate::runtime) fn clear_timeout_callback(
+    scope: &mut v8::PinScope<'_, '_>,
+    args: v8::FunctionCallbackArguments,
+    mut retval: v8::ReturnValue<v8::Value>,
+) {
+    if let Err(error_text) = timers::clear_timeout(scope, args) {
+        throw_type_error(scope, &error_text);
+        return;
+    }
+
+    retval.set(v8::undefined(scope).into());
 }

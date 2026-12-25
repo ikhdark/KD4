@@ -1,5 +1,8 @@
 //! Single socket owner: bounded ingress, guarded writes and control frames.
 
+mod ingress;
+mod pending_send;
+
 use super::WEBSOCKET_DISPATCH_ADMISSION_TIMEOUT;
 use super::errors::map_wrapped_websocket_error_event;
 use super::errors::websocket_closed_before_dispatch;
@@ -7,31 +10,34 @@ use super::errors::websocket_dispatch_outcome_unknown;
 use super::errors::websocket_response_close_error;
 use super::silence::LinkProbe;
 use crate::error::ApiError;
-use bytes::Bytes;
 use codex_client::TransportError;
 use codex_websocket_client::WebSocketConnection;
 use futures::FutureExt;
 use futures::Sink;
 use futures::Stream;
 use serde_json::Value;
-use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
-use std::task::Context;
 use std::task::Poll;
 use std::time::Duration;
-use tokio::sync::Notify;
 use tokio::sync::mpsc;
 use tokio::sync::oneshot;
 use tokio::time::Instant;
 use tokio_tungstenite::tungstenite::Error as WsError;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::error::ProtocolError;
-use tungstenite::protocol::frame::Fragment;
-use tungstenite::protocol::frame::Frame;
-use tungstenite::protocol::frame::coding::Data as OpData;
+pub(super) use ingress::StagedWsMessage;
+use ingress::WsIngressReceiver;
+use ingress::WsIngressSendError;
+use ingress::ws_ingress_channel;
+use pending_send::PendingWsSend;
+use pending_send::WsSendError;
+use pending_send::WsSendReceipt;
+
+// Child modules log under this module's path, so existing log filters keep matching.
+const LOG_TARGET: &str = module_path!();
 
 pub(super) struct WsStream {
     pub(super) retired: Arc<AtomicBool>,
@@ -62,114 +68,6 @@ const WEBSOCKET_CONTROL_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 const WEBSOCKET_PROBE_WRITE_TIMEOUT: Duration = Duration::from_secs(1);
 const WEBSOCKET_INGRESS_OVERFLOW_MESSAGE: &str =
     "responses websocket ingress queue exceeded its bounded capacity";
-/// Request text the socket task compresses in one poll before it yields.
-const WEBSOCKET_COMPRESSION_STEP_BYTES: usize = 64 * 1024;
-
-#[derive(Clone)]
-pub(super) struct StagedWsMessage {
-    pub(super) message: Message,
-    payload_bytes: usize,
-    pub(super) received_at: Instant,
-    pub(super) write_id: usize,
-}
-
-#[derive(Clone)]
-struct WsIngressSender {
-    tx: mpsc::Sender<StagedWsMessage>,
-    queued_bytes: Arc<AtomicUsize>,
-    capacity_released: Arc<Notify>,
-    max_queued_bytes: usize,
-}
-
-struct WsIngressReceiver {
-    rx: mpsc::Receiver<StagedWsMessage>,
-    queued_bytes: Arc<AtomicUsize>,
-    capacity_released: Arc<Notify>,
-}
-
-#[derive(Debug, PartialEq, Eq)]
-enum WsIngressSendError {
-    Full,
-    Closed,
-}
-
-fn ws_ingress_channel(
-    capacity: usize,
-    max_queued_bytes: usize,
-) -> (WsIngressSender, WsIngressReceiver) {
-    let (tx, rx) = mpsc::channel(capacity);
-    let queued_bytes = Arc::new(AtomicUsize::new(0));
-    let capacity_released = Arc::new(Notify::new());
-    (
-        WsIngressSender {
-            tx,
-            queued_bytes: Arc::clone(&queued_bytes),
-            capacity_released: Arc::clone(&capacity_released),
-            max_queued_bytes,
-        },
-        WsIngressReceiver {
-            rx,
-            queued_bytes,
-            capacity_released,
-        },
-    )
-}
-
-impl WsIngressSender {
-    async fn send(&self, staged: &StagedWsMessage) -> Result<(), WsIngressSendError> {
-        let payload_bytes = staged.payload_bytes;
-        if payload_bytes > self.max_queued_bytes {
-            return Err(WsIngressSendError::Full);
-        }
-        let permit = self
-            .tx
-            .reserve()
-            .await
-            .map_err(|_| WsIngressSendError::Closed)?;
-        loop {
-            // Register before checking the budget to avoid a lost wakeup.
-            let released = self.capacity_released.notified();
-            tokio::pin!(released);
-            released.as_mut().enable();
-            if self
-                .queued_bytes
-                .try_update(Ordering::AcqRel, Ordering::Acquire, |queued| {
-                    queued
-                        .checked_add(payload_bytes)
-                        .filter(|next| *next <= self.max_queued_bytes)
-                })
-                .is_ok()
-            {
-                // No await after charging the budget: cancellation cannot leak it.
-                permit.send(staged.clone());
-                return Ok(());
-            }
-            tokio::select! {
-                _ = self.tx.closed() => return Err(WsIngressSendError::Closed),
-                _ = released => {}
-            }
-        }
-    }
-}
-
-impl WsIngressReceiver {
-    async fn recv(&mut self) -> Option<StagedWsMessage> {
-        let staged = self.rx.recv().await?;
-        self.release_capacity(staged.payload_bytes);
-        Some(staged)
-    }
-
-    fn try_recv(&mut self) -> Option<StagedWsMessage> {
-        let staged = self.rx.try_recv().ok()?;
-        self.release_capacity(staged.payload_bytes);
-        Some(staged)
-    }
-
-    fn release_capacity(&self, payload_bytes: usize) {
-        self.queued_bytes.fetch_sub(payload_bytes, Ordering::AcqRel);
-        self.capacity_released.notify_waiters();
-    }
-}
 
 enum WsCommand {
     Send {
@@ -189,155 +87,6 @@ struct PendingProbePing {
     message: Option<Message>,
     /// None after the diagnostic timed out with a Ping still in the sink buffer.
     deadline: Option<Instant>,
-}
-
-/// Until the request is handed to the sink, dropping the command proves it was
-/// never sent. After the handoff, its outcome can be unknown even if the pump exits.
-struct WsSendReceipt {
-    tx_result: Option<oneshot::Sender<Result<(), WsSendError>>>,
-    telemetry: Option<Arc<dyn crate::telemetry::WebsocketTelemetry>>,
-    dispatch_started: bool,
-}
-
-impl WsSendReceipt {
-    fn is_closed(&self) -> bool {
-        self.tx_result.as_ref().is_none_or(oneshot::Sender::is_closed)
-    }
-
-    fn finish(mut self, result: Result<(), WsSendError>) {
-        self.resolve(result);
-    }
-
-    fn resolve(&mut self, result: Result<(), WsSendError>) {
-        let Some(tx_result) = self.tx_result.take() else { return };
-        // Notify before releasing the caller to retry. Even a dropped receiver
-        // cannot turn a command discarded before handoff into a provider call.
-        if matches!(&result, Err(WsSendError::NotSent | WsSendError::Admission(_)))
-            && let Some(observer) = &self.telemetry
-            && std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                observer.on_ws_request_not_sent();
-            })).is_err()
-        {
-            tracing::warn!("websocket non-send observer failed");
-        }
-        let _ = tx_result.send(result);
-    }
-}
-
-impl Drop for WsSendReceipt {
-    fn drop(&mut self) {
-        self.resolve(Err(if self.dispatch_started {
-            WsSendError::OutcomeUnknown
-        } else {
-            WsSendError::NotSent
-        }));
-    }
-}
-
-#[derive(Debug)]
-enum WsSendError {
-    Admission(String),
-    NotSent,
-    OutcomeUnknown,
-    Socket(WsError),
-}
-
-struct PendingWsSend {
-    message: Option<Message>,
-    /// A large text for a compressed connection and the offset of its next
-    /// piece. The socket joins the pieces into the one frame an unsplit send
-    /// produces, so each poll compresses a bounded amount and the peer is sent
-    /// nothing before the last piece.
-    pieces: Option<(Bytes, usize)>,
-    dispatch_guard: Option<Arc<dyn codex_http_client::RequestDispatchGuard>>,
-    receipt: WsSendReceipt,
-}
-
-impl PendingWsSend {
-    fn new(
-        message: Message,
-        compressed: bool,
-        dispatch_guard: Option<Arc<dyn codex_http_client::RequestDispatchGuard>>,
-        receipt: WsSendReceipt,
-    ) -> Self {
-        let (message, pieces) = match message {
-            Message::Text(text)
-                if compressed && text.len() > WEBSOCKET_COMPRESSION_STEP_BYTES =>
-            {
-                (None, Some((Bytes::from(text), 0)))
-            }
-            message => (Some(message), None),
-        };
-        Self { message, pieces, dispatch_guard, receipt }
-    }
-
-    fn poll(
-        &mut self,
-        cx: &mut Context<'_>,
-        mut socket: Pin<&mut WebSocketConnection>,
-        last_write_id: &AtomicUsize,
-    ) -> Poll<Result<(), WsSendError>> {
-        if !self.receipt.dispatch_started && self.receipt.is_closed() {
-            return Poll::Ready(Err(WsSendError::NotSent));
-        }
-        // Readiness can yield while draining earlier output. Keep admission until
-        // the sink is ready for the piece that can queue this request.
-        if self.pieces.is_some() || self.message.is_some() {
-            std::task::ready!(socket.as_mut().poll_ready(cx)).map_err(WsSendError::Socket)?;
-        }
-        // Earlier pieces are local compression. Admission still orders the poll
-        // that can queue the request for the peer.
-        let dispatching = self.pieces.as_ref().is_none_or(|(text, next)| {
-            text.len() - next <= WEBSOCKET_COMPRESSION_STEP_BYTES
-        });
-        let guard = if dispatching { self.dispatch_guard.take() } else { None };
-        let mut write = || {
-            if let Some((text, next)) = self.pieces.as_mut() {
-                let end = text.len().min(*next + WEBSOCKET_COMPRESSION_STEP_BYTES);
-                let last = end == text.len();
-                let piece = Frame::message_part(
-                    text.slice(*next..end),
-                    if *next == 0 { OpData::Text } else { OpData::Continue },
-                    if last { Fragment::Final } else { Fragment::More },
-                );
-                *next = end;
-                if last {
-                    self.receipt.dispatch_started = true;
-                    last_write_id.fetch_add(1, Ordering::AcqRel);
-                }
-                socket
-                    .as_mut()
-                    .start_send(Message::Frame(piece))
-                    .map_err(WsSendError::Socket)?;
-                if !last {
-                    // Let reads, control frames and other tasks run between pieces.
-                    cx.waker().wake_by_ref();
-                    return Poll::Pending;
-                }
-                self.pieces = None;
-            }
-            if let Some(message) = self.message.take() {
-                self.receipt.dispatch_started = true;
-                last_write_id.fetch_add(1, Ordering::AcqRel);
-                socket
-                    .as_mut()
-                    .start_send(message)
-                    .map_err(WsSendError::Socket)?;
-            }
-            socket.as_mut().poll_flush(cx).map_err(WsSendError::Socket)
-        };
-        if let Some(guard) = guard {
-            let mut result = Poll::Ready(Err(WsSendError::Admission(
-                "dispatch guard did not admit the operation".into(),
-            )));
-            guard
-                .admit(&mut || result = write())
-                .map_err(WsSendError::Admission)?;
-            result
-        } else {
-            write()
-        }
-    }
 }
 
 enum WsPumpEvent {

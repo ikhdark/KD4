@@ -1,12 +1,24 @@
+//! Which direct commands are known safe.
+
+mod git;
+mod ripgrep;
+
 use crate::bash::parse_shell_lc_plain_commands;
 use std::collections::HashMap;
 use std::path::Path;
 use crate::command_safety::is_dangerous_command::executable_name_lookup_key;
-use crate::git::GlobalOption;
 
 use crate::command_safety::windows_safe_commands::is_safe_command_windows;
 
 use crate::command_safety::windows_safe_commands::is_safe_powershell_words as is_safe_powershell_words_windows;
+pub use ripgrep::plain_rg_status_candidate;
+pub use ripgrep::rg_option_consumes_next;
+pub(crate) use git::is_safe_git_command;
+pub(crate) use ripgrep::RG_LONG_VALUES;
+pub(crate) use ripgrep::RG_SHORT_VALUES;
+pub(crate) use ripgrep::is_safe_ripgrep;
+use git::safe_git_args;
+use ripgrep::safe_ripgrep_args;
 
 pub fn is_known_safe_command(command: &[String]) -> bool {
     {
@@ -255,154 +267,6 @@ pub(crate) fn is_valid_sed_n_arg(arg: Option<&str>) -> bool {
     }
 }
 
-/// Inspect native options with their case-sensitive spelling and short-option values.
-pub(crate) fn is_safe_ripgrep(words: &[String]) -> bool {
-    words
-        .split_first()
-        .is_none_or(|(_, args)| safe_ripgrep_args(args))
-}
-
-fn safe_ripgrep_args(args: &[String]) -> bool {
-    // Require the configuration guard in the first option position: no
-    // preceding switch can consume it as its value.
-    let Some((guard, args)) = args.split_first() else {
-        return false;
-    };
-    guard == "--no-config" && ripgrep_options_without_transforms(args)
-}
-
-/// Exit-status attribution and workspace lease sharing only, never launch
-/// admission. Attribution must independently rule out configuration in the
-/// effective child environment.
-pub fn plain_rg_status_candidate(argv: &[String]) -> bool {
-    argv.split_first().is_some_and(|(program, args)| {
-        is_bare_executable(program)
-            && executable_name_lookup_key(program).as_deref() == Some("rg")
-            && ripgrep_options_without_transforms(args)
-    })
-}
-
-// Keep status attribution, preflight, dependency tracking and display on
-// the same operand grammar. Transform admission remains a separate check.
-pub(crate) const RG_SHORT_VALUES: &str = "ABCEGMTdefgjmrt";
-pub(crate) const RG_LONG_VALUES: &[&str] = &[
-    "after-context",
-    "before-context",
-    "color",
-    "colors",
-    "context",
-    "context-separator",
-    "dfa-size-limit",
-    "encoding",
-    "engine",
-    "field-context-separator",
-    "field-match-separator",
-    "file",
-    "generate",
-    "glob",
-    "glob-not",
-    "hostname-bin",
-    "hyperlink-format",
-    "iglob",
-    "ignore-file",
-    "in",
-    "in0",
-    "max-bytes",
-    "max-columns",
-    "max-count",
-    "max-depth",
-    "max-filesize",
-    "maxdepth",
-    "path-separator",
-    "pre",
-    "pre-glob",
-    "regex-size-limit",
-    "regexp",
-    "replace",
-    "sort",
-    "sortr",
-    "threads",
-    "type",
-    "type-add",
-    "type-clear",
-    "type-not",
-];
-
-pub fn rg_option_consumes_next(arg: &str) -> bool {
-    if let Some(name) = arg.strip_prefix("--") {
-        RG_LONG_VALUES.contains(&name)
-    } else {
-        arg.len() == 2 && arg.starts_with('-') && RG_SHORT_VALUES.contains(&arg[1..])
-    }
-}
-
-fn ripgrep_options_without_transforms(args: &[String]) -> bool {
-    let mut args = args.iter();
-    while let Some(arg) = args.next() {
-        if arg == "--" {
-            break;
-        }
-        if let Some(long) = arg.strip_prefix("--") {
-            let (name, inline) = long
-                .split_once('=')
-                .map_or((long, false), |(name, _)| (name, true));
-            if matches!(name, "pre" | "hostname-bin" | "search-zip") {
-                return false;
-            }
-            if !inline && RG_LONG_VALUES.contains(&name) {
-                args.next();
-            }
-        } else if let Some(short) = arg.strip_prefix('-') {
-            let mut flags = short.chars().peekable();
-            while let Some(flag) = flags.next() {
-                if flag == 'z' {
-                    return false;
-                }
-                if RG_SHORT_VALUES.contains(flag) {
-                    if flags.peek().is_none() {
-                        args.next();
-                    }
-                    break;
-                }
-            }
-        }
-    }
-    true
-}
-
-pub(crate) fn is_safe_git_command(command: &[String]) -> bool {
-    command
-        .split_first()
-        .is_some_and(|(_, args)| safe_git_args(args))
-}
-
-fn safe_git_args(args: &[String]) -> bool {
-    let mut global = GitSafetyOptions::default();
-    let Some((subcommand_idx, subcommand)) =
-        crate::git::subcommand(args, |_, option| global.accept(option))
-    else {
-        return false;
-    };
-    if !global.no_pager {
-        return false;
-    }
-
-    let subcommand_args = &args[subcommand_idx + 1..];
-
-    match subcommand {
-        // log/show can invoke configured signature verifiers through defaults,
-        // pretty formats, and abbreviated flags. They require normal approval.
-        "diff" => {
-            global.fsmonitor_disabled
-                && global.auto_refresh_disabled
-                && git_diff_disables_helpers(subcommand_args)
-        }
-        "branch" => git_branch_is_read_only(subcommand_args),
-        "status" => global.no_optional_locks && global.fsmonitor_disabled,
-        _ => false,
-    }
-}
-
 /// Recognizes version-only probes for development tools whose documented
 /// version switch cannot execute a project task or consume another operand.
 /// Keeping this exact (two argv values, one admitted switch) is intentional:
@@ -436,73 +300,6 @@ fn is_version_switch(executable: &str, flag: &str) -> bool {
     }
 }
 
-#[derive(Default)]
-struct GitSafetyOptions {
-    no_optional_locks: bool,
-    no_pager: bool,
-    fsmonitor_disabled: bool,
-    auto_refresh_disabled: bool,
-}
-
-impl GitSafetyOptions {
-    fn accept(&mut self, option: GlobalOption<'_>) -> bool {
-        match option {
-            GlobalOption::NoOptionalLocks => self.no_optional_locks = true,
-            GlobalOption::NoPager => self.no_pager = true,
-            GlobalOption::Config("core.fsmonitor=false") => self.fsmonitor_disabled = true,
-            GlobalOption::Config("diff.autoRefreshIndex=false") => self.auto_refresh_disabled = true,
-            _ => return false,
-        }
-        true
-    }
-}
-
-fn git_diff_disables_helpers(args: &[String]) -> bool {
-    let (mut no_ext_diff, mut no_textconv) = (false, false);
-    for arg in args.iter().map(String::as_str) {
-        match arg {
-            "--" => break,
-            "--no-ext-diff" => no_ext_diff = true,
-            "--no-textconv" => no_textconv = true,
-            "--cached" | "--staged" | "--stat" | "--name-only" | "--name-status"
-            | "--patch" | "-p" | "--numstat" | "--shortstat" | "--summary" => {}
-            arg if !arg.starts_with('-') => {}
-            // The arity of other options is unproven. In particular a
-            // disabling flag could be the value of the preceding option.
-            _ => return false,
-        }
-    }
-    no_ext_diff && no_textconv
-}
-
-// Treat `git branch` as safe only when the arguments clearly indicate
-// a read-only query, not a branch mutation (create/rename/delete).
-fn git_branch_is_read_only(branch_args: &[String]) -> bool {
-    if branch_args.is_empty() {
-        // `git branch` with no additional args lists branches.
-        return true;
-    }
-
-    let mut saw_read_only_flag = false;
-    for arg in branch_args.iter().map(String::as_str) {
-        match arg {
-            "--list" | "-l" | "--show-current" | "-a" | "--all" | "-r" | "--remotes" | "-v"
-            | "-vv" | "--verbose" => {
-                saw_read_only_flag = true;
-            }
-            _ if arg.starts_with("--format=") => {
-                saw_read_only_flag = true;
-            }
-            _ => {
-                // Any other flag or positional argument may create, rename, or delete branches.
-                return false;
-            }
-        }
-    }
-
-    saw_read_only_flag
-}
-
 /// Honor a separator only when no preceding switch could have consumed it
 /// as a value. Unknown option arities retain the conservative scan.
 fn proven_option_prefix(args: &[String], no_detached_value: impl Fn(&str) -> bool) -> &[String] {
@@ -522,4 +319,3 @@ fn proven_option_prefix(args: &[String], no_detached_value: impl Fn(&str) -> boo
 /* ----------------------------------------------------------
 Example
 ---------------------------------------------------------- */
-

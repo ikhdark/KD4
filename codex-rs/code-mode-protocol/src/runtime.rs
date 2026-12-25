@@ -1,3 +1,8 @@
+//! Cell request, wait and response types with their yield frontiers.
+
+mod output_budgets;
+mod tool_deadlines;
+
 use codex_protocol::ToolName;
 use serde::Deserialize;
 use serde::Serialize;
@@ -8,6 +13,15 @@ use crate::CellState;
 use crate::CodeModeToolKind;
 use crate::FunctionCallOutputContentItem;
 use crate::ToolDefinition;
+pub use output_budgets::DEFAULT_MAX_OUTPUT_TOKENS_PER_EXEC_CALL;
+pub use output_budgets::MAX_NESTED_COMMAND_OUTPUT_TOKENS;
+pub use output_budgets::MAX_OUTPUT_TOKENS_PER_EXEC_CALL;
+pub use tool_deadlines::DEFAULT_TOOL_TIMEOUT_MS;
+pub use tool_deadlines::MAX_TOOL_TIMEOUT_MS;
+pub use tool_deadlines::NESTED_TOOL_TIMEOUT_GRACE_MS;
+pub use tool_deadlines::WORKSPACE_HANDOFF_MS;
+pub use tool_deadlines::tool_owned_timeout_with_grace;
+pub use tool_deadlines::workspace_read_admission_ms;
 
 pub const DEFAULT_EXEC_YIELD_TIME_MS: u64 = 10_000;
 /// Reserved internal wait value that asks the runtime to wake only when a cell
@@ -18,46 +32,6 @@ pub const OWNER_HELD_STATE_CHANGE_YIELD_TIME_MS: u64 = u64::MAX;
 /// The caller owns interruption; the cell actor yields after ten idle minutes
 /// without output or a nested-call completion, without terminating the cell.
 pub const OWNER_HELD_DECISION_YIELD_TIME_MS: u64 = u64::MAX - 1;
-/// Default coherent evidence-packet budget when no per-call limit is requested.
-pub const DEFAULT_MAX_OUTPUT_TOKENS_PER_EXEC_CALL: usize = 10_000;
-/// Maximum coherent evidence-packet budget accepted from an explicit request.
-/// Above the default so one round trip can carry known-bulk evidence instead
-/// of paging it across model turns; a configured `tool_output_token_limit`
-/// still lowers the effective ceiling.
-pub const MAX_OUTPUT_TOKENS_PER_EXEC_CALL: usize = 40_000;
-/// Fallback nested display budget when no owning cell budget is available.
-/// Runtime dispatch scales this reserve with the owning cell's budget, not its buffered bytes.
-pub const MAX_NESTED_COMMAND_OUTPUT_TOKENS: usize = DEFAULT_MAX_OUTPUT_TOKENS_PER_EXEC_CALL * 4 / 5;
-/// Hard deadline applied to a single nested tool call when the host supplies no
-/// per-cell default. A host-supplied default must still leave room for the
-/// longest wait its own tools can be asked to perform.
-pub const DEFAULT_TOOL_TIMEOUT_MS: u64 = 60_000;
-/// Ceiling for both the per-cell default and an explicit per-call
-/// `{timeout_ms}` override.
-pub const MAX_TOOL_TIMEOUT_MS: u64 = 30 * 60 * 1_000;
-
-/// Leave dispatch/transport time around a deadline owned by the invoked tool.
-pub const NESTED_TOOL_TIMEOUT_GRACE_MS: u64 = 15_000;
-
-/// A sibling command can hold the workspace through its full silence
-/// window. Budget for its handback, not the potentially much longer poll.
-pub const WORKSPACE_HANDOFF_MS: u64 =
-    crate::command_outcome::DEFAULT_COMMAND_STALL_TIMEOUT_MS + NESTED_TOOL_TIMEOUT_GRACE_MS;
-
-pub fn workspace_read_admission_ms(native_name: &str) -> Option<u64> {
-    matches!(native_name, "read_file" | "list_files").then_some(WORKSPACE_HANDOFF_MS)
-}
-
-pub fn tool_owned_timeout_with_grace(timeout_ms: u64) -> u64 {
-    let extended = timeout_ms.saturating_add(NESTED_TOOL_TIMEOUT_GRACE_MS);
-    if extended > MAX_TOOL_TIMEOUT_MS {
-        // The tool still enforces its deadline. Do not substitute an earlier
-        // wrapper cutoff when its wait exceeds the explicit wrapper option cap.
-        0
-    } else {
-        extended.max(DEFAULT_TOOL_TIMEOUT_MS)
-    }
-}
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct ExecuteRequest {

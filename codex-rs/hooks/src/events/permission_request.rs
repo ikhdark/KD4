@@ -11,7 +11,7 @@
 use std::path::PathBuf;
 
 use super::common;
-use super::common::DecisionOutput;
+use crate::events::run_entries::DecisionOutput;
 use crate::engine::CommandShell;
 use crate::engine::ConfiguredHandler;
 use crate::engine::ScopedRunGate;

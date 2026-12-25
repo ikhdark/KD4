@@ -1,3 +1,5 @@
+//! The task record that joins them: attempt, actor, binding, dependency and AgentTask types, plus the task_wire_enum macro.
+
 use chrono::DateTime;
 use chrono::Utc;
 use serde::Deserialize;
@@ -5,10 +7,8 @@ use serde::Serialize;
 
 use crate::AssignmentId;
 use crate::AttemptId;
-use crate::MutationEventId;
 use crate::StoreError;
 use crate::StoreResult;
-use crate::WakeEventId;
 
 // Keep persisted spellings, schema choices and metric labels on the same declaration.
 macro_rules! task_wire_enum {
@@ -33,14 +33,35 @@ macro_rules! task_wire_enum {
 mod assignment;
 pub(crate) mod delegation;
 mod evidence;
+mod gate;
+mod observation;
+mod receipt;
+mod wake;
 
 pub use assignment::*;
 pub use evidence::*;
+pub use gate::AgentGate;
+pub use gate::GateKind;
+pub use gate::GateStatus;
+pub use observation::DEFAULT_OBSERVATION_LIMIT;
+pub use observation::MAX_OBSERVATION_LIMIT;
+pub use observation::ObservationKind;
+pub use observation::RuntimeObservation;
+pub use observation::delivery_recovery_turn;
+pub use observation::parent_delivery_origin;
+pub use receipt::AgentReceipt;
+pub use receipt::AgentStatusClaim;
+pub use receipt::CriterionResult;
+pub use receipt::CriterionStatus;
+pub use receipt::DeclaredChange;
+pub use receipt::ReceiptDraft;
+pub use wake::MAX_WAKE_EVENTS_PER_READ;
+pub use wake::MAX_WAKE_EVENTS_PER_ROOT;
+pub use wake::WakeEvent;
+pub use wake::WakeRead;
+pub use wake::WakeReadStatus;
+pub(crate) use observation::DELIVERY_RECOVERY_SUFFIXES;
 
-pub const DEFAULT_OBSERVATION_LIMIT: usize = 20;
-pub const MAX_OBSERVATION_LIMIT: usize = 100;
-pub const MAX_WAKE_EVENTS_PER_ROOT: usize = 256;
-pub const MAX_WAKE_EVENTS_PER_READ: usize = 50;
 pub const MAX_BINDING_LIMIT: usize = 256;
 pub const MAX_VALIDATION_CALLS_PER_TASK: usize = 100;
 pub const DEFAULT_WORKSPACE_LEASE_SECONDS: i64 = 120;
@@ -138,207 +159,6 @@ impl TaskActor {
     }
 }
 
-task_wire_enum! {
-    #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
-    pub enum ObservationKind {
-        Accepted => "accepted",
-        Starting => "starting",
-        Reading => "reading",
-        Editing => "editing",
-        Reviewing => "reviewing",
-        Validating => "validating",
-        Blocked => "blocked",
-        ToolCall => "tool_call",
-        Mutation => "mutation",
-        GateChanged => "gate_changed",
-        ReceiptSealed => "receipt_sealed",
-        /// Provisional evidence publication, never a receipt or terminal outcome.
-        PartialResult => "partial_result",
-        /// Host-only terminal diagnostics; does not modify acceptance or sealed receipts.
-        HostCompletion => "host_completion",
-        Completed => "completed",
-        NeedsMain => "needs_main",
-        Violated => "violated",
-        Abandoned => "abandoned",
-    }
-}
-
-impl ObservationKind {
-    #[doc(hidden)]
-    pub fn is_meaningful_progress(self) -> bool {
-        matches!(
-            self,
-            Self::Reading
-                | Self::Editing
-                | Self::Reviewing
-                | Self::Validating
-                | Self::Blocked
-                | Self::ToolCall
-                | Self::Mutation
-                | Self::GateChanged
-                | Self::ReceiptSealed
-                | Self::PartialResult
-                | Self::Completed
-                | Self::NeedsMain
-                | Self::Violated
-                | Self::Abandoned
-        )
-    }
-}
-
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-pub struct RuntimeObservation {
-    /// Host scheduling metadata, never an authored acceptance claim. Unknown
-    /// future codes remain retrievable without inferring a successful result.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub execution_stop_cause: Option<String>,
-    pub event_id: MutationEventId,
-    pub wake_event_id: WakeEventId,
-    pub assignment_id: AssignmentId,
-    pub attempt_id: AttemptId,
-    pub kind: ObservationKind,
-    pub summary: String,
-    pub call_id: Option<String>,
-    pub created_at: DateTime<Utc>,
-}
-
-const PARENT_DELIVERY_SUFFIX: &str = ":parent-delivery";
-pub(crate) const DELIVERY_RECOVERY_SUFFIXES: [&str; 2] = [PARENT_DELIVERY_SUFFIX, ":result-retention"];
-
-pub fn parent_delivery_origin(turn_id: &str) -> String {
-    format!("{turn_id}{PARENT_DELIVERY_SUFFIX}")
-}
-
-/// Delivery failures are not a newer execution terminal, including old retention keys.
-pub fn delivery_recovery_turn(origin: &str) -> Option<&str> {
-    DELIVERY_RECOVERY_SUFFIXES.iter().find_map(|suffix| origin.strip_suffix(*suffix))
-}
-
-task_wire_enum! {
-    #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
-    pub enum AgentStatusClaim {
-        Completed => "completed",
-        NeedsMain => "needs_main",
-        Blocked => "blocked",
-        Failed => "failed",
-        Violated => "violated",
-        Abandoned => "abandoned",
-    }
-}
-
-impl AgentStatusClaim {
-    pub fn is_success(self) -> bool {
-        self == Self::Completed
-    }
-
-    pub(crate) fn attempt_state(self) -> AttemptState {
-        match self {
-            Self::Completed => AttemptState::Completed,
-            Self::Violated => AttemptState::Violated,
-            Self::Abandoned => AttemptState::Abandoned,
-            Self::NeedsMain | Self::Blocked | Self::Failed => AttemptState::NeedsMain,
-        }
-    }
-}
-
-task_wire_enum! {
-    #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
-    pub enum CriterionStatus {
-        Passed => "passed",
-        Failed => "failed",
-        NotRun => "not_run",
-    }
-}
-
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-pub struct CriterionResult {
-    pub criterion_id: String,
-    pub status: CriterionStatus,
-    pub evidence: Option<String>,
-    /// Narrative evidence remains readable, but does not establish execution proof.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub evidence_ref: Option<CriterionEvidenceRef>,
-}
-
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-pub struct DeclaredChange {
-    pub path: String,
-    pub summary: String,
-}
-
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-pub struct ReceiptDraft {
-    pub status: AgentStatusClaim,
-    pub summary: String,
-    pub criterion_results: Vec<CriterionResult>,
-    pub declared_changes: Vec<DeclaredChange>,
-    pub validation_call_ids: Vec<String>,
-    pub blockers: Vec<String>,
-    pub risks: Vec<String>,
-    pub next_action: Option<String>,
-    /// Host ledger, never model input: repository paths this attempt's own
-    /// patches wrote. `None` when the host cannot vouch for a complete ledger.
-    #[serde(skip)]
-    pub host_written_paths: Option<Vec<String>>,
-}
-
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-pub struct AgentReceipt {
-    pub assignment_id: AssignmentId,
-    pub attempt_id: AttemptId,
-    pub status: AgentStatusClaim,
-    /// Host admission provenance for a seal made under additive typed semantics.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub preserved_amendment_contract: Option<bool>,
-    pub summary: String,
-    pub criterion_results: Vec<CriterionResult>,
-    pub declared_changes: Vec<DeclaredChange>,
-    pub validation_call_ids: Vec<String>,
-    pub blockers: Vec<String>,
-    pub risks: Vec<String>,
-    pub next_action: Option<String>,
-    #[serde(default)]
-    pub evidence_epoch: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub dispatch_manifest_sha256: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub handoff_source_manifest: Option<crate::SourceManifest>,
-    pub sealed_at: DateTime<Utc>,
-}
-
-impl AgentReceipt {
-    /// The caller supplies its current attempt, not an exact historical lookup.
-    pub fn supports_current_contract(&self, assignment: &Assignment, current: &Attempt) -> bool {
-        self.assignment_id == assignment.assignment_id
-            && current.assignment_id == self.assignment_id
-            && current.attempt_id == self.attempt_id
-            && current.sealed_at == Some(self.sealed_at)
-            && !matches!(current.state, AttemptState::Abandoned | AttemptState::Violated)
-            && !matches!(self.status, AgentStatusClaim::Abandoned | AgentStatusClaim::Violated)
-            && (current.amendment.is_none() || self.preserved_amendment_contract == Some(true))
-    }
-
-    /// Check the immutable claim against the whole current typed contract.
-    /// Consumers that require live-evidence applicability must verify that separately.
-    pub fn completes_current_contract(&self, assignment: &Assignment, current: &Attempt) -> bool {
-        if current.state != AttemptState::Completed
-            || self.status != AgentStatusClaim::Completed
-            || !self.blockers.is_empty()
-            || !self.supports_current_contract(assignment, current)
-        {
-            return false;
-        }
-        let criteria = assignment.effective_criteria(current.amendment.as_ref());
-        !criteria.is_empty()
-            && self.criterion_results.len() == criteria.len()
-            && criteria.iter().all(|criterion| {
-                self.criterion_results.iter().any(|result| {
-                    result.criterion_id == criterion.id && result.status == CriterionStatus::Passed
-                })
-            })
-    }
-}
-
 /// Bounded result of evaluating the generic productivity deadline against owned operations.
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -359,73 +179,6 @@ pub enum NonproductiveRecovery {
         receipt: Box<AgentReceipt>,
         productivity: ProductivitySummary,
     },
-}
-
-task_wire_enum! {
-    #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
-    pub enum GateKind {
-        Risk => "risk",
-        Review => "review",
-        Verification => "verification",
-        Mutation => "mutation",
-        Ownership => "ownership",
-    }
-}
-
-impl GateKind {
-    pub(crate) const ATTEMPT_SCOPED: [Self; 2] = [Self::Review, Self::Verification];
-    // The pending-gate fence follows waiver policy, not verdict lifetime.
-    pub(crate) const WAIVABLE: [Self; 2] = [Self::Review, Self::Verification];
-
-    pub fn is_waivable(self) -> bool {
-        Self::WAIVABLE.contains(&self)
-    }
-}
-
-impl std::fmt::Display for GateKind {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            formatter,
-            "{}",
-            serde_json::to_value(self).unwrap_or_default()
-        )
-    }
-}
-
-task_wire_enum! {
-    #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
-    pub enum GateStatus {
-        Pending => "pending",
-        Passed => "passed",
-        ChangesRequested => "changes_requested",
-        Failed => "failed",
-        Waived => "waived",
-        Violated => "violated",
-    }
-}
-
-impl GateStatus {
-    pub(crate) const REJECTED: [Self; 3] = [Self::Failed, Self::ChangesRequested, Self::Violated];
-
-    pub fn is_sealed(self) -> bool {
-        self != Self::Pending
-    }
-}
-
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-pub struct AgentGate {
-    pub assignment_id: AssignmentId,
-    pub kind: GateKind,
-    pub status: GateStatus,
-    /// Only a root verdict recorded after this immutable receipt was sealed.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub sealed_receipt_attempt_id: Option<AttemptId>,
-    pub reason: String,
-    pub waiver_reason: Option<String>,
-    #[serde(default)]
-    pub evidence_epoch: u64,
-    pub updated_at: DateTime<Utc>,
-    pub sealed_at: Option<DateTime<Utc>>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -539,44 +292,4 @@ pub struct AgentTaskAuthorization {
     pub repo_root: String,
     pub root_session_id: String,
     pub current_attempt: Attempt,
-}
-
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-pub struct WakeEvent {
-    pub event_id: WakeEventId,
-    pub assignment_id: AssignmentId,
-    pub attempt_id: AttemptId,
-    pub reason: ObservationKind,
-    pub summary: String,
-    pub created_at: DateTime<Utc>,
-}
-
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-pub struct WakeRead {
-    #[serde(default)]
-    pub status: WakeReadStatus,
-    pub reason: Option<ObservationKind>,
-    pub updated_agents: Vec<WakeEvent>,
-    pub latest_event_id: Option<WakeEventId>,
-    /// Events that fell out of the retained wake stream before this read.
-    #[serde(default)]
-    pub lost_to_retention_count: u64,
-    /// Retained events after `latest_event_id` that did not fit in this page.
-    #[serde(default)]
-    pub remaining_count: u64,
-    pub truncated_count: u64,
-    pub timed_out: bool,
-}
-
-#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum WakeReadStatus {
-    /// Status was absent from a response serialized by an older producer.
-    #[default]
-    Unknown,
-    NoStream,
-    Empty,
-    EventsAvailable,
-    TimedOut,
-    Closed,
 }

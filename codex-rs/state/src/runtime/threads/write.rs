@@ -1,5 +1,3 @@
-use super::ExplicitThreadGitFields;
-use super::metadata_preview;
 use crate::model::datetime_to_epoch_millis;
 use crate::model::datetime_to_epoch_seconds;
 use crate::model::epoch_millis_to_datetime;
@@ -277,4 +275,38 @@ ON CONFLICT(id) DO UPDATE SET
         .await?;
         Ok(())
     }
+}
+
+/// Fields supplied by an explicit Git patch. A supplied NULL is a clear;
+/// an omitted field does not establish or release explicit-clear authority.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct ExplicitThreadGitFields {
+    pub sha: bool,
+    pub branch: bool,
+    pub origin_url: bool,
+}
+
+impl ExplicitThreadGitFields {
+    // Keep the bit meanings in sync with the writer's SQL and the migration.
+    pub(super) fn mask(self) -> i64 {
+        i64::from(self.sha) | (i64::from(self.branch) << 1) | (i64::from(self.origin_url) << 2)
+    }
+
+    pub(super) fn clear_mask(self, metadata: &crate::ThreadMetadata) -> i64 {
+        self.mask()
+            & Self {
+                sha: metadata.git_sha.is_none(),
+                branch: metadata.git_branch.is_none(),
+                origin_url: metadata.git_origin_url.is_none(),
+            }
+            .mask()
+    }
+}
+
+pub(super) fn metadata_preview(metadata: &crate::ThreadMetadata) -> &str {
+    metadata
+        .preview
+        .as_deref()
+        .or(metadata.first_user_message.as_deref())
+        .unwrap_or_default()
 }

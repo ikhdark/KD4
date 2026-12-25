@@ -1,3 +1,5 @@
+//! Declares the session modules and gives read access to Session's own fields.
+
 use indexmap::IndexMap;
 use std::borrow::Cow;
 use std::collections::BTreeMap;
@@ -9,7 +11,6 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
-use std::time::SystemTime;
 
 use crate::agent::AgentControl;
 use crate::agent::AgentStatus;
@@ -25,7 +26,6 @@ use crate::exec_policy::ExecPolicyManager;
 use crate::session::step_context::StepContext;
 use crate::turn_metadata::TurnMetadataState;
 use crate::turn_timing::now_unix_timestamp_ms;
-use async_channel::Receiver;
 use async_channel::Sender;
 use chrono::Local;
 use chrono::Utc;
@@ -33,8 +33,6 @@ use codex_analytics::AnalyticsEventsClient;
 use codex_context_fragments::ModelContextBudget;
 use codex_exec_server::Environment;
 use codex_exec_server::EnvironmentManager;
-use codex_extension_api::ExtensionDataInit;
-use codex_extension_api::LoadedUserInstructions;
 use codex_extension_api::PromptSlot;
 use codex_features::FEATURES;
 use codex_features::Feature;
@@ -54,8 +52,6 @@ use codex_protocol::approvals::ElicitationRequest;
 use codex_protocol::approvals::ElicitationRequestEvent;
 use codex_protocol::approvals::NetworkPolicyAmendment;
 use codex_protocol::config_types::AutoCompactTokenLimitScope;
-use codex_protocol::config_types::SERVICE_TIER_DEFAULT_REQUEST_VALUE;
-use codex_protocol::config_types::ServiceTier;
 use codex_protocol::dynamic_tools::DynamicToolOutcome;
 use codex_protocol::dynamic_tools::DynamicToolSpec;
 use codex_protocol::items::TurnItem;
@@ -76,7 +72,6 @@ use codex_protocol::protocol::ItemStartedEvent;
 use codex_protocol::protocol::RolloutItem;
 use codex_protocol::protocol::SessionSource;
 use codex_protocol::protocol::SubAgentSource;
-use codex_protocol::protocol::ThreadSource;
 use codex_protocol::protocol::TurnAbortReason;
 use codex_protocol::protocol::TurnAbortedEvent;
 use codex_protocol::protocol::TurnContextItem;
@@ -97,8 +92,6 @@ use codex_thread_store::LocalThreadStore;
 use codex_thread_store::ResumeThreadParams;
 use codex_thread_store::ThreadPersistenceMetadata;
 use codex_utils_path_uri::PathUri;
-use futures::future::BoxFuture;
-use futures::future::Shared;
 use futures::prelude::*;
 use futures::stream::FuturesOrdered;
 use rmcp::model::RequestId;
@@ -111,31 +104,6 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
-pub(crate) struct DurableHistoryCommitInFlight {
-    session: Arc<Session>,
-}
-
-impl DurableHistoryCommitInFlight {
-    pub(crate) fn begin(session: &Arc<Session>) -> Self {
-        session
-            .durable_history_commits_in_flight
-            .fetch_add(1, Ordering::AcqRel);
-        Self {
-            session: Arc::clone(session),
-        }
-    }
-}
-
-impl Drop for DurableHistoryCommitInFlight {
-    fn drop(&mut self) {
-        self.session
-            .durable_history_commits_in_flight
-            .fetch_sub(1, Ordering::AcqRel);
-        self.session
-            .durable_history_commits_changed
-            .notify_waiters();
-    }
-}
 use toml::Value as TomlValue;
 use tracing::Instrument;
 use tracing::debug;
@@ -206,11 +174,25 @@ pub(crate) mod turn_context;
 pub(crate) mod turn_execution;
 mod input_receipts;
 mod world_state;
+mod turn_failure;
+mod service_tier;
+mod codex_handle;
+mod durable_commit_custody;
+mod subagent_start_analytics;
+mod hooks_for_config;
+mod tool_history_startup;
+mod compaction_pins;
+mod context_sources;
+mod response_diagnostics;
+mod rate_limits;
+mod user_message;
+mod dynamic_tool_events;
+mod received_agent_mail;
 pub(crate) use self::approvals::PendingApproval;
 pub(crate) use self::context_update::PreparedContextUpdate;
 pub(crate) use self::item_events::BackgroundCommandAppendReceipt;
-use self::settings::build_hooks_for_config;
-pub(crate) use self::spawn::emit_subagent_session_started;
+use crate::session::hooks_for_config::build_hooks_for_config;
+pub(crate) use crate::session::subagent_start_analytics::emit_subagent_session_started;
 use self::startup_history::StartupRolloutFacts;
 use self::startup_history::thread_title_from_thread_store;
 pub(crate) use self::submission_admission::MailboxAdmission;
@@ -231,21 +213,26 @@ pub(crate) use self::mcp_runtime::McpManagerLifecycle;
 pub use self::mcp_runtime::McpRuntimeSnapshot;
 pub(crate) use self::rollout_reconstruction::is_plan_reconstruction_notice;
 pub(crate) use self::rollout_reconstruction::is_unified_exec_resume_invalidation;
-use self::session::AppServerClientMetadata;
 pub(crate) use self::session::Session;
 use self::session::SessionConfiguration;
 pub(crate) use self::session::SessionSettingsUpdate;
 use self::turn_context::TurnContext;
+pub use codex_handle::Codex;
+pub use codex_handle::CodexSpawnOk;
+pub(crate) use codex_handle::SessionLoopTermination;
+pub(crate) use codex_handle::ShutdownObservation;
+pub(crate) use codex_handle::session_loop_termination_from_handle;
+pub(crate) use durable_commit_custody::DurableHistoryCommitInFlight;
+pub(crate) use service_tier::get_service_tier;
+pub(crate) use settings::ThreadSettingsUpdateError;
+pub(crate) use spawn::CodexSpawnArgs;
+use context_projection::InitialContextBuild;
+use service_tier::unsupported_service_tier_warning;
+
+// Child modules log under this module's path, so existing log filters keep matching.
+const LOG_TARGET: &str = module_path!();
 
 pub(super) const EXTENSION_CONTEXT_CONTRIBUTOR_TIMEOUT: Duration = Duration::from_secs(5);
-
-struct InitialContextBuild {
-    full_context_required: bool,
-    items: Vec<ResponseItem>,
-    turn_context_items: Vec<ResponseItem>,
-    world_state_snapshot: WorldStateSnapshot,
-    fragment_digests: Vec<ContextFragmentDigest>,
-}
 
 pub(crate) fn active_turn_has_other_id(active: &crate::state::ActiveTurn, turn_id: &str) -> bool {
     active
@@ -319,319 +306,10 @@ use codex_protocol::protocol::WarningEvent;
 use codex_protocol::user_input::UserInput;
 use codex_utils_absolute_path::AbsolutePathBuf;
 
-/// The high-level interface to the Codex system.
-/// It operates as a queue pair where you send submissions and receive events.
-pub struct Codex {
-    pub(crate) tx_sub: Sender<QueuedSubmission>,
-    pub(crate) rx_event: Receiver<Event>,
-    // Last known status of the agent.
-    pub(crate) agent_status: watch::Receiver<AgentStatus>,
-    pub(crate) session: Arc<Session>,
-    // Shared future for the background submission loop completion so multiple
-    // callers can wait for shutdown.
-    pub(crate) session_loop_termination: SessionLoopTermination,
-}
-
-pub(crate) type SessionLoopTermination = Shared<BoxFuture<'static, Result<(), &'static str>>>;
-
-/// Reports the loop's bounded shutdown observation, not proof of retirement.
-/// A deadline is superseded by a positive receipt; a real failure is not.
-#[derive(Clone)]
-pub(crate) enum ShutdownObservation {
-    Complete,
-    Pending(&'static str),
-    Failed(String),
-}
-
-/// Wrapper returned by [`Codex::spawn`] containing the spawned [`Codex`] and
-/// the unique session id.
-pub struct CodexSpawnOk {
-    pub codex: Codex,
-    pub thread_id: ThreadId,
-}
-
-pub(crate) struct CodexSpawnArgs {
-    pub(crate) config: Config,
-    pub(crate) user_instructions: LoadedUserInstructions,
-    pub(crate) installation_id: String,
-    pub(crate) auth_manager: Arc<AuthManager>,
-    pub(crate) models_manager: SharedModelsManager,
-    pub(crate) environment_manager: Arc<EnvironmentManager>,
-    pub(crate) plugins_manager: Arc<PluginsManager>,
-    pub(crate) mcp_manager: Arc<McpManager>,
-    pub(crate) code_mode_session_provider: Arc<dyn codex_code_mode::CodeModeSessionProvider>,
-    pub(crate) extensions: Arc<codex_extension_api::ExtensionRegistry<crate::config::Config>>,
-    pub(crate) conversation_history: InitialHistory,
-    pub(crate) session_source: SessionSource,
-    pub(crate) forked_from_thread_id: Option<ThreadId>,
-    pub(crate) parent_thread_id: Option<ThreadId>,
-    pub(crate) thread_source: Option<ThreadSource>,
-    pub(crate) originator: String,
-    pub(crate) agent_control: AgentControl,
-    pub(crate) dynamic_tools: Vec<DynamicToolSpec>,
-    pub(crate) metrics_service_name: Option<String>,
-    pub(crate) inherited_exec_policy: Option<Arc<ExecPolicyManager>>,
-    pub(crate) inherited_environments: Option<TurnEnvironmentSnapshot>,
-    pub(crate) parent_trace: Option<W3cTraceContext>,
-    pub(crate) thread_extension_init: ExtensionDataInit,
-    pub(crate) supports_openai_form_elicitation: bool,
-    pub(crate) analytics_events_client: Option<AnalyticsEventsClient>,
-    pub(crate) thread_store: Arc<LocalThreadStore>,
-    pub(crate) attestation_provider: Option<Arc<dyn AttestationProvider>>,
-}
-
 pub(crate) const INITIAL_SUBMIT_ID: &str = "";
 pub(crate) const SUBMISSION_CHANNEL_CAPACITY: usize = 512;
 
-impl Codex {
-    pub(crate) async fn request_shutdown(&self) -> CodexResult<()> {
-        match self.submit(Op::Shutdown).await {
-            Ok(_) => {}
-            Err(CodexErr::InternalAgentDied) => {}
-            Err(err) => return Err(err),
-        }
-        Ok(())
-    }
-
-    pub(crate) fn submission_loop_termination(&self) -> SessionLoopTermination {
-        self.session.submission_loop_termination.get()
-            .unwrap_or_else(|| unreachable!("published Codex has a submission loop"))
-            .clone()
-    }
-
-    pub async fn shutdown_and_wait(&self) -> CodexResult<()> {
-        self.request_shutdown().await?;
-        self.submission_loop_termination()
-            .await
-            .map_err(|error| CodexErr::Fatal(error.to_string()))?;
-        self.observe_retirement()
-    }
-
-    /// Rollback may discard storage, so retain the old terminal drain
-    /// boundary even when the direct observation already expired.
-    pub(crate) async fn shutdown_and_wait_for_terminals(&self) -> CodexResult<()> {
-        self.request_shutdown().await?;
-        self.session_loop_termination.clone().await
-            .map_err(|error| CodexErr::Fatal(error.to_string()))?;
-        self.observe_retirement()
-    }
-
-    fn observe_retirement(&self) -> CodexResult<()> {
-        self.session.check_retirement_durability().map_err(CodexErr::Fatal)?;
-        let observation = self.session.shutdown_observation();
-        if let Some(ShutdownObservation::Failed(error)) = &observation {
-            return Err(CodexErr::Fatal(error.clone()));
-        }
-        match self.session.retirement_result() {
-            Some(result) => result.map_err(CodexErr::Fatal),
-            None => Err(CodexErr::Fatal(match observation {
-                Some(ShutdownObservation::Pending(message)) => message.to_string(),
-                _ => "session persistence shutdown was not confirmed".to_string(),
-            })),
-        }
-    }
-
-    pub async fn next_event(&self) -> CodexResult<Event> {
-        if self.rx_event.is_closed() {
-            self.tx_sub.close();
-        }
-        let event = self
-            .rx_event
-            .recv()
-            .await
-            .inspect_err(|_| { self.tx_sub.close(); })
-            .map_err(|_| CodexErr::InternalAgentDied)?;
-        Ok(event)
-    }
-
-    /// The event queue's reason for closing this stream after a required
-    /// event could not be delivered; `None` for shutdown or consumer close.
-    pub(crate) fn delivery_incomplete_reason(&self) -> Option<&'static str> {
-        codex_mcp::event_queue::delivery_incomplete(&self.session.tx_event)
-            .map(codex_mcp::event_queue::DeliveryIncomplete::as_str)
-    }
-
-    pub async fn steer_input(
-        &self,
-        input: Vec<UserInput>,
-        additional_context: IndexMap<String, AdditionalContextEntry>,
-        expected_turn_id: Option<&str>,
-        client_user_message_id: Option<String>,
-        responsesapi_client_metadata: Option<HashMap<String, String>>,
-    ) -> Result<String, SteerInputError> {
-        self.session
-            .steer_input(
-                input,
-                additional_context,
-                expected_turn_id,
-                client_user_message_id,
-                responsesapi_client_metadata,
-            )
-            .await
-    }
-
-    pub(crate) async fn set_app_server_client_info(
-        &self,
-        app_server_client_name: Option<String>,
-        app_server_client_version: Option<String>,
-        mcp_elicitations_auto_deny: bool,
-    ) -> ConstraintResult<()> {
-        self.session
-            .update_settings(SessionSettingsUpdate {
-                app_server_client_name,
-                app_server_client_version,
-                ..Default::default()
-            })
-            .await?;
-        self.session
-            .services
-            .latest_mcp_runtime()
-            .manager()
-            .set_elicitations_auto_deny(mcp_elicitations_auto_deny);
-        Ok(())
-    }
-
-    pub(crate) async fn agent_status(&self) -> AgentStatus {
-        self.agent_status.borrow().clone()
-    }
-
-    pub(crate) async fn thread_config_snapshot(&self) -> ThreadConfigSnapshot {
-        self.session.thread_config_snapshot().await
-    }
-
-    pub(crate) async fn instruction_sources(&self) -> Vec<PathUri> {
-        self.session
-            .services
-            .agents_md_manager
-            .get_loaded()
-            .await
-            .as_ref()
-            .map_or_else(Vec::new, |instructions| instructions.sources().collect())
-    }
-
-    pub(crate) async fn thread_primary_environment_has_shell(&self) -> Option<bool> {
-        self.session
-            .services
-            .turn_environments
-            .snapshot()
-            .await
-            .primary()
-            .map(|_| true)
-    }
-
-    pub(crate) fn state_db(&self) -> Option<state_integration::StateDbHandle> {
-        self.session.state_db()
-    }
-
-    pub(crate) fn enabled(&self, feature: Feature) -> bool {
-        self.session.enabled(feature)
-    }
-}
-
-enum TierOmission {
-    FastModeDisabled,
-    Unsupported,
-}
-
-fn service_tier_omission(
-    tier: &str,
-    fast_mode_enabled: bool,
-    model_info: &ModelInfo,
-) -> Option<TierOmission> {
-    // Keep explicit Standard even with FastMode disabled. Keep Flex until
-    // request preflight validates it rather than silently changing its route.
-    if tier == SERVICE_TIER_DEFAULT_REQUEST_VALUE || tier == ServiceTier::Flex.request_value() {
-        None
-    } else if !fast_mode_enabled {
-        Some(TierOmission::FastModeDisabled)
-    } else if !model_info.supports_service_tier(tier) {
-        Some(TierOmission::Unsupported)
-    } else {
-        None
-    }
-}
-
-pub(crate) fn get_service_tier(
-    configured_service_tier: Option<String>,
-    fast_mode_enabled: bool,
-    model_info: &ModelInfo,
-) -> Option<String> {
-    configured_service_tier
-        .filter(|tier| service_tier_omission(tier, fast_mode_enabled, model_info).is_none())
-}
-
-fn unsupported_service_tier_warning(
-    configured_service_tier: Option<&str>,
-    fast_mode_enabled: bool,
-    model_info: &ModelInfo,
-) -> Option<String> {
-    let service_tier = configured_service_tier?;
-    Some(match service_tier_omission(service_tier, fast_mode_enabled, model_info)? {
-        TierOmission::FastModeDisabled => format!(
-            "Configured service tier `{service_tier}` will be omitted from requests because FastMode is disabled (`features.fast_mode = false`)."
-        ),
-        TierOmission::Unsupported => format!(
-            "Configured service tier `{service_tier}` is not advertised as supported for model `{}` and will be omitted from requests.",
-            model_info.slug
-        ),
-    })
-}
-
-pub(crate) fn session_loop_termination_from_handle(
-    handle: JoinHandle<()>,
-) -> SessionLoopTermination {
-    async move {
-        match handle.await {
-            Ok(()) => Ok(()),
-            Err(err) => {
-                error!(%err, "session loop terminated unexpectedly");
-                Err(if err.is_panic() {
-                    "session loop panicked before orderly shutdown"
-                } else {
-                    "session loop was cancelled before orderly shutdown"
-                })
-            }
-        }
-    }
-    .boxed()
-    .shared()
-}
-
-/// Coverage rows this session opened for a known assignment and has not closed.
-/// Cache of durable sender-bound spawn rows; legacy unbound rows remain parent-owned.
-#[derive(Default)]
-pub(crate) struct DelegationDispatches(std::sync::Mutex<Vec<DelegationDispatch>>);
-
-#[derive(Clone)]
-struct DelegationDispatch {
-    coverage_id: String,
-    turn_id: String,
-    call_id: String,
-    assignment_id: codex_agent_task_store::AssignmentId,
-    /// A terminal attempt already found not to close the row.
-    examined_attempt: Option<codex_agent_task_store::AttemptId>,
-}
-
-#[derive(Debug, thiserror::Error)]
-pub(crate) enum ThreadSettingsUpdateError {
-    #[error("invalid thread settings override: {0}")]
-    Invalid(#[from] codex_config::ConstraintError),
-    #[error("failed to persist thread settings override: {0}")]
-    Persistence(#[from] std::io::Error),
-}
-
 impl Session {
-    pub(crate) async fn app_server_client_metadata(&self) -> AppServerClientMetadata {
-        let state = self.state.lock().await;
-        AppServerClientMetadata {
-            client_name: state.session_configuration.app_server_client_name.clone(),
-            client_version: state
-                .session_configuration
-                .app_server_client_version
-                .clone(),
-        }
-    }
-
 
     /// Builds the `x-codex-beta-features` header value for this session.
     ///

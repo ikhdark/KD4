@@ -1,17 +1,18 @@
-use std::collections::HashMap;
-use std::future::Future;
+//! The MCP tool handler with its input contract.
+
+mod in_flight_calls;
+mod tool_description;
+
 use std::sync::Arc;
 use std::time::Instant;
 
 use crate::FunctionCallError;
-use crate::mcp_tool_call::HandledMcpToolCall;
 use crate::mcp_tool_call::handle_mcp_tool_call;
 use crate::mcp_tool_call::mcp_owner_call_id;
 use crate::tools::context::McpToolOutput;
 use crate::tools::context::ToolInvocation;
 use crate::tools::context::ToolPayload;
 use crate::tools::context::boxed_tool_output;
-use crate::tools::flat_tool_name;
 use crate::tools::handlers::parse_function_argument_value;
 use crate::tools::hook_names::HookToolName;
 use crate::tools::registry::CoreToolRuntime;
@@ -20,188 +21,22 @@ use crate::tools::registry::ToolExecutionTiming;
 use crate::tools::registry::ToolExecutor;
 use crate::tools::registry::ToolTelemetryTags;
 use codex_mcp::ToolInfo;
-use codex_protocol::mcp::CallToolResult;
 use codex_protocol::openai_models::InputModality;
 use codex_protocol::schema_validation::SharedSchemaValidator;
 use codex_protocol::schema_validation::shared_schema_validator;
 use codex_protocol::tool_failure::ToolFailure;
 use codex_protocol::tool_failure::ToolFailureCode;
-use codex_tools::ResponsesApiNamespace;
-use codex_tools::ResponsesApiNamespaceTool;
 use codex_tools::ToolName;
 use codex_tools::ToolSearchInfo;
 use codex_tools::ToolSearchSourceInfo;
 use codex_tools::ToolSpec;
 use codex_tools::can_request_original_image_detail;
-use codex_tools::mcp_tool_to_responses_api_tool;
-use codex_tools::schema_search_text;
 use serde_json::Value;
-use tokio::sync::watch;
-use tokio_util::sync::CancellationToken;
-
-#[derive(Clone, Eq, PartialEq)]
-struct McpJobKey {
-    server: Arc<str>,
-    tool: Arc<str>,
-    call: Arc<str>,
-    digest: [u8; 32],
-    // Exact collision resolution; both map and lease share the same bytes.
-    canonical: Arc<str>,
-}
-
-impl std::hash::Hash for McpJobKey {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::hash::Hash::hash(&(&self.server, &self.tool, &self.call, self.digest), state);
-    }
-}
-
-/// Session-scoped in-flight calls sharing the original typed MCP result.
-#[derive(Default)]
-pub(crate) struct McpDeferredJobs {
-    inner: std::sync::Mutex<HashMap<McpJobKey, watch::Sender<Option<Arc<HandledMcpToolCall>>>>>,
-}
-
-impl McpDeferredJobs {
-    /// Include the turn-scoped call ID: distinct requested actions may have identical
-    /// arguments and must not be silently merged.
-    fn job_key(tool_info: &ToolInfo, arguments: &Value, call_id: &str) -> McpJobKey {
-        use sha2::Digest;
-        let canonical = canonical_json(arguments);
-        McpJobKey {
-            server: Arc::from(tool_info.server_name.as_str()),
-            tool: Arc::from(tool_info.tool.name.as_ref()),
-            call: Arc::from(call_id),
-            digest: sha2::Sha256::digest(canonical.as_bytes()).into(),
-            canonical: Arc::from(canonical),
-        }
-    }
-}
-
-/// JSON text with object keys sorted at every level, independent of the
-/// serializer's key-order feature, so equal arguments always share a key.
-fn canonical_json(value: &Value) -> String {
-    codex_config::schema::canonicalize(value).to_string()
-}
-
-impl McpDeferredJobs {
-
-    fn reserve(&self, key: McpJobKey) -> (bool, watch::Receiver<Option<Arc<HandledMcpToolCall>>>) {
-        let mut inner = self
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(sender) = inner.get(&key) {
-            return (false, sender.subscribe());
-        }
-        let (sender, receiver) = watch::channel(None);
-        inner.insert(key, sender);
-        (true, receiver)
-    }
-
-    /// Join an identical in-flight call before dispatch. Keep the actual typed
-    /// result on the original tool future; code mode owns yielding and cancellation.
-    async fn execute<C, F>(
-        self: &Arc<Self>,
-        key: McpJobKey,
-        input: Value,
-        cancellation: CancellationToken,
-        call: C,
-    ) -> Arc<HandledMcpToolCall>
-    where
-        C: FnOnce(Value) -> F,
-        F: Future<Output = HandledMcpToolCall>,
-    {
-        let (owner, mut receiver) = self.reserve(key.clone());
-        if owner {
-            let lease = McpCallLease {
-                jobs: Arc::clone(self),
-                key,
-                input,
-            };
-            let result = Arc::new(call(lease.input.clone()).await);
-            {
-                let inner = self
-                    .inner
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if let Some(sender) = inner.get(&lease.key) {
-                    sender.send_replace(Some(Arc::clone(&result)));
-                }
-            }
-            drop(lease);
-            return result;
-        }
-        let cancelled = cancellation.cancelled_owned();
-        tokio::pin!(cancelled);
-        loop {
-            if let Some(result) = receiver.borrow_and_update().clone() {
-                return result;
-            }
-            tokio::select! {
-                _ = &mut cancelled => return cancelled_mcp_result(&key, input),
-                changed = receiver.changed() => {
-                    if changed.is_err() { return cancelled_mcp_result(&key, input); }
-                }
-            }
-        }
-    }
-}
-
-/// Reuses session extension data to share overlapping calls before dispatch.
-pub(crate) fn session_deferred_jobs(
-    session: &crate::session::session::Session,
-) -> std::sync::Arc<McpDeferredJobs> {
-    session
-        .session_extension_data()
-        .get_or_init(McpDeferredJobs::default)
-}
-
-fn cancelled_mcp_result(key: &McpJobKey, input: Value) -> Arc<HandledMcpToolCall> {
-    let message = "MCP call interrupted; remote completion status is unknown. Check its outcome before retrying.";
-    // A waiter cannot certify what the shared dispatch owner accomplished.
-    let mut failure = ToolFailure::new(ToolFailureCode::UncertainEffects, message);
-    failure.details = Some(serde_json::json!({
-        "owner_call_id": key.call.as_ref(),
-        "server": key.server.as_ref(),
-        "tool": key.tool.as_ref(),
-        "phase": "shared_owner_interrupted",
-    }));
-    Arc::new(HandledMcpToolCall {
-        result: CallToolResult::from_error_text(message.to_string()),
-        tool_input: input,
-        failure: Some(failure),
-    })
-}
-
-struct McpCallLease {
-    jobs: Arc<McpDeferredJobs>,
-    key: McpJobKey,
-    input: Value,
-}
-
-impl Drop for McpCallLease {
-    fn drop(&mut self) {
-        let mut inner = self
-            .jobs
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let sender = inner.remove(&self.key);
-        let displaced = sender.as_ref().and_then(|sender| {
-            if sender.borrow().is_none() {
-                sender.send_replace(Some(cancelled_mcp_result(
-                    &self.key,
-                    std::mem::take(&mut self.input),
-                )))
-            } else {
-                None
-            }
-        });
-        drop(inner);
-        drop(displaced);
-        drop(sender);
-    }
-}
+pub(crate) use in_flight_calls::McpDeferredJobs;
+pub(crate) use in_flight_calls::session_deferred_jobs;
+use tool_description::build_mcp_search_text;
+use tool_description::create_tool_spec;
+use tool_description::mcp_metadata_text;
 
 pub struct McpHandler {
     tool_info: ToolInfo,
@@ -547,72 +382,3 @@ impl CoreToolRuntime for McpHandler {
         })
     }
 }
-
-fn mcp_metadata_text(text: &str) -> Option<&str> {
-    let text = text.trim();
-    (!text.is_empty()).then_some(text)
-}
-
-fn create_tool_spec(
-    tool_info: &ToolInfo,
-    tool_name: &ToolName,
-) -> Result<codex_tools::LoadableToolSpec, serde_json::Error> {
-    let tool = mcp_tool_to_responses_api_tool(tool_name, &tool_info.tool)?;
-    if tool_name.namespace.is_none() {
-        return Ok(codex_tools::LoadableToolSpec::Function(tool));
-    }
-    let description = tool_info
-        .namespace_description
-        .as_deref()
-        .and_then(mcp_metadata_text)
-        .map(str::to_string)
-        .unwrap_or_default();
-
-    Ok(codex_tools::LoadableToolSpec::Namespace(
-        ResponsesApiNamespace {
-            name: tool_info.callable_namespace.clone(),
-            description,
-            tools: vec![ResponsesApiNamespaceTool::Function(tool)],
-        },
-    ))
-}
-
-fn build_mcp_search_text(info: &ToolInfo, registered_spec: &ToolSpec) -> String {
-    let tool_name = info.canonical_tool_name();
-    let mut parts = vec![
-        flat_tool_name(&tool_name).into_owned(),
-        info.callable_name.clone(),
-        info.tool.name.to_string(),
-        info.server_name.clone(),
-    ];
-    for name in [&info.callable_name, info.tool.name.as_ref()] {
-        let words = codex_tools::identifier_search_words(name);
-        if !parts.contains(&words) {
-            parts.push(words);
-        }
-    }
-    parts.extend(
-        [
-            info.tool.title.as_deref(),
-            info.tool.description.as_deref(),
-            info.namespace_description.as_deref(),
-        ]
-        .into_iter()
-        .flatten()
-        .chain(info.plugin_display_names.iter().map(String::as_str))
-        .filter_map(mcp_metadata_text)
-        .map(str::to_string),
-    );
-    if let ToolSpec::Function(tool) = registered_spec {
-        parts.push(schema_search_text(&tool.parameters));
-    } else if let ToolSpec::Namespace(namespace) = registered_spec {
-        for tool in &namespace.tools {
-            let ResponsesApiNamespaceTool::Function(tool) = tool;
-            parts.push(schema_search_text(&tool.parameters));
-        }
-    }
-    parts.retain(|part| !part.trim().is_empty());
-    parts.join(" ")
-}
-
-

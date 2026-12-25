@@ -1,16 +1,4 @@
-use super::MAX_QUEUE_ENTRIES;
-use super::MAX_REPLACEMENT_RECEIPTS;
-use super::MAX_ROLLED_BACK_SUBMISSIONS;
-use super::QUEUE_VERSION;
-use super::Queue;
-use super::QueueContent;
-use super::QueueTaskObservation;
-use super::ReplacementDisposition;
-use super::ReplacementOperation;
-use super::ReplacementReceipt;
-use super::RolledBackSubmission;
 use super::queue_error;
-use super::queue_input_sha256;
 use super::queue_response_submission;
 use super::validate_queue_submission_content;
 use super::validate_queue_text_spans;
@@ -27,6 +15,16 @@ use crate::request_processors::invalid_params;
 use crate::request_processors::invalid_request;
 use serde::Deserialize;
 use std::borrow::Cow;
+use codex_app_server_protocol_types::ThreadQueueReplaceReceipt;
+use indexmap::IndexMap;
+use serde::Serialize;
+use serde_json::value::RawValue;
+use sha2::Digest as _;
+use sha2::Sha256;
+use std::ops::Deref;
+use std::sync::OnceLock;
+use super::super::Arc;
+use super::super::PathBuf;
 
 impl Default for Queue {
     fn default() -> Self {
@@ -526,4 +524,319 @@ impl Queue {
             }),
         })
     }
+}
+
+pub(super) const LEGACY_QUEUE_VERSION: u32 = 1;
+
+pub(super) const QUEUE_VERSION: u32 = 2;
+
+pub(super) const GUARDED_QUEUE_VERSION: u32 = 3;
+
+pub(super) const MAX_QUEUE_ENTRIES: usize = 100;
+
+pub(super) const MAX_QUEUE_BYTES: usize = 16 * 1024 * 1024;
+
+// Retry identities survive consumption for the latest 100 accepted submissions,
+// further bounded by MAX_QUEUE_BYTES. Pending submissions are never evicted.
+pub(super) const MAX_ACCEPTED_SUBMISSIONS: usize = 100;
+
+// A rolled-back entry needs only its retry identities, never its prompt.
+pub(super) const MAX_ROLLED_BACK_SUBMISSIONS: usize = 100;
+
+pub(super) const MAX_REPLACEMENT_RECEIPTS: usize = 100;
+
+// A queue mutation only replaces or moves a prompt (including its sealed
+// execution input). Share those immutable values across revisions and reuse
+// only JSON produced by our own serializer, never fragments from an old writer.
+#[derive(Clone)]
+pub(super) struct QueueContent<T>(Arc<QueueContentInner<T>>);
+
+struct QueueContentInner<T> {
+    value: T,
+    encoded: OnceLock<Box<RawValue>>,
+}
+
+impl<T> QueueContent<T> {
+    pub(super) fn new(value: T) -> Self {
+        Self(Arc::new(QueueContentInner {
+            value,
+            encoded: OnceLock::new(),
+        }))
+    }
+}
+
+impl<T> Deref for QueueContent<T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        &self.0.value
+    }
+}
+
+impl<T: Serialize> Serialize for QueueContent<T> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let QueueContentInner { value, encoded } = self.0.as_ref();
+        if let Some(raw) = encoded.get() {
+            return raw.serialize(serializer);
+        }
+        let raw = serde_json::value::to_raw_value(value).map_err(serde::ser::Error::custom)?;
+        encoded.get_or_init(|| raw).serialize(serializer)
+    }
+}
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for QueueContent<T> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        T::deserialize(deserializer).map(Self::new)
+    }
+}
+
+/// Separate from the wire DTO: this payload is versioned and includes admission
+/// recovery state. A pending start keeps the prompt until core accepts it.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct Queue {
+    pub(super) version: u32,
+    pub(super) revision: u64,
+    pub(super) submissions: Vec<QueueContent<QueuedSubmission>>,
+    pub(super) paused: bool,
+    pub(super) pending_start: Option<PendingStart>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) pending_steer: Option<PendingSteer>,
+    #[serde(default)]
+    pub(super) accepted: Vec<AcceptedSubmission>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) rolled_back: Vec<RolledBackSubmission>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) replacement_receipts: Vec<ReplacementReceipt>,
+    /// Immutable execution inputs; submissions retain original UI/idempotency input.
+    #[serde(default)]
+    pub(super) execution_inputs: HashMap<String, QueueContent<Vec<V2UserInput>>>,
+    /// Internal observations, not a change to the public queue/turn clock.
+    /// Old persisted entries deliberately have unknown acceptance times.
+    #[serde(default)]
+    pub(super) task_observations: HashMap<String, QueueTaskObservation>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct QueueTaskObservation {
+    version: u32,
+    pub(super) accepted_at_unix_ms: u64,
+    #[serde(default)]
+    pub(super) execution_started_at_unix_ms: Option<u64>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct PendingStart {
+    pub(super) submission_id: String,
+    pub(super) turn_id: String,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct PendingSteer {
+    pub(super) submission_id: String,
+    pub(super) client_user_message_id: String,
+    // The persisted lookup key was historically the target turn ID.
+    // Unkeyed transfers instead get their turn ID from the core receipt.
+    #[serde(rename = "turnId")]
+    pub(super) receipt_scope: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) expected_revision: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) fingerprint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) metadata_sha256: Option<String>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct AcceptedSubmissionIdentity {
+    pub(super) queued_submission_id: String,
+    pub(super) client_user_message_id: Option<String>,
+    input_sha256: Option<String>,
+    // PathBuf equality ignores some spelling differences. Preserve the old
+    // equality and reply spelling without retaining any prompt or image bytes.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    original_paths: Vec<(usize, PathBuf)>,
+    pub(super) turn_id: String,
+    #[serde(default)]
+    pub(super) steered: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) steered_revision: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) steer_metadata_sha256: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum PersistedAcceptedSubmission {
+    Compact(AcceptedSubmissionIdentity),
+    #[serde(rename_all = "camelCase")]
+    Legacy {
+        submission: QueuedSubmission,
+        turn_id: String,
+        #[serde(default)]
+        steered: bool,
+    },
+}
+
+#[derive(Clone, Serialize)]
+#[serde(transparent)]
+pub(super) struct AcceptedSubmission(pub(super) AcceptedSubmissionIdentity);
+
+impl AcceptedSubmission {
+    pub(super) fn from_submission(
+        submission: &QueuedSubmission,
+        turn_id: String,
+        steered: bool,
+    ) -> Result<Self, serde_json::Error> {
+        let input_sha256 = submission
+            .client_user_message_id
+            .as_ref()
+            .map(|_| queue_input_sha256(&submission.input, submission.additional_context.as_ref()))
+            .transpose()?;
+        let original_paths = if input_sha256.is_some() {
+            submission.input.iter().enumerate().filter_map(|(index, input)| match input {
+                V2UserInput::LocalImage { path, .. }
+                | V2UserInput::LocalPath { path, .. } => Some((index, path.clone())),
+                _ => None,
+            }).collect()
+        } else {
+            Vec::new()
+        };
+        Ok(Self(AcceptedSubmissionIdentity {
+            queued_submission_id: submission.id.clone(),
+            client_user_message_id: submission.client_user_message_id.clone(),
+            input_sha256,
+            original_paths,
+            turn_id,
+            steered,
+            steered_revision: None,
+            steer_metadata_sha256: None,
+        }))
+    }
+}
+
+impl<'de> Deserialize<'de> for AcceptedSubmission {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        match PersistedAcceptedSubmission::deserialize(deserializer)? {
+            PersistedAcceptedSubmission::Compact(identity) => Ok(Self(identity)),
+            PersistedAcceptedSubmission::Legacy {
+                submission,
+                turn_id,
+                steered,
+            } => Self::from_submission(&submission, turn_id, steered)
+                .map_err(serde::de::Error::custom),
+        }
+    }
+}
+
+pub(super) fn queue_input_sha256(
+    input: &[V2UserInput],
+    context: Option<&IndexMap<String, super::super::AdditionalContextEntry>>,
+) -> Result<String, serde_json::Error> {
+    struct DigestWriter(Sha256);
+
+    impl std::io::Write for DigestWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.update(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let mut writer = DigestWriter(Sha256::new());
+    if let Some(context) = context {
+        // Match IndexMap equality even if a retry reordered the source keys.
+        let sorted = context.iter().collect::<std::collections::BTreeMap<_, _>>();
+        serde_json::to_writer(&mut writer, &(input, sorted))?;
+    } else {
+        // Preserve pre-context accepted and replacement receipt identities.
+        serde_json::to_writer(&mut writer, input)?;
+    }
+    Ok(hex::encode(writer.0.finalize()))
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct RolledBackSubmission {
+    queued_submission_id: String,
+    client_user_message_id: Option<String>,
+    turn_id: String,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct ReplacementOperation {
+    pub(super) id: String,
+    pub(super) expected_revision: u64,
+    pub(super) input_sha256: String,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct ReplacementReceipt {
+    operation: ReplacementOperation,
+    pub(super) disposition: ReplacementDisposition,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct ReplacementDisposition {
+    queued_submission_id: String,
+    // Since version 1 this value has measured only superseded queue input.
+    pending_submissions_superseded: u8,
+}
+
+impl ReplacementDisposition {
+    pub(super) fn response(&self) -> ThreadQueueReplaceReceipt {
+        ThreadQueueReplaceReceipt {
+            queued_submission_id: self.queued_submission_id.clone(),
+            pending_submissions_superseded: Some(self.pending_submissions_superseded),
+        }
+    }
+}
+
+pub(super) fn replacement_operation_revision(operation_id: &str) -> Result<u64, JSONRPCErrorError> {
+    (|| {
+        let (revision, nonce) = operation_id.split_once(':')?;
+        let parsed_revision = revision.parse::<u64>().ok()?;
+        let parsed_nonce = uuid::Uuid::parse_str(nonce).ok()?;
+        (parsed_revision.to_string() == revision && parsed_nonce.to_string() == nonce)
+            .then_some(parsed_revision)
+    })()
+    .ok_or_else(|| {
+        invalid_params("operationId must be <expectedRevision>:<canonical lowercase UUID>")
+    })
+}
+
+impl RolledBackSubmission {
+    pub(super) fn retry_error(&self) -> JSONRPCErrorError {
+        let mut error = invalid_request(
+            "the queued submission's turn was rolled back and will not start; to send it again, add a new queue submission with a new clientUserMessageId",
+        );
+        error.data = Some(serde_json::json!({
+            "reason": "submissionRolledBack",
+            "queuedSubmissionId": &self.queued_submission_id,
+            "turnId": &self.turn_id,
+        }));
+        error
+    }
+}
+
+pub(super) fn require_queue_revision(
+    queue: &Queue,
+    expected_revision: Option<u64>,
+) -> Result<(), JSONRPCErrorError> {
+    if expected_revision.is_some_and(|expected| queue.revision != expected) {
+        let mut error = invalid_request("the queue changed; reload before mutating");
+        error.data = Some(serde_json::json!({ "reason": "queueRevisionMismatch" }));
+        return Err(error);
+    }
+    Ok(())
 }

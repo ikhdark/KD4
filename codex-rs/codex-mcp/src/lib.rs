@@ -42,7 +42,7 @@ pub use plugin_config::parse_plugin_mcp_config;
 pub use mcp::McpServerStatusSnapshot;
 pub use mcp::McpSnapshotDetail;
 pub use mcp::collect_mcp_server_status_snapshot_for_servers_with_detail;
-pub use mcp::read_mcp_resource;
+pub use resource_client::read_mcp_resource;
 
 pub use mcp::McpPermissionPromptAutoApproveContext;
 pub use mcp::mcp_permission_prompt_is_auto_approved;

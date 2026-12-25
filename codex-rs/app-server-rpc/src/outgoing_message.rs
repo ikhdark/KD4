@@ -1,6 +1,11 @@
+//! The outgoing message sender with its request context.
+
 mod client_requests;
 mod component_notifications;
+mod connection_routes;
+mod dynamic_tool_owners;
 mod notifications;
+mod publication_fence;
 mod responses;
 mod server_requests;
 mod turn_delivery;
@@ -14,13 +19,10 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
-use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicI64;
-use std::sync::atomic::Ordering;
 use std::task::Context;
 use std::task::Poll;
 use std::time::Duration;
-use std::time::Instant;
 
 use codex_analytics::AnalyticsEventsClient;
 use codex_app_server_protocol_types::JSONRPCErrorError;
@@ -44,7 +46,12 @@ pub use codex_app_server_transport::OutgoingError;
 pub use codex_app_server_transport::OutgoingMessage;
 pub use codex_app_server_transport::OutgoingResponse;
 pub use codex_app_server_transport::QueuedOutgoingMessage;
-
+pub use publication_fence::OutgoingWriteReceipt;
+pub use publication_fence::RoutePublicationFence;
+use connection_routes::ActiveConnection;
+use connection_routes::DeliveryRoute;
+use dynamic_tool_owners::DynamicToolOwners;
+use dynamic_tool_owners::remove_index_value;
 
 pub type ClientRequestResult = std::result::Result<Result, JSONRPCErrorError>;
 
@@ -168,53 +175,6 @@ impl RequestContext {
 }
 
 #[derive(Debug)]
-pub struct OutgoingWriteReceipt {
-    /// Transport delivery boundary, not client receipt. Remote control normally
-    /// reports a local flush, with relay acknowledgment as a fallback if the
-    /// socket writer exits before settling an acknowledged frame.
-    pub writer: oneshot::Sender<Instant>,
-    pub filtered: Option<oneshot::Sender<()>>,
-}
-
-impl From<oneshot::Sender<Instant>> for OutgoingWriteReceipt {
-    fn from(writer: oneshot::Sender<Instant>) -> Self {
-        Self {
-            writer,
-            filtered: None,
-        }
-    }
-}
-
-/// Publication on the route that can race a response or notification on the
-/// other lane. A shared FIFO needs only successful enqueue.
-pub struct RoutePublicationFence {
-    writer: Option<oneshot::Receiver<Instant>>,
-    filtered: Option<oneshot::Receiver<()>>,
-}
-
-impl RoutePublicationFence {
-    /// The operation owner bounds this wait and decides how to fail its route.
-    pub async fn wait(self) -> bool {
-        let Some(mut writer) = self.writer else {
-            return true;
-        };
-        if let Some(filtered) = self.filtered {
-            tokio::select! {
-                biased;
-                result = filtered => {
-                    if result.is_ok() {
-                        return true;
-                    }
-                    // The normal forwarding path drops the filter sender.
-                }
-                result = &mut writer => return result.is_ok(),
-            }
-        }
-        writer.await.is_ok()
-    }
-}
-
-#[derive(Debug)]
 pub enum OutgoingEnvelope {
     ToConnection {
         connection_id: ConnectionId,
@@ -258,101 +218,12 @@ pub struct OutgoingMessageSender {
     delivery_accepting: Mutex<bool>,
 }
 
-#[derive(Default)]
-struct DynamicToolOwners {
-    owner_by_thread: HashMap<ThreadId, ConnectionId>,
-    threads_by_owner: HashMap<ConnectionId, HashSet<ThreadId>>,
-}
-
-impl DynamicToolOwners {
-    fn insert(&mut self, thread_id: ThreadId, connection_id: ConnectionId) {
-        if let Some(old_owner) = self.owner_by_thread.insert(thread_id, connection_id)
-            && old_owner != connection_id
-        {
-            remove_index_value(&mut self.threads_by_owner, &old_owner, &thread_id);
-        }
-        self.threads_by_owner.entry(connection_id).or_default().insert(thread_id);
-    }
-
-    fn remove(&mut self, thread_id: &ThreadId) {
-        if let Some(owner) = self.owner_by_thread.remove(thread_id) {
-            remove_index_value(&mut self.threads_by_owner, &owner, thread_id);
-        }
-    }
-
-    fn remove_connection(&mut self, connection_id: ConnectionId) {
-        if let Some(threads) = self.threads_by_owner.remove(&connection_id) {
-            for thread_id in threads {
-                self.owner_by_thread.remove(&thread_id);
-            }
-        }
-    }
-}
-
-struct ActiveConnection {
-    outstanding: Arc<tokio::sync::Semaphore>,
-    outstanding_control: Arc<tokio::sync::Semaphore>,
-    outstanding_bytes: Arc<tokio::sync::Semaphore>,
-    initialized: Arc<AtomicBool>,
-    supports_openai_form_elicitation: bool,
-    experimental_api_enabled: bool,
-    file_change_effects: bool,
-    remote_control: bool,
-    delivery_failure: Arc<CancellationToken>,
-}
-
-#[derive(Clone)]
-struct DeliveryRoute {
-    initialized: Arc<AtomicBool>,
-    experimental_api_enabled: bool,
-    failed: Arc<CancellationToken>,
-    remote_control: bool,
-}
-
-impl DeliveryRoute {
-    fn is_current(&self, connection: Option<&ActiveConnection>) -> bool {
-        !self.failed.is_cancelled()
-            && connection.is_some_and(|connection| {
-                Arc::ptr_eq(&connection.delivery_failure, &self.failed)
-            })
-    }
-
-    fn fail(&self) {
-        self.initialized.store(false, Ordering::Release);
-        self.failed.cancel();
-    }
-}
-
-impl ActiveConnection {
-    fn delivery_route(&self) -> DeliveryRoute {
-        DeliveryRoute {
-            initialized: Arc::clone(&self.initialized),
-            experimental_api_enabled: self.experimental_api_enabled,
-            failed: Arc::clone(&self.delivery_failure),
-            remote_control: self.remote_control,
-        }
-    }
-}
-
 #[derive(Clone)]
 pub struct ThreadScopedOutgoingMessageSender {
     outgoing: Arc<OutgoingMessageSender>,
     connection_ids: Arc<Vec<ConnectionId>>,
     experimental_api_connection_ids: Arc<Vec<ConnectionId>>,
     thread_id: ThreadId,
-}
-
-fn remove_index_value<K: Eq + std::hash::Hash, V: Eq + std::hash::Hash>(
-    index: &mut HashMap<K, HashSet<V>>,
-    key: &K,
-    value: &V,
-) {
-    if let Some(values) = index.get_mut(key) {
-        values.remove(value);
-        if values.is_empty() {
-            index.remove(key);
-        }
-    }
 }
 
 /// Owning response receiver. Dropping it before settlement removes the callback
@@ -460,155 +331,6 @@ impl OutgoingMessageSender {
 
     pub fn has_separate_notification_lane(&self) -> bool {
         self.notification_sender.is_some()
-    }
-
-    fn publication_fence(
-        &self,
-        allow_filtering: bool,
-    ) -> (Option<OutgoingWriteReceipt>, RoutePublicationFence) {
-        if !self.has_separate_notification_lane() {
-            return (None, RoutePublicationFence { writer: None, filtered: None });
-        }
-        let (writer, writer_rx) = oneshot::channel();
-        let (filtered, filtered_rx) = if allow_filtering {
-            let (tx, rx) = oneshot::channel();
-            (Some(tx), Some(rx))
-        } else {
-            (None, None)
-        };
-        (
-            Some(OutgoingWriteReceipt { writer, filtered }),
-            RoutePublicationFence {
-                writer: Some(writer_rx),
-                filtered: filtered_rx,
-            },
-        )
-    }
-
-    #[expect(
-        clippy::await_holding_invalid_type,
-        reason = "Hold active connections while registering so a closed connection cannot regain dynamic tool ownership"
-    )]
-    pub async fn register_dynamic_tool_owner(
-        &self,
-        thread_id: ThreadId,
-        connection_id: ConnectionId,
-    ) -> bool {
-        // Share active -> owners ordering with disconnect and fresh-call routing.
-        // A registration cannot recreate ownership for a closed connection.
-        let active_connections = self.active_connections.lock().await;
-        if !active_connections.get(&connection_id).is_some_and(|connection| {
-            connection.initialized.load(Ordering::Acquire)
-                && !connection.delivery_failure.is_cancelled()
-        }) {
-            return false;
-        }
-        self.dynamic_tool_owners
-            .lock()
-            .await
-            .insert(thread_id, connection_id);
-        true
-    }
-
-    pub async fn forget_dynamic_tool_owner(&self, thread_id: ThreadId) {
-        self.dynamic_tool_owners.lock().await.remove(&thread_id);
-    }
-
-    pub async fn connection_opened_with_runtime(
-        &self,
-        connection_id: ConnectionId,
-        origin: codex_app_server_transport::ConnectionOrigin,
-        initialized: Arc<AtomicBool>,
-        delivery_failure: CancellationToken,
-    ) {
-        let mut active = self.active_connections.lock().await;
-        self.component_notification_cache
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove_connection(connection_id);
-        active.insert(
-            connection_id,
-            ActiveConnection {
-                outstanding: Arc::new(tokio::sync::Semaphore::new(64)),
-                outstanding_control: Arc::new(tokio::sync::Semaphore::new(8)),
-                // A maximum-size fs/writeFile request includes base64 expansion.
-                outstanding_bytes: Arc::new(tokio::sync::Semaphore::new(16 * 1024 * 1024)),
-                initialized,
-                supports_openai_form_elicitation: false,
-                experimental_api_enabled: false,
-                file_change_effects: false,
-                remote_control: matches!(
-                    origin,
-                    codex_app_server_transport::ConnectionOrigin::RemoteControl
-                ),
-                delivery_failure: Arc::new(delivery_failure),
-            },
-        );
-    }
-
-    pub async fn set_connection_capabilities(
-        &self,
-        connection_id: ConnectionId,
-        experimental_api_enabled: bool,
-        supports_openai_form_elicitation: bool,
-        file_change_effects: bool,
-    ) {
-        if let Some(connection) = self.active_connections.lock().await.get_mut(&connection_id) {
-            connection.experimental_api_enabled = experimental_api_enabled;
-            connection.supports_openai_form_elicitation = supports_openai_form_elicitation;
-            connection.file_change_effects = file_change_effects;
-        }
-    }
-
-    pub async fn connection_is_remote_control(&self, connection_id: ConnectionId) -> bool {
-        self.active_connections
-            .lock()
-            .await
-            .get(&connection_id)
-            .is_some_and(|connection| connection.remote_control)
-    }
-
-    async fn delivery_route(&self, connection_id: ConnectionId) -> Option<DeliveryRoute> {
-        self.active_connections
-            .lock()
-            .await
-            .get(&connection_id)
-            .filter(|route| !route.delivery_failure.is_cancelled())
-            .map(ActiveConnection::delivery_route)
-    }
-
-    async fn request_delivery_route(
-        &self,
-        request_id: &ConnectionRequestId,
-        context: Option<&RequestContext>,
-    ) -> Option<DeliveryRoute> {
-        // Once a request is registered, route capture cannot introduce another
-        // cancellation point between reading its claim and arming terminal delivery.
-        match context.and_then(|context| context.delivery_route.as_ref()) {
-            Some(route) => (!route.failed.is_cancelled()).then(|| route.clone()),
-            None => self.delivery_route(request_id.connection_id).await,
-        }
-    }
-
-    async fn fail_captured_delivery(&self, connection_id: ConnectionId, route: &DeliveryRoute) {
-        let active = self.active_connections.lock().await;
-        if route.is_current(active.get(&connection_id)) {
-            route.fail();
-        }
-    }
-
-    pub async fn fail_all_connection_delivery(&self) {
-        for connection in self.active_connections.lock().await.values() {
-            connection.initialized.store(false, Ordering::Release);
-            connection.delivery_failure.cancel();
-        }
-    }
-
-    pub async fn fail_connection_delivery(&self, connection_id: ConnectionId) {
-        if let Some(connection) = self.active_connections.lock().await.get(&connection_id) {
-            connection.initialized.store(false, Ordering::Release);
-            connection.delivery_failure.cancel();
-        }
     }
 
     /// Reclaim request metadata after the closed peer's handlers have drained.

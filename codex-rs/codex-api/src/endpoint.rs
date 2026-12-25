@@ -1,4 +1,5 @@
 pub(crate) mod images;
+mod json_jobs;
 pub(crate) mod models;
 pub(crate) mod responses_websocket;
 pub(crate) mod search;

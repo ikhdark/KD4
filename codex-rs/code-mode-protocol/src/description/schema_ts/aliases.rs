@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::collections::HashSet;
 
 use super::super::metadata::TOOL_SEARCH_RESULT;
-use super::super::metadata::normalize_code_mode_identifier;
+use crate::description::identifiers::normalize_code_mode_identifier;
 use super::SharedFragments;
 use super::is_shared_fragment_candidate;
 

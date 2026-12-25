@@ -1,5 +1,9 @@
 //! Stage and commit automatic wake cursors together with delivery receipts.
 use crate::local::*;
+use chrono::Utc;
+use crate::StoreResult;
+use crate::WakeEventId;
+use sqlx::Row;
 
 fn validate_cursor_keys(root_session_id: &str, consuming_agent_path: &str) -> StoreResult<()> {
     if root_session_id.trim().is_empty() || consuming_agent_path.trim().is_empty() {
@@ -206,4 +210,23 @@ impl LocalAgentTaskStore {
 
 fn missing_automatic_wake_observation() -> StoreError {
     StoreError::CorruptData("automatic wake cursor has no observation in its root session".into())
+}
+
+/// A cursor read or staged change. Dropping this value before commit rolls back
+/// any staged change, including queries already handed to the SQLite worker.
+#[must_use = "a prepared wake cursor change is rolled back unless committed"]
+pub struct PreparedAutomaticWakeCursor<T> {
+    transaction: Option<sqlx::Transaction<'static, sqlx::Sqlite>>,
+    value: T,
+}
+
+impl<T> PreparedAutomaticWakeCursor<T> {
+    /// Once admitted, await the commit without racing a caller deadline. Its
+    /// outcome determines who owns any retained delivery artifact.
+    pub async fn commit(self) -> StoreResult<T> {
+        if let Some(transaction) = self.transaction {
+            transaction.commit().await?;
+        }
+        Ok(self.value)
+    }
 }

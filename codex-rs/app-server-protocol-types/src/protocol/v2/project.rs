@@ -11,7 +11,7 @@ use serde::Serialize;
 use ts_rs::TS;
 
 use super::SortDirection;
-use crate::protocol::serde_helpers::non_null_property;
+use crate::protocol::schema_fragments::non_null_property;
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, JsonSchema, TS)]
 #[serde(rename_all = "camelCase")]

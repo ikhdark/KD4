@@ -5,7 +5,6 @@ use serde::Serialize;
 use std::collections::HashMap;
 use ts_rs::TS;
 
-use super::PtyTerminalSize;
 use super::base64_schema::ExactOutputBase64;
 
 /// PTY size in character cells for `process/spawn` PTY sessions.
@@ -241,4 +240,17 @@ pub struct ProcessExitedNotification {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub stderr_capture: Option<super::ProcessOutputCaptureState>,
+}
+
+/// Canonical PTY size payload shared by app-server process APIs.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, JsonSchema, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export_to = "v2/")]
+pub struct PtyTerminalSize {
+    /// Terminal height in character cells.
+    #[schemars(range(min = 1))]
+    pub rows: u16,
+    /// Terminal width in character cells.
+    #[schemars(range(min = 1))]
+    pub cols: u16,
 }

@@ -1,0 +1,109 @@
+//! Owns which read_tool_output arguments are accepted with their defaults.
+
+use serde::Deserialize;
+use serde_json::Value;
+
+use crate::FunctionCallError;
+use crate::tools::command_output_artifact::ToolOutputSelector;
+use crate::tools::handlers::parse_arguments;
+use super::spec::ITEM_LANGUAGES;
+use super::spec::READ_TOOL_OUTPUT_MAX_BYTES;
+use super::spec::READ_TOOL_OUTPUT_MAX_SELECTORS;
+use super::spec::READ_TOOL_OUTPUT_SCRIPT_MAX_BYTES;
+
+const DEFAULT_LINE_COUNT: usize = 200;
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ReadToolOutputArgs {
+    pub(super) artifact_id: String,
+    pub(super) source_thread_id: Option<codex_protocol::ThreadId>,
+    #[serde(default)]
+    pub(super) audit_only: bool,
+    #[serde(default)]
+    pub(super) selectors: Option<Vec<ToolOutputSelector>>,
+    #[serde(default)]
+    pub(super) max_bytes: Option<usize>,
+    #[serde(default)]
+    pub(super) cell_recovery: bool,
+}
+
+pub(super) fn parse_read_tool_output_args(arguments: &str) -> Result<ReadToolOutputArgs, FunctionCallError> {
+    parse_arguments(arguments).map_err(|err| match err {
+        FunctionCallError::Structured(mut failure) => {
+            let detail = failure
+                .message
+                .strip_prefix("failed to parse function arguments: ")
+                .unwrap_or(&failure.message);
+            let detail = file_only_selector_hint(arguments).unwrap_or_else(|| detail.to_string());
+            failure.message = format!(
+                "failed to parse read_tool_output arguments: {detail}. Consult the advertised read_tool_output schema."
+            );
+            FunctionCallError::Structured(failure)
+        }
+        err => err,
+    })
+}
+
+/// Shared by the handler and code-mode argument preflight, which otherwise
+/// reports only the schema's accepted selector kinds.
+pub(crate) fn file_only_selector_hint(arguments: &str) -> Option<String> {
+    file_only_selector_kind(arguments).map(|kind| format!(
+        concat!(
+            "`{kind}` selectors are read_file-only; ",
+            "snapshots take bytes, lines, tail, section, json_pointer, structured or search selectors. ",
+            "On a {ITEM_LANGUAGES}, Markdown or TOML snapshot saved with structure, select {{\"kind\":\"section\",\"id\":\"outline\"}} for item IDs, then {{\"kind\":\"section\",\"id\":\"<item id>\"}}; ",
+            "otherwise search or select lines here, or use read_file on the current file",
+        ),
+        kind = kind,
+        ITEM_LANGUAGES = ITEM_LANGUAGES,
+    ))
+}
+
+/// read_file resolves names and lines through its outline parser, which needs
+/// the file path; a snapshot retains only that parser's section IDs. Name the
+/// equivalent section selector instead of an unknown-variant error.
+fn file_only_selector_kind(arguments: &str) -> Option<&'static str> {
+    let arguments: Value = serde_json::from_str(arguments).ok()?;
+    arguments["selectors"]
+        .as_array()?
+        .iter()
+        .find_map(|selector| match selector["kind"].as_str()? {
+            "symbol" => Some("symbol"),
+            "enclosing" => Some("enclosing"),
+            _ => None,
+        })
+}
+
+pub(super) fn resolved_selectors(
+    args: &ReadToolOutputArgs,
+) -> Result<Vec<ToolOutputSelector>, FunctionCallError> {
+    if let Some(selectors) = &args.selectors {
+        if selectors.is_empty() {
+            return Err(FunctionCallError::RespondToModel(
+                "selectors must contain at least one selector".to_string(),
+            ));
+        }
+        if selectors.len() > READ_TOOL_OUTPUT_MAX_SELECTORS {
+            return Err(FunctionCallError::RespondToModel(format!(
+                "selectors may contain at most {READ_TOOL_OUTPUT_MAX_SELECTORS} entries"
+            )));
+        }
+        return Ok(selectors.clone());
+    }
+    Ok(vec![ToolOutputSelector::Lines {
+        start: 1,
+        end: DEFAULT_LINE_COUNT,
+    }])
+}
+
+pub(super) fn resolved_max_bytes(max_bytes: Option<usize>, code_mode: bool) -> Result<usize, FunctionCallError> {
+    let limit = if code_mode { READ_TOOL_OUTPUT_SCRIPT_MAX_BYTES } else { READ_TOOL_OUTPUT_MAX_BYTES };
+    match max_bytes {
+        Some(0) => Err(FunctionCallError::RespondToModel(format!(
+            "max_bytes must be between 1 and {READ_TOOL_OUTPUT_MAX_BYTES}"
+        ))),
+        Some(bytes) => Ok(bytes.min(limit)),
+        None => Ok(limit),
+    }
+}

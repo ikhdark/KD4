@@ -1,6 +1,11 @@
+//! A thread's live turn history with its listener binding, settings, state manager.
+
 mod active_stream_replay;
+mod listener_command;
+mod pending_replies;
 mod subscriptions;
 mod turn_index;
+mod turn_origin;
 mod turn_start;
 
 pub(crate) use self::subscriptions::ConnectionCapabilities;
@@ -19,8 +24,6 @@ use self::turn_start::DirectTurnStarts;
 use self::turn_start::InFlightTurnRequest;
 
 use crate::outgoing_message::ConnectionId;
-use crate::outgoing_message::ConnectionRequestId;
-use codex_app_server_protocol_types::RequestId;
 use codex_app_server_protocol_types::SortDirection;
 use codex_app_server_protocol_projection::ThreadHistoryBuilder;
 use codex_app_server_protocol_projection::ThreadHistoryChangeSet;
@@ -37,134 +40,19 @@ use codex_protocol::protocol::RolloutItem;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::sync::Arc;
-use std::sync::Mutex as StdMutex;
 use std::sync::Weak;
 use std::sync::atomic::AtomicUsize;
 use tokio::sync::Mutex;
 use tokio::sync::mpsc;
-use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
-
-pub(crate) const THREAD_LISTENER_COMMAND_CAPACITY: usize = 256;
-
-#[derive(Default)]
-struct TurnOriginState {
-    by_turn_id: HashMap<String, ConnectionId>,
-}
-
-#[derive(Clone, Default)]
-pub(crate) struct TurnOriginTracker {
-    state: Arc<StdMutex<TurnOriginState>>,
-}
-
-pub(crate) struct TurnOriginReservation {
-    tracker: TurnOriginTracker,
-    turn_id: String,
-    connection_id: ConnectionId,
-    committed: bool,
-}
-
-impl TurnOriginTracker {
-    pub(crate) fn reserve(
-        &self,
-        turn_id: String,
-        connection_id: ConnectionId,
-    ) -> TurnOriginReservation {
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        state.by_turn_id.insert(turn_id.clone(), connection_id);
-        drop(state);
-        TurnOriginReservation {
-            tracker: self.clone(),
-            turn_id,
-            connection_id,
-            committed: false,
-        }
-    }
-
-    fn take(&self, turn_id: &str) -> Option<ConnectionId> {
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        state.by_turn_id.remove(turn_id)
-    }
-
-    fn remove_if_matches(&self, turn_id: &str, connection_id: ConnectionId) {
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if state.by_turn_id.get(turn_id) == Some(&connection_id) {
-            state.by_turn_id.remove(turn_id);
-        }
-    }
-}
-
-impl TurnOriginReservation {
-    pub(crate) fn commit(mut self) {
-        self.committed = true;
-    }
-}
-
-impl Drop for TurnOriginReservation {
-    fn drop(&mut self) {
-        if !self.committed {
-            self.tracker
-                .remove_if_matches(&self.turn_id, self.connection_id);
-        }
-    }
-}
-
-pub(crate) struct PendingThreadResumeRequest {
-    pub(crate) request_id: ConnectionRequestId,
-    pub(crate) history_items: Option<Vec<RolloutItem>>,
-    pub(crate) history_generation: u64,
-    pub(crate) listener_generation: u64,
-    pub(crate) dynamic_tool_executor: bool,
-    pub(crate) thread_summary: codex_app_server_protocol_types::Thread,
-    pub(crate) include_turns: bool,
-    pub(crate) initial_turns_page:
-        Option<codex_app_server_protocol_types::ThreadResumeInitialTurnsPageParams>,
-}
-
-// ThreadListenerCommand is used to perform operations in the context of the thread listener, for serialization purposes.
-pub(crate) enum ThreadListenerCommand {
-    // SendThreadResumeResponse is used to resume an already running thread by sending the thread's history to the client and atomically subscribing for new updates.
-    SendThreadResumeResponse(Box<PendingThreadResumeRequest>),
-    // ResolveServerRequest is used to notify the client that the request has been resolved.
-    // It is executed in the thread listener's context to ensure that the resolved notification is ordered with regard to the request itself.
-    ResolveServerRequest {
-        request_id: RequestId,
-        completion_tx: oneshot::Sender<()>,
-    },
-}
-
-pub(crate) type ThreadListenerCommandRoute =
-    (mpsc::Sender<ThreadListenerCommand>, CancellationToken);
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum ResolveServerRequestFailure {
-    ListenerNotRunning,
-    ListenerClosed,
-    CompletionDropped,
-    DeliveryTimedOut,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct ResolveServerRequestError {
-    pub(crate) request_id: RequestId,
-    pub(crate) failure: ResolveServerRequestFailure,
-}
-
-pub(crate) fn thread_listener_command_channel() -> (
-    mpsc::Sender<ThreadListenerCommand>,
-    mpsc::Receiver<ThreadListenerCommand>,
-) {
-    mpsc::channel(THREAD_LISTENER_COMMAND_CAPACITY)
-}
+pub(crate) use listener_command::PendingThreadResumeRequest;
+pub(crate) use listener_command::ThreadListenerCommand;
+pub(crate) use listener_command::ThreadListenerCommandRoute;
+pub(crate) use listener_command::resolve_server_request_on_thread_listener;
+pub(crate) use listener_command::thread_listener_command_channel;
+pub(crate) use turn_origin::TurnOriginTracker;
+use pending_replies::PendingInterrupt;
+use pending_replies::PendingRollback;
 
 /// Per-conversation accumulation of the latest states e.g. error message while a turn runs.
 #[derive(Default, Clone)]
@@ -190,17 +78,6 @@ pub(crate) struct IndexedItemPage {
 pub(crate) struct IndexedThreadItem {
     pub(crate) turn_id: String,
     pub(crate) item: codex_app_server_protocol_types::ThreadItem,
-}
-
-struct PendingInterrupt {
-    request_id: ConnectionRequestId,
-    turn_id: String,
-    cancelled: tokio_util::sync::CancellationToken,
-}
-
-struct PendingRollback {
-    request_id: ConnectionRequestId,
-    cancelled: tokio_util::sync::CancellationToken,
 }
 
 pub(crate) struct PreparedTurnIndex(ThreadTurnIndex);
@@ -238,83 +115,6 @@ pub(crate) struct ThreadState {
 }
 
 impl ThreadState {
-    pub(crate) fn reserve_interrupt(
-        &mut self,
-        request_id: ConnectionRequestId,
-        turn_id: String,
-    ) -> tokio_util::sync::DropGuard {
-        // A dropped request invalidates its entry synchronously, even while the
-        // async ThreadState mutex is held elsewhere. Prune those tombstones on
-        // each admission; terminal draining also removes and filters them.
-        self.pending_interrupts
-            .retain(|pending| !pending.cancelled.is_cancelled());
-        let cancelled = tokio_util::sync::CancellationToken::new();
-        let guard = cancelled.clone().drop_guard();
-        self.pending_interrupts.push(PendingInterrupt {
-            request_id,
-            turn_id,
-            cancelled,
-        });
-        guard
-    }
-
-    pub(crate) fn take_pending_interrupts(&mut self, turn_id: &str) -> Vec<ConnectionRequestId> {
-        let mut requests = Vec::new();
-        self.pending_interrupts.retain(|pending| {
-            if pending.cancelled.is_cancelled() {
-                return false;
-            }
-            if pending.turn_id == turn_id {
-                requests.push(pending.request_id.clone());
-                return false;
-            }
-            true
-        });
-        requests
-    }
-
-    /// Claim a response when core settled without an abort event (or before its delivery).
-    pub(crate) fn finish_interrupt(&mut self, request_id: &ConnectionRequestId) -> bool {
-        let mut pending_response = false;
-        self.pending_interrupts.retain(|pending| {
-            if &pending.request_id == request_id {
-                pending_response = !pending.cancelled.is_cancelled();
-                return false;
-            }
-            true
-        });
-        pending_response
-    }
-
-
-    pub(crate) fn reserve_rollback(
-        &mut self,
-        request_id: ConnectionRequestId,
-    ) -> Option<tokio_util::sync::DropGuard> {
-        if self.has_pending_rollback() {
-            return None;
-        }
-        let cancelled = tokio_util::sync::CancellationToken::new();
-        let guard = cancelled.clone().drop_guard();
-        self.pending_rollbacks = Some(PendingRollback {
-            request_id,
-            cancelled,
-        });
-        Some(guard)
-    }
-
-    pub(crate) fn has_pending_rollback(&self) -> bool {
-        self.pending_rollbacks
-            .as_ref()
-            .is_some_and(|pending| !pending.cancelled.is_cancelled())
-    }
-
-    pub(crate) fn take_pending_rollback(&mut self) -> Option<ConnectionRequestId> {
-        self.pending_rollbacks
-            .take()
-            .filter(|pending| !pending.cancelled.is_cancelled())
-            .map(|pending| pending.request_id)
-    }
 
     pub(crate) fn listener_matches(&self, conversation: &Arc<CodexThread>) -> bool {
         self.listener_thread
@@ -870,71 +670,6 @@ impl ThreadState {
         changed
     }
 }
-
-pub(crate) async fn resolve_server_request_on_thread_listener(
-    thread_state: &Arc<Mutex<ThreadState>>,
-    request_id: RequestId,
-) -> Result<(), ResolveServerRequestError> {
-    fn unresolved(
-        request_id: RequestId,
-        failure: ResolveServerRequestFailure,
-    ) -> ResolveServerRequestError {
-        ResolveServerRequestError {
-            request_id,
-            failure,
-        }
-    }
-
-    let (completion_tx, completion_rx) = oneshot::channel();
-    let listener_command_tx = {
-        let state = thread_state.lock().await;
-        state.listener_command_route()
-    };
-    let Some((listener_command_tx, cancellation)) = listener_command_tx else {
-        return Err(unresolved(
-            request_id,
-            ResolveServerRequestFailure::ListenerNotRunning,
-        ));
-    };
-
-    let unresolved_request_id = request_id.clone();
-    let deadline = tokio::time::Instant::now() + crate::outgoing_message::RESOURCE_DELIVERY_TIMEOUT;
-    let sent = tokio::select! {
-        biased;
-        _ = cancellation.cancelled() => false,
-        _ = tokio::time::sleep_until(deadline) => {
-            return Err(unresolved(unresolved_request_id, ResolveServerRequestFailure::DeliveryTimedOut));
-        }
-        result = listener_command_tx.send(ThreadListenerCommand::ResolveServerRequest {
-            request_id,
-            completion_tx,
-        }) => result.is_ok(),
-    };
-    if !sent {
-        return Err(unresolved(
-            unresolved_request_id,
-            ResolveServerRequestFailure::ListenerClosed,
-        ));
-    }
-
-    let completed = tokio::select! {
-        biased;
-        _ = cancellation.cancelled() => false,
-        _ = tokio::time::sleep_until(deadline) => {
-            return Err(unresolved(unresolved_request_id, ResolveServerRequestFailure::DeliveryTimedOut));
-        }
-        result = completion_rx => result.is_ok(),
-    };
-    if !completed {
-        return Err(unresolved(
-            unresolved_request_id,
-            ResolveServerRequestFailure::CompletionDropped,
-        ));
-    }
-    Ok(())
-}
-
-
 
 #[derive(Default)]
 struct ThreadStateManagerInner {

@@ -1,3 +1,5 @@
+//! The remote-control handle with its start configuration, errors, status transitions.
+
 mod auth;
 mod client_tracker;
 mod clients;
@@ -15,6 +17,9 @@ pub use segment::REMOTE_CONTROL_REASSEMBLED_MAX_BYTES;
 mod server_api;
 mod startup;
 mod websocket;
+mod disable_observation;
+mod policy;
+mod replay_budget;
 
 use self::auth::load_remote_control_auth;
 use self::desired_state::RemoteControlDesiredState;
@@ -27,13 +32,10 @@ use self::enrollment_state::publish_current_enrollment;
 use self::enrollment_state::same_remote_control_enrollment;
 use self::pairing::RemoteControlHttpClientSource;
 
-pub use self::protocol::ClientId;
 pub use self::protocol::remote_control_user_agent;
 pub use self::segment::remote_control_response_size_error;
 pub use self::enrollment_state::remote_control_retry_details;
 pub use self::startup::start_remote_control;
-use self::protocol::ServerEvent;
-use self::protocol::StreamId;
 use self::protocol::normalize_remote_control_url;
 use super::CHANNEL_CAPACITY;
 use super::ControlReserveSender;
@@ -57,7 +59,6 @@ use std::io;
 use std::sync::Arc;
 use tokio::sync::OwnedSemaphorePermit;
 use tokio::sync::Semaphore;
-use tokio::sync::oneshot;
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 use tracing::info;
@@ -67,20 +68,25 @@ const LOG_TARGET: &str = module_path!();
 
 pub use delivery_observation::observe_remote_response;
 pub use delivery_observation::rpc_request_key_v1;
+pub use policy::RemoteControlPolicy;
+pub(super) use policy::RemoteControlPolicyDecision;
+pub(super) use replay_budget::QueuedServerEnvelope;
+pub(super) use replay_budget::ReplayCredit;
+use disable_observation::DisableObservation;
+use policy::policy_admits;
+use policy::policy_admits_current_identity;
+use policy::policy_decided_for_identity;
+use replay_budget::REPLAY_BYTE_BUDGET;
+use replay_budget::STATUS_REPLAY_BYTE_BUDGET;
+use replay_budget::STATUS_REPLAY_SLOTS;
+use replay_budget::replay_byte_cost;
+use replay_budget::status_replay_byte_cost;
 
 pub struct RemoteControlStartConfig {
     pub remote_control_url: String,
     pub installation_id: String,
     pub policy: RemoteControlPolicy,
     pub http_client_factory: HttpClientFactory,
-}
-
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub enum RemoteControlPolicy {
-    #[default]
-    Allowed,
-    Unresolved,
-    DisabledByRequirements,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -124,94 +130,6 @@ fn diagnostic_remote_control_url(raw: &str) -> String {
     url.set_query(None);
     url.set_fragment(None);
     url.into()
-}
-
-pub(super) struct QueuedServerEnvelope {
-    pub(super) event: ServerEvent,
-    prepared: Option<segment::PreparedServerMessage>,
-    pub(super) message_observation_id: Option<uuid::Uuid>,
-    pub(super) client_id: ClientId,
-    pub(super) stream_id: StreamId,
-    pub(super) write_complete_tx: Option<oneshot::Sender<std::time::Instant>>,
-    pub(super) delivery_failure: Option<CancellationToken>,
-    // Shared by every segment; released only after physical write and ACK (or
-    // explicit stream retirement). Admission happens in the per-stream owner.
-    pub(super) replay_credit: Arc<ReplayCredit>,
-}
-
-pub(super) struct ReplayCredit {
-    pub(super) _stream: Option<tokio::sync::OwnedSemaphorePermit>,
-    pub(super) _global: tokio::sync::OwnedSemaphorePermit,
-    pub(super) _bytes: tokio::sync::OwnedSemaphorePermit,
-    pub(super) attempted_frames: std::sync::atomic::AtomicUsize,
-}
-
-impl ReplayCredit {
-    fn mark_feed_attempted(&self, segment_id: Option<usize>) {
-        self.attempted_frames.fetch_max(
-            segment_id.unwrap_or_default() + 1,
-            std::sync::atomic::Ordering::Release,
-        );
-    }
-
-    fn feed_attempted(&self, segment_id: Option<usize>) -> bool {
-        self.attempted_frames.load(std::sync::atomic::Ordering::Acquire)
-            > segment_id.unwrap_or_default()
-    }
-}
-
-const REPLAY_BYTE_BUDGET: usize = 512 * 1024 * 1024;
-const STATUS_REPLAY_BYTE_BUDGET: usize = 8 * 1024 * 1024;
-const STATUS_REPLAY_SLOTS: usize = 16;
-
-// Default-off observations of the actual disable owner, not public send clocks.
-// Full digests bind the private workload's request/account identities without
-// recording credentials, account names or message bodies.
-struct DisableObservation(u64);
-
-impl DisableObservation {
-    fn new(request_id: Option<&str>) -> Option<Self> {
-        let request_id = request_id?;
-        let probe = codex_protocol::timing::client_probe::enabled();
-        if !probe {
-            return None;
-        }
-        let observation = Self(codex_protocol::timing::client_probe::key(request_id));
-        observation.record(700, Some(request_id), false);
-        Some(observation)
-    }
-
-    fn record(&self, stage: u64, identity: Option<&str>, committed: bool) {
-        use sha2::Digest;
-        let values = identity
-            .map(|identity| {
-                let digest = sha2::Sha256::digest(identity.as_bytes());
-                let (words, _) = digest.as_slice().as_chunks::<8>();
-                std::array::from_fn(|index| u64::from_be_bytes(words[index]))
-            })
-            .unwrap_or([0, 0, 0, u64::from(committed)]);
-        codex_protocol::timing::client_probe::record(
-            stage, 0, u64::from(committed), 0, self.0, values,
-        );
-    }
-}
-
-fn replay_byte_cost(message_bytes: usize, client: &ClientId, stream: &StreamId) -> Option<u32> {
-    // Account for base64 and escaped routing/metadata for each possible frame.
-    // Use the same size layout as the writer, with its largest possible
-    // sequence number, rather than charging all messages for 1,024 frames.
-    let segments = segment::server_message_replay_segments(message_bytes, client, stream);
-    let frame_overhead = segment::server_routing_bytes(client, stream).checked_add(4096 - 256)?;
-    let bytes = message_bytes.checked_mul(2)?
-        .checked_add(frame_overhead.checked_mul(segments)?)?;
-    (bytes <= REPLAY_BYTE_BUDGET / 2).then(|| u32::try_from(bytes).ok()).flatten()
-}
-
-fn status_replay_byte_cost(client: &ClientId, stream: &StreamId) -> Option<u32> {
-    // Pong has no application body or segmentation; only the two escaped
-    // routing identifiers and fixed envelope overhead are retained.
-    let bytes = client.0.len().checked_add(stream.0.len())?.checked_mul(6)?.checked_add(256)?;
-    (bytes <= STATUS_REPLAY_BYTE_BUDGET).then(|| u32::try_from(bytes).ok()).flatten()
 }
 
 #[derive(Clone)]
@@ -283,35 +201,6 @@ impl fmt::Display for RemoteControlEnableError {
 }
 
 impl Error for RemoteControlEnableError {}
-
-/// Managed-requirements decision for remote control and the policy epoch it was made for.
-pub(super) type RemoteControlPolicyDecision = (RemoteControlPolicy, Option<u64>);
-
-/// Whether `decision` admits remote control at the current policy epoch. Managed requirements
-/// are fetched per account, so a decision made before the current identity completed a missing
-/// account id needs a re-check first.
-fn policy_admits(decision: RemoteControlPolicyDecision, identity: PolicyIdentity) -> bool {
-    decision == (RemoteControlPolicy::Allowed, Some(identity.current_epoch))
-}
-
-/// Whether `decision` was made for the current authenticated identity, possibly before that
-/// identity completed a missing account id within its login lifecycle.
-fn policy_decided_for_identity(
-    decision: RemoteControlPolicyDecision,
-    identity: PolicyIdentity,
-) -> bool {
-    decision.1.is_some_and(|epoch| identity.includes(epoch))
-}
-
-/// Whether the decision published on `policy` admits remote control for the current identity.
-fn policy_admits_current_identity(
-    policy: &watch::Receiver<RemoteControlPolicyDecision>,
-    auth_manager: &AuthManager,
-) -> bool {
-    auth_manager
-        .with_policy_identity(|identity| policy_admits(*policy.borrow(), identity))
-        .unwrap_or(false)
-}
 
 impl RemoteControlHandle {
     async fn run_with_lifecycle<T>(

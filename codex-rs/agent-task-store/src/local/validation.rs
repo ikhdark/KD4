@@ -1,7 +1,12 @@
 //! Record and verify settled native validation and source inspection evidence.
+mod evidence_kind;
+mod leases;
+
 use super::*;
-use codex_protocol::validation::ValidationTerminalStatus;
-use codex_protocol::validation::validate_direct_validation_values;
+pub(crate) use evidence_kind::verified_evidence_kind;
+pub(super) use evidence_kind::native_command_result;
+pub(super) use leases::active_validation_leases_tx;
+pub(super) use leases::cancel_expired_validation_leases_tx;
 
 fn validate_call_id(call_id: &str) -> StoreResult<()> {
     crate::model::validate_nonempty("validation call id", call_id)
@@ -402,128 +407,4 @@ async fn reusable_inspection_tx(
         && inspection(&prior).zip(inspection(call)).is_some_and(|(old, new)|
             old.source_sha256 == new.source_sha256 && old.bytes == new.bytes))
         .then_some(prior.call_id))
-}
-
-// Keep the historical row shape separate from live ValidationResult decoding:
-// call identity is matched to the owning row, not re-admitted as a new wire ID.
-#[allow(dead_code)]
-#[derive(serde::Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct StoredValidationResult {
-    argv: Vec<String>,
-    covered_paths: Vec<String>,
-    call_id: String,
-    #[serde(default)]
-    process_id: Option<String>,
-    status: ValidationTerminalStatus,
-    duration_ms: u64,
-    #[serde(default)]
-    summary: Option<String>,
-    #[serde(default)]
-    failure_excerpt: Option<String>,
-    #[serde(default)]
-    raw_artifact_ref: Option<String>,
-    #[serde(default)]
-    raw_artifact_sha256: Option<String>,
-}
-
-pub(crate) fn verified_evidence_kind(
-    call: &ValidationCall,
-) -> Option<crate::CriterionEvidenceKind> {
-    if !call.status.is_success() || call.evidence.end_epoch != Some(call.evidence.start_epoch) {
-        return None;
-    }
-    if let Some(inspection) = call.evidence.validation_result.as_ref().and_then(|value| {
-        serde_json::from_value::<crate::SourceInspectionResult>(value.clone()).ok()
-    }) {
-        return (inspection.version == 1
-            && inspection.kind == crate::CriterionEvidenceKind::SourceInspection.as_str()
-            && inspection.call_id == call.call_id
-            && crate::inspection_path(&call.command_summary) == Some(inspection.path.as_str())
-            && inspection.source_sha256.len() == 64
-            && inspection
-                .source_sha256
-                .bytes()
-                .all(|byte| byte.is_ascii_hexdigit()))
-        .then_some(crate::CriterionEvidenceKind::SourceInspection);
-    }
-    if let Some(result) = native_command_result(call) {
-        return result.is_success(&call.call_id)
-            .then_some(crate::CriterionEvidenceKind::ValidationExecution);
-    }
-    let result = call
-        .evidence
-        .validation_result
-        .as_ref()
-        .and_then(|result| serde_json::from_value::<StoredValidationResult>(result.clone()).ok())?;
-    (result.call_id == call.call_id
-        && result.status.is_success()
-        && validate_direct_validation_values(&result.argv, &result.covered_paths).is_ok())
-    .then_some(crate::CriterionEvidenceKind::ValidationExecution)
-}
-
-pub(super) fn native_command_result(call: &ValidationCall) -> Option<crate::NativeCommandResult> {
-    serde_json::from_value(call.evidence.validation_result.as_ref()?.clone()).ok()
-}
-
-pub(super) async fn active_validation_leases_tx(
-    transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
-    attempt_id: AttemptId,
-    now: chrono::DateTime<Utc>,
-) -> StoreResult<u32> {
-    let active_owned_operation_count = sqlx::query_scalar::<_, i64>(
-        "SELECT COUNT(*) FROM validation_calls
-         WHERE attempt_id = ? AND status = ?
-           AND julianday(json_extract(body_json, '$.evidence.lease_expires_at'))
-               >= julianday(json_extract(?, '$'))",
-    )
-    .bind(attempt_id.to_string())
-    .bind(encode(&ValidationCallStatus::Running)?)
-    .bind(encode(&now)?)
-    .fetch_one(&mut **transaction)
-    .await?;
-    Ok(u32::try_from(active_owned_operation_count).unwrap_or(u32::MAX))
-}
-
-pub(super) async fn cancel_expired_validation_leases_tx(
-    transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
-    attempt_id: AttemptId,
-    now: chrono::DateTime<Utc>,
-) -> StoreResult<u32> {
-    let expired_calls = sqlx::query_scalar::<_, String>(
-        "SELECT body_json FROM validation_calls
-         WHERE attempt_id = ? AND status = ?
-           AND (
-               json_extract(body_json, '$.evidence.lease_expires_at') IS NULL
-               OR julianday(json_extract(body_json, '$.evidence.lease_expires_at'))
-                   < julianday(json_extract(?, '$'))
-           )",
-    )
-    .bind(attempt_id.to_string())
-    .bind(encode(&ValidationCallStatus::Running)?)
-    .bind(encode(&now)?)
-    .fetch_all(&mut **transaction)
-    .await?;
-    let cancelled_expired_operation_count =
-        u32::try_from(expired_calls.len()).unwrap_or(u32::MAX);
-    for body in expired_calls {
-        let mut call: ValidationCall = decode(&body)?;
-        call.status = ValidationCallStatus::Cancelled;
-        call.evidence.end_epoch = Some(0);
-        call.evidence.lease_expires_at = None;
-        call.recorded_at = now;
-        sqlx::query(
-            "UPDATE validation_calls SET body_json = ?, status = ?, recorded_at = ?
-             WHERE call_id = ? AND attempt_id = ? AND status = ?",
-        )
-        .bind(encode(&call)?)
-        .bind(encode(&call.status)?)
-        .bind(encode(&call.recorded_at)?)
-        .bind(&call.call_id)
-        .bind(attempt_id.to_string())
-        .bind(encode(&ValidationCallStatus::Running)?)
-        .execute(&mut **transaction)
-        .await?;
-    }
-    Ok(cancelled_expired_operation_count)
 }

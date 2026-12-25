@@ -1,50 +1,4 @@
-use codex_protocol::auth::AuthMode as CoreAuthMode;
-use schemars::JsonSchema;
-use serde::Deserialize;
-use serde::Serialize;
-use strum_macros::Display;
-use ts_rs::TS;
-
-/// Stdio transport control frame, sent only after a negotiated connection is retired.
-/// Parse it separately from application notifications and initialize again on the same pipes.
-#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, JsonSchema, TS)]
-#[serde(tag = "method", content = "params")]
-pub enum StdioConnectionRetiredNotification {
-    #[serde(rename = "transport/stdioConnectionRetired")]
-    Retired { reason: StdioConnectionRetiredReason },
-}
-
-#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, JsonSchema, TS)]
-#[serde(rename_all = "camelCase")]
-pub enum StdioConnectionRetiredReason {
-    OutputBacklog,
-    IngressSaturation,
-}
-
-/// Authentication mode for the Codex backend.
-#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Display, JsonSchema, TS)]
-#[serde(rename_all = "lowercase")]
-pub enum AuthMode {
-    /// ChatGPT OAuth managed by Codex (tokens persisted and refreshed by Codex).
-    #[strum(serialize = "chatgpt")]
-    Chatgpt,
-}
-
-impl From<CoreAuthMode> for AuthMode {
-    fn from(value: CoreAuthMode) -> Self {
-        match value {
-            CoreAuthMode::Chatgpt => Self::Chatgpt,
-        }
-    }
-}
-
-impl From<AuthMode> for CoreAuthMode {
-    fn from(value: AuthMode) -> Self {
-        match value {
-            AuthMode::Chatgpt => Self::Chatgpt,
-        }
-    }
-}
+//! The macros and parameter decoding shared by the four method registries.
 
 macro_rules! experimental_method_entry {
     (#[experimental($reason:expr)] => $wire:literal) => {
@@ -107,15 +61,22 @@ macro_rules! response_ts_export {
     };
 }
 
+mod auth_mode;
+mod client_notifications;
 mod client_requests;
 mod fuzzy_file_search;
 mod notifications;
 mod server_requests;
+mod stdio_retirement;
 
+pub use client_notifications::*;
 pub use client_requests::*;
 pub use fuzzy_file_search::*;
 pub use notifications::*;
 pub use server_requests::*;
+pub use auth_mode::AuthMode;
+pub use stdio_retirement::StdioConnectionRetiredNotification;
+pub use stdio_retirement::StdioConnectionRetiredReason;
 
 fn decode_jsonrpc_params<T: serde::de::DeserializeOwned>(
     params: Option<serde_json::Value>,

@@ -1,19 +1,21 @@
 //! Bounded directory traversal through the selected executor's primitives.
 
+pub(crate) mod entry;
 pub(super) mod filters;
 pub(super) mod gitignore;
+pub(crate) mod options;
 pub(super) mod response;
 
 use crate::ExecutorFileSystem;
 use crate::FileSystemResult;
 use crate::FileSystemSandboxContext;
 use crate::MAX_WALK_RESPONSE_BYTES;
-use crate::NativeWalkDirectoryEntry;
-use crate::WalkDirectoryEntry;
+use crate::walk::entry::NativeWalkDirectoryEntry;
+use crate::walk::entry::WalkDirectoryEntry;
 use crate::WalkEntry;
 use crate::WalkEntryKind;
-use crate::WalkEntryMetadata;
-use crate::WalkOptions;
+use crate::walk::entry::WalkEntryMetadata;
+use crate::walk::options::WalkOptions;
 use crate::WalkOutcome;
 use crate::WalkSummary;
 use filters::PreparedWalkFilters;

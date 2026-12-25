@@ -1,5 +1,9 @@
+//! The fs/* RPC operations.
+
+mod errors;
+mod observation;
+
 use crate::connection_rpc_gate::ConnectionRpcGate;
-use crate::error_code::internal_error;
 use crate::error_code::invalid_request;
 use crate::fs_watch::FsWatchManager;
 use crate::outgoing_message::ConnectionId;
@@ -36,8 +40,14 @@ use codex_exec_server::RemoveOptions;
 use codex_file_system::DEFAULT_READ_DIRECTORY_PAGE_LIMIT;
 use codex_file_system::ReadDirectoryPageOptions;
 use codex_utils_path_uri::PathUri;
-use std::io;
 use std::sync::Arc;
+use errors::map_fs_error;
+use errors::map_metadata_error;
+use errors::write_file_size_error;
+use observation::FsOutcome;
+use observation::finish_fs_observation;
+use observation::fs_observation;
+use observation::observe_fs_error;
 
 const MAX_READ_DIRECTORY_NAME_BYTES: usize = 10 * 1024 * 1024;
 const _: () = assert!(FsReadFileRangeParams::MAX_BYTES == codex_file_system::FILE_RANGE_MAX_BYTES);
@@ -305,57 +315,6 @@ impl FsRequestProcessor {
         })
     }
 
-    // Fingerprint the exact input without recording private paths or other names.
-    // Comparing ingress and decoded facts also exposes Windows path rewriting.
-    pub(crate) fn directory_path_facts(path: Option<&str>) -> serde_json::Value {
-        use sha2::Digest;
-
-        let syntax = path.map(|path| {
-            let bytes = path.as_bytes();
-            if path.starts_with("\\\\?\\") || path.starts_with("//?/") {
-                "windows_verbatim"
-            } else if path.starts_with("file:") {
-                "file_uri"
-            } else if bytes.first().is_some_and(u8::is_ascii_alphabetic)
-                && bytes.get(1) == Some(&b':')
-            {
-                "windows_drive"
-            } else if path.starts_with("\\\\") || path.starts_with("//") {
-                "unc"
-            } else if path.starts_with('/') {
-                "unix_absolute"
-            } else {
-                "relative_or_other"
-            }
-        });
-        serde_json::json!({"is_string":path.is_some(), "syntax":syntax,
-            "bytes":path.map(str::len),
-            "sha256":path.map(|path| hex::encode(sha2::Sha256::digest(path.as_bytes())))})
-    }
-
-    pub(crate) fn file_path_facts(path: Option<&str>) -> serde_json::Value {
-        let mut facts = Self::directory_path_facts(path);
-        // The refused-file diagnostic needs only separator layout and character
-        // classes. Never copy other punctuation or control characters from a name.
-        let shape = path
-            .filter(|path| !std::path::Path::new(path).is_absolute())
-            .map(|path| {
-                path.chars()
-                    .take(512)
-                    .map(|character| match character {
-                        '/' => '/',
-                        '\\' => '\\',
-                        character if character.is_ascii_alphabetic() => 'a',
-                        character if character.is_ascii_digit() => '9',
-                        character if character.is_ascii() => '?',
-                        _ => 'u',
-                    })
-                    .collect::<String>()
-            });
-        facts["refused_shape"] = serde_json::json!(shape);
-        facts
-    }
-
     pub(crate) async fn remove(
         &self,
         params: FsRemoveParams,
@@ -415,109 +374,10 @@ impl FsRequestProcessor {
     }
 }
 
-// Correlate only opaque request occurrences; never journal paths, revisions,
-// file contents or io::Error messages (which may contain all of those).
-fn fs_observation(operation: Option<&str>, method: &str) -> Option<codex_protocol::timing::observations::Span> {
-    operation.map(|operation| codex_protocol::timing::observations::Span::start(
-        if operation.starts_with("local:") { "local_file_read" } else { "mobile_file_read" },
-        "", "", operation, serde_json::json!({"method":method})))
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum FsOutcome {
-    InvalidSizeLimit,
-    SizeLimitOrChangedDuringRead,
-    Read,
-    RangeLimit,
-    MetadataRead,
-    DirectoryPageRead,
-    ResponseBudgetExceeded,
-    DirectoryRead,
-    IoError,
-}
-
-impl FsOutcome {
-    const fn as_str(self) -> &'static str {
-        match self {
-            Self::InvalidSizeLimit => "invalid_size_limit",
-            Self::SizeLimitOrChangedDuringRead => "size_limit_or_changed_during_read",
-            Self::Read => "read",
-            Self::RangeLimit => "range_limit",
-            Self::MetadataRead => "metadata_read",
-            Self::DirectoryPageRead => "directory_page_read",
-            Self::ResponseBudgetExceeded => "response_budget_exceeded",
-            Self::DirectoryRead => "directory_read",
-            Self::IoError => "io_error",
-        }
-    }
-}
-
-fn finish_fs_observation(
-    observation: &mut Option<codex_protocol::timing::observations::Span>,
-    outcome: FsOutcome,
-    facts: impl FnOnce() -> serde_json::Value,
-) {
-    if let Some(observation) = observation.take() {
-        observation.finish(outcome.as_str(), facts());
-    }
-}
-
-fn observe_fs_error(observation: &mut Option<codex_protocol::timing::observations::Span>, error: &io::Error) {
-    finish_fs_observation(observation, FsOutcome::IoError, || serde_json::json!({
-        "io_error_kind":format!("{:?}", error.kind()), "os_error_code":error.raw_os_error()}));
-}
-
-fn metadata_error_kind(kind: io::ErrorKind) -> &'static str {
-    match kind {
-        io::ErrorKind::NotFound => "not_found",
-        io::ErrorKind::PermissionDenied => "permission_denied",
-        io::ErrorKind::InvalidInput => "invalid_input",
-        io::ErrorKind::AlreadyExists => "already_exists",
-        io::ErrorKind::NotADirectory => "not_directory",
-        io::ErrorKind::IsADirectory => "is_directory",
-        io::ErrorKind::Unsupported => "unsupported",
-        io::ErrorKind::Interrupted => "interrupted",
-        io::ErrorKind::TimedOut => "timed_out",
-        _ => "other",
-    }
-}
-
-fn map_metadata_error(source: io::Error) -> JSONRPCErrorError {
-    let kind = metadata_error_kind(source.kind());
-    let os_error_code = source.raw_os_error();
-    let mut error = map_fs_error(source);
-    let data = error.data.get_or_insert_with(|| serde_json::json!({}));
-    if let Some(data) = data.as_object_mut() {
-        data.insert("kdrFs".to_owned(), serde_json::json!({
-            "version": 1, "errorKind": kind, "osErrorCode": os_error_code
-        }));
-    }
-    error
-}
-
 fn app_directory_entry(entry: codex_file_system::ReadDirectoryEntry) -> FsReadDirectoryEntry {
     FsReadDirectoryEntry {
         file_name: entry.file_name,
         is_directory: entry.is_directory,
         is_file: entry.is_file,
     }
-}
-
-fn write_file_size_error() -> JSONRPCErrorError {
-    invalid_request(format!(
-        "fs/writeFile data exceeds maximum size of {} bytes",
-        FsWriteFileParams::MAX_DECODED_BYTES
-    ))
-}
-
-fn map_fs_error(err: io::Error) -> JSONRPCErrorError {
-    let mut error = if err.kind() == io::ErrorKind::InvalidInput {
-        invalid_request(err.to_string())
-    } else {
-        internal_error(err.to_string())
-    };
-    if let Some(copy) = codex_file_system::CopyFailure::from_io_error(&err) {
-        error.data = Some(serde_json::json!({"copy": copy}));
-    }
-    error
 }

@@ -1,6 +1,7 @@
 //! Durable queue state is shared across connections. `storage` owns committed bytes,
 //! `recovery` settles pending transfers, and `publication` orders revision notifications.
 
+mod attempt_error;
 mod editing;
 mod execution;
 mod model;
@@ -9,13 +10,11 @@ mod publication;
 mod recovery;
 mod steer;
 mod storage;
+mod submission;
 
 use self::storage::QueueAdmission;
 
 use super::Arc;
-use super::ConnectionId;
-use super::ConnectionRequestId;
-use super::HashMap;
 use super::JSONRPCErrorError;
 use super::Mutex;
 use super::OutgoingMessageSender;
@@ -30,355 +29,48 @@ use super::ThreadStateManager;
 use codex_thread_store::LocalThreadStore;
 use super::TurnRequestProcessor;
 use super::V2UserInput;
-use super::internal_error;
-use super::invalid_params;
-use super::invalid_request;
 use super::thread_access::parse_thread_id_for_request;
 use super::thread_list_state::WeakGateRegistry;
 
-use codex_app_server_protocol_types::QueuedSubmission;
 use codex_app_server_protocol_types::ThreadQueueListParams;
 use codex_app_server_protocol_types::ThreadQueueListResponse;
-use codex_app_server_protocol_types::ThreadQueueReplaceReceipt;
-use indexmap::IndexMap;
-use indexmap::IndexSet;
-use serde::Deserialize;
-use serde::Serialize;
-use serde_json::value::RawValue;
-use sha2::Digest as _;
-use sha2::Sha256;
-use std::ops::Deref;
 use std::sync::Mutex as StdMutex;
-use std::sync::OnceLock;
 use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
+pub(crate) use origins::QueueOrigin;
+use attempt_error::QueueAttemptError;
+use attempt_error::queue_error;
+use model::AcceptedSubmission;
+use model::GUARDED_QUEUE_VERSION;
+use model::LEGACY_QUEUE_VERSION;
+use model::MAX_ACCEPTED_SUBMISSIONS;
+use model::MAX_QUEUE_BYTES;
+use model::MAX_QUEUE_ENTRIES;
+use model::PendingStart;
+use model::PendingSteer;
+use model::QUEUE_VERSION;
+use model::Queue;
+use model::QueueContent;
+use model::ReplacementOperation;
+use model::queue_input_sha256;
+use model::replacement_operation_revision;
+use model::require_queue_revision;
+use origins::PauseFence;
+use origins::QueueKickTarget;
+use origins::QueueOrigins;
+use origins::QueueRetirement;
+use origins::RefusedQueueStart;
+use storage::QueueListMemo;
+use storage::QueuePauseSnapshot;
+use storage::QueueWriteMemo;
+use submission::queue_response_submission;
+use submission::retain_valid_text_spans;
+use submission::validate_queue_submission_content;
+use submission::validate_queue_submission_id;
+use submission::validate_queue_text_spans;
 
 const QUEUE_LOG_TARGET: &str = module_path!();
-const LEGACY_QUEUE_VERSION: u32 = 1;
-const QUEUE_VERSION: u32 = 2;
-const GUARDED_QUEUE_VERSION: u32 = 3;
-const MAX_QUEUE_ENTRIES: usize = 100;
-const MAX_QUEUE_BYTES: usize = 16 * 1024 * 1024;
-// Retry identities survive consumption for the latest 100 accepted submissions,
-// further bounded by MAX_QUEUE_BYTES. Pending submissions are never evicted.
-const MAX_ACCEPTED_SUBMISSIONS: usize = 100;
-// A rolled-back entry needs only its retry identities, never its prompt.
-const MAX_ROLLED_BACK_SUBMISSIONS: usize = 100;
-const MAX_REPLACEMENT_RECEIPTS: usize = 100;
 const MAX_CONCURRENT_QUEUE_CODECS: usize = 4;
-
-// A queue mutation only replaces or moves a prompt (including its sealed
-// execution input). Share those immutable values across revisions and reuse
-// only JSON produced by our own serializer, never fragments from an old writer.
-#[derive(Clone)]
-struct QueueContent<T>(Arc<QueueContentInner<T>>);
-
-struct QueueContentInner<T> {
-    value: T,
-    encoded: OnceLock<Box<RawValue>>,
-}
-
-impl<T> QueueContent<T> {
-    fn new(value: T) -> Self {
-        Self(Arc::new(QueueContentInner {
-            value,
-            encoded: OnceLock::new(),
-        }))
-    }
-}
-
-impl<T> Deref for QueueContent<T> {
-    type Target = T;
-
-    fn deref(&self) -> &T {
-        &self.0.value
-    }
-}
-
-impl<T: Serialize> Serialize for QueueContent<T> {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let QueueContentInner { value, encoded } = self.0.as_ref();
-        if let Some(raw) = encoded.get() {
-            return raw.serialize(serializer);
-        }
-        let raw = serde_json::value::to_raw_value(value).map_err(serde::ser::Error::custom)?;
-        encoded.get_or_init(|| raw).serialize(serializer)
-    }
-}
-
-impl<'de, T: Deserialize<'de>> Deserialize<'de> for QueueContent<T> {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        T::deserialize(deserializer).map(Self::new)
-    }
-}
-
-/// Separate from the wire DTO: this payload is versioned and includes admission
-/// recovery state. A pending start keeps the prompt until core accepts it.
-#[derive(Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct Queue {
-    version: u32,
-    revision: u64,
-    submissions: Vec<QueueContent<QueuedSubmission>>,
-    paused: bool,
-    pending_start: Option<PendingStart>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pending_steer: Option<PendingSteer>,
-    #[serde(default)]
-    accepted: Vec<AcceptedSubmission>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    rolled_back: Vec<RolledBackSubmission>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    replacement_receipts: Vec<ReplacementReceipt>,
-    /// Immutable execution inputs; submissions retain original UI/idempotency input.
-    #[serde(default)]
-    execution_inputs: HashMap<String, QueueContent<Vec<V2UserInput>>>,
-    /// Internal observations, not a change to the public queue/turn clock.
-    /// Old persisted entries deliberately have unknown acceptance times.
-    #[serde(default)]
-    task_observations: HashMap<String, QueueTaskObservation>,
-}
-
-#[derive(Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct QueueTaskObservation {
-    version: u32,
-    accepted_at_unix_ms: u64,
-    #[serde(default)]
-    execution_started_at_unix_ms: Option<u64>,
-}
-
-#[derive(Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct PendingStart {
-    submission_id: String,
-    turn_id: String,
-}
-
-#[derive(Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct PendingSteer {
-    submission_id: String,
-    client_user_message_id: String,
-    // The persisted lookup key was historically the target turn ID.
-    // Unkeyed transfers instead get their turn ID from the core receipt.
-    #[serde(rename = "turnId")]
-    receipt_scope: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    expected_revision: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    fingerprint: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    metadata_sha256: Option<String>,
-}
-
-#[derive(Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct AcceptedSubmissionIdentity {
-    queued_submission_id: String,
-    client_user_message_id: Option<String>,
-    input_sha256: Option<String>,
-    // PathBuf equality ignores some spelling differences. Preserve the old
-    // equality and reply spelling without retaining any prompt or image bytes.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    original_paths: Vec<(usize, PathBuf)>,
-    turn_id: String,
-    #[serde(default)]
-    steered: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    steered_revision: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    steer_metadata_sha256: Option<String>,
-}
-
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum PersistedAcceptedSubmission {
-    Compact(AcceptedSubmissionIdentity),
-    #[serde(rename_all = "camelCase")]
-    Legacy {
-        submission: QueuedSubmission,
-        turn_id: String,
-        #[serde(default)]
-        steered: bool,
-    },
-}
-
-#[derive(Clone, Serialize)]
-#[serde(transparent)]
-struct AcceptedSubmission(AcceptedSubmissionIdentity);
-
-impl AcceptedSubmission {
-    fn from_submission(
-        submission: &QueuedSubmission,
-        turn_id: String,
-        steered: bool,
-    ) -> Result<Self, serde_json::Error> {
-        let input_sha256 = submission
-            .client_user_message_id
-            .as_ref()
-            .map(|_| queue_input_sha256(&submission.input, submission.additional_context.as_ref()))
-            .transpose()?;
-        let original_paths = if input_sha256.is_some() {
-            submission.input.iter().enumerate().filter_map(|(index, input)| match input {
-                V2UserInput::LocalImage { path, .. }
-                | V2UserInput::LocalPath { path, .. } => Some((index, path.clone())),
-                _ => None,
-            }).collect()
-        } else {
-            Vec::new()
-        };
-        Ok(Self(AcceptedSubmissionIdentity {
-            queued_submission_id: submission.id.clone(),
-            client_user_message_id: submission.client_user_message_id.clone(),
-            input_sha256,
-            original_paths,
-            turn_id,
-            steered,
-            steered_revision: None,
-            steer_metadata_sha256: None,
-        }))
-    }
-}
-
-impl<'de> Deserialize<'de> for AcceptedSubmission {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        match PersistedAcceptedSubmission::deserialize(deserializer)? {
-            PersistedAcceptedSubmission::Compact(identity) => Ok(Self(identity)),
-            PersistedAcceptedSubmission::Legacy {
-                submission,
-                turn_id,
-                steered,
-            } => Self::from_submission(&submission, turn_id, steered)
-                .map_err(serde::de::Error::custom),
-        }
-    }
-}
-
-fn queue_input_sha256(
-    input: &[V2UserInput],
-    context: Option<&IndexMap<String, super::AdditionalContextEntry>>,
-) -> Result<String, serde_json::Error> {
-    struct DigestWriter(Sha256);
-
-    impl std::io::Write for DigestWriter {
-        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            self.0.update(buf);
-            Ok(buf.len())
-        }
-
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-
-    let mut writer = DigestWriter(Sha256::new());
-    if let Some(context) = context {
-        // Match IndexMap equality even if a retry reordered the source keys.
-        let sorted = context.iter().collect::<std::collections::BTreeMap<_, _>>();
-        serde_json::to_writer(&mut writer, &(input, sorted))?;
-    } else {
-        // Preserve pre-context accepted and replacement receipt identities.
-        serde_json::to_writer(&mut writer, input)?;
-    }
-    Ok(hex::encode(writer.0.finalize()))
-}
-
-#[derive(Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct RolledBackSubmission {
-    queued_submission_id: String,
-    client_user_message_id: Option<String>,
-    turn_id: String,
-}
-
-#[derive(Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct ReplacementOperation {
-    id: String,
-    expected_revision: u64,
-    input_sha256: String,
-}
-
-#[derive(Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct ReplacementReceipt {
-    operation: ReplacementOperation,
-    disposition: ReplacementDisposition,
-}
-
-#[derive(Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct ReplacementDisposition {
-    queued_submission_id: String,
-    // Since version 1 this value has measured only superseded queue input.
-    pending_submissions_superseded: u8,
-}
-
-impl ReplacementDisposition {
-    fn response(&self) -> ThreadQueueReplaceReceipt {
-        ThreadQueueReplaceReceipt {
-            queued_submission_id: self.queued_submission_id.clone(),
-            pending_submissions_superseded: Some(self.pending_submissions_superseded),
-        }
-    }
-}
-
-fn replacement_operation_revision(operation_id: &str) -> Result<u64, JSONRPCErrorError> {
-    (|| {
-        let (revision, nonce) = operation_id.split_once(':')?;
-        let parsed_revision = revision.parse::<u64>().ok()?;
-        let parsed_nonce = uuid::Uuid::parse_str(nonce).ok()?;
-        (parsed_revision.to_string() == revision && parsed_nonce.to_string() == nonce)
-            .then_some(parsed_revision)
-    })()
-    .ok_or_else(|| {
-        invalid_params("operationId must be <expectedRevision>:<canonical lowercase UUID>")
-    })
-}
-
-impl RolledBackSubmission {
-    fn retry_error(&self) -> JSONRPCErrorError {
-        let mut error = invalid_request(
-            "the queued submission's turn was rolled back and will not start; to send it again, add a new queue submission with a new clientUserMessageId",
-        );
-        error.data = Some(serde_json::json!({
-            "reason": "submissionRolledBack",
-            "queuedSubmissionId": &self.queued_submission_id,
-            "turnId": &self.turn_id,
-        }));
-        error
-    }
-}
-
-#[derive(Clone)]
-pub(crate) struct QueueOrigin {
-    pub(crate) request_id: ConnectionRequestId,
-    pub(crate) client_name: Option<String>,
-    pub(crate) client_version: Option<String>,
-    pub(crate) supports_openai_form_elicitation: bool,
-}
-
-#[derive(Default)]
-struct QueueOrigins {
-    kick_waiters: HashMap<ThreadId, QueueKick>,
-    recovery_requests: HashMap<ThreadId, bool>,
-    pause_fences: HashMap<ThreadId, PauseFence>,
-    refused_starts: HashMap<ThreadId, RefusedQueueStart>,
-    submissions: HashMap<ThreadId, HashMap<String, QueueOrigin>>,
-    // Only keys live here; the capabilities themselves are owned by submissions.
-    // Dense buckets make disconnect visit only live keys for that connection.
-    by_connection: HashMap<ConnectionId, IndexMap<ThreadId, IndexSet<String>>>,
-    // A failed storage retirement must still fence late capability admission.
-    // The next successful queue-lock owner completes this in-memory retirement.
-    retiring: HashMap<ThreadId, QueueRetirement>,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum QueueRetirement {
-    Reversible,
-    Deleted,
-}
 
 struct QueueGate {
     admission: Arc<Semaphore>,
@@ -392,118 +84,6 @@ impl Default for QueueGate {
             revision: Mutex::default(),
         }
     }
-}
-
-struct QueueAttemptError {
-    error: JSONRPCErrorError,
-    retryable: bool,
-}
-
-impl From<JSONRPCErrorError> for QueueAttemptError {
-    fn from(error: JSONRPCErrorError) -> Self {
-        Self { error, retryable: false }
-    }
-}
-
-impl From<QueueAttemptError> for JSONRPCErrorError {
-    fn from(attempt: QueueAttemptError) -> Self {
-        attempt.error
-    }
-}
-
-impl QueueAttemptError {
-    fn busy() -> Self {
-        Self {
-            error: invalid_request("thread queue is busy; retry the request"),
-            retryable: true,
-        }
-    }
-
-    fn io(error: std::io::Error) -> Self {
-        Self {
-            retryable: Self::transient_io(&error),
-            error: queue_error(error),
-        }
-    }
-
-    fn transient_io(error: &std::io::Error) -> bool {
-        matches!(error.kind(), std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut)
-    }
-
-    fn database(error: anyhow::Error) -> Self {
-        Self {
-            retryable: error.chain().any(|source| {
-                source.downcast_ref::<std::io::Error>().is_some_and(Self::transient_io)
-                    || codex_state::sqlite_error_detail_is_lock(&source.to_string())
-            }),
-            error: queue_error(error),
-        }
-    }
-
-    fn history(error: codex_thread_store::ThreadStoreError) -> Self {
-        Self {
-            retryable: matches!(&error, codex_thread_store::ThreadStoreError::RolloutNotMaterialized { .. }),
-            error: queue_error(error),
-        }
-    }
-
-    fn after_core_admission(mut self, turn_id: &str) -> Self {
-        self.error = super::turn_processor::uncertain_submission(self.error, Some(turn_id));
-        self.retryable = false;
-        self
-    }
-}
-
-enum QueueKickTarget {
-    Current,
-    Exposed(String),
-}
-
-struct QueueKick {
-    cancel: Arc<CancellationToken>,
-    requested: Option<QueueKickTarget>,
-}
-
-#[derive(Clone)]
-struct PauseFence {
-    generation: Arc<()>,
-    failed: bool,
-}
-
-#[derive(Clone)]
-struct RefusedQueueStart {
-    submission_id: String,
-    turn_id: String,
-    paused_before_claim: bool,
-    execution_started_before_claim: Option<u64>,
-}
-
-// Retain at most one bounded read-only page projection. Cache epoch changes
-// prevent a reader from repopulating the slot after an owned retirement/write.
-#[derive(Default)]
-struct QueueListMemo {
-    epoch: Arc<()>,
-    entry: Option<(ThreadId, [u8; 32], Arc<Queue>)>,
-}
-
-// One budgeted committed write, shared by local admissions and paging. A matching
-// revision is insufficient: an older process can write changed bytes at the
-// same revision (notably for no-op replacement receipts).
-struct QueueWriteSnapshot {
-    id: ThreadId,
-    payload: String,
-    queue: Arc<Queue>,
-}
-
-#[derive(Default)]
-struct QueueWriteMemo {
-    epoch: Arc<()>,
-    entry: Option<Arc<QueueWriteSnapshot>>,
-}
-
-struct QueuePauseSnapshot {
-    fingerprint: [u8; 32],
-    queue: Queue,
 }
 
 #[derive(Clone)]
@@ -645,71 +225,4 @@ impl ThreadQueueRequestProcessor {
         self.recover(id, &mut queue).await?;
         queue.page(&params, self.manual_only_submission_ids(id, &queue).await)
     }
-}
-
-fn require_queue_revision(
-    queue: &Queue,
-    expected_revision: Option<u64>,
-) -> Result<(), JSONRPCErrorError> {
-    if expected_revision.is_some_and(|expected| queue.revision != expected) {
-        let mut error = invalid_request("the queue changed; reload before mutating");
-        error.data = Some(serde_json::json!({ "reason": "queueRevisionMismatch" }));
-        return Err(error);
-    }
-    Ok(())
-}
-
-fn validate_queue_submission_id(id: &str) -> Result<(), JSONRPCErrorError> {
-    if id.is_empty() {
-        return Err(invalid_params("queued submission id must not be empty"));
-    }
-    Ok(())
-}
-
-fn validate_queue_text_spans(input: &[V2UserInput]) -> Result<(), JSONRPCErrorError> {
-    for (index, item) in input.iter().enumerate() {
-        if let V2UserInput::Text { text, text_elements } = item
-            && let Some(span) = text_elements.iter().position(|element| {
-                let range = &element.byte_range;
-                text.get(range.start..range.end).is_none()
-            })
-        {
-            return Err(invalid_params(format!(
-                "queued input[{index}].text_elements[{span}] must be an ordered UTF-8 byte range within text"
-            )));
-        }
-    }
-    Ok(())
-}
-
-// Keep legacy persisted input for retry identity, but never emit or render a
-// broken marker. Dropping it preserves the literal text and other markers.
-fn retain_valid_text_spans(input: &mut [V2UserInput]) {
-    for item in input {
-        if let V2UserInput::Text { text, text_elements } = item {
-            text_elements.retain(|element| {
-                let range = &element.byte_range;
-                text.get(range.start..range.end).is_some()
-            });
-        }
-    }
-}
-
-fn queue_response_submission(mut submission: QueuedSubmission) -> QueuedSubmission {
-    retain_valid_text_spans(&mut submission.input);
-    submission
-}
-
-fn validate_queue_submission_content(input: &[V2UserInput]) -> Result<(), JSONRPCErrorError> {
-    if input
-        .iter()
-        .all(|item| matches!(item, V2UserInput::Text { text, .. } if text.is_empty()))
-    {
-        return Err(invalid_params("queued input must contain content"));
-    }
-    Ok(())
-}
-
-fn queue_error(error: impl std::fmt::Display) -> JSONRPCErrorError {
-    internal_error(format!("thread queue: {error}"))
 }

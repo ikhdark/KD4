@@ -20,7 +20,7 @@ use tokio_util::sync::CancellationToken;
 pub(crate) struct StartHookInvocation(u64);
 
 #[derive(Clone, Hash, PartialEq, Eq)]
-enum PairKey {
+pub(crate) enum PairKey {
     Compaction(String),
     CollabWait(String),
     StartHook(StartHookInvocation, String),
@@ -48,7 +48,7 @@ struct State {
     terminal_already_selected: bool,
 }
 
-enum Publication {
+pub(crate) enum Publication {
     Start(PairKey),
     Close,
 }

@@ -1,3 +1,9 @@
+//! Running and resolving the speculative router build of a new session.
+
+mod code_mode;
+mod router_handoff;
+mod transport_preconnect;
+
 use std::sync::Arc;
 use std::time::Duration;
 use std::time::Instant;
@@ -9,29 +15,23 @@ use tracing::info;
 use tracing::instrument;
 use tracing::warn;
 
-use crate::client::ModelClientSession;
-use crate::config::Config;
-use crate::responses_metadata::CodexResponsesMetadata;
-use crate::responses_metadata::subagent_header_value;
 use crate::session::INITIAL_SUBMIT_ID;
 use crate::session::session::Session;
 use crate::session::turn::built_tools;
 use crate::startup_timing::PrewarmStatus;
 use crate::startup_timing::StartupPhase;
 use crate::startup_timing::StartupTimingState;
-use crate::tools::router::ToolRouter;
-use codex_features::Feature;
-use codex_model_client::client::StartupWebsocketPreconnectFailure;
 use codex_otel::STARTUP_PREWARM_AGE_AT_FIRST_TURN_METRIC;
 use codex_otel::STARTUP_PREWARM_DURATION_METRIC;
 use codex_otel::SessionTelemetry;
-use codex_protocol::dynamic_tools::DynamicToolSpec;
-use codex_protocol::error::CodexErr;
 use codex_protocol::error::Result as CodexResult;
+pub(crate) use router_handoff::PreparedStartupRouter;
+pub(crate) use router_handoff::StartupPreparedRouterCache;
+pub(crate) use transport_preconnect::SessionStartupTransportHandle;
 
-const CODE_MODE_PREWARM_PHASE: &str = "code_mode_prewarm";
-/// Past the MCP snapshot deadline both router builds are subject to.
-const FIRST_TURN_ROUTER_WAIT: Duration = Duration::from_secs(3);
+// Child modules log under this module's path, so existing log filters keep matching.
+const LOG_TARGET: &str = module_path!();
+
 /// A local MCP server finishes starting within milliseconds of the capture that
 /// spawns it. A router built just before that is rejected by the first turn and
 /// built again, so give fast servers this long to enter its catalog snapshot.
@@ -40,81 +40,6 @@ const STARTUP_ROUTER_MCP_GRACE: Duration = Duration::from_millis(50);
 pub(crate) struct SessionStartupPrewarmHandle {
     task: AbortOnDropHandle<CodexResult<PrewarmStatus>>,
     started_at: Instant,
-}
-
-type StartupTransportResult = Result<ModelClientSession, StartupWebsocketPreconnectFailure>;
-
-pub(crate) struct SessionStartupTransportHandle {
-    task: AbortOnDropHandle<StartupTransportResult>,
-}
-
-pub(crate) struct PreparedStartupRouter {
-    pub(crate) planning_generation: u64,
-    pub(crate) config: Arc<Config>,
-    pub(crate) dynamic_tools: Vec<DynamicToolSpec>,
-    pub(crate) router: Arc<ToolRouter>,
-}
-
-enum StartupPreparedRouterState {
-    Open(Option<PreparedStartupRouter>),
-    Closed,
-}
-
-/// One-shot handoff from speculative startup preparation to the first real turn.
-///
-/// The first plan attempt closes the handoff even when startup lost the race, so
-/// a late speculative result can never leak into a later turn.
-pub(crate) struct StartupPreparedRouterCache {
-    state: tokio::sync::Mutex<StartupPreparedRouterState>,
-    building: Arc<tokio::sync::watch::Sender<bool>>,
-}
-
-impl Default for StartupPreparedRouterCache {
-    fn default() -> Self {
-        Self {
-            state: tokio::sync::Mutex::new(StartupPreparedRouterState::Open(None)),
-            building: Arc::new(tokio::sync::watch::channel(false).0),
-        }
-    }
-}
-
-/// Marks a speculative build as running, through every exit including abort.
-pub(crate) struct StartupRouterBuild(Arc<tokio::sync::watch::Sender<bool>>);
-
-impl Drop for StartupRouterBuild {
-    fn drop(&mut self) {
-        self.0.send_replace(false);
-    }
-}
-
-impl StartupPreparedRouterCache {
-    pub(crate) fn begin_build(&self) -> StartupRouterBuild {
-        self.building.send_replace(true);
-        StartupRouterBuild(Arc::clone(&self.building))
-    }
-
-    pub(crate) async fn publish(&self, prepared: PreparedStartupRouter) -> bool {
-        let mut state = self.state.lock().await;
-        if let StartupPreparedRouterState::Open(slot) = &mut *state {
-            *slot = Some(prepared);
-            true
-        } else {
-            false
-        }
-    }
-
-    /// A speculative build started before this turn and costs the same as the turn's own, so
-    /// a second build could only finish later while competing with it.
-    pub(crate) async fn take_for_first_turn(&self) -> Option<PreparedStartupRouter> {
-        let mut building = self.building.subscribe();
-        let finished = building.wait_for(|building| !*building);
-        let _ = tokio::time::timeout(FIRST_TURN_ROUTER_WAIT, finished).await;
-        let mut state = self.state.lock().await;
-        match std::mem::replace(&mut *state, StartupPreparedRouterState::Closed) {
-            StartupPreparedRouterState::Open(prepared) => prepared,
-            StartupPreparedRouterState::Closed => None,
-        }
-    }
 }
 
 pub(crate) enum SessionStartupPrewarmResolution {
@@ -234,110 +159,7 @@ impl SessionStartupPrewarmHandle {
     }
 }
 
-impl SessionStartupTransportHandle {
-    fn new(task: JoinHandle<StartupTransportResult>) -> Self {
-        Self {
-            task: AbortOnDropHandle::new(task),
-        }
-    }
-
-    pub(crate) async fn abort(self) {
-        abort_and_drain_startup(self.task).await;
-    }
-
-    pub(crate) fn into_dial(self) -> AbortOnDropHandle<StartupTransportResult> {
-        self.task
-    }
-}
-
 impl Session {
-    /// Begin transport-only setup as soon as the provider, auth identity, endpoint, and
-    /// transport configuration are stable. Tool and prompt construction intentionally do
-    /// not participate in this key or gate this work.
-    pub(crate) async fn schedule_startup_transport_preconnect(self: &Arc<Self>) {
-        let cancellation = self.startup_cancellation.clone();
-        if !self.services.model_client.startup_attestation_ready_hint() {
-            let model_client = self.services.model_client.clone();
-            let task = tokio::spawn(async move {
-                let auth = tokio::select! {
-                    biased;
-                    _ = cancellation.cancelled() => return Err(CodexErr::TurnAborted.into()),
-                    auth = model_client.prewarm_auth() => auth,
-                };
-                if let Err(err) = auth {
-                    warn!("startup auth prewarm failed: {err:#}");
-                }
-                Ok(model_client.new_speculative_session())
-            });
-            self.set_session_startup_transport(SessionStartupTransportHandle::new(task))
-                .await;
-            return;
-        }
-
-        let model_client = self.services.model_client.clone();
-        let session_telemetry = self.services.session_telemetry.clone();
-        let startup_timing = Arc::clone(&self.startup_timing);
-        let config = self.get_config().await;
-        let thread_config = self.thread_config_snapshot().await;
-        let configured_service_tier = self.configured_service_tier().await;
-        let models_manager = Arc::clone(&self.services.models_manager);
-        let mut responses_metadata = CodexResponsesMetadata::new(
-            self.installation_id.clone(),
-            self.session_id().to_string(),
-            self.thread_id.to_string(),
-            self.current_window_id().await,
-        );
-        // The first turn adopts this dial, whose handshake still identifies a spawned agent.
-        responses_metadata.subagent_header = subagent_header_value(&thread_config.session_source);
-        responses_metadata.parent_thread_id = thread_config.session_source.parent_thread_id();
-        let task = tokio::spawn(async move {
-            let _preconnect = startup_timing.begin_phase(StartupPhase::TransportPreconnect);
-            // Resolve routing without building a turn context or waiting for tool discovery.
-            // Unpinned workers use the same root preference as actual sampling.
-            let models_config = config.to_models_manager_config();
-            let model_info = tokio::select! {
-                biased;
-                _ = cancellation.cancelled() => return Err(CodexErr::TurnAborted.into()),
-                result = models_manager.get_model_info(
-                    &thread_config.model,
-                    &models_config,
-                    config.http_client_factory(),
-                ) => result?,
-            };
-            let service_tier = crate::session::get_service_tier(
-                configured_service_tier,
-                config.features.enabled(Feature::FastMode),
-                &model_info,
-            );
-            let mut client_session = model_client.new_speculative_session();
-            client_session.set_startup_timing(Arc::clone(&startup_timing));
-            let result = tokio::select! {
-                biased;
-                _ = cancellation.cancelled() => return Err(CodexErr::TurnAborted.into()),
-                result = client_session
-                .preconnect_websocket(
-                    &model_info,
-                    service_tier,
-                    &session_telemetry,
-                    &responses_metadata,
-                )
-                => result,
-            };
-            match result {
-                Ok(_) => {
-                    startup_timing.record_prewarm_status(PrewarmStatus::TransportReady);
-                    Ok(client_session)
-                }
-                Err(err) => {
-                    startup_timing.record_prewarm_status(PrewarmStatus::TransportFailed);
-                    Err(client_session.startup_websocket_preconnect_failure(err))
-                }
-            }
-        });
-        self.set_session_startup_transport(SessionStartupTransportHandle::new(task))
-            .await;
-    }
-
     pub(crate) async fn schedule_startup_prewarm(self: &Arc<Self>) {
         let session_telemetry = self.services.session_telemetry.clone();
         let started_at = Instant::now();
@@ -376,35 +198,6 @@ impl Session {
             started_at,
         ))
         .await;
-    }
-
-    /// Warms the code-mode host in the background so the first cell of the
-    /// first turn does not wait for isolate and host startup. This is
-    /// independent of tool-router and model prewarm above.
-    pub(crate) fn schedule_code_mode_prewarm(self: &Arc<Self>) {
-        // An unavailable or prohibited host is reported once by the turn
-        // warning; starting it here could only fail or bypass the prohibition.
-        if !self.services.code_mode_service.is_available() {
-            return;
-        }
-        let session = Arc::clone(self);
-        tokio::spawn(async move {
-            let started_at = Instant::now();
-            let result = tokio::select! {
-                biased;
-                _ = session.startup_cancellation.cancelled() => return,
-                result = session.services.code_mode_service.prewarm() => result,
-            };
-            let status = if result.is_ok() { PrewarmStatus::Ready } else { PrewarmStatus::Failed };
-            session.services.session_telemetry.record_startup_phase(
-                CODE_MODE_PREWARM_PHASE,
-                started_at.elapsed(),
-                Some(status.as_str()),
-            );
-            if let Err(error) = result {
-                warn!(%error, "code-mode host prewarm failed; the first cell will retry startup");
-            }
-        });
     }
 
 }

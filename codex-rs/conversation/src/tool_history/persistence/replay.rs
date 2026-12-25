@@ -1,7 +1,6 @@
 //! Read versioned checkpoints, validate journal boundaries and recover guarded prefixes.
 
 use std::collections::BTreeMap;
-use std::collections::BTreeSet;
 use std::io::BufRead;
 use std::io::BufReader;
 use std::io::Read;
@@ -15,21 +14,13 @@ use sha2::Digest;
 use sha2::Sha256;
 
 use crate::digest_writer::DigestWriter;
-use crate::tool_history::ArtifactOrigin;
 use crate::tool_history::ToolHistoryMutation;
 use crate::tool_history::ToolHistoryState;
-use crate::tool_history::retention::DirectoryKind;
-use crate::tool_history::retention::interrupted_input_members;
-use crate::tool_history::sha256;
 
 use super::JOURNAL_VERSION;
 use super::LEDGER_VERSION;
 use super::ToolHistoryJournalChecksumRef;
 use super::ToolHistoryLoadOutcome;
-use super::commit_tool_history_checkpoint;
-use super::corrupt_ledger_quarantine_path;
-use super::rename_tool_history_for_quarantine;
-use super::sync_tool_history_ledger_directory;
 
 fn supported_history_version(version: u64, current: u8) -> bool {
     (1..=u64::from(current)).contains(&version)
@@ -126,88 +117,6 @@ pub(super) enum ToolHistoryRecoverySource {
         journal: ToolHistorySourceDigest,
         sequences: BTreeMap<String, u64>,
     },
-}
-
-pub(super) fn repair_tool_history_snapshot(
-    ledger_path: &Path,
-    journal_path: &Path,
-    mut outcome: ToolHistoryLoadOutcome,
-    source: ToolHistoryRecoverySource,
-) -> Option<ToolHistoryLoadOutcome> {
-    let _transaction = match codex_file_system::acquire_atomic_write_lock(ledger_path) {
-        Ok(lock) => lock,
-        Err(error) => return Some(repair_failure(outcome, error.to_string())),
-    };
-    let result = match (&mut outcome, source) {
-        (
-            ToolHistoryLoadOutcome::Corrupt { path, error, source_retired },
-            ToolHistoryRecoverySource::CorruptLedger(ledger),
-        ) => {
-            match read_tool_history_source_digest(ledger_path) {
-                Ok(current) if current == Some(ledger) => {
-                    let quarantine_path = corrupt_ledger_quarantine_path(path);
-                    rename_tool_history_for_quarantine(path, &quarantine_path)
-                        .map_err(|error| error.to_string())
-                        .and_then(|()| {
-                            let original = std::mem::replace(path, quarantine_path);
-                            let directory = path.parent().ok_or_else(|| {
-                                "tool-history ledger has no parent directory".to_string()
-                            })?;
-                            sync_tool_history_ledger_directory(directory)?;
-                            *error = format!(
-                                "{error}; quarantined from {} to {}",
-                                original.display(),
-                                path.display()
-                            );
-                            *source_retired = true;
-                            Ok(())
-                        })
-                }
-                Ok(_) => return None,
-                Err(error) => Err(error.to_string()),
-            }
-        }
-        (
-            ToolHistoryLoadOutcome::RecoveredJournalPrefix { state, error, source_retired, .. },
-            ToolHistoryRecoverySource::JournalPrefix { ledger, journal, sequences },
-        ) => {
-            let current = read_tool_history_source_digest(ledger_path)
-                .and_then(|current_ledger| {
-                    if current_ledger != ledger {
-                        return Ok(false);
-                    }
-                    read_tool_history_source_digest(journal_path)
-                        .map(|current| current == Some(journal))
-                });
-            match current {
-                Ok(false) => return None,
-                Ok(true) => commit_tool_history_checkpoint(ledger_path, journal_path, state, &sequences, true)
-                    .map(|()| {
-                        *error = format!("{error}; recovered prefix checkpointed and journal quarantined");
-                        *source_retired = true;
-                    }),
-                Err(error) => Err(error.to_string()),
-            }
-        }
-        _ => unreachable!("recovery sources belong to the corresponding load outcome"),
-    };
-    Some(match result {
-        Ok(()) => outcome,
-        Err(error) => repair_failure(outcome, error),
-    })
-}
-
-pub(super) fn repair_failure(mut outcome: ToolHistoryLoadOutcome, failure: String) -> ToolHistoryLoadOutcome {
-    match &mut outcome {
-        ToolHistoryLoadOutcome::RecoveredJournalPrefix { error, .. } => {
-            *error = format!("{error}; failed to checkpoint recovered prefix: {failure}");
-        }
-        ToolHistoryLoadOutcome::Corrupt { error, .. } => {
-            *error = format!("{error}; failed to quarantine ledger: {failure}");
-        }
-        _ => {}
-    }
-    outcome
 }
 
 pub(super) fn load_tool_history_snapshot(
@@ -370,7 +279,7 @@ fn finish_tool_history_source(
         .map(|hasher| hasher.finalize().into()))
 }
 
-fn read_tool_history_source_digest(
+pub(super) fn read_tool_history_source_digest(
     path: &Path,
 ) -> std::io::Result<Option<ToolHistorySourceDigest>> {
     match open_tool_history_source(path, true)? {
@@ -429,95 +338,6 @@ fn read_tool_history_checkpoint<T: serde::de::DeserializeOwned + ToolHistoryVers
             }
         }
     }
-}
-
-pub(super) async fn hydrate_legacy_artifact_directories(
-    home: &Path,
-    thread: &str,
-    state: &mut ToolHistoryState,
-) {
-    let directories = state
-        .internal_artifact_origins
-        .iter()
-        .filter(|(id, _)| !state.artifact_directory_members.contains_key(*id))
-        .filter_map(|(id, ArtifactOrigin(source, bytes, sha, _))| {
-            Some((id.clone(), *bytes, sha.clone(), DirectoryKind::for_origin(source)?))
-        })
-        .collect::<Vec<_>>();
-    // Tiny directories are cheaper to parse inline. Limit the number of
-    // large owned snapshots in flight across concurrent loads as well as
-    // processing only one directory at a time within each load.
-    const BLOCKING_HYDRATION_MIN_BYTES: u64 = 64 * 1024;
-    static LARGE_LEGACY_HYDRATIONS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
-
-    for (id, expected_bytes, expected_sha, kind) in directories {
-        let permit = if expected_bytes >= BLOCKING_HYDRATION_MIN_BYTES {
-            let Ok(permit) = LARGE_LEGACY_HYDRATIONS.acquire().await else {
-                return;
-            };
-            Some(permit)
-        } else {
-            None
-        };
-        let Ok(bytes) = codex_tool_artifacts::read_complete_canonical_snapshot(
-            home,
-            thread,
-            &id,
-            usize::try_from(expected_bytes).unwrap_or(0),
-        )
-        .await
-        else {
-            continue;
-        };
-        let members = if let Some(permit) = permit {
-            tokio::task::spawn_blocking(move || {
-                // Keep the permit with the work if the loading task is dropped.
-                let _permit = permit;
-                legacy_artifact_directory_members(&bytes, expected_bytes, &expected_sha, kind)
-            })
-            .await
-            .ok()
-            .flatten()
-        } else {
-            legacy_artifact_directory_members(&bytes, expected_bytes, &expected_sha, kind)
-        };
-        if let Some(members) = members {
-            state.artifact_directory_members.insert(id, members);
-        }
-    }
-}
-
-fn legacy_artifact_directory_members(
-    bytes: &[u8],
-    expected_bytes: u64,
-    expected_sha: &str,
-    kind: DirectoryKind,
-) -> Option<BTreeSet<String>> {
-    if bytes.len() as u64 != expected_bytes || sha256(bytes) != expected_sha {
-        return None;
-    }
-
-    // Read only the member IDs. Borrow the directory and pin values so large
-    // nested metadata isn't materialized as a second owned JSON tree. Map
-    // decoding retains the prior last-field-wins and per-pin skip behavior.
-    let directory = serde_json::from_slice::<BTreeMap<String, &RawValue>>(bytes).ok()?;
-    let items = directory.get("items")?.get();
-    if matches!(kind, DirectoryKind::InterruptedInput) {
-        let archive = serde_json::from_str::<BTreeMap<String, &RawValue>>(items).ok()?;
-        let context = serde_json::from_str(archive.get("additional_context")?.get()).ok()?;
-        return Some(interrupted_input_members(&context));
-    }
-    let items = serde_json::from_str::<Vec<&RawValue>>(items).ok()?;
-    Some(
-        items
-            .into_iter()
-            .filter_map(|pin| {
-                let fields =
-                    serde_json::from_str::<BTreeMap<String, &RawValue>>(pin.get()).ok()?;
-                serde_json::from_str::<String>(fields.get("artifact_id")?.get()).ok()
-            })
-            .collect(),
-    )
 }
 
 pub(super) fn replay_tool_history_journal(

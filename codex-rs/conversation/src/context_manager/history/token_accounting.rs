@@ -1,8 +1,5 @@
 use super::ContextManager;
-use super::HypotheticalSamplingEstimate;
 use super::is_user_turn_boundary;
-use super::ItemTokenEstimateCacheNamespace;
-use super::ItemTokenEstimateProjection;
 use super::PreparedHistoryPolicy;
 use super::SamplingHistoryExtent;
 use super::weak_ptr_eq_arc;
@@ -20,6 +17,7 @@ use crate::tool_history::ToolHistoryState;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
+use std::sync::Weak;
 
 impl ContextManager {
     // Estimate token usage using byte-based heuristics from the truncation helpers.
@@ -540,5 +538,67 @@ fn is_model_generated_item(item: &ResponseItem) -> bool {
         | ResponseItem::CustomToolCallOutput { .. }
         | ResponseItem::AgentMessage { .. }
         | ResponseItem::Other => false,
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct HypotheticalSamplingEstimate {
+    source_items: Weak<Vec<ResponseItem>>,
+    projection_revision: u64,
+    policy: PreparedHistoryPolicy,
+    items: Arc<[ResponseItem]>,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum ItemTokenEstimateProjection {
+    Raw,
+    Prepared(PreparedHistoryPolicy),
+    Hypothetical(PreparedHistoryPolicy),
+}
+
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
+pub(super) struct ItemTokenEstimateCacheNamespace {
+    history_version: u64,
+    projection_revision: u64,
+    projection_kind: u8,
+    policy_version: u16,
+    supports_images: bool,
+    stable_context_target: u8,
+    pressure_reasoning_retirement: bool,
+}
+
+impl ContextManager {
+    pub fn token_info(&self) -> Option<TokenUsageInfo> {
+        let mut info = self.token_info.clone()?;
+        if let Some(floor) = self.forced_context_floor {
+            info.estimated_context_tokens = Some(info.context_tokens().max(floor));
+        }
+        Some(info)
+    }
+
+    pub fn set_token_info(&mut self, info: Option<TokenUsageInfo>) {
+        self.token_info = info;
+    }
+
+    pub fn set_token_usage_full(&mut self, context_window: i64) {
+        let context_window = self.forced_context_floor.unwrap_or(0).max(context_window);
+        self.forced_context_floor = Some(context_window);
+        match &mut self.token_info {
+            Some(info) => info.fill_to_context_window(context_window),
+            None => {
+                self.token_info = Some(TokenUsageInfo::full_context_window(context_window));
+            }
+        }
+    }
+
+    /// Apply a measured retirement reduction without erasing independent usage receipts.
+    pub fn discount_retired_context_tokens(&mut self, retired_tokens: i64) {
+        let Some(mut info) = self.token_info() else {
+            return;
+        };
+        let reduce = |tokens: i64| tokens.saturating_sub(retired_tokens.max(0)).max(0);
+        self.forced_context_floor = self.forced_context_floor.map(reduce);
+        info.estimated_context_tokens = Some(reduce(info.context_tokens()));
+        self.token_info = Some(info);
     }
 }

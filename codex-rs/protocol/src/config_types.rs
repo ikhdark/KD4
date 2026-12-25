@@ -1,16 +1,27 @@
+//! Stand-alone configuration choices with no logic of their own.
+
+mod profile_name;
+mod web_search;
+
 use codex_utils_absolute_path::AbsolutePathBuf;
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde::Serialize;
-use std::collections::HashMap;
-use std::fmt;
-use std::ops::Deref;
-use std::str::FromStr;
 use strum_macros::Display;
 use strum_macros::EnumIter;
 use ts_rs::TS;
-use wildmatch::WildMatchPattern;
-
+pub use crate::shell_environment::EnvironmentVariablePattern;
+pub use crate::shell_environment::ShellEnvironmentPolicy;
+pub use crate::shell_environment::ShellEnvironmentPolicyInherit;
+pub use profile_name::ProfileV2Name;
+pub use profile_name::ProfileV2NameParseError;
+pub use web_search::WebSearchConfig;
+pub use web_search::WebSearchContextSize;
+pub use web_search::WebSearchFilters;
+pub use web_search::WebSearchLocation;
+pub use web_search::WebSearchToolConfig;
+pub use web_search::WebSearchUserLocation;
+pub use web_search::WebSearchUserLocationType;
 
 /// Terminal-title items used when no custom selection is configured.
 pub const DEFAULT_TERMINAL_TITLE_ITEMS: &[&str] = &["activity", "project-name"];
@@ -107,121 +118,6 @@ pub enum SandboxMode {
     DangerFullAccess,
 }
 
-/// Validated plain profile-v2 name used to select `$CODEX_HOME/<name>.config.toml`.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ProfileV2Name(String);
-
-impl ProfileV2Name {
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-}
-
-#[derive(Debug, PartialEq, Eq)]
-pub struct ProfileV2NameParseError {
-    value: String,
-}
-
-impl fmt::Display for ProfileV2NameParseError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "invalid --profile value `{}`; pass a plain name such as `work`",
-            self.value
-        )
-    }
-}
-
-impl std::error::Error for ProfileV2NameParseError {}
-
-impl FromStr for ProfileV2Name {
-    type Err = ProfileV2NameParseError;
-
-    fn from_str(value: &str) -> Result<Self, Self::Err> {
-        if value.is_empty()
-            || !value
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
-        {
-            return Err(ProfileV2NameParseError {
-                value: value.to_string(),
-            });
-        }
-
-        Ok(Self(value.to_string()))
-    }
-}
-
-impl Deref for ProfileV2Name {
-    type Target = str;
-
-    fn deref(&self) -> &Self::Target {
-        self.as_str()
-    }
-}
-
-impl fmt::Display for ProfileV2Name {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.0.fmt(f)
-    }
-}
-
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, Default, JsonSchema)]
-#[serde(rename_all = "kebab-case")]
-pub enum ShellEnvironmentPolicyInherit {
-    /// "Core" environment variables for the platform. On UNIX, this would
-    /// include HOME, LOGNAME, PATH, SHELL, and USER, among others.
-    Core,
-
-    /// Inherits the full environment from the parent process.
-    #[default]
-    All,
-
-    /// Do not inherit any environment variables from the parent process.
-    None,
-}
-
-pub type EnvironmentVariablePattern = WildMatchPattern<'*', '?'>;
-
-/// Deriving the `env` based on this policy works as follows:
-/// 1. Create an initial map based on `inherit`, excluding executor credentials
-///    left in the parent process.
-/// 2. If `ignore_default_excludes` is false, filter the map using the default
-///    exclude pattern(s), which are: `"*KEY*"`, `"*SECRET*"`, and `"*TOKEN*"`.
-/// 3. If `exclude` is not empty, filter the map using the provided patterns.
-/// 4. Insert any entries from `r#set` into the map.
-/// 5. If non-empty, filter the map using the `include_only` patterns.
-#[derive(Debug, Clone, PartialEq)]
-pub struct ShellEnvironmentPolicy {
-    /// Starting point when building the environment.
-    pub inherit: ShellEnvironmentPolicyInherit,
-
-    /// True to skip the check to exclude default environment variables that
-    /// contain "KEY", "SECRET", or "TOKEN" in their name. Defaults to true.
-    pub ignore_default_excludes: bool,
-
-    /// Environment variable names to exclude from the environment.
-    pub exclude: Vec<EnvironmentVariablePattern>,
-
-    /// (key, value) pairs to insert in the environment.
-    pub r#set: HashMap<String, String>,
-
-    /// Environment variable names to retain in the environment.
-    pub include_only: Vec<EnvironmentVariablePattern>,
-}
-
-impl Default for ShellEnvironmentPolicy {
-    fn default() -> Self {
-        Self {
-            inherit: ShellEnvironmentPolicyInherit::All,
-            ignore_default_excludes: true,
-            exclude: Vec::new(),
-            r#set: HashMap::new(),
-            include_only: Vec::new(),
-        }
-    }
-}
-
 #[derive(
     Deserialize, Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Display, JsonSchema, TS,
 )]
@@ -262,122 +158,6 @@ pub enum Personality {
     None,
     Friendly,
     Pragmatic,
-}
-
-#[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Display, JsonSchema, TS)]
-#[serde(rename_all = "lowercase")]
-#[strum(serialize_all = "lowercase")]
-pub enum WebSearchContextSize {
-    Low,
-    Medium,
-    High,
-}
-
-#[derive(Debug, Serialize, Deserialize, Clone, Default, PartialEq, Eq, JsonSchema, TS)]
-#[schemars(deny_unknown_fields)]
-pub struct WebSearchLocation {
-    pub country: Option<String>,
-    pub region: Option<String>,
-    pub city: Option<String>,
-    pub timezone: Option<String>,
-}
-
-impl WebSearchLocation {
-    pub fn merge(&self, other: &Self) -> Self {
-        Self {
-            country: other.country.clone().or_else(|| self.country.clone()),
-            region: other.region.clone().or_else(|| self.region.clone()),
-            city: other.city.clone().or_else(|| self.city.clone()),
-            timezone: other.timezone.clone().or_else(|| self.timezone.clone()),
-        }
-    }
-}
-
-#[derive(Debug, Serialize, Deserialize, Clone, Default, PartialEq, Eq, JsonSchema, TS)]
-#[schemars(deny_unknown_fields)]
-pub struct WebSearchToolConfig {
-    pub context_size: Option<WebSearchContextSize>,
-    pub allowed_domains: Option<Vec<String>>,
-    pub location: Option<WebSearchLocation>,
-}
-
-impl WebSearchToolConfig {
-    pub fn merge(&self, other: &Self) -> Self {
-        Self {
-            context_size: other.context_size.or(self.context_size),
-            allowed_domains: other
-                .allowed_domains
-                .clone()
-                .or_else(|| self.allowed_domains.clone()),
-            location: match (&self.location, &other.location) {
-                (Some(location), Some(other_location)) => Some(location.merge(other_location)),
-                (Some(location), None) => Some(location.clone()),
-                (None, Some(other_location)) => Some(other_location.clone()),
-                (None, None) => None,
-            },
-        }
-    }
-}
-
-#[derive(Debug, Serialize, Deserialize, Clone, Default, PartialEq, Eq, JsonSchema, TS)]
-#[schemars(deny_unknown_fields)]
-pub struct WebSearchFilters {
-    pub allowed_domains: Option<Vec<String>>,
-}
-
-#[derive(
-    Debug, Serialize, Deserialize, Clone, Copy, Default, PartialEq, Eq, Display, JsonSchema, TS,
-)]
-#[serde(rename_all = "lowercase")]
-#[strum(serialize_all = "lowercase")]
-pub enum WebSearchUserLocationType {
-    #[default]
-    Approximate,
-}
-
-#[derive(Debug, Serialize, Deserialize, Clone, Default, PartialEq, Eq, JsonSchema, TS)]
-#[schemars(deny_unknown_fields)]
-pub struct WebSearchUserLocation {
-    #[serde(default)]
-    pub r#type: WebSearchUserLocationType,
-    pub country: Option<String>,
-    pub region: Option<String>,
-    pub city: Option<String>,
-    pub timezone: Option<String>,
-}
-
-#[derive(Debug, Serialize, Deserialize, Clone, Default, PartialEq, Eq, JsonSchema, TS)]
-#[schemars(deny_unknown_fields)]
-pub struct WebSearchConfig {
-    pub filters: Option<WebSearchFilters>,
-    pub user_location: Option<WebSearchUserLocation>,
-    pub search_context_size: Option<WebSearchContextSize>,
-}
-
-impl From<WebSearchLocation> for WebSearchUserLocation {
-    fn from(location: WebSearchLocation) -> Self {
-        Self {
-            r#type: WebSearchUserLocationType::Approximate,
-            country: location.country,
-            region: location.region,
-            city: location.city,
-            timezone: location.timezone,
-        }
-    }
-}
-
-impl From<WebSearchToolConfig> for WebSearchConfig {
-    fn from(config: WebSearchToolConfig) -> Self {
-        Self {
-            filters: config
-                .allowed_domains
-                .map(|allowed_domains| WebSearchFilters {
-                    allowed_domains: Some(allowed_domains),
-                }),
-            user_location: config.location.map(Into::into),
-            search_context_size: config.context_size,
-        }
-    }
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Display, JsonSchema, TS)]
@@ -442,4 +222,3 @@ pub enum AltScreenMode {
     /// Never use alternate screen (inline mode only).
     Never,
 }
-

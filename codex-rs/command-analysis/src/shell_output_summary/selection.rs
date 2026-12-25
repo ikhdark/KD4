@@ -6,6 +6,11 @@ use std::collections::VecDeque;
 use super::COMPLETE_SUCCESS_MAX_LINES;
 use super::FOCUS_CONTEXT_LINES;
 use super::MAX_DIAGNOSTIC_GROUPS;
+use crate::shell_output_summary::ascii_case::starts_with_ascii_case;
+use crate::shell_output_summary::ascii_case::contains_ascii_case;
+use crate::shell_output_summary::ascii_case::contains_word_ascii_case;
+use crate::shell_output_summary::ascii_case::find_ascii_case;
+use crate::shell_output_summary::ascii_case::strip_prefix_ascii_case;
 
 const SUCCESS_HEAD_LINES: usize = 24;
 const SUCCESS_TAIL_LINES: usize = 64;
@@ -187,13 +192,6 @@ fn is_python_exception_line(line: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.'))
 }
 
-fn contains_word_ascii_case(line: &str, word: &str) -> bool {
-    line.split(|character: char| {
-        !character.is_alphanumeric() && character != '_' && character != '-'
-    })
-    .any(|candidate| candidate.eq_ignore_ascii_case(word))
-}
-
 fn starts_with_diagnostic_label_ascii_case(line: &str, label: &str) -> bool {
     strip_prefix_ascii_case(line, label).is_some_and(|remainder| {
         matches!(
@@ -201,68 +199,6 @@ fn starts_with_diagnostic_label_ascii_case(line: &str, label: &str) -> bool {
             None | Some(b':') | Some(b'[') | Some(b'.') | Some(b' ')
         )
     })
-}
-
-pub(super) fn starts_with_ascii_case(line: &str, prefix: &str) -> bool {
-    strip_prefix_ascii_case(line, prefix).is_some()
-}
-
-fn strip_prefix_ascii_case<'a>(line: &'a str, prefix: &str) -> Option<&'a str> {
-    line.as_bytes()
-        .get(..prefix.len())
-        .is_some_and(|candidate| candidate.eq_ignore_ascii_case(prefix.as_bytes()))
-        .then(|| &line[prefix.len()..])
-}
-
-fn contains_ascii_case(line: &str, needle: &str) -> bool {
-    find_ascii_case(line, needle).is_some()
-}
-
-fn find_ascii_case(line: &str, needle: &str) -> Option<usize> {
-    find_ascii_case_bytes(line.as_bytes(), needle.as_bytes())
-}
-
-pub fn find_ascii_case_bytes(line: &[u8], needle: &[u8]) -> Option<usize> {
-    let (&first, _) = needle.split_first()?;
-    if needle.len() > line.len() {
-        return None;
-    }
-    // Keep short keyword probes allocation-free; KMP bounds long near-matches
-    // without folding or copying the (potentially multi-MiB) source buffer.
-    if needle.len() >= 32 {
-        let needle: Vec<_> = needle.iter().map(u8::to_ascii_lowercase).collect();
-        let mut prefix = vec![0; needle.len()];
-        let mut matched = 0;
-        for index in 1..needle.len() {
-            while matched > 0 && needle[index] != needle[matched] {
-                matched = prefix[matched - 1];
-            }
-            if needle[index] == needle[matched] {
-                matched += 1;
-            }
-            prefix[index] = matched;
-        }
-        matched = 0;
-        for (index, byte) in line.iter().enumerate() {
-            let byte = byte.to_ascii_lowercase();
-            while matched > 0 && byte != needle[matched] {
-                matched = prefix[matched - 1];
-            }
-            if byte == needle[matched] {
-                matched += 1;
-                if matched == needle.len() {
-                    return Some(index + 1 - matched);
-                }
-            }
-        }
-        return None;
-    }
-    memchr::memchr2_iter(first.to_ascii_lowercase(), first.to_ascii_uppercase(), line).find(
-        |&index| {
-            line.get(index..index + needle.len())
-                .is_some_and(|candidate| candidate.eq_ignore_ascii_case(needle))
-        },
-    )
 }
 
 pub(super) struct LineSelection {

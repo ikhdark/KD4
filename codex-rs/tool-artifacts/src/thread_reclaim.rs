@@ -9,7 +9,6 @@ use std::time::SystemTime;
 
 #[cfg(windows)]
 use super::immutable_snapshot_cache;
-use super::ARTIFACT_RECLAIM_QUARANTINE;
 use super::artifact_residency_file;
 use super::lock_retention_registry;
 use super::metadata_is_reparse_point;
@@ -446,3 +445,5 @@ fn idle_thread_artifact_directories(
     }
     Ok(idle)
 }
+
+pub(super) const ARTIFACT_RECLAIM_QUARANTINE: &str = ".reclaimed-thread-artifacts";

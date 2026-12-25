@@ -1,4 +1,8 @@
+//! Running one captured, non-interactive command.
+
 mod capture;
+mod expiration;
+mod output_delta_limit;
 
 use capture::consume_output;
 
@@ -7,15 +11,10 @@ use std::io;
 
 use std::path::PathBuf;
 use std::process::ExitStatus;
-use std::sync::atomic::AtomicBool;
-use std::sync::atomic::AtomicUsize;
-use std::sync::atomic::Ordering;
 use std::time::Duration;
 use std::time::Instant;
 
 use async_channel::Sender;
-use futures::future::select_all;
-use tokio_util::sync::CancellationToken;
 
 use crate::sandboxing::ExecRequest;
 use crate::sandboxing::SandboxPermissions;
@@ -33,8 +32,13 @@ use codex_utils_absolute_path::AbsolutePathBuf;
 use codex_utils_pty::DEFAULT_OUTPUT_BYTES_CAP;
 use codex_utils_pty::ManagedRootProcess;
 
-pub const DEFAULT_EXEC_COMMAND_TIMEOUT_MS: u64 = 10_000;
 pub(crate) use codex_code_mode::command_outcome::DEFAULT_COMMAND_STALL_TIMEOUT_MS;
+pub use expiration::DEFAULT_EXEC_COMMAND_TIMEOUT_MS;
+pub use expiration::ExecExpiration;
+pub use expiration::ExecExpirationOutcome;
+pub(crate) use output_delta_limit::EXEC_OUTPUT_DELTA_CAP_NOTICE;
+pub(crate) use output_delta_limit::OutputDeltaDecision;
+pub(crate) use output_delta_limit::OutputDeltaLimiter;
 
 // Hardcode these since it does not seem worth including the libc crate just
 // for these.
@@ -47,55 +51,6 @@ pub(crate) const EXEC_TIMEOUT_EXIT_CODE: i32 = 124; // conventional timeout exit
 /// This mirrors unified exec's output cap so a single runaway command cannot
 /// OOM the process by dumping huge amounts of data to stdout/stderr.
 const EXEC_OUTPUT_MAX_BYTES: usize = DEFAULT_OUTPUT_BYTES_CAP;
-
-/// Limit both event count and bytes emitted per exec call.
-/// Aggregation still collects full output; only the live event stream is capped.
-pub(crate) const MAX_EXEC_OUTPUT_DELTAS_PER_CALL: usize = 10_000;
-const MAX_EXEC_OUTPUT_DELTA_BYTES_PER_CALL: usize = EXEC_OUTPUT_MAX_BYTES;
-pub(crate) const EXEC_OUTPUT_DELTA_CAP_NOTICE: &[u8] =
-    b"\n[command output live updates capped; final output and retained-output recovery continue]\n";
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum OutputDeltaDecision {
-    Emit,
-    EmitCapNotice,
-    Suppress,
-}
-
-#[derive(Debug, Default)]
-pub(crate) struct OutputDeltaLimiter {
-    emitted: AtomicUsize,
-    emitted_bytes: AtomicUsize,
-    cap_notice_emitted: AtomicBool,
-}
-
-impl OutputDeltaLimiter {
-    pub(crate) fn is_suppressed(&self) -> bool {
-        self.cap_notice_emitted.load(Ordering::Acquire)
-    }
-
-    pub(crate) fn claim(&self, chunk_bytes: usize) -> OutputDeltaDecision {
-        if self.is_suppressed() {
-            return OutputDeltaDecision::Suppress;
-        }
-        if self.emitted.fetch_add(1, Ordering::Relaxed) < MAX_EXEC_OUTPUT_DELTAS_PER_CALL
-            && self.emitted_bytes.try_update(Ordering::Relaxed, Ordering::Relaxed, |bytes| {
-                bytes.checked_add(chunk_bytes)
-                    .filter(|total| *total <= MAX_EXEC_OUTPUT_DELTA_BYTES_PER_CALL)
-            }).is_ok()
-        {
-            OutputDeltaDecision::Emit
-        } else if self
-            .cap_notice_emitted
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
-        {
-            OutputDeltaDecision::EmitCapNotice
-        } else {
-            OutputDeltaDecision::Suppress
-        }
-    }
-}
 
 // Wait for the stdout/stderr collection tasks but guard against them
 // hanging forever. In the normal case, both pipes are closed once the child
@@ -133,152 +88,6 @@ pub enum ExecCapturePolicy {
     /// Trusted internal helpers can buffer the full child output in memory
     /// without the shell-oriented output cap. Expiration remains independent.
     FullBuffer,
-}
-
-/// Mechanism to terminate an exec invocation before it finishes naturally.
-#[derive(Clone, Debug)]
-pub enum ExecExpiration {
-    Timeout(Duration),
-    DefaultTimeout,
-    Cancellation(CancellationToken),
-    TimeoutOrCancellation {
-        timeout: Duration,
-        cancellation: CancellationToken,
-    },
-    CancellationSet(Vec<CancellationToken>),
-    TimeoutOrCancellationSet {
-        timeout: Duration,
-        cancellations: Vec<CancellationToken>,
-    },
-}
-
-/// Why an `ExecExpiration` completed.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum ExecExpirationOutcome {
-    /// The configured timeout elapsed.
-    TimedOut,
-    /// The cancellation token was cancelled.
-    Cancelled,
-}
-
-impl From<Option<u64>> for ExecExpiration {
-    fn from(timeout_ms: Option<u64>) -> Self {
-        timeout_ms.map_or(ExecExpiration::DefaultTimeout, |timeout_ms| {
-            ExecExpiration::Timeout(Duration::from_millis(timeout_ms))
-        })
-    }
-}
-
-impl From<u64> for ExecExpiration {
-    fn from(timeout_ms: u64) -> Self {
-        ExecExpiration::Timeout(Duration::from_millis(timeout_ms))
-    }
-}
-
-impl ExecExpiration {
-    /// Waits for this expiration and reports whether it timed out or was cancelled.
-    pub async fn wait_with_outcome(self) -> ExecExpirationOutcome {
-        match self {
-            ExecExpiration::Timeout(duration) => {
-                tokio::time::sleep(duration).await;
-                ExecExpirationOutcome::TimedOut
-            }
-            ExecExpiration::DefaultTimeout => {
-                tokio::time::sleep(Duration::from_millis(DEFAULT_EXEC_COMMAND_TIMEOUT_MS)).await;
-                ExecExpirationOutcome::TimedOut
-            }
-            ExecExpiration::Cancellation(cancel) => {
-                cancel.cancelled().await;
-                ExecExpirationOutcome::Cancelled
-            }
-            ExecExpiration::CancellationSet(cancellations) => {
-                wait_for_any_cancellation(cancellations).await;
-                ExecExpirationOutcome::Cancelled
-            }
-            ExecExpiration::TimeoutOrCancellation {
-                timeout,
-                cancellation,
-            } => {
-                tokio::select! {
-                    biased;
-                    _ = cancellation.cancelled() => ExecExpirationOutcome::Cancelled,
-                    _ = tokio::time::sleep(timeout) => ExecExpirationOutcome::TimedOut,
-                }
-            }
-            ExecExpiration::TimeoutOrCancellationSet {
-                timeout,
-                cancellations,
-            } => {
-                tokio::select! {
-                    biased;
-                    _ = wait_for_any_cancellation(cancellations) => ExecExpirationOutcome::Cancelled,
-                    _ = tokio::time::sleep(timeout) => ExecExpirationOutcome::TimedOut,
-                }
-            }
-        }
-    }
-
-    fn is_cancelled(&self) -> bool {
-        match self {
-            Self::Timeout(_) | Self::DefaultTimeout => false,
-            Self::Cancellation(cancellation) | Self::TimeoutOrCancellation { cancellation, .. } => {
-                cancellation.is_cancelled()
-            }
-            Self::CancellationSet(cancellations)
-            | Self::TimeoutOrCancellationSet { cancellations, .. } => {
-                cancellations.iter().any(CancellationToken::is_cancelled)
-            }
-        }
-    }
-
-    pub fn with_cancellation(self, cancellation: CancellationToken) -> Self {
-        match self {
-            ExecExpiration::Timeout(timeout) => ExecExpiration::TimeoutOrCancellation {
-                timeout,
-                cancellation,
-            },
-            ExecExpiration::DefaultTimeout => ExecExpiration::TimeoutOrCancellation {
-                timeout: Duration::from_millis(DEFAULT_EXEC_COMMAND_TIMEOUT_MS),
-                cancellation,
-            },
-            ExecExpiration::Cancellation(existing) => {
-                ExecExpiration::CancellationSet(vec![existing, cancellation])
-            }
-            ExecExpiration::CancellationSet(mut cancellations) => {
-                cancellations.push(cancellation);
-                ExecExpiration::CancellationSet(cancellations)
-            }
-            ExecExpiration::TimeoutOrCancellation {
-                timeout,
-                cancellation: existing,
-            } => ExecExpiration::TimeoutOrCancellationSet {
-                timeout,
-                cancellations: vec![existing, cancellation],
-            },
-            ExecExpiration::TimeoutOrCancellationSet {
-                timeout,
-                mut cancellations,
-            } => {
-                cancellations.push(cancellation);
-                ExecExpiration::TimeoutOrCancellationSet {
-                    timeout,
-                    cancellations,
-                }
-            }
-        }
-    }
-}
-
-async fn wait_for_any_cancellation(cancellations: Vec<CancellationToken>) {
-    if cancellations.is_empty() {
-        std::future::pending::<()>().await;
-        return;
-    }
-    let waits = cancellations
-        .into_iter()
-        .map(|cancellation| Box::pin(async move { cancellation.cancelled().await }))
-        .collect::<Vec<_>>();
-    let _ = select_all(waits).await;
 }
 
 impl ExecCapturePolicy {
@@ -547,4 +356,3 @@ fn synthetic_exit_status(code: i32) -> ExitStatus {
     // panicking on negative i32 values produced by prior narrowing casts.
     std::process::ExitStatus::from_raw(code as u32)
 }
-

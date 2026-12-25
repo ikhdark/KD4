@@ -11,14 +11,16 @@ mod listing;
 mod metadata;
 mod pages;
 mod persisted_settings;
-mod projection;
+pub(super) mod projection;
 mod read;
+mod removal;
 mod resume;
 mod resume_live;
 mod resume_source;
 mod rollback;
 mod start;
 mod terminals;
+mod thread_identity;
 
 pub(crate) use self::pages::normalize_thread_turns_status;
 pub(crate) use self::projection::thread_from_stored_thread;
@@ -35,7 +37,6 @@ use super::AbsolutePathBuf;
 use super::Arc;
 use super::AuthManager;
 use super::CodexErr;
-use super::CodexThread;
 use super::Config;
 use super::ConfigManager;
 use super::ConfigOverrides;
@@ -65,7 +66,6 @@ use super::ThreadIncrementElicitationResponse;
 use super::ThreadListState;
 use super::ThreadManager;
 use super::ThreadQueueRequestProcessor;
-use super::THREAD_SHUTDOWN_TIMEOUT;
 use super::ThreadStateManager;
 use super::ThreadStore;
 use codex_thread_store::LocalThreadStore;
@@ -73,17 +73,21 @@ use super::ThreadWatchManager;
 use super::Uuid;
 use super::internal_error;
 use super::invalid_request;
-use super::retry_owned_thread_retirement;
 use super::thread_access::load_thread;
 use super::thread_access::parse_thread_id_for_request;
 use super::thread_access::submit_core_op;
-use super::wait_for_thread_shutdown;
 use super::warn;
 use crate::error_code::method_not_found;
 use crate::thread_state::OutOfBandElicitationLeaseKey;
 use codex_app_server_protocol_types::ThreadErrorData;
 use codex_app_server_protocol_types::ThreadErrorReason;
 use std::collections::VecDeque;
+use removal::should_finalize_failed_thread_setup;
+use thread_identity::ParsedThreadId;
+use thread_identity::verify_prepared_thread_identity;
+
+// Child modules log under this module's path, so existing log filters keep matching.
+const LOG_TARGET: &str = module_path!();
 
 pub(super) const THREAD_PAGE_DEFAULT_LIMIT: usize = 25;
 pub(super) const THREAD_PAGE_MAX_LIMIT: usize = 100;
@@ -94,13 +98,6 @@ pub(super) fn thread_page_size(limit: Option<u32>) -> usize {
         .map(|value| value as usize)
         .unwrap_or(THREAD_PAGE_DEFAULT_LIMIT)
         .clamp(1, THREAD_PAGE_MAX_LIMIT)
-}
-
-fn should_finalize_failed_thread_setup(
-    rollback_succeeded: bool,
-    thread_id_still_loaded: bool,
-) -> bool {
-    rollback_succeeded || !thread_id_still_loaded
 }
 
 #[derive(Clone)]
@@ -121,51 +118,6 @@ pub(crate) struct ThreadRequestProcessor {
     pub(super) initial_config_warnings: Arc<Vec<ConfigWarningNotification>>,
     pub(crate) thread_queue_processor: Option<ThreadQueueRequestProcessor>,
     fallback_history_projections: Arc<Mutex<VecDeque<FallbackHistoryProjection>>>,
-}
-
-/// Result of validating a thread ID at the request boundary.
-///
-/// Resume and fork may address a rollout by path, so an invalid ID is not
-/// always an error. Keeping the validation result lets those flows defer the
-/// error until the ID is required without parsing the same input again.
-enum ParsedThreadId {
-    Valid(ThreadId),
-    Invalid(String),
-}
-
-impl ParsedThreadId {
-    fn parse(thread_id: &str) -> Self {
-        match ThreadId::from_string(thread_id) {
-            Ok(thread_id) => Self::Valid(thread_id),
-            Err(error) => Self::Invalid(error.to_string()),
-        }
-    }
-
-    fn valid(&self) -> Option<ThreadId> {
-        match self {
-            Self::Valid(thread_id) => Some(*thread_id),
-            Self::Invalid(_) => None,
-        }
-    }
-
-    fn required(&self) -> Result<ThreadId, JSONRPCErrorError> {
-        match self {
-            Self::Valid(thread_id) => Ok(*thread_id),
-            Self::Invalid(error) => Err(invalid_request(format!("invalid session id: {error}"))),
-        }
-    }
-}
-
-fn verify_prepared_thread_identity(
-    expected: Option<ThreadId>,
-    actual: ThreadId,
-) -> Result<(), JSONRPCErrorError> {
-    if expected.is_some_and(|expected| expected != actual) {
-        let mut error = invalid_request("thread request source changed after admission; retry the request");
-        error.data = Some(serde_json::json!({"reason": "threadChanged", "retryable": true}));
-        return Err(error);
-    }
-    Ok(())
 }
 
 impl ThreadRequestProcessor {
@@ -218,102 +170,6 @@ impl ThreadRequestProcessor {
         Arc::clone(&self.thread_list_state_permit)
             .acquire_owned()
             .await
-    }
-
-    async fn finalize_thread_teardown(&self, thread_id: ThreadId) {
-        self.finalize_thread_teardown_with_disposition(thread_id, /*deleted*/ false)
-            .await;
-    }
-
-    async fn finalize_thread_teardown_with_disposition(&self, thread_id: ThreadId, deleted: bool) {
-        self.thread_manager
-            .cleanup_absent_thread_with(thread_id, || {
-                self.cleanup_retired_thread_state(thread_id, deleted)
-            })
-            .await;
-    }
-
-    async fn cleanup_retired_thread_state(&self, thread_id: ThreadId, deleted: bool) {
-        if let Some(queue) = &self.thread_queue_processor {
-            if deleted {
-                queue.retire_deleted_thread(thread_id).await;
-            } else {
-                queue.retire_thread(thread_id).await;
-            }
-        }
-        // Only the task owning an unload may release its closing marker.
-        self.outgoing
-            .cancel_requests_for_thread(thread_id, /*error*/ None)
-            .await;
-        self.thread_state_manager
-            .remove_thread_state(thread_id)
-            .await;
-        self.thread_watch_manager
-            .remove_thread(&thread_id.to_string())
-            .await;
-    }
-
-    async fn retire_subtree_thread_runtime(
-        &self,
-        thread_id: ThreadId,
-        expected_thread: &Arc<CodexThread>,
-        deleted: bool,
-    ) -> Result<bool, CodexErr> {
-        self.thread_manager
-            .retire_thread_with_cleanup(
-                thread_id,
-                expected_thread,
-                THREAD_SHUTDOWN_TIMEOUT,
-                /*allow_confirmed_loop_failure*/ false,
-                |_, replacement_present| async move {
-                    if !replacement_present {
-                        self.cleanup_retired_thread_state(thread_id, deleted).await;
-                    }
-                },
-            )
-            .await
-    }
-
-    async fn quiesce_thread_for_removal(
-        &self,
-        thread_id: ThreadId,
-    ) -> Result<(), JSONRPCErrorError> {
-        if let Ok(conversation) = self.thread_manager.get_thread(thread_id).await
-            && wait_for_thread_shutdown(&conversation).await.is_err()
-        {
-            return Err(internal_error(format!(
-                "thread {thread_id} shutdown or persistence retirement is unconfirmed; deletion was not performed"
-            )));
-        }
-        Ok(())
-    }
-
-    async fn prepare_thread_for_removal(&self, thread_id: ThreadId) {
-        // The durable commit permanently fences this ID before handing its
-        // physical owner to the post-commit retirement task. It can disappear,
-        // but no replacement can be installed.
-        let mut evicted = Vec::new();
-        self.fallback_history_projections.lock().await.retain(|entry| {
-            if entry.thread_id == thread_id {
-                evicted.push(Arc::clone(&entry.projection));
-                false
-            } else {
-                true
-            }
-        });
-        drop(evicted);
-        if let Some(thread) = self.thread_manager.committed_thread_cleanup_owner(thread_id).await {
-            if !retry_owned_thread_retirement(thread_id, || {
-                self.retire_subtree_thread_runtime(thread_id, &thread, /*deleted*/ true)
-            })
-            .await
-            {
-                warn!(%thread_id, "preserving unexpected replacement during committed thread teardown");
-            }
-        } else {
-            self.finalize_thread_teardown_with_disposition(thread_id, /*deleted*/ true)
-                .await;
-        }
     }
 
     pub(crate) async fn drain_background_tasks(&self) {

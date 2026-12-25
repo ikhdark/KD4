@@ -7,6 +7,9 @@ mod causal;
 mod completion;
 mod display_metrics;
 mod globals;
+mod host_response;
+mod isolate_custody;
+mod json_byte_counter;
 mod module_loader;
 mod observation_callbacks;
 mod output_admission;
@@ -55,6 +58,10 @@ use stored_values::stored_value_entry_bytes;
 pub(crate) use stored_values::stored_value_limit_message;
 pub(crate) use stored_values::stored_values_with_writes_within_limits;
 pub(crate) use tool_catalog::EnabledToolCatalog;
+pub(crate) use isolate_custody::RuntimeStartGate;
+pub(crate) use isolate_custody::RuntimeTerminationHandle;
+pub(crate) use json_byte_counter::JsonByteCounter;
+use isolate_custody::StartupIsolateHandle;
 
 const TRACE_TARGET: &str = module_path!();
 pub(crate) const MAX_ERROR_TEXT_BYTES: usize = 16 * 1024;
@@ -135,50 +142,6 @@ struct RuntimeStart {
     task_failure_handler: TaskFailureHandler,
 }
 
-/// Dropping this gate before release abandons startup without evaluating user code.
-pub(crate) struct RuntimeStartGate(tokio::sync::oneshot::Sender<()>);
-
-impl RuntimeStartGate {
-    pub(crate) fn release(self) -> Result<(), String> {
-        self.0
-            .send(())
-            .map_err(|()| "code mode runtime ended before cell admission".to_string())
-    }
-}
-
-// If startup times out or its caller is cancelled after the runtime sends a handle,
-// dropping the unclaimed message still terminates the isolate.
-struct StartupIsolateHandle(Option<RuntimeTerminationHandle>);
-
-pub(crate) struct RuntimeTerminationHandle {
-    isolate: v8::IsolateHandle,
-    command_tx: std_mpsc::Sender<RuntimeCommand>,
-}
-
-impl RuntimeTerminationHandle {
-    pub(crate) fn terminate_execution(&self) -> bool {
-        let terminated = self.isolate.terminate_execution();
-        let _ = self.command_tx.send(RuntimeCommand::Terminate);
-        terminated
-    }
-}
-
-impl StartupIsolateHandle {
-    #[expect(
-        clippy::expect_used,
-        reason = "the private startup handle is consumed exactly once"
-    )]
-    fn into_inner(mut self) -> RuntimeTerminationHandle {
-        self.0.take().expect("startup isolate handle")
-    }
-}
-
-impl Drop for RuntimeTerminationHandle {
-    fn drop(&mut self) {
-        self.terminate_execution();
-    }
-}
-
 // Historical bytes only. Scoped to one runtime session, never persisted,
 // never a substitute for live file admission or a patch manifest.
 pub(crate) type Preimages = Arc<Mutex<VecDeque<(String, String, Arc<str>)>>>;
@@ -225,23 +188,6 @@ pub(super) struct RuntimeState {
 }
 
 pub(crate) const MAX_OUTSTANDING_CALLBACKS_PER_CELL: usize = 128;
-
-/// Counts serialized bytes without retaining them.
-#[derive(Default)]
-pub(crate) struct JsonByteCounter {
-    pub(crate) bytes: usize,
-}
-
-impl std::io::Write for JsonByteCounter {
-    fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
-        self.bytes = self.bytes.saturating_add(buffer.len());
-        Ok(buffer.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
 
 impl RuntimeState {
     const UNAVAILABLE: &str = "runtime state unavailable";

@@ -1,3 +1,10 @@
+//! The AnalyticsFact envelope with turn, thread and hook facts.
+
+mod compaction;
+mod error_kind;
+mod plugins;
+mod turn_steer;
+
 use crate::events::AppServerRpcTransport;
 use crate::events::CodexRuntimeMetadata;
 use codex_app_server_protocol::ClientResponsePayload;
@@ -5,11 +12,9 @@ use codex_app_server_protocol::InitializeParams;
 use codex_app_server_protocol::RequestId;
 use codex_app_server_protocol::ServerNotification;
 use codex_app_server_protocol::ServerResponse;
-use codex_plugin::PluginTelemetryMetadata;
 use codex_protocol::config_types::Personality;
 use codex_protocol::config_types::ReasoningSummary;
 use codex_protocol::config_types::ServiceTier;
-use codex_protocol::error::CodexErr;
 use codex_protocol::models::PermissionProfile;
 use codex_protocol::openai_models::ReasoningEffort;
 use codex_protocol::protocol::AskForApproval;
@@ -23,6 +28,29 @@ use codex_protocol::protocol::TurnTiming;
 use codex_protocol::request_permissions::RequestPermissionsResponse;
 use serde::Serialize;
 use std::path::PathBuf;
+pub use compaction::CodexCompactionEvent;
+pub use compaction::CompactionPhase;
+pub use compaction::CompactionReason;
+pub use compaction::CompactionStatus;
+pub use compaction::CompactionTrigger;
+pub use error_kind::CodexErrKind;
+pub use error_kind::TurnCodexErrorFact;
+pub use plugins::PluginInstallRequestSource;
+pub use plugins::PluginInstallRequested;
+pub use plugins::PluginInstallRequestedPlugin;
+pub use plugins::PluginInstallSource;
+pub use turn_steer::AnalyticsJsonRpcError;
+pub use turn_steer::CodexTurnSteerEvent;
+pub use turn_steer::InputError;
+pub use turn_steer::TurnSteerRejectionReason;
+pub use turn_steer::TurnSteerRequestError;
+pub use turn_steer::TurnSteerResult;
+pub(crate) use error_kind::TurnCodexError;
+pub(crate) use plugins::PluginInstallFailedInput;
+pub(crate) use plugins::PluginInstallRequestedInput;
+pub(crate) use plugins::PluginState;
+pub(crate) use plugins::PluginStateChangedInput;
+pub(crate) use plugins::PluginUsedInput;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct AcceptedLineFingerprint {
@@ -134,206 +162,12 @@ pub struct TurnDeliveryFact {
     pub last_post_core_delivery_latency_ms: Option<u64>,
 }
 
-#[derive(Clone)]
-pub struct TurnCodexErrorFact {
-    pub(crate) turn_id: String,
-    pub(crate) thread_id: String,
-    pub(crate) error: TurnCodexError,
-}
-
-impl TurnCodexErrorFact {
-    pub fn from_codex_err(thread_id: String, turn_id: String, error: &CodexErr) -> Self {
-        Self {
-            turn_id,
-            thread_id,
-            error: TurnCodexError::from_codex_err(error),
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum CodexErrKind {
-    TurnAborted,
-    Stream,
-    IncompleteResponse,
-    ProviderFailure,
-    PreDispatchRetryExhausted,
-    RequestBuild,
-    ContextWindowExceeded,
-    ThreadNotFound,
-    AgentLimitReached,
-    SessionConfiguredNotFirstEvent,
-    Timeout,
-    RequestTimeout,
-    Spawn,
-    Interrupted,
-    UnexpectedStatus,
-    InvalidRequest,
-    FinalResponseValidation,
-    InvalidImageRequest,
-    UsageLimitReached,
-    ServerOverloaded,
-    CyberPolicy,
-    ResponseStreamFailed,
-    ConnectionFailed,
-    QuotaExceeded,
-    UsageNotIncluded,
-    InternalServerError,
-    RetryLimit,
-    InternalAgentDied,
-    Sandbox,
-    UnsupportedOperation,
-    RefreshTokenFailed,
-    Fatal,
-    Io,
-    Json,
-    TokioJoin,
-    EnvVar,
-}
-
-#[derive(Clone)]
-pub(crate) struct TurnCodexError {
-    pub(crate) kind: CodexErrKind,
-    pub(crate) http_status_code: Option<u16>,
-}
-
-impl TurnCodexError {
-    fn from_codex_err(error: &CodexErr) -> Self {
-        Self {
-            kind: error.into(),
-            http_status_code: error.http_status_code_value(),
-        }
-    }
-}
-
-impl From<&CodexErr> for CodexErrKind {
-    fn from(error: &CodexErr) -> Self {
-        match error {
-            CodexErr::TurnAborted => CodexErrKind::TurnAborted,
-            CodexErr::Stream(..) | CodexErr::WebsocketRejected { .. } => CodexErrKind::Stream,
-            CodexErr::IncompleteResponse(_) => CodexErrKind::IncompleteResponse,
-            CodexErr::TerminalResponse { source, .. }
-            | CodexErr::ResponseDispatchOutcomeUnknown { source } => Self::from(source.as_ref()),
-            CodexErr::ProviderFailure { .. } => CodexErrKind::ProviderFailure,
-            CodexErr::PreDispatchRetryExhausted(_) => CodexErrKind::PreDispatchRetryExhausted,
-            CodexErr::RequestBuild(_) => CodexErrKind::RequestBuild,
-            CodexErr::ContextWindowExceeded => CodexErrKind::ContextWindowExceeded,
-            CodexErr::ThreadNotFound(_) => CodexErrKind::ThreadNotFound,
-            CodexErr::AgentLimitReached { .. } => CodexErrKind::AgentLimitReached,
-            CodexErr::SessionConfiguredNotFirstEvent => {
-                CodexErrKind::SessionConfiguredNotFirstEvent
-            }
-            CodexErr::Timeout => CodexErrKind::Timeout,
-            CodexErr::RequestTimeout => CodexErrKind::RequestTimeout,
-            CodexErr::Spawn => CodexErrKind::Spawn,
-            CodexErr::Interrupted => CodexErrKind::Interrupted,
-            CodexErr::UnexpectedStatus(_) | CodexErr::RegionRestricted(_) => {
-                CodexErrKind::UnexpectedStatus
-            }
-            CodexErr::InvalidRequest(_) | CodexErr::ResumeParentNotLoaded(_) => {
-                CodexErrKind::InvalidRequest
-            }
-            CodexErr::FinalResponseValidation(_) => CodexErrKind::FinalResponseValidation,
-            CodexErr::InvalidImageRequest() => CodexErrKind::InvalidImageRequest,
-            CodexErr::UsageLimitReached(_) => CodexErrKind::UsageLimitReached,
-            CodexErr::ServerOverloaded { .. } => CodexErrKind::ServerOverloaded,
-            CodexErr::CyberPolicy { .. } => CodexErrKind::CyberPolicy,
-            CodexErr::ResponseStreamFailed(_) => CodexErrKind::ResponseStreamFailed,
-            CodexErr::ConnectionFailed(_) => CodexErrKind::ConnectionFailed,
-            CodexErr::QuotaExceeded => CodexErrKind::QuotaExceeded,
-            CodexErr::UsageNotIncluded => CodexErrKind::UsageNotIncluded,
-            CodexErr::InternalServerError { .. } => CodexErrKind::InternalServerError,
-            CodexErr::RetryLimit(_) => CodexErrKind::RetryLimit,
-            CodexErr::InternalAgentDied | CodexErr::AgentDeliveryIncomplete { .. } => {
-                CodexErrKind::InternalAgentDied
-            }
-            CodexErr::Sandbox(_) => CodexErrKind::Sandbox,
-            CodexErr::UnsupportedOperation(_) => CodexErrKind::UnsupportedOperation,
-            CodexErr::RefreshTokenFailed(_) => CodexErrKind::RefreshTokenFailed,
-            CodexErr::Fatal(_) | CodexErr::GitCompatibilityPending { .. } => CodexErrKind::Fatal,
-            CodexErr::Io(_) => CodexErrKind::Io,
-            CodexErr::Json(_) => CodexErrKind::Json,
-            CodexErr::TokioJoin(_) => CodexErrKind::TokioJoin,
-            CodexErr::EnvVar(_) => CodexErrKind::EnvVar,
-        }
-    }
-}
-
 #[derive(Clone, Copy, Debug, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TurnStatus {
     Completed,
     Failed,
     Interrupted,
-}
-
-#[derive(Clone, Copy, Debug, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum TurnSteerResult {
-    Accepted,
-    Rejected,
-}
-
-#[derive(Clone, Copy, Debug, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum TurnSteerRejectionReason {
-    NoActiveTurn,
-    ExpectedTurnMismatch,
-    NonSteerableReview,
-    NonSteerableCompact,
-    EmptyInput,
-    InputTooLarge,
-}
-
-#[derive(Clone)]
-pub struct CodexTurnSteerEvent {
-    pub expected_turn_id: Option<String>,
-    pub accepted_turn_id: Option<String>,
-    pub num_input_images: usize,
-    pub result: TurnSteerResult,
-    pub rejection_reason: Option<TurnSteerRejectionReason>,
-    pub created_at: u64,
-}
-
-#[derive(Clone, Copy, Debug)]
-pub enum AnalyticsJsonRpcError {
-    TurnSteer(TurnSteerRequestError),
-    Input(InputError),
-}
-
-#[derive(Clone, Copy, Debug)]
-pub enum TurnSteerRequestError {
-    NoActiveTurn,
-    ExpectedTurnMismatch,
-    NonSteerableReview,
-    NonSteerableCompact,
-}
-
-#[derive(Clone, Copy, Debug)]
-pub enum InputError {
-    Empty,
-    TooLarge,
-}
-
-impl From<TurnSteerRequestError> for TurnSteerRejectionReason {
-    fn from(error: TurnSteerRequestError) -> Self {
-        match error {
-            TurnSteerRequestError::NoActiveTurn => Self::NoActiveTurn,
-            TurnSteerRequestError::ExpectedTurnMismatch => Self::ExpectedTurnMismatch,
-            TurnSteerRequestError::NonSteerableReview => Self::NonSteerableReview,
-            TurnSteerRequestError::NonSteerableCompact => Self::NonSteerableCompact,
-        }
-    }
-}
-
-impl From<InputError> for TurnSteerRejectionReason {
-    fn from(error: InputError) -> Self {
-        match error {
-            InputError::Empty => Self::EmptyInput,
-            InputError::TooLarge => Self::InputTooLarge,
-        }
-    }
 }
 
 #[derive(Clone)]
@@ -349,62 +183,6 @@ pub struct SubAgentThreadStartedInput {
     pub subagent_source: SubAgentSource,
     pub created_at: u64,
 }
-
-#[derive(Clone, Copy, Debug, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum CompactionTrigger {
-    Manual,
-    Auto,
-}
-
-#[derive(Clone, Copy, Debug, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum CompactionReason {
-    UserRequested,
-    ContextLimit,
-    ModelDownshift,
-    CompHashChanged,
-}
-
-#[derive(Clone, Copy, Debug, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum CompactionPhase {
-    StandaloneTurn,
-    PreTurn,
-    MidTurn,
-}
-
-#[derive(Clone, Copy, Debug, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum CompactionStatus {
-    Completed,
-    Failed,
-    Interrupted,
-}
-
-#[derive(Clone)]
-pub struct CodexCompactionEvent {
-    pub thread_id: String,
-    pub turn_id: String,
-    pub trigger: CompactionTrigger,
-    pub reason: CompactionReason,
-    pub phase: CompactionPhase,
-    pub status: CompactionStatus,
-    pub codex_error_kind: Option<CodexErrKind>,
-    pub codex_error_http_status_code: Option<u16>,
-    pub active_context_tokens_before: i64,
-    pub active_context_tokens_after: i64,
-    pub retained_image_count: Option<usize>,
-    pub compaction_summary_tokens: Option<i64>,
-    pub cached_input_tokens: Option<i64>,
-    pub started_at: u64,
-    pub completed_at: u64,
-    pub duration_ms: Option<u64>,
-}
-
-
-
-
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum TurnRequestFact {
@@ -523,63 +301,3 @@ pub struct HookRunFact {
     pub hook_source: HookSource,
     pub status: HookRunStatus,
 }
-
-pub(crate) struct PluginUsedInput {
-    pub tracking: TrackEventsContext,
-    pub plugin: PluginTelemetryMetadata,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum PluginInstallRequestSource {
-    EndpointRecommendation,
-    LegacyDiscovery,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PluginInstallRequested {
-    pub suggestion_id: String,
-    pub plugins: Vec<PluginInstallRequestedPlugin>,
-    pub source: PluginInstallRequestSource,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PluginInstallRequestedPlugin {
-    pub plugin_id: String,
-    pub remote_plugin_id: Option<String>,
-    pub plugin_name: String,
-    pub connector_ids: Vec<String>,
-}
-
-pub(crate) struct PluginInstallRequestedInput {
-    pub tracking: TrackEventsContext,
-    pub request: PluginInstallRequested,
-}
-
-pub(crate) struct PluginStateChangedInput {
-    pub plugin: PluginTelemetryMetadata,
-    pub state: PluginState,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum PluginInstallSource {
-    Manual,
-}
-
-pub(crate) struct PluginInstallFailedInput {
-    pub plugin: PluginTelemetryMetadata,
-    pub source: PluginInstallSource,
-    pub error_type: String,
-}
-
-
-
-#[derive(Clone, Copy)]
-pub(crate) enum PluginState {
-    Installed,
-    Uninstalled,
-    Enabled,
-    Disabled,
-}
-

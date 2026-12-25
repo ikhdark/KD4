@@ -1,9 +1,8 @@
+//! Loading the configured plugins concurrently, each under its read lease.
+
 use crate::is_openai_curated_marketplace_name;
 use crate::manifest::load_plugin_manifest;
 use crate::marketplace_policy::configured_plugins_from_stack;
-use crate::remote::REMOTE_GLOBAL_MARKETPLACE_NAME;
-use crate::remote::RemoteInstalledPlugin;
-use crate::remote::RemoteInstalledPluginSeedEntry;
 use crate::store::PluginStore;
 use codex_config::ConfigLayerStack;
 use codex_config::types::McpServerConfig;
@@ -15,25 +14,39 @@ use std::collections::HashMap;
 use tracing::instrument;
 use tracing::warn;
 
+mod apps;
 mod cache_refresh;
 mod capabilities;
+mod curated_refresh;
+mod hooks;
 mod materialize;
+mod mcp_servers;
+mod remote_projection;
+mod tree_comparison;
 
-pub use cache_refresh::configured_curated_plugin_ids_from_codex_home;
-pub use cache_refresh::curated_plugin_cache_version;
-pub use cache_refresh::refresh_curated_plugin_cache;
+pub use crate::loader::curated_refresh::configured_curated_plugin_ids_from_codex_home;
+pub use crate::loader::curated_refresh::curated_plugin_cache_version;
+pub use crate::loader::curated_refresh::refresh_curated_plugin_cache;
 pub(crate) use cache_refresh::refresh_non_curated_plugin_cache_from_marketplaces;
 pub(crate) use cache_refresh::refresh_non_curated_plugin_cache_if_contents_changed_detailed;
-use capabilities::discover_plugin_apps_from_manifest;
-use capabilities::discover_plugin_hooks;
-use capabilities::discover_plugin_mcp_servers_from_manifest;
-pub(crate) use capabilities::load_plugin_apps_from_manifest;
-pub use capabilities::load_plugin_hooks;
-pub(crate) use capabilities::load_plugin_mcp_servers_from_manifest;
-pub use capabilities::plugin_app_declarations_from_value;
+use crate::loader::apps::discover_plugin_apps_from_manifest;
+use crate::loader::hooks::discover_plugin_hooks;
+use crate::loader::mcp_servers::discover_plugin_mcp_servers_from_manifest;
+pub(crate) use crate::loader::apps::load_plugin_apps_from_manifest;
+pub use crate::loader::hooks::load_plugin_hooks;
+pub(crate) use crate::loader::mcp_servers::load_plugin_mcp_servers_from_manifest;
+pub use crate::loader::apps::plugin_app_declarations_from_value;
 pub use capabilities::plugin_capability_summary_from_root;
 pub use materialize::MaterializedMarketplacePluginSource;
 pub use materialize::materialize_marketplace_plugin_source;
+pub(crate) use remote_projection::ProjectedPlugins;
+pub(crate) use remote_projection::project_remote_installed_plugins;
+pub(crate) use remote_projection::remote_installed_plugin_seed_to_config;
+use remote_projection::merge_configured_plugins_with_remote_installed;
+use remote_projection::remote_plugin_key;
+
+// Child modules log under this module's path, so existing log filters keep matching.
+const LOG_TARGET: &str = module_path!();
 
 /// Hook declarations and warnings projected from the active plugin load.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -46,18 +59,6 @@ pub(crate) struct LoadedPlugins {
     pub(crate) plugins: Vec<LoadedPlugin<McpServerConfig>>,
     pub(crate) remote_ids: HashMap<String, String>,
     pub(crate) retryable_failure: bool,
-}
-
-#[derive(Debug)]
-pub(crate) struct NonCuratedCacheRefreshOutcome {
-    pub(crate) cache_refreshed: bool,
-    pub(crate) errors: Vec<NonCuratedCacheRefreshError>,
-}
-
-#[derive(Debug)]
-pub(crate) struct NonCuratedCacheRefreshError {
-    pub(crate) marketplace_name: String,
-    pub(crate) message: String,
 }
 
 pub(crate) fn plugin_load_warnings(plugins: &[LoadedPlugin<McpServerConfig>]) -> Vec<String> {
@@ -171,137 +172,6 @@ pub(crate) async fn load_plugins_from_layer_stack(
         remote_ids,
         retryable_failure,
     })
-}
-
-fn remote_plugin_key(key: &str) -> bool {
-    PluginId::parse(key).is_ok_and(|id| crate::remote::is_remote_marketplace(id.marketplace_name()))
-}
-
-fn merge_configured_plugins_with_remote_installed(
-    mut configured_plugins: HashMap<String, PluginConfig>,
-    extra_plugins: HashMap<String, PluginConfig>,
-    settings: Option<&toml::Table>,
-    store: &PluginStore,
-    remote_global_catalog_active: bool,
-) -> HashMap<String, PluginConfig> {
-    // Local settings can restrict an admitted remote installation, never admit one.
-    let mut extra_plugins = extra_plugins;
-    for (key, remote) in &mut extra_plugins {
-        // Local source policy filters admission, not restrictions on verified bundles.
-        if let Some(settings) = settings {
-            let mut overlays = settings.iter().filter(|(name, _)| name.eq_ignore_ascii_case(key));
-            if let Some((_, value)) = overlays.next() {
-                match value.clone().try_into::<PluginConfig>() {
-                    Ok(config) if overlays.next().is_none() => {
-                        remote.enabled &= config.enabled;
-                        remote.mcp_servers = config.mcp_servers;
-                    }
-                    _ => remote.enabled = false,
-                }
-            }
-        }
-    }
-    configured_plugins.retain(|key, _| !extra_plugins.contains_key(key));
-    if remote_global_catalog_active {
-        configured_plugins.retain(|plugin_key, _| match PluginId::parse(plugin_key) {
-            Ok(plugin_id) => plugin_id.marketplace_name() != crate::OPENAI_CURATED_MARKETPLACE_NAME,
-            Err(_) => true,
-        });
-        configured_plugins.extend(extra_plugins);
-        return configured_plugins;
-    }
-
-    let mut local_curated_installed_plugin_keys = HashMap::<String, Vec<String>>::new();
-    for plugin_key in configured_plugins.keys() {
-        let Ok(plugin_id) = PluginId::parse(plugin_key) else {
-            continue;
-        };
-        if !is_openai_curated_marketplace_name(plugin_id.marketplace_name())
-            || store.active_plugin_version(&plugin_id).is_none()
-        {
-            continue;
-        }
-        local_curated_installed_plugin_keys
-            .entry(plugin_id.plugin_name().to_string())
-            .or_default()
-            .push(plugin_key.clone());
-    }
-
-    for (plugin_key, plugin_config) in extra_plugins {
-        let remote_curated_plugin_name = PluginId::parse(&plugin_key).ok()
-            .filter(|id| id.marketplace_name() == REMOTE_GLOBAL_MARKETPLACE_NAME)
-            .map(|id| id.plugin_name().to_owned());
-        let local_curated_plugin_keys = remote_curated_plugin_name
-            .as_ref()
-            .and_then(|plugin_name| local_curated_installed_plugin_keys.get(plugin_name));
-
-        if local_curated_plugin_keys.is_some() {
-            continue;
-        }
-
-        configured_plugins.insert(plugin_key, plugin_config);
-    }
-
-    configured_plugins
-}
-
-/// A verified remote projection owns the exact committed publications it admitted.
-/// Keep each lease until its corresponding capability load finishes.
-#[derive(Default)]
-pub(crate) struct ProjectedPlugins {
-    configs: HashMap<String, PluginConfig>,
-    leases: HashMap<String, crate::store::PluginReadLease>,
-    remote_ids: HashMap<String, String>,
-    pub(crate) retryable_failure: bool,
-}
-
-pub(crate) fn project_remote_installed_plugins(
-    plugins: &[RemoteInstalledPlugin],
-    store: &PluginStore,
-) -> ProjectedPlugins {
-    remote_installed_plugin_seed_to_config(
-        &crate::remote::remote_installed_plugins_seed_entries(plugins),
-        store,
-    )
-}
-
-/// Projects a persisted remote installed seed exactly as an observed set.
-pub(crate) fn remote_installed_plugin_seed_to_config(
-    plugins: &[RemoteInstalledPluginSeedEntry],
-    store: &PluginStore,
-) -> ProjectedPlugins {
-    let mut projected = ProjectedPlugins::default();
-    for entry in plugins {
-        let Ok(id) = PluginId::new(entry.name.clone(), entry.marketplace_name.clone()) else {
-            warn!(plugin = %entry.name, remote_id = %entry.id, "ignoring invalid remote installed plugin name");
-            continue;
-        };
-        if !crate::remote::is_remote_marketplace(id.marketplace_name()) {
-            continue;
-        }
-        let key = id.as_key();
-        let lease = match store.read_plugin(&id) {
-            Ok(lease) => lease,
-            Err(err) => {
-                warn!(plugin = %key, %err, "could not inspect remote plugin installation");
-                projected.retryable_failure = true;
-                continue;
-            }
-        };
-        // A missing bundle can be installed by sync after this observation.
-        // Never cache an incomplete projection indefinitely.
-        if !matches!(store.remote_plugin_id(&id), Ok(Some(remote_id)) if remote_id == entry.id) {
-            projected.retryable_failure = true;
-            continue;
-        }
-        projected.leases.insert(key.clone(), lease);
-        projected.remote_ids.insert(key.clone(), entry.id.clone());
-        projected.configs.insert(key, PluginConfig {
-            enabled: entry.enabled,
-            mcp_servers: HashMap::new(),
-        });
-    }
-    projected
 }
 
 async fn load_plugin(

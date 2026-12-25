@@ -1,6 +1,4 @@
 //! Stage and publish new canonical artifacts, including protected and shared backing.
-use std::fs::File;
-use std::io::Read;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -8,15 +6,12 @@ use std::sync::Arc;
 use codex_file_system::write_bytes_atomically;
 use codex_tools::CanonicalByteRange;
 use codex_tools::CanonicalToolResult;
-use sha2::Digest;
-use sha2::Sha256;
 use tokio::sync::OwnedSemaphorePermit;
 
 use crate::{
-    ArtifactProtection, CanonicalOutputArtifact, LOGICAL_ARTIFACT_METADATA_VERSION,
-    MAX_RAW_OUTPUT_ARTIFACT_BYTES, MAX_RETAINED_ARTIFACT_BYTES_PER_THREAD,
-    MAX_RETAINED_ARTIFACT_BYTES_TOTAL, STREAMING_ARTIFACT_BUFFER_BYTES, ToolOutputArtifactId,
-    artifact_residency_file, logical_metadata_path, open_regular_artifact,
+    ArtifactProtection, CanonicalOutputArtifact, LOGICAL_ARTIFACT_METADATA_VERSION, MAX_RETAINED_ARTIFACT_BYTES_PER_THREAD,
+    MAX_RETAINED_ARTIFACT_BYTES_TOTAL, ToolOutputArtifactId,
+    artifact_residency_file, logical_metadata_path,
     record_slow_artifact_commit_phase,
 };
 use crate::artifact_family::{logical_artifact_family_exists, remove_logical_artifact_files};
@@ -27,11 +22,10 @@ use crate::canonical::metadata::{
     CanonicalMetadataBudget, canonical_storage_snapshot,
 };
 use crate::canonical::staging::{
-    ARTIFACT_STAGE_ADMISSION_WAIT, NativeStageSlot, StageAdmission, StageOwner, StagedLogicalSegment,
+    ARTIFACT_STAGE_ADMISSION_WAIT, NativeStageSlot, StageAdmission,
     admit_artifact_stage, install_staged_logical_segments_blocking, reserve_native_stage_slot,
-    staged_logical_segment_path,
 };
-use crate::history_protection::create_new_protection_marker;
+use crate::protection_marker::create_new_protection_marker;
 use crate::logical_transaction::{
     begin_logical_artifact_transaction, reconcile_logical_artifact_transaction,
 };
@@ -45,6 +39,7 @@ use crate::retention::locks::retention_shared_lock_held;
 use crate::snapshot::authentication::{
     load_logical_metadata_with_snapshot, load_validated_logical_snapshot,
 };
+pub(super) use crate::canonical::shared_backing::stage_shared_source_backing;
 
 /// Persists one canonical result as one logical artifact. Physical segment
 /// files and the metadata sidecar are private implementation details and never
@@ -98,7 +93,6 @@ async fn create_canonical_output_artifact_inner(
 ) -> CanonicalOutputArtifact {
     create_canonical_output_artifact_with_backing((codex_home, thread_id), canonical, id, protection, None, false, std::future::ready).await
 }
-
 
 pub async fn create_source_snapshot_artifact_with_completion<F, Fut>(
     codex_home: &Path, thread_id: &str, canonical: &CanonicalToolResult,
@@ -230,45 +224,6 @@ fn stage_create_canonical_output_artifact(
         stage_admission, directory, id, canonical, metadata_budget, residency,
         StageSource::Create { slot: shared_slot, backing: backing.as_deref() },
     )
-}
-
-pub(super) fn stage_shared_source_backing(owner: &StageOwner, backing: &str, canonical: &CanonicalToolResult) -> Option<(Vec<StagedLogicalSegment>, File)> {
-    if !canonical.complete || canonical.bytes.len() > MAX_RAW_OUTPUT_ARTIFACT_BYTES { return None; }
-    let id = backing.parse::<ToolOutputArtifactId>().ok()?;
-    if id == owner.id { return None; }
-    let source = owner.directory.join(format!("{id}.log"));
-    let (metadata, bytes, lease) = load_logical_metadata_with_snapshot(&source, id).ok()?;
-    if !metadata.coverage_complete()
-        || metadata.canonical_bytes != canonical.exact_bytes
-        || metadata.retained_bytes != canonical.exact_bytes
-        || metadata.canonical_sha256 != canonical.sha256
-        || metadata.segments.len() != 1 || metadata.segments[0].index != 0
-        || metadata.segments[0].range != CanonicalByteRange::new(0, canonical.exact_bytes)
-        || bytes.is_some()
-    { return None; }
-    let staged = staged_logical_segment_path(owner, 0);
-    std::fs::hard_link(&source, &staged).ok()?;
-    // Authenticate the installed link too: an external path replacement must
-    // not substitute a different inode between validation and link creation.
-    let valid = (|| {
-        let (mut file, size) = open_regular_artifact(&staged).ok()?;
-        if size != canonical.exact_bytes { return None; }
-        // Compare/authenticate in a fixed slab, not two additional full blobs
-        // outside the existing staging byte-admission budget.
-        let mut buffer = [0u8; STREAMING_ARTIFACT_BUFFER_BYTES];
-        let mut offset = 0usize;
-        let mut digest = Sha256::new();
-        loop {
-            let count = file.read(&mut buffer).ok()?;
-            if count == 0 { break; }
-            if canonical.bytes.get(offset..offset.checked_add(count)?)? != &buffer[..count] { return None; }
-            digest.update(&buffer[..count]); offset += count;
-        }
-        (offset == canonical.bytes.len() && hex::encode(digest.finalize()) == canonical.sha256).then_some(())
-    })().is_some();
-    if !valid { let _ = std::fs::remove_file(&staged); return None; }
-    Some((vec![StagedLogicalSegment { index:0,
-        range:CanonicalByteRange::new(0, canonical.exact_bytes), path:staged, shared:true }], lease))
 }
 
 fn invalid_protected_artifact(protection: ArtifactProtection) -> String {

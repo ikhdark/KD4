@@ -274,3 +274,23 @@ impl Drop for ToolCallTimingGuard {
         );
     }
 }
+
+impl ToolCallRuntime {
+    /// Only for accepted calls that never enter the dispatch supervisor.
+    /// They have an output, but no native operation or settled history.
+    pub(in crate::tools::parallel) fn measure_undispatched_result(
+        &self,
+        call_id: &str,
+        timing: &ToolDispatchTiming,
+        result: &Result<crate::tools::parallel::AnyToolResult, FunctionCallError>,
+    ) {
+        crate::tools::registry::record_tool_result_measurement(
+            &self.step_context.turn,
+            timing.execution_id().0.as_str(),
+            call_id,
+            None,
+            None,
+            result,
+        );
+    }
+}

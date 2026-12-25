@@ -1,26 +1,17 @@
+//! Interpreting one response frame against stream state.
+
 use crate::error::ApiError;
 use crate::rate_limits::RateLimitEventBody;
-use crate::rate_limits::parse_all_rate_limits;
 use crate::rate_limits::rate_limit_snapshot_from_event;
 use crate::responses::ResponseEvent;
-use crate::responses::SafetyBuffering;
 use crate::responses::SafetyBufferingTreatment;
 use crate::safety_buffering::X_CODEX_SAFETY_BUFFERING_ENABLED_HEADER;
 use crate::safety_buffering::X_CODEX_SAFETY_BUFFERING_FASTER_MODEL_HEADER;
 use crate::safety_buffering::treatment_from_headers;
 use codex_protocol::openai_models::ModelCatalogHint;
-use codex_protocol::protocol::ModelVerification;
-use codex_protocol::protocol::RateLimitSnapshot;
-use codex_protocol::protocol::TurnModerationMetadataEvent;
-use http::HeaderMap;
-use http::HeaderName;
-use http::HeaderValue;
 use serde::Deserialize;
 use serde_json::Value;
-use std::borrow::Cow;
-use std::sync::Arc;
 use std::sync::OnceLock;
-use std::sync::Weak;
 use tokio::time::Instant;
 
 pub(crate) const X_REASONING_INCLUDED_HEADER: &str = "x-reasoning-included";
@@ -34,8 +25,11 @@ const TRUSTED_ACCESS_FOR_CYBER_VERIFICATION: &str = "trusted_access_for_cyber";
 
 mod event_decode;
 mod frame_kind;
+mod frame_metadata;
 mod provider_observation;
 mod response_lifecycle;
+mod token_receipts;
+mod upgrade_metadata;
 
 pub(crate) use event_decode::classify_provider_error;
 use event_decode::parse_required_response_item;
@@ -48,10 +42,12 @@ pub use provider_observation::ProviderPhase;
 pub use provider_observation::ReasoningInputStatus;
 pub use provider_observation::ScopedTokenScope;
 pub use provider_observation::is_service_tier_label;
-use provider_observation::ScopedTokenProgress;
-use provider_observation::ScopedTokenReceipt;
+use crate::responses_stream::token_receipts::ScopedTokenProgress;
+use crate::responses_stream::token_receipts::ScopedTokenReceipt;
 use provider_observation::TokenObservation;
 pub(crate) use response_lifecycle::ConnectionResponseHistory;
+pub(crate) use frame_metadata::json_headers_to_http_headers;
+pub(crate) use upgrade_metadata::ResponsesStreamMetadata;
 
 const TRACE_TARGET: &str = module_path!();
 
@@ -68,105 +64,6 @@ impl Default for ScopedTokenReceiptLimit {
     }
 }
 
-/// Metadata returned by the Responses WebSocket upgrade.
-#[derive(Debug, Clone)]
-pub(crate) struct ResponsesStreamMetadata {
-    pub(crate) scoped_receipt_limit: ScopedTokenReceiptLimit,
-    rate_limit_snapshots: Vec<RateLimitSnapshot>,
-    pub(crate) catalog_hint: Option<ModelCatalogHint>,
-    server_model: Option<String>,
-    reasoning_included: bool,
-    upstream_request_id: Option<String>,
-    safety_buffering_treatment: SafetyBufferingTreatment,
-    upgrade_owner: Weak<OnceLock<String>>,
-}
-
-impl Default for ResponsesStreamMetadata {
-    fn default() -> Self {
-        Self::from_headers(&HeaderMap::new(), None)
-    }
-}
-
-impl ResponsesStreamMetadata {
-    pub(crate) fn from_headers(
-        headers: &HeaderMap,
-        turn_state: Option<&Arc<OnceLock<String>>>,
-    ) -> Self {
-        // Never retain a turn's upgrade token in reusable connection metadata.
-        if let Some(state) = turn_state
-            && let Some(value) = header_string(headers, X_CODEX_TURN_STATE_HEADER)
-            && !value.trim().is_empty()
-        {
-            let _ = state.set(value);
-        }
-        Self {
-            scoped_receipt_limit: ScopedTokenReceiptLimit::default(),
-            rate_limit_snapshots: parse_all_rate_limits(headers),
-            catalog_hint: catalog_hint(|name| headers.get(name)?.to_str().ok()),
-            server_model: MODEL_HEADERS.into_iter().find_map(|name| {
-                model_name(headers.get(name)?.to_str().ok()?).map(str::to_owned)
-            }),
-            reasoning_included: headers
-                .get(X_REASONING_INCLUDED_HEADER)
-                .and_then(|value| value.to_str().ok())
-                .is_some_and(|value| value.trim().eq_ignore_ascii_case("true")),
-            upstream_request_id: header_string(headers, REQUEST_ID_HEADER),
-            safety_buffering_treatment: treatment_from_headers(headers).unwrap_or_default(),
-            upgrade_owner: turn_state.map(Arc::downgrade).unwrap_or_default(),
-        }
-    }
-
-    pub(crate) fn initial_events(&self) -> Vec<ResponseEvent> {
-        self.initial_events_with_handshake_metadata(true)
-    }
-
-    pub(crate) fn reused_websocket_initial_events(&self) -> Vec<ResponseEvent> {
-        self.initial_events_with_handshake_metadata(false)
-    }
-
-    fn initial_events_with_handshake_metadata(
-        &self,
-        include_handshake_metadata: bool,
-    ) -> Vec<ResponseEvent> {
-        let mut events = Vec::new();
-        if let Some(model) = self.server_model.clone() {
-            events.push(ResponseEvent::ServerModel(model));
-        }
-        if include_handshake_metadata {
-            events.extend(
-                self.rate_limit_snapshots
-                    .iter()
-                    .cloned()
-                    .map(ResponseEvent::RateLimits),
-            );
-        }
-        if self.reasoning_included {
-            events.push(ResponseEvent::ServerReasoningIncluded(true));
-        }
-        events
-    }
-
-    pub(crate) fn owns_upgrade(&self, state: &Arc<OnceLock<String>>) -> bool {
-        self.upgrade_owner.ptr_eq(&Arc::downgrade(state))
-    }
-
-    pub(crate) fn upstream_request_id(&self) -> Option<&str> {
-        self.upstream_request_id.as_deref()
-    }
-
-    pub(crate) fn reasoning_included(&self) -> bool {
-        self.reasoning_included
-    }
-
-    pub(crate) fn models_etag_present(&self) -> bool {
-        matches!(self.catalog_hint, Some(ModelCatalogHint::Catalog(_) | ModelCatalogHint::Both { .. }))
-    }
-
-    pub(crate) fn server_model_present(&self) -> bool {
-        self.server_model.is_some()
-    }
-}
-
 fn catalog_hint<'a>(header: impl Fn(&str) -> Option<&'a str>) -> Option<ModelCatalogHint> {
     let read = |name: &str| {
         header(name)
@@ -179,13 +76,6 @@ fn catalog_hint<'a>(header: impl Fn(&str) -> Option<&'a str>) -> Option<ModelCat
         (None, Some(tag)) => Some(ModelCatalogHint::Model(tag)),
         (None, None) => None,
     }
-}
-
-fn header_string(headers: &HeaderMap, name: &str) -> Option<String> {
-    headers
-        .get(name)
-        .and_then(|value| value.to_str().ok())
-        .map(str::to_string)
 }
 
 /// Stateful interpreter for Responses event payloads.
@@ -613,170 +503,7 @@ pub(crate) struct RateLimitStreamEvent {
     rate_limit: RateLimitEventBody,
 }
 
-impl ResponsesStreamEvent<'_> {
-
-    pub(crate) fn response_model(&self) -> Option<&str> {
-        self.response
-            .as_ref()
-            .and_then(|response| response.headers.as_ref())
-            .and_then(header_openai_model_value_from_json)
-            .or_else(|| {
-                self.headers
-                    .as_ref()
-                    .and_then(header_openai_model_value_from_json)
-            })
-    }
-
-    fn catalog_hint(&self) -> Option<ModelCatalogHint> {
-        if !matches!(self.kind, FrameKind::CodexMetadata | FrameKind::Metadata) {
-            return None;
-        }
-        let headers = self.headers.as_ref()?.as_object()?;
-        catalog_hint(|name| {
-            headers.iter().find_map(|(key, value)| {
-                key.eq_ignore_ascii_case(name).then(|| json_value_as_string(value)).flatten()
-            })
-        })
-    }
-
-    fn turn_state(&self) -> Option<String> {
-        matches!(self.kind, FrameKind::Metadata | FrameKind::CodexMetadata)
-            .then(|| {
-                self.headers
-                    .as_ref()
-                    .and_then(header_turn_state_value_from_json)
-            })
-            .flatten()
-    }
-
-    pub(crate) fn model_verifications(&self) -> Option<Vec<ModelVerification>> {
-        (self.kind == FrameKind::Metadata)
-            .then(|| {
-                self.metadata
-                    .as_ref()
-                    .and_then(|metadata| metadata.get("openai_verification_recommendation"))
-                    .and_then(model_verifications_from_json_value)
-            })
-            .flatten()
-    }
-
-    fn turn_moderation_metadata(&self) -> Option<TurnModerationMetadataEvent> {
-        (self.kind == FrameKind::Metadata)
-            .then(|| {
-                self.metadata
-                    .as_ref()
-                    .and_then(|metadata| metadata.get("openai_chatgpt_moderation_metadata"))
-                    .cloned()
-                    .map(|metadata| TurnModerationMetadataEvent { metadata })
-            })
-            .flatten()
-    }
-
-    pub(crate) fn safety_buffering(
-        &self,
-        treatment: &SafetyBufferingTreatment,
-    ) -> Option<SafetyBuffering> {
-        let value = self.safety_buffering.as_ref()?;
-        let retry_model_present = value.as_object()?.contains_key("retry_model");
-        let mut buffering = SafetyBuffering::deserialize(value).ok()?;
-        buffering.show_buffering_ui = true;
-        if !retry_model_present {
-            buffering.faster_model.clone_from(&treatment.faster_model);
-        }
-        Some(buffering)
-    }
-}
-
 fn model_name(value: &str) -> Option<&str> {
     let name = value.trim();
     (!name.is_empty() && !name.chars().any(char::is_control)).then_some(name)
-}
-
-fn header_openai_model_value_from_json(value: &Value) -> Option<&str> {
-    let headers = value.as_object()?;
-    MODEL_HEADERS.into_iter().find_map(|header| {
-        headers.iter().find_map(|(name, value)| {
-            name.eq_ignore_ascii_case(header)
-                .then(|| json_value_as_string(value).and_then(model_name))
-                .flatten()
-        })
-    })
-}
-
-fn header_turn_state_value_from_json(value: &Value) -> Option<String> {
-    value.as_object()?.iter().find_map(|(name, value)| {
-        name.eq_ignore_ascii_case(X_CODEX_TURN_STATE_HEADER)
-            .then(|| {
-                json_value_as_string(value)
-                    .filter(|state| !state.trim().is_empty() && HeaderValue::from_str(state).is_ok())
-                    .map(str::to_owned)
-            })
-            .flatten()
-    })
-}
-
-fn model_verifications_from_json_value(value: &Value) -> Option<Vec<ModelVerification>> {
-    let verifications = value
-        .as_array()
-        .map(|items| {
-            let mut verifications = Vec::new();
-            for verification in items
-                .iter()
-                .filter_map(Value::as_str)
-                .filter_map(parse_model_verification)
-            {
-                if !verifications.contains(&verification) {
-                    verifications.push(verification);
-                }
-            }
-            verifications
-        })
-        .unwrap_or_default();
-    (!verifications.is_empty()).then_some(verifications)
-}
-
-fn parse_model_verification(value: &str) -> Option<ModelVerification> {
-    match value {
-        TRUSTED_ACCESS_FOR_CYBER_VERIFICATION => Some(ModelVerification::TrustedAccessForCyber),
-        _ => None,
-    }
-}
-
-fn json_value_as_string(value: &Value) -> Option<&str> {
-    match value {
-        Value::String(value) => Some(value.as_str()),
-        Value::Array(items) => items.first().and_then(json_value_as_string),
-        _ => None,
-    }
-}
-
-pub(crate) fn json_headers_to_http_headers<'a>(
-    headers: impl IntoIterator<Item = (&'a String, &'a Value)>,
-) -> HeaderMap {
-    let mut mapped = HeaderMap::new();
-    for (name, value) in headers {
-        let Ok(header_name) = HeaderName::from_bytes(name.as_bytes()) else {
-            continue;
-        };
-        let Some(header_value) = json_header_value(value) else {
-            continue;
-        };
-        if mapped.len() >= 1024 && !mapped.contains_key(&header_name) {
-            break;
-        }
-        if mapped.try_insert(header_name, header_value).is_err() {
-            break;
-        }
-    }
-    mapped
-}
-
-fn json_header_value(value: &Value) -> Option<HeaderValue> {
-    let value = match value {
-        Value::String(value) => Cow::Borrowed(value.as_str()),
-        Value::Number(value) => Cow::Owned(value.to_string()),
-        Value::Bool(value) => Cow::Owned(value.to_string()),
-        _ => return None,
-    };
-    HeaderValue::from_str(&value).ok()
 }

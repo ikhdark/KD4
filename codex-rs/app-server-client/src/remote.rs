@@ -1,3 +1,5 @@
+//! The remote client facade: connect, commands, events and shutdown.
+
 /*
 This module implements the remote app-server client transport.
 
@@ -10,6 +12,7 @@ callers can switch between them without changing their higher-level session logi
 */
 
 mod endpoint;
+mod envelopes;
 mod events;
 mod initialize;
 mod worker;
@@ -40,11 +43,9 @@ use codex_app_server_protocol_types::ClientNotification;
 use codex_app_server_protocol_types::ClientRequest;
 use codex_app_server_protocol_types::InitializeParams;
 use codex_app_server_protocol_types::JSONRPCErrorError;
-use codex_app_server_protocol_types::JSONRPCNotification;
 use codex_app_server_protocol_types::JSONRPCRequest;
 use codex_app_server_protocol_types::RequestId;
 use codex_app_server_protocol_types::Result as JsonRpcResult;
-use codex_app_server_protocol_types::ServerRequest;
 use codex_utils_absolute_path::AbsolutePathBuf;
 use serde::de::DeserializeOwned;
 use tokio::io::AsyncRead;
@@ -53,13 +54,14 @@ use tokio::sync::mpsc;
 use tokio::sync::oneshot;
 use tokio::time::timeout;
 use tokio_tungstenite::WebSocketStream;
+use envelopes::invalid_server_request;
+use envelopes::jsonrpc_notification_from_client_notification;
+use envelopes::jsonrpc_request_from_client_request;
 
 // Keep the original tracing target across remote transport submodules.
 const REMOTE_LOG_TARGET: &str = module_path!();
 const INITIALIZE_TIMEOUT: Duration = Duration::from_secs(10);
 const REMOTE_APP_SERVER_MAX_WEBSOCKET_MESSAGE_SIZE: usize = 128 << 20;
-const METHOD_NOT_FOUND_ERROR_CODE: i64 = -32601;
-const INVALID_PARAMS_ERROR_CODE: i64 = -32602;
 
 #[derive(Debug, Clone)]
 pub struct RemoteAppServerConnectArgs {
@@ -313,36 +315,5 @@ impl RemoteAppServerRequestHandle {
         T: DeserializeOwned,
     {
         crate::request_typed(request, |request| self.request(request)).await
-    }
-}
-
-fn invalid_server_request(method: &str, error: &serde_json::Error) -> JSONRPCErrorError {
-    let (code, message) = if ServerRequest::is_known_method(method) {
-        (
-            INVALID_PARAMS_ERROR_CODE,
-            format!("invalid parameters for remote app-server request `{method}`: {error}"),
-        )
-    } else {
-        (
-            METHOD_NOT_FOUND_ERROR_CODE,
-            format!("unsupported remote app-server request `{method}`"),
-        )
-    };
-    JSONRPCErrorError { code, message, data: None }
-}
-
-fn jsonrpc_request_from_client_request(request: ClientRequest) -> IoResult<JSONRPCRequest> {
-    let mut request = JSONRPCRequest::try_from(request)
-        .map_err(|err| IoError::new(ErrorKind::InvalidInput, err))?;
-    request.trace = codex_otel::current_span_w3c_trace_context();
-    Ok(request)
-}
-
-fn jsonrpc_notification_from_client_notification(
-    notification: ClientNotification,
-) -> JSONRPCNotification {
-    match JSONRPCNotification::try_from(notification) {
-        Ok(notification) => notification,
-        Err(err) => panic!("client notification should encode as JSON-RPC notification: {err}"),
     }
 }

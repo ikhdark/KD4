@@ -10,9 +10,9 @@ use serde::Deserialize;
 
 use super::CheckStatus;
 use super::DoctorCheck;
-use super::runtime::command_output_with_timeout;
-use super::runtime::same_path;
-use super::runtime::target_is_file;
+use crate::doctor::probe_command::command_output_with_timeout;
+use crate::doctor::local_publish::same_path;
+use crate::doctor::local_publish::target_is_file;
 
 /// Checks backend provenance without starting or stopping Desktop. A matching
 /// backend receipt alone cannot verify the GUI's actual connection.

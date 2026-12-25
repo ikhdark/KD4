@@ -1,3 +1,5 @@
+//! TurnContext: the immutable facts of one turn and its per-turn ledgers.
+
 use super::*;
 use crate::environment_selection::TurnEnvironmentSnapshot;
 use codex_code_mode::CancellationCause;
@@ -8,119 +10,29 @@ use codex_protocol::protocol::ErrorEvent;
 use codex_utils_path_uri::PathUri;
 use std::sync::OnceLock;
 use std::sync::atomic::AtomicBool;
-use tokio_util::sync::CancellationToken;
 
 mod construction;
+mod deferred_tools;
+mod environment;
 mod output_schema;
 mod reasoning_effort;
 mod reasoning_summary;
+mod runtime_identity;
+mod turn_config;
 
 pub(crate) use output_schema::PreparedOutputSchema;
 pub(crate) use reasoning_effort::LateReasoningEffort;
+pub(crate) use deferred_tools::DeferredToolActivationState;
+pub(crate) use environment::TurnEnvironment;
+pub(crate) use environment::TurnEnvironmentLifecycle;
+use runtime_identity::RuntimeIdentity;
 
-pub(crate) struct TurnEnvironmentLifecycle {
-    cancellation: CancellationToken,
-}
-
-impl TurnEnvironmentLifecycle {
-    pub(crate) fn new() -> Self {
-        Self {
-            cancellation: CancellationToken::new(),
-        }
-    }
-
-    pub(crate) fn cancellation_token(&self) -> CancellationToken {
-        self.cancellation.clone()
-    }
-
-    pub(crate) fn cancel(&self) {
-        self.cancellation.cancel();
-    }
-}
-
-impl Drop for TurnEnvironmentLifecycle {
-    fn drop(&mut self) {
-        self.cancel();
-    }
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct DeferredToolActivation {
-    pub(crate) root_task_epoch: String,
-    pub(crate) provenance: String,
-    pub(crate) capability_revision: String,
-}
-
-#[derive(Clone, Debug, Default)]
-pub(crate) struct DeferredToolActivationState {
-    pub(crate) model_visible_schemas: Option<Arc<crate::client_common::ToolSchemaArtifact>>,
-    revision: u64,
-    capability_revisions: Arc<HashMap<codex_tools::ToolName, String>>,
-    activations: HashMap<codex_tools::ToolName, DeferredToolActivation>,
-}
+// Child modules log under this module's path, so existing log filters keep matching.
+const LOG_TARGET: &str = module_path!();
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct PendingToolContext {
     pub(crate) items: Vec<ResponseItem>,
-}
-
-#[derive(Clone)]
-pub(crate) struct TurnEnvironment {
-    /// Local owner label in operation and output receipts, not a routing selector.
-    pub(crate) environment_id: String,
-    pub(crate) environment: Arc<Environment>,
-    cwd: AbsolutePathBuf,
-    cwd_uri: PathUri,
-    pub(crate) shell: shell::Shell,
-    _lifecycle: Arc<TurnEnvironmentLifecycle>,
-}
-
-impl TurnEnvironment {
-    pub(crate) fn owner_id(&self) -> String {
-        format!("{}:local", self.environment.approval_scope_id())
-    }
-
-    pub(crate) fn provenance(&self) -> codex_protocol::items::EnvironmentProvenance {
-        codex_protocol::items::EnvironmentProvenance {
-            environment_id: self.environment_id.clone(),
-            owner_id: self.owner_id(),
-        }
-    }
-
-    pub(crate) fn new(
-        environment: Arc<Environment>,
-        cwd: AbsolutePathBuf,
-        shell: shell::Shell,
-        lifecycle: Arc<TurnEnvironmentLifecycle>,
-    ) -> Self {
-        let cwd_uri = PathUri::from_abs_path(&cwd);
-        Self {
-            environment_id: codex_exec_server::LOCAL_ENVIRONMENT_ID.to_owned(),
-            environment,
-            cwd,
-            cwd_uri,
-            shell,
-            _lifecycle: lifecycle,
-        }
-    }
-
-    pub(crate) fn native_cwd(&self) -> &AbsolutePathBuf {
-        &self.cwd
-    }
-
-    pub(crate) fn cwd(&self) -> &PathUri {
-        &self.cwd_uri
-    }
-}
-
-impl std::fmt::Debug for TurnEnvironment {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("TurnEnvironment")
-            .field("environment", &self.environment)
-            .field("cwd", &self.cwd)
-            .field("shell", &self.shell)
-            .finish_non_exhaustive()
-    }
 }
 
 /// The context needed for a single turn of the thread.
@@ -262,11 +174,6 @@ pub struct TurnContext {
     pub(crate) runtime_identity_cache: tokio::sync::OnceCell<RuntimeIdentity>,
 }
 
-type RuntimeIdentity = (
-    BTreeMap<String, String>,
-    Option<codex_protocol::protocol::SessionBuildInfo>,
-);
-
 /// Exact association is attached to the installed turn and shared by its
 /// model variants, not inferred from a reusable thread ID.
 struct InstalledFollowup(Arc<crate::agent::control::FollowupWake>);
@@ -356,105 +263,6 @@ impl TurnContext {
         PathUri::from_abs_path(self.cwd())
     }
 
-    pub(crate) fn activate_deferred_tools(
-        &self,
-        tools: impl IntoIterator<Item = codex_tools::ToolName>,
-    ) {
-        let mut state = self
-            .deferred_tool_activations
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut changed = false;
-        for tool_name in tools {
-            let Some(capability_revision) = state.capability_revisions.get(&tool_name).cloned()
-            else {
-                continue;
-            };
-            let activation = DeferredToolActivation {
-                root_task_epoch: self.sub_id.clone(),
-                provenance: tool_name.to_string(),
-                capability_revision,
-            };
-            changed |= state.activations.get(&tool_name) != Some(&activation);
-            state.activations.insert(tool_name, activation);
-        }
-        if changed {
-            state.revision = state.revision.saturating_add(1);
-        }
-    }
-
-    pub(crate) fn deferred_tool_is_activated(&self, tool_name: &codex_tools::ToolName) -> bool {
-        let state = self
-            .deferred_tool_activations
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Some(activation) = state.activations.get(tool_name) else {
-            return false;
-        };
-        activation.root_task_epoch == self.sub_id
-            && activation.provenance == tool_name.to_string()
-            && state.capability_revisions.get(tool_name) == Some(&activation.capability_revision)
-    }
-
-    pub(crate) fn deferred_tool_activation_revision(&self) -> u64 {
-        self.deferred_tool_activations
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .revision
-    }
-
-    pub(crate) fn deferred_tool_activation_snapshot(
-        &self,
-    ) -> (u64, HashSet<codex_tools::ToolName>) {
-        let state = self
-            .deferred_tool_activations
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let activated = state
-            .activations
-            .iter()
-            .filter(|(tool_name, activation)| {
-                activation.root_task_epoch == self.sub_id
-                    && activation.provenance == tool_name.to_string()
-                    && state.capability_revisions.get(*tool_name)
-                        == Some(&activation.capability_revision)
-            })
-            .map(|(tool_name, _)| tool_name)
-            .cloned()
-            .collect();
-        (state.revision, activated)
-    }
-
-    pub(crate) fn refresh_deferred_tool_capabilities(
-        &self,
-        capability_revisions: Arc<HashMap<codex_tools::ToolName, String>>,
-    ) {
-        let mut state = self
-            .deferred_tool_activations
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let capability_changed =
-            state.capability_revisions.as_ref() != capability_revisions.as_ref();
-        state.capability_revisions = capability_revisions;
-        let current_epoch = self.sub_id.as_str();
-        let current_revisions = Arc::clone(&state.capability_revisions);
-        let before = state.activations.len();
-        // Only a changed revision is stale. A capability absent from this
-        // registry (for example a timed-out MCP capture) stays dormant: the
-        // snapshot and activation checks above never advertise an absent tool,
-        // and the same revision becomes visible again once it is re-registered.
-        state.activations.retain(|tool_name, activation| {
-            activation.root_task_epoch == current_epoch
-                && activation.provenance == tool_name.to_string()
-                && current_revisions
-                    .get(tool_name)
-                    .is_none_or(|revision| revision == &activation.capability_revision)
-        });
-        if capability_changed || state.activations.len() != before {
-            state.revision = state.revision.saturating_add(1);
-        }
-    }
-
     pub(crate) fn permission_profile(&self) -> PermissionProfile {
         self.permission_profile.clone()
     }
@@ -481,68 +289,6 @@ impl TurnContext {
         tokio::task::spawn_blocking(move || turn.to_turn_context_item())
             .await
             .expect("turn context projection worker panicked")
-    }
-
-    /// Identity only: never persist config bodies, which can contain secrets.
-    /// Work runs off the async executor once per turn context, not once per
-    /// logical request or physical retry. Existing manifests identify tool schemas.
-    pub(crate) async fn runtime_identity(self: &Arc<Self>) -> RuntimeIdentity {
-        self.runtime_identity_cache
-            .get_or_init(|| self.compute_runtime_identity())
-            .await
-            .clone()
-    }
-
-    async fn compute_runtime_identity(self: &Arc<Self>) -> RuntimeIdentity {
-        let turn = Arc::clone(self);
-        let result = tokio::task::spawn_blocking(move || -> Result<_, serde_json::Error> {
-            let mut settings = turn.to_turn_context_item();
-            settings.turn_id = None;
-            settings.current_date = None;
-            // turn_settings_v1 already hashes the tier separately.
-            settings.service_tier = None;
-            // Desktop's per-thread visualization root is not a runtime
-            // setting; keeping it made every thread's settings identity unique.
-            if let Some(roots) = settings.workspace_roots.as_mut() {
-                roots.retain(|root| {
-                    !crate::context::is_session_visualization_directory(
-                        &turn.config.codex_home,
-                        root.as_path(),
-                    )
-                });
-            }
-            let parts = [
-                (
-                    "config_layers_v1",
-                    serde_json::to_value(turn.config.config_layer_stack.effective_config())?,
-                ),
-                (
-                    "turn_settings_v1",
-                    serde_json::to_value((
-                        settings,
-                        &turn.reasoning_summary,
-                        &turn.config.service_tier,
-                    ))?,
-                ),
-                ("selected_model_v1", serde_json::to_value(&turn.model_info)?),
-            ];
-            let mut identity = BTreeMap::new();
-            for (name, value) in parts {
-                let mut hasher = Sha256::new();
-                Digest::update(&mut hasher, name.as_bytes());
-                serde_json::to_writer(crate::digest_writer::DigestWriter(&mut hasher), &value)?;
-                identity.insert(name.to_string(), hex::encode(hasher.finalize()));
-            }
-            Ok((identity, Some(codex_rollout::current_harness_build_info())))
-        })
-        .await;
-        match result {
-            Ok(Ok(identity)) => identity,
-            _ => {
-                warn!("runtime input identity capture unavailable");
-                (BTreeMap::new(), None)
-            }
-        }
     }
 
     pub(crate) fn to_turn_context_item(&self) -> TurnContextItem {
@@ -591,15 +337,5 @@ impl TurnContext {
                 .and_then(codex_config::NetworkDomainPermissionsToml::denied_domains)
                 .unwrap_or_default(),
         })
-    }
-}
-
-fn local_time_context() -> (String, String) {
-    match iana_time_zone::get_timezone() {
-        Ok(timezone) => (Local::now().format("%Y-%m-%d").to_string(), timezone),
-        Err(_) => (
-            Utc::now().format("%Y-%m-%d").to_string(),
-            "Etc/UTC".to_string(),
-        ),
     }
 }

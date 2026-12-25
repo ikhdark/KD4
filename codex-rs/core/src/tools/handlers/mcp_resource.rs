@@ -1,54 +1,50 @@
-use std::borrow::Cow;
-use std::collections::BTreeMap;
-use std::collections::BTreeSet;
-use std::future::Future;
-use std::sync::Arc;
-use std::time::Duration;
-use std::time::Instant;
+//! The output object of the MCP resource tools with its preview budget.
 
-use codex_mcp::McpServerCollection;
-use codex_protocol::items::McpToolCallError;
-use codex_protocol::items::McpToolCallItem;
-use codex_protocol::items::McpToolCallStatus;
-use codex_protocol::items::TurnItem;
-use codex_protocol::mcp::CallToolResult;
 use codex_protocol::models::ResponseInputItem;
-use codex_protocol::models::function_call_output_content_items_to_text;
 use codex_protocol::protocol::TruncationPolicy;
 use codex_tools::CanonicalToolResult;
 use codex_tools::ToolOutput;
 use codex_tools::ToolOutputOutcome;
 use codex_tools::ToolOutputProjectionJsonPointer;
 use codex_tools::ToolOutputProjectionMetadata;
-use rmcp::model::ListResourceTemplatesResult;
-use rmcp::model::ListResourcesResult;
-use rmcp::model::PaginatedRequestParams;
-use rmcp::model::ReadResourceResult;
-use serde::Deserialize;
-use serde::Serialize;
-use serde::de::DeserializeOwned;
 use serde_json::Value;
-use tokio_util::sync::CancellationToken;
 
 use crate::FunctionCallError;
-use crate::session::session::Session;
-use crate::session::turn_context::TurnContext;
 use crate::tools::context::FunctionToolOutput;
 use crate::tools::context::ToolPayload;
-use crate::tools::context::boxed_tool_output;
-use codex_protocol::protocol::McpInvocation;
 
 // Argument, selector and access refusals below are decided before any request
 // reaches an MCP server, so they settle with no effects. A failure after a
 // request may have been sent keeps unknown effects: the server's are unknown.
-use super::read_tool_output::settled_recovery_failure;
+use crate::tools::handlers::refusals::settled_recovery_failure;
 
+mod arguments;
+mod call_lifecycle;
+mod inventory;
 mod preview;
+mod server_page;
 
 use crate::tools::context::encoded_size_at_most;
 use preview::project_mcp_resource_result;
+use arguments::ListResourcesArgs;
+use arguments::ReadResourceArgs;
+use arguments::normalize_required_string;
+use arguments::parse_args;
+use arguments::parse_args_with_default;
+use arguments::parse_arguments;
+use arguments::take_selector;
+use arguments::validate_optional_selector;
+use call_lifecycle::execute_resource_call;
+use inventory::RESOURCES;
+use inventory::TEMPLATES;
+use inventory::canonical_read_resource;
+use inventory::resource_serialization_error;
+use server_page::list_mcp_server_page;
+use server_page::take_server_result;
 
-const MCP_RESOURCE_CALL_CANCELLED_MESSAGE: &str = "MCP resource call cancelled";
+// Child modules log under this module's path, so existing log filters keep matching.
+const LOG_TARGET: &str = module_path!();
+
 const MAX_PREDETERMINED_MCP_RESOURCE_POINTERS: usize = 64;
 
 struct McpResourceToolOutput {
@@ -139,306 +135,12 @@ mod read_mcp_resource;
 pub use list_mcp_resources::ListMcpResourcesHandler;
 pub use read_mcp_resource::ReadMcpResourceHandler;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum McpListStrategy {
-    Exhaustive,
-    ExplicitPage,
-}
-
-fn mcp_list_strategy(cursor: Option<&str>, page_only: bool) -> McpListStrategy {
-    if page_only || cursor.is_some() {
-        McpListStrategy::ExplicitPage
-    } else {
-        McpListStrategy::Exhaustive
-    }
-}
-
-fn ensure_cursor_has_server(
-    server: Option<&str>,
-    cursor: Option<&str>,
-) -> Result<(), FunctionCallError> {
-    if server.is_none() && cursor.is_some() {
-        Err(settled_recovery_failure(FunctionCallError::RespondToModel(
-            "cursor can only be used when a server is specified".to_string(),
-        )))
-    } else {
-        Ok(())
-    }
-}
-
-async fn list_mcp_server_page<Page, Exhaustive, ExhaustiveFuture, Explicit, ExplicitFuture>(
-    cursor: Option<String>,
-    page_only: bool,
-    exhaustive: Exhaustive,
-    explicit: Explicit,
-) -> Result<Page, FunctionCallError>
-where
-    Exhaustive: FnOnce() -> ExhaustiveFuture,
-    ExhaustiveFuture: Future<Output = Result<Page, FunctionCallError>>,
-    Explicit: FnOnce(Option<PaginatedRequestParams>) -> ExplicitFuture,
-    ExplicitFuture: Future<Output = Result<Page, FunctionCallError>>,
-{
-    match mcp_list_strategy(cursor.as_deref(), page_only) {
-        McpListStrategy::Exhaustive => exhaustive().await,
-        McpListStrategy::ExplicitPage => {
-            let params =
-                cursor.map(|value| PaginatedRequestParams::default().with_cursor(Some(value)));
-            explicit(params).await
-        }
-    }
-}
-
-fn take_server_result<Page>(
-    mut collection: McpServerCollection<Page>,
-    server: &str,
-    operation: &str,
-) -> Result<Page, FunctionCallError> {
-    collection.results.remove(server).ok_or_else(|| {
-        collection
-            .errors
-            .into_iter()
-            .find(|error| error.server == server)
-            .map_or_else(
-                || {
-                    FunctionCallError::RespondToModel(format!(
-                        "{operation} failed: unknown MCP server '{server}'"
-                    ))
-                },
-                |error| FunctionCallError::RespondToModel(error.message),
-            )
-    })
-}
-
-#[derive(Debug, Deserialize, Default)]
-#[serde(deny_unknown_fields)]
-struct ListResourcesArgs {
-    /// Lists entries from all servers if not specified.
-    #[serde(default)]
-    server: Option<String>,
-    #[serde(default)]
-    cursor: Option<String>,
-    #[serde(default)]
-    page_only: bool,
-}
-
-impl ListResourcesArgs {
-    fn normalize(self) -> Result<Self, FunctionCallError> {
-        let server = validate_optional_selector("server", self.server)?
-            .map(|server| server.trim().to_string());
-        let cursor = validate_optional_selector("cursor", self.cursor)?;
-        ensure_cursor_has_server(server.as_deref(), cursor.as_deref())?;
-        if self.page_only && server.is_none() {
-            return Err(settled_recovery_failure(FunctionCallError::RespondToModel(
-                "page_only can only be used when a server is specified".to_string(),
-            )));
-        }
-        Ok(Self {
-            server,
-            cursor,
-            page_only: self.page_only,
-        })
-    }
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ReadResourceArgs {
-    server: String,
-    uri: String,
-}
-
 // Keep the call sites' result shape explicit; the assembled canonical value
 // is the sole source for rows and diagnostics displayed by all three tools.
 #[derive(Clone, Copy)]
 enum McpResourcePreviewPlan {
     Inventory { key: &'static str, aggregate: bool },
     Read,
-}
-
-// Keep each wire key paired with its page and row type. Both projections
-// consume the same canonical rows, cursors and collection diagnostics.
-struct Inventory<Page, Row> {
-    key: &'static str,
-    action: &'static str,
-    rows: fn(&Page) -> &[Row],
-    cursor: fn(&Page) -> Option<&str>,
-    meta: fn(&Page) -> Option<&rmcp::model::MetaObject>,
-}
-
-const RESOURCES: Inventory<ListResourcesResult, rmcp::model::Resource> = Inventory {
-    key: "resources",
-    action: "list MCP resources",
-    rows: |page| &page.resources,
-    cursor: |page| page.next_cursor.as_deref(),
-    meta: |page| page.meta.as_ref(),
-};
-
-const TEMPLATES: Inventory<ListResourceTemplatesResult, rmcp::model::ResourceTemplate> = Inventory {
-    key: "resourceTemplates",
-    action: "list MCP resource templates",
-    rows: |page| &page.resource_templates,
-    cursor: |page| page.next_cursor.as_deref(),
-    meta: |page| page.meta.as_ref(),
-};
-
-fn call_tool_result_from_content(content: &str, success: Option<bool>) -> CallToolResult {
-    CallToolResult {
-        content: vec![serde_json::json!({"type": "text", "text": content})],
-        structured_content: None,
-        is_error: success.map(|value| !value),
-        meta: None,
-    }
-}
-
-fn resource_call_item(id: String, invocation: McpInvocation) -> McpToolCallItem {
-    let McpInvocation {
-        server,
-        tool,
-        arguments,
-    } = invocation;
-    McpToolCallItem {
-        id,
-        server,
-        tool,
-        arguments: arguments.unwrap_or(Value::Null),
-        connector_id: None,
-        mcp_app_resource_uri: None,
-        link_id: None,
-        app_name: None,
-        template_id: None,
-        action_name: None,
-        plugin_id: None,
-        status: McpToolCallStatus::InProgress,
-        result: None,
-        error: None,
-        duration: None,
-    }
-}
-
-fn completed_resource_call(
-    item: McpToolCallItem,
-    duration: Duration,
-    result: Result<CallToolResult, String>,
-) -> TurnItem {
-    let (status, result, error) = match result {
-        Ok(result) if result.is_error.unwrap_or(false) => {
-            (McpToolCallStatus::Failed, Some(result), None)
-        }
-        Ok(result) => (McpToolCallStatus::Completed, Some(result), None),
-        Err(message) => (
-            McpToolCallStatus::Failed,
-            None,
-            Some(McpToolCallError { message }),
-        ),
-    };
-    TurnItem::McpToolCall(McpToolCallItem {
-        status,
-        result,
-        error,
-        duration: Some(duration),
-        ..item
-    })
-}
-
-async fn execute_resource_call<F>(
-    session: &Arc<Session>,
-    turn: &Arc<TurnContext>,
-    call_id: &str,
-    invocation: McpInvocation,
-    cancellation_token: CancellationToken,
-    operation: F,
-) -> Result<Box<dyn crate::tools::context::ToolOutput>, FunctionCallError>
-where
-    F: Future<Output = Result<McpResourceToolOutput, FunctionCallError>>,
-{
-    // Track the ordered pair in the session. Scheduling the task and filling
-    // this one-slot handoff never wait for the rollout or live event channels.
-    let (finished, completion) = tokio::sync::oneshot::channel();
-    let event_session = Arc::clone(session);
-    let event_turn = Arc::clone(turn);
-    let event_call_id = call_id.to_owned();
-    let start = Instant::now();
-    session.terminal_tasks.spawn(async move {
-        let item = resource_call_item(event_call_id, invocation);
-        event_session
-            .emit_turn_item_started(&event_turn, &TurnItem::McpToolCall(item.clone()))
-            .await;
-        let (duration, result) = completion.await.unwrap_or_else(|_| {
-            (
-                start.elapsed(),
-                Err(MCP_RESOURCE_CALL_CANCELLED_MESSAGE.to_string()),
-            )
-        });
-        let completed = completed_resource_call(item, duration, result);
-        event_session.emit_turn_item_completed(&event_turn, completed).await;
-    });
-
-    tokio::pin!(operation);
-    let result = if cancellation_token.is_cancelled() {
-        // Do not poll the operation if cancellation precedes its first poll.
-        Err(settled_recovery_failure(FunctionCallError::RespondToModel(
-            MCP_RESOURCE_CALL_CANCELLED_MESSAGE.into(),
-        )))
-    } else {
-        tokio::select! {
-            biased;
-            result = &mut operation => result,
-            _ = cancellation_token.cancelled() => Err(FunctionCallError::RespondToModel(
-                MCP_RESOURCE_CALL_CANCELLED_MESSAGE.to_string(),
-            )),
-        }
-    };
-    let duration = start.elapsed();
-    let terminal_result = match result.as_ref() {
-        Ok(output) => {
-            let content = function_call_output_content_items_to_text(&output.visible.body)
-                .unwrap_or_default();
-            if output.visible.success == Some(false) {
-                // Keep the legacy error half of the event contract for
-                // all-server failure; the tool result still owns its artifact.
-                Err(content)
-            } else {
-                Ok(call_tool_result_from_content(
-                    &content,
-                    output.visible.success,
-                ))
-            }
-        }
-        Err(err) => Err(err.to_string()),
-    };
-    if finished.send((duration, terminal_result)).is_err() {
-        tracing::warn!(%call_id, "MCP resource event task ended before completion was handed off");
-    }
-
-    result.map(boxed_tool_output)
-}
-
-fn normalize_required_string(field: &str, value: String) -> Result<String, FunctionCallError> {
-    let value = value.trim();
-    if value.is_empty() {
-        return Err(settled_recovery_failure(FunctionCallError::RespondToModel(format!(
-            "{field} must be provided"
-        ))));
-    }
-    Ok(value.to_string())
-}
-
-// Only the server name is normalized. Cursor and prefix bytes are opaque.
-fn validate_optional_selector(
-    field: &str,
-    value: Option<String>,
-) -> Result<Option<String>, FunctionCallError> {
-    value
-        .map(|value| {
-            if value.trim().is_empty() {
-                Err(settled_recovery_failure(FunctionCallError::RespondToModel(format!(
-                    "{field} must not be blank; omit it to use the default behavior"
-                ))))
-            } else {
-                Ok(value)
-            }
-        })
-        .transpose()
 }
 
 fn serialize_function_output(
@@ -468,169 +170,3 @@ fn serialize_function_output(
         recovery_pointers: preview.pointers,
     })
 }
-
-fn collection_page_error(meta: Option<&rmcp::model::MetaObject>) -> Option<&str> {
-    meta.and_then(|meta| meta.get("codex/collectionError"))
-        .and_then(Value::as_str)
-}
-
-fn canonical_collection_errors<'a, Page>(
-    collection: &'a McpServerCollection<Page>,
-    meta: impl Fn(&'a Page) -> Option<&'a rmcp::model::MetaObject>,
-) -> Vec<Value> {
-    // The live collector normally mirrors page errors in collection.errors.
-    // Merge independently-provided metadata too, without displaying it twice.
-    let mut errors: BTreeSet<_> = collection
-        .errors
-        .iter()
-        .map(|error| (error.server.as_str(), Cow::Borrowed(error.message.as_str())))
-        .collect();
-    for (server, page) in &collection.results {
-        if let Some(message) = collection_page_error(meta(page)) {
-            // The aggregate bounds long warnings; keep the more informative
-            // page message, without discarding other errors from this server.
-            let summary = codex_mcp::McpServerCollectionError::summary(message);
-            errors.remove(&(server.as_str(), Cow::Owned(summary)));
-            errors.insert((server.as_str(), Cow::Borrowed(message)));
-        }
-    }
-    errors
-        .into_iter()
-        .map(|(server, message)| serde_json::json!({"server": server, "message": message}))
-        .collect()
-}
-
-fn add_all_servers_failed(canonical: &mut Value, action: &str, results_empty: bool) {
-    if results_empty
-        && canonical["errors"]
-            .as_array()
-            .is_some_and(|errors| !errors.is_empty())
-    {
-        canonical["error"] = Value::from(format!("Failed to {action} from every selected server"));
-    }
-}
-
-impl<Page, Row: Serialize> Inventory<Page, Row> {
-    fn single(
-        &self,
-        server: &str,
-        page: &Page,
-    ) -> Result<(McpResourcePreviewPlan, Value), FunctionCallError> {
-        let rows = (self.rows)(page)
-            .iter()
-            .map(|row| serialize_value_with_server(server, row))
-            .collect::<Result<Vec<_>, _>>()?;
-        let mut canonical = serde_json::json!({
-            "server": server,
-            (self.key): rows,
-            "nextCursor": (self.cursor)(page),
-        });
-        if let Some(message) = collection_page_error((self.meta)(page)) {
-            canonical["errors"] = serde_json::json!([{"server": server, "message": message}]);
-        }
-        Ok((McpResourcePreviewPlan::Inventory { key: self.key, aggregate: false }, canonical))
-    }
-
-    fn all(
-        &self,
-        collection: &McpServerCollection<Page>,
-    ) -> Result<(McpResourcePreviewPlan, Value), FunctionCallError> {
-        let mut entries = collection.results.iter().collect::<Vec<_>>();
-        entries.sort_by(|a, b| a.0.cmp(b.0));
-        let mut rows = Vec::new();
-        let mut next_cursors = BTreeMap::new();
-        for (server, page) in entries {
-            for row in (self.rows)(page) {
-                rows.push(serialize_value_with_server(server, row)?);
-            }
-            if let Some(cursor) = (self.cursor)(page) {
-                next_cursors.insert(server, cursor);
-            }
-        }
-        let errors = canonical_collection_errors(collection, self.meta);
-        let mut canonical = serde_json::json!({
-            (self.key): rows,
-            "nextCursors": next_cursors,
-            "errors": errors,
-        });
-        add_all_servers_failed(&mut canonical, self.action, collection.results.is_empty());
-        Ok((McpResourcePreviewPlan::Inventory { key: self.key, aggregate: true }, canonical))
-    }
-}
-
-fn canonical_read_resource(
-    server: &str,
-    uri: &str,
-    result: &ReadResourceResult,
-) -> Result<Value, FunctionCallError> {
-    let mut canonical = serialize_value_with_server(server, result)?;
-    canonical["uri"] = Value::from(uri);
-    Ok(canonical)
-}
-
-fn serialize_value_with_server<T: Serialize>(
-    server: &str,
-    value: &T,
-) -> Result<Value, FunctionCallError> {
-    let mut value = serde_json::to_value(value).map_err(resource_serialization_error)?;
-    let Value::Object(object) = &mut value else {
-        return Err(resource_serialization_error("expected an object"));
-    };
-    object.insert("server".to_string(), Value::String(server.to_string()));
-    Ok(value)
-}
-
-fn resource_serialization_error(err: impl std::fmt::Display) -> FunctionCallError {
-    FunctionCallError::RespondToModel(format!("failed to serialize MCP resource response: {err}"))
-}
-
-fn argument_error(err: impl std::fmt::Display) -> FunctionCallError {
-    settled_recovery_failure(FunctionCallError::RespondToModel(format!(
-        "failed to parse function arguments: {err}"
-    )))
-}
-
-fn parse_arguments(payload: &ToolPayload, tool: &str) -> Result<Option<Value>, FunctionCallError> {
-    let ToolPayload::Function { arguments } = payload else {
-        return Err(settled_recovery_failure(FunctionCallError::RespondToModel(format!(
-            "{tool} handler received unsupported payload"
-        ))));
-    };
-    if arguments.trim().is_empty() {
-        return Ok(None);
-    }
-    let value: Value = serde_json::from_str(arguments).map_err(argument_error)?;
-    Ok((!value.is_null()).then_some(value))
-}
-
-fn take_selector<T: DeserializeOwned>(
-    selectors: &mut Option<Value>,
-    key: &str,
-) -> Result<Option<T>, FunctionCallError> {
-    selectors
-        .as_mut()
-        .and_then(Value::as_object_mut)
-        .and_then(|object| object.remove(key))
-        .map(serde_json::from_value)
-        .transpose()
-        .map_err(argument_error)
-}
-
-fn parse_args<T>(arguments: Option<Value>) -> Result<T, FunctionCallError>
-where
-    T: DeserializeOwned,
-{
-    let value = arguments.ok_or_else(|| argument_error("expected value"))?;
-    serde_json::from_value(value).map_err(argument_error)
-}
-
-fn parse_args_with_default<T>(arguments: Option<Value>) -> Result<T, FunctionCallError>
-where
-    T: DeserializeOwned + Default,
-{
-    match arguments {
-        Some(value) => parse_args(Some(value)),
-        None => Ok(T::default()),
-    }
-}
-

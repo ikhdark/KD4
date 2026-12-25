@@ -1,6 +1,5 @@
 use serde_json::Value;
 use std::time::Instant;
-use super::validator_indeterminate_reason;
 
 /// Property names an object schema accepts.
 ///
@@ -573,4 +572,18 @@ pub(super) fn argument_schema_diagnostic_with_focus(
     failure.field_errors = fields;
     failure.details = Some(serde_json::json!({"field_errors_complete": !omitted}));
     Some((failure, focused.filter(|summary| !summary.fields.is_empty())))
+}
+
+/// Names a regex match the validator could not finish. The vendor reports it
+/// as its whole result when the outcomes it tried disagree or exceed its
+/// search bound, so the value is neither accepted nor proved invalid.
+pub(crate) fn validator_indeterminate_reason(
+    error: &jsonschema::ValidationError<'_>,
+) -> Option<&'static str> {
+    use jsonschema::error::ValidationErrorKind;
+    match error.kind() {
+        ValidationErrorKind::BacktrackLimitExceeded { .. } => Some("backtrack_limit"),
+        ValidationErrorKind::RegexEngineFailure { .. } => Some("regex_engine_failure"),
+        _ => None,
+    }
 }

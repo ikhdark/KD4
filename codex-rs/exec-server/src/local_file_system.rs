@@ -1,6 +1,10 @@
+//! The local filesystem facade that delegates to the direct backend, with its capped and cancellable regular-file read.
+
 mod direct;
+mod directory_entries;
 mod directory_page;
 mod mutations;
+mod patch_parents_lease;
 mod snapshot;
 mod walk;
 
@@ -36,6 +40,13 @@ use crate::RemoveOptions;
 use crate::WalkOptions;
 use crate::WalkOutcome;
 use crate::regular_file;
+use directory_entries::directory_entry;
+use directory_entries::directory_entry_metadata;
+use directory_entries::read_directory_sync;
+use patch_parents_lease::LocalPatchParentsLease;
+
+// Child modules log under this module's path, so existing log filters keep matching.
+const LOG_TARGET: &str = module_path!();
 
 pub const MAX_READ_FILE_BYTES: u64 = 512 * 1024 * 1024;
 
@@ -351,45 +362,6 @@ impl ExecutorFileSystem for LocalFileSystem {
     }
 }
 
-struct LocalPatchParentsLease {
-    created: Option<codex_file_system::CreatedPatchParents>,
-    runtime: tokio::runtime::Handle,
-}
-
-impl PatchParentsLease for LocalPatchParentsLease {
-    fn settle(mut self: Box<Self>, rollback: bool) -> ExecutorFileSystemFuture<'static, ()> {
-        if !rollback {
-            // A successful transaction keeps every parent immediately, even
-            // if the caller is interrupted before polling settlement futures.
-            drop(self.created.take());
-            return Box::pin(async { Ok(()) });
-        }
-        // Dropping an unpolled rollback still triggers abandoned-attempt cleanup.
-        Box::pin(async move {
-            let Some(created) = self.created.take() else {
-                return Ok(());
-            };
-            self.runtime.spawn_blocking(move || created.rollback())
-                .await
-                .map_err(io::Error::other)?
-        })
-    }
-}
-
-impl Drop for LocalPatchParentsLease {
-    fn drop(&mut self) {
-        if let Some(created) = self.created.take() {
-            // Covers abandoned callers after native creation won but before
-            // they received the lease. Never block a transport/async thread.
-            drop(self.runtime.spawn_blocking(move || {
-                if let Err(error) = created.rollback() {
-                    tracing::warn!(%error, "abandoned patch parent rollback incomplete");
-                }
-            }));
-        }
-    }
-}
-
 /// Keep the drop guard in the awaiting task: dropping a caller stops queued work
 /// before it starts, and running work at its next cooperative checkpoint.
 async fn run_cancellable_file_system_task<T: Send + 'static>(
@@ -459,118 +431,6 @@ pub(crate) async fn read_file_payload_capped<R: tokio::io::AsyncRead + Unpin>(
         return Err(file_too_large_error(max_bytes));
     }
     Ok(bytes)
-}
-
-fn directory_entry(
-    name: std::ffi::OsString,
-    metadata: Option<&std::fs::Metadata>,
-    is_symlink: Option<bool>,
-    error: Option<&io::Error>,
-) -> io::Result<Option<ReadDirectoryEntry>> {
-    // A display approximation must never become another entry's identity.
-    let file_name = name.into_string().map_err(|name| {
-        io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("directory entry has an unrepresentable native name: {name:?}"),
-        )
-    })?;
-    if let Some(error) = error
-        && !(is_symlink == Some(true) && error.kind() == io::ErrorKind::NotFound)
-    {
-        return Err(io::Error::new(error.kind(), format!("cannot classify directory entry {file_name:?}: {error}")));
-    }
-    Ok(Some(ReadDirectoryEntry {
-        file_name,
-        is_directory: metadata.is_some_and(std::fs::Metadata::is_dir),
-        is_file: metadata.is_some_and(std::fs::Metadata::is_file),
-    }))
-}
-
-fn directory_entry_metadata(
-    entry: &std::fs::DirEntry,
-    follow_symlinks: bool,
-) -> (Option<bool>, io::Result<std::fs::Metadata>) {
-    // Windows DirEntry metadata describes the link itself. Only legacy or
-    // explicitly following consumers may query a link's target.
-    let is_symlink = entry
-        .file_type()
-        .ok()
-        .map(|file_type| file_type.is_symlink());
-    let metadata = match (follow_symlinks, is_symlink) {
-        (true, Some(true) | None) => std::fs::metadata(entry.path()),
-        _ => entry.metadata(),
-    };
-    (is_symlink, metadata)
-}
-
-fn read_directory_sync<T>(
-    path: &Path,
-    max_entries: Option<usize>,
-    cancel: &CancellationToken,
-    follow_symlinks: bool,
-    mut classify: impl FnMut(
-        std::ffi::OsString,
-        Option<&std::fs::Metadata>,
-        Option<bool>,
-        Option<&io::Error>,
-    ) -> io::Result<Option<T>>,
-) -> io::Result<ReadDirectoryOutcome<T>> {
-    check_file_system_cancelled(cancel)?;
-    let mut entries = Vec::new();
-    let mut entries_examined = 0;
-    let mut read_dir = std::fs::read_dir(path)?;
-    while max_entries.is_none_or(|limit| entries_examined < limit) {
-        check_file_system_cancelled(cancel)?;
-        let Some(entry) = read_dir.next() else {
-            return Ok(ReadDirectoryOutcome {
-                entries,
-                entries_examined,
-                limit_reached: false,
-            });
-        };
-        let entry = entry?;
-        entries_examined += 1;
-        let (is_symlink, metadata) = directory_entry_metadata(&entry, follow_symlinks);
-        if let Some(entry) = classify(
-            entry.file_name(),
-            metadata.as_ref().ok(),
-            is_symlink,
-            metadata.as_ref().err(),
-        )? {
-            entries.push(entry);
-        }
-    }
-    Ok(ReadDirectoryOutcome {
-        entries,
-        entries_examined,
-        limit_reached: true,
-    })
-}
-
-pub(crate) fn resolve_existing_path(path: &Path) -> io::Result<PathBuf> {
-    let mut unresolved_suffix = Vec::new();
-    let mut existing_path = path;
-    loop {
-        match std::fs::symlink_metadata(existing_path) {
-            Ok(_) => break, // Even a dangling link is an existing directory entry.
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error),
-        }
-        let Some(file_name) = existing_path.file_name() else {
-            break;
-        };
-        unresolved_suffix.push(file_name.to_os_string());
-        let Some(parent) = existing_path.parent() else {
-            break;
-        };
-        existing_path = parent;
-    }
-
-    let mut resolved = std::fs::canonicalize(existing_path)?;
-    for file_name in unresolved_suffix.iter().rev() {
-        resolved.push(file_name);
-    }
-    Ok(resolved)
 }
 
 fn system_time_to_unix_ms(time: SystemTime) -> i64 {

@@ -1,7 +1,7 @@
 use super::idle::PendingThreadUnloads;
 use super::idle::ThreadConnectionAdmission;
 use super::resume_listener_changed_error;
-use super::set_thread_status_and_interrupt_stale_turns;
+use crate::request_processors::thread_processor::projection::set_thread_status_and_interrupt_stale_turns;
 use super::thread_closing_error;
 use codex_model_provider_info::OPENAI_PROVIDER_ID;
 use crate::request_processors::AgentStatus;

@@ -1,27 +1,21 @@
-use super::shared::v2_enum_from_core;
+//! The model catalog and provider capabilities.
+
+mod turn_notices;
+
 use codex_protocol::openai_models::InputModality;
 use codex_protocol::openai_models::ModelAvailabilityNux as CoreModelAvailabilityNux;
 use codex_protocol::openai_models::ReasoningEffort;
 use codex_protocol::openai_models::default_input_modalities;
-use codex_protocol::protocol::ModelRerouteReason as CoreModelRerouteReason;
-use codex_protocol::protocol::ModelVerification as CoreModelVerification;
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde::Serialize;
-use serde_json::Value as JsonValue;
 use ts_rs::TS;
-
-v2_enum_from_core!(
-    pub enum ModelRerouteReason from CoreModelRerouteReason {
-        HighRiskCyberActivity
-    }
-);
-
-v2_enum_from_core!(
-    pub enum ModelVerification from CoreModelVerification {
-        TrustedAccessForCyber
-    }
-);
+pub use turn_notices::ModelRerouteReason;
+pub use turn_notices::ModelReroutedNotification;
+pub use turn_notices::ModelSafetyBufferingUpdatedNotification;
+pub use turn_notices::ModelVerification;
+pub use turn_notices::ModelVerificationNotification;
+pub use turn_notices::TurnModerationMetadataNotification;
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Default, JsonSchema, TS)]
 #[serde(rename_all = "camelCase")]
@@ -183,46 +177,4 @@ pub struct ModelListResponse {
     /// Opaque cursor to pass to the next call to continue after the last item.
     /// If None, there are no more items to return.
     pub next_cursor: Option<String>,
-}
-
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, JsonSchema, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export_to = "v2/")]
-pub struct ModelReroutedNotification {
-    pub thread_id: String,
-    pub turn_id: String,
-    pub from_model: String,
-    pub to_model: String,
-    pub reason: ModelRerouteReason,
-}
-
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, JsonSchema, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export_to = "v2/")]
-pub struct ModelVerificationNotification {
-    pub thread_id: String,
-    pub turn_id: String,
-    pub verifications: Vec<ModelVerification>,
-}
-
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export_to = "v2/")]
-pub struct TurnModerationMetadataNotification {
-    pub thread_id: String,
-    pub turn_id: String,
-    pub metadata: JsonValue,
-}
-
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, JsonSchema, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export_to = "v2/")]
-pub struct ModelSafetyBufferingUpdatedNotification {
-    pub thread_id: String,
-    pub turn_id: String,
-    pub model: String,
-    pub use_cases: Vec<String>,
-    pub reasons: Vec<String>,
-    pub show_buffering_ui: bool,
-    pub faster_model: Option<String>,
 }

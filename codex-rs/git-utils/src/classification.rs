@@ -6,12 +6,12 @@ use std::path::PathBuf;
 
 use serde::Serialize;
 
-use crate::historical::git_diagnostic;
-use crate::historical::read_git;
-use crate::historical::read_git_command_with_input;
-use crate::historical::relative_git_path;
-use crate::historical::spawn_git_read;
-use crate::historical::strip_git_line_ending;
+use crate::operations::read::git_diagnostic;
+use crate::operations::read::read_git;
+use crate::operations::read::read_git_command_with_input;
+use crate::git_path::relative_git_path;
+use crate::operations::read::spawn_git_read;
+use crate::operations::read::strip_git_line_ending;
 use crate::operations::GitCommandControl;
 
 const CAPTURE_LIMIT: usize = 8 * 1024 * 1024;

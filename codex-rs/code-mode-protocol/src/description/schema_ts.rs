@@ -1,15 +1,22 @@
+//! Bounded traversal of a JSON schema into TypeScript.
+
 use serde_json::Value as JsonValue;
 use std::collections::HashSet;
-use std::io::Write;
 
 mod aliases;
+mod comments;
 mod keywords;
+mod literals;
 
 pub use aliases::hoist_shared_fragments;
 use keywords::annotate_schema_constraints;
 use keywords::render_json_schema_array;
 use keywords::render_json_schema_object;
 use keywords::render_json_schema_type_keyword;
+use comments::bounded_block_comment_len;
+use comments::sanitize_comment;
+use comments::strip_description_prefix;
+use literals::render_bounded_literal;
 
 /// Smallest rendered shape worth replacing with a named alias. Below this the
 /// alias name and its declaration cost more than the repetition they remove.
@@ -419,119 +426,4 @@ fn decode_schema_fragment(fragment: &str) -> Option<String> {
         });
     }
     String::from_utf8(decoded).ok()
-}
-
-fn render_bounded_literal(value: &JsonValue, budget: &mut RenderBudget) -> Rendered {
-    bound_literal_traversal(value, budget)?;
-    // Stop serialization before a large literal is copied, without reserving the
-    // whole output allowance for each ordinary enum member.
-    let mut writer = BoundedLiteralWriter {
-        bytes: Vec::new(),
-        limit: budget.bytes,
-    };
-    write_typescript_literal(value, &mut writer).map_err(|_| ())?;
-    budget.spend(writer.bytes.len().max(1))?;
-    String::from_utf8(writer.bytes).map_err(|_| ())
-}
-
-fn bound_literal_traversal(value: &JsonValue, budget: &mut RenderBudget) -> Result<(), ()> {
-    budget.visit(|budget| match value {
-        JsonValue::Array(values) => values
-            .iter()
-            .try_for_each(|value| bound_literal_traversal(value, budget)),
-        JsonValue::Object(values) => {
-            // Structural TS object types cannot enforce all constant-object
-            // semantics (notably extra keys). Keep the authoritative schema.
-            budget.incomplete = true;
-            values.values().try_for_each(|value| bound_literal_traversal(value, budget))
-        }
-        _ => Ok(()),
-    })
-}
-
-struct BoundedLiteralWriter {
-    bytes: Vec<u8>,
-    limit: usize,
-}
-
-fn write_typescript_literal(value: &JsonValue, writer: &mut BoundedLiteralWriter) -> std::io::Result<()> {
-    match value {
-        JsonValue::Number(number) if number.as_i64().is_some_and(|number| number.unsigned_abs() > crate::MAX_JS_SAFE_INTEGER)
-            || number.as_u64().is_some_and(|number| number > crate::MAX_JS_SAFE_INTEGER) => write!(writer, "{number}n"),
-        JsonValue::Array(values) => {
-            writer.write_all(b"[")?;
-            for (index, value) in values.iter().enumerate() {
-                if index != 0 { writer.write_all(b",")?; }
-                write_typescript_literal(value, writer)?;
-            }
-            writer.write_all(b"]")
-        }
-        JsonValue::Object(values) => {
-            if values.is_empty() { return writer.write_all(b"Record<string, never>"); }
-            writer.write_all(b"{")?;
-            for (index, (key, value)) in values.iter().enumerate() {
-                if index != 0 { writer.write_all(b",")?; }
-                serde_json::to_writer(&mut *writer, key).map_err(std::io::Error::other)?;
-                writer.write_all(b":")?;
-                write_typescript_literal(value, writer)?;
-            }
-            writer.write_all(b"}")
-        }
-        _ => serde_json::to_writer(writer, value).map_err(std::io::Error::other),
-    }
-}
-
-impl std::io::Write for BoundedLiteralWriter {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        if buf.len() > self.limit.saturating_sub(self.bytes.len()) {
-            return Err(std::io::Error::other("schema rendering limit reached"));
-        }
-        self.bytes.extend_from_slice(buf);
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-fn bounded_block_comment_len(value: &str, limit: usize) -> Result<usize, ()> {
-    let remaining = limit
-        .checked_sub("/*  */".len())
-        .and_then(|remaining| remaining.checked_sub(value.len()))
-        .ok_or(())?;
-    // Newlines change to a single ASCII byte. Only escaping */ adds bytes,
-    // and the two-byte delimiter cannot overlap itself.
-    let remaining = value
-        .match_indices("*/")
-        .try_fold(remaining, |remaining, _| remaining.checked_sub(1))
-        .ok_or(())?;
-    Ok(limit - remaining)
-}
-
-fn strip_description_prefix<'a>(rendered: &'a str, description: &str) -> Option<&'a str> {
-    let mut content = rendered.strip_prefix("/* ")?.chars();
-    for expected in sanitized_comment_chars(description.trim()) {
-        if content.next() != Some(expected) {
-            return None;
-        }
-    }
-    content.as_str().strip_prefix(" */ ")
-}
-
-fn sanitize_comment(value: &str) -> String {
-    let mut output = String::with_capacity(value.len());
-    output.extend(sanitized_comment_chars(value));
-    output
-}
-
-// Keep schema-controlled text within one generated block comment.
-fn sanitized_comment_chars(value: &str) -> impl Iterator<Item = char> + '_ {
-    let mut previous = None;
-    value.chars().flat_map(move |ch| {
-        let escape = (previous == Some('*') && ch == '/').then_some(' ');
-        previous = Some(ch);
-        let ch = if matches!(ch, '\n' | '\r') { ' ' } else { ch };
-        escape.into_iter().chain(std::iter::once(ch))
-    })
 }

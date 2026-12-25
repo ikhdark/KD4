@@ -5,6 +5,17 @@ use codex_otel::SessionTelemetry;
 use super::super::task_metrics::MetricsError;
 use super::super::task_metrics::TASK_FIRST_MEANINGFUL_PROGRESS_DURATION_METRIC;
 use super::super::task_metrics::terminal_metrics_ready;
+use chrono::DateTime;
+use chrono::Utc;
+use codex_agent_task_store::AssignmentId;
+use codex_agent_task_store::AttemptId;
+use codex_protocol::ThreadId;
+use std::collections::BTreeSet;
+use std::collections::HashMap;
+use std::collections::HashSet;
+use super::super::task_metrics::TaskMetricRuntime;
+use super::super::task_metrics::TerminalMetricFacts;
+use tracing::warn;
 
 impl AgentTaskCoordinator {
     pub(crate) fn initialize_metric_capacity(&self, max_threads: usize) {
@@ -489,4 +500,53 @@ fn saturating_active_turns(active: usize) -> u32 {
 
 fn metric_capacity(metrics: &TaskMetricIndex, active_turns: u32) -> u32 {
     metrics.configured_capacity.unwrap_or(1).max(active_turns)
+}
+
+#[derive(Default)]
+pub(super) struct TaskMetricIndex {
+    runtimes: HashMap<AssignmentId, TaskMetricRuntime>,
+    active: HashSet<AssignmentId>,
+    live_usage: HashMap<(ThreadId, String), LiveTaskUsage>,
+    pending_terminal_metrics: HashMap<AssignmentId, PendingTerminalMetrics>,
+    first_progress_attempts: AttemptDiagnosticWindow,
+    hydrated_receipt_attempts: AttemptDiagnosticWindow,
+    configured_capacity: Option<u32>,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct PendingTerminalMetrics {
+    attempt_id: AttemptId,
+    ready_facts: Option<TerminalMetricFacts>,
+}
+
+pub(super) struct LiveTaskUsage {
+    assignment_id: AssignmentId,
+    attempt_id: AttemptId,
+    worker_stopped: bool,
+    final_usage_settled: bool,
+    runtime_unavailable: bool,
+}
+
+const MAX_DIAGNOSTIC_ATTEMPT_IDENTITIES: usize = 4_096;
+
+/// Keep the newest observed UUIDv7 attempt IDs. A delayed ID at or below the
+/// retired floor is skipped rather than counted again after eviction.
+#[derive(Default)]
+struct AttemptDiagnosticWindow {
+    recent: BTreeSet<AttemptId>,
+    retired_through: Option<AttemptId>,
+}
+
+impl AttemptDiagnosticWindow {
+    pub(super) fn insert(&mut self, attempt_id: AttemptId) -> bool {
+        if self.retired_through.is_some_and(|floor| attempt_id <= floor)
+            || !self.recent.insert(attempt_id)
+        {
+            return false;
+        }
+        if self.recent.len() > MAX_DIAGNOSTIC_ATTEMPT_IDENTITIES {
+            self.retired_through = self.recent.pop_first();
+        }
+        true
+    }
 }

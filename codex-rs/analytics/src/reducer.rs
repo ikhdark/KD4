@@ -1,7 +1,12 @@
+//! The reducer state with its fact routing, auth reset, delivery-loss marking, hook and compaction facts.
+
 mod client_rpc;
+mod missing_context;
 mod notifications;
+mod plugin_events;
 mod reviews;
 mod thread_context;
+mod tool_correlations;
 mod tool_items;
 mod turn_events;
 
@@ -14,11 +19,6 @@ use crate::dispatch::DispatchEvents;
 use crate::events::CodexAppServerClientMetadata;
 use crate::events::CodexCompactionEventRequest;
 use crate::events::CodexHookRunEventRequest;
-use crate::events::CodexPluginEventRequest;
-use crate::events::CodexPluginInstallFailedEventRequest;
-use crate::events::CodexPluginInstallFailedMetadata;
-use crate::events::CodexPluginInstallRequestedEventRequest;
-use crate::events::CodexPluginUsedEventRequest;
 use crate::events::CodexRuntimeMetadata;
 use crate::events::CodexTurnDeliveryEventRequest;
 use crate::events::FinalApprovalOutcome;
@@ -29,18 +29,10 @@ use crate::events::ToolItemTerminalStatus;
 use crate::events::TrackEventRequest;
 use crate::events::codex_compaction_event_params;
 use crate::events::codex_hook_run_metadata;
-use crate::events::codex_plugin_install_requested_metadata;
-use crate::events::codex_plugin_metadata;
-use crate::events::codex_plugin_used_metadata;
-use crate::events::plugin_state_event_type;
 use crate::facts::AnalyticsFact;
 use crate::facts::CodexCompactionEvent;
 use crate::facts::CustomAnalyticsFact;
 use crate::facts::HookRunInput;
-use crate::facts::PluginInstallFailedInput;
-use crate::facts::PluginInstallRequestedInput;
-use crate::facts::PluginStateChangedInput;
-use crate::facts::PluginUsedInput;
 use crate::facts::ThreadInitializationMode;
 use crate::facts::TurnCodexError;
 use crate::facts::TurnProfile;
@@ -56,6 +48,11 @@ use std::collections::HashMap;
 use std::collections::HashSet;
 use std::collections::VecDeque;
 use tokio::time::Instant;
+use missing_context::AnalyticsDropSite;
+use missing_context::MissingAnalyticsContext;
+use missing_context::warn_missing_analytics_context;
+use tool_correlations::ToolCorrelations;
+use tool_correlations::ToolItemKey;
 
 // Keep the original tracing target for warnings emitted by reducer children.
 const REDUCER_TARGET: &str = module_path!();
@@ -63,59 +60,6 @@ const REDUCER_TARGET: &str = module_path!();
 // Terminal facts can be dropped by the bounded analytics queue. Keep pending
 // correlation state bounded even when those facts never reach the reducer.
 const MAX_PENDING_ANALYTICS_ITEMS: usize = 4096;
-
-// A global capacity limit with per-turn lookup/drop work.
-struct ToolCorrelations<V> {
-    by_turn: HashMap<String, HashMap<ToolItemKey, V>>,
-    len: usize,
-}
-
-impl<V> Default for ToolCorrelations<V> {
-    fn default() -> Self {
-        Self { by_turn: HashMap::new(), len: 0 }
-    }
-}
-
-impl<V> ToolCorrelations<V> {
-    fn get_mut(&mut self, key: &ToolItemKey) -> Option<&mut V> {
-        self.by_turn.get_mut(&key.turn_id)?.get_mut(key)
-    }
-
-    fn try_insert(&mut self, key: ToolItemKey, value: V) -> bool {
-        if self.len >= MAX_PENDING_ANALYTICS_ITEMS
-            && !self.by_turn.get(&key.turn_id).is_some_and(|items| items.contains_key(&key))
-        {
-            tracing::warn!("dropping analytics tool correlation at capacity");
-            return false;
-        }
-        let replaces = self.by_turn.entry(key.turn_id.clone()).or_default()
-            .insert(key, value).is_some();
-        if !replaces {
-            self.len += 1;
-        }
-        true
-    }
-
-    fn remove(&mut self, key: &ToolItemKey) -> Option<V> {
-        let items = self.by_turn.get_mut(&key.turn_id)?;
-        let value = items.remove(key)?;
-        self.len -= 1;
-        if items.is_empty() {
-            self.by_turn.remove(&key.turn_id);
-        }
-        Some(value)
-    }
-
-    fn take_turn(&mut self, turn_id: &str) -> HashMap<ToolItemKey, V> {
-        let items = self.by_turn.remove(turn_id).unwrap_or_default();
-        self.len -= items.len();
-        items
-    }
-
-    fn keys(&self) -> impl Iterator<Item = &ToolItemKey> {
-        self.by_turn.values().flat_map(HashMap::keys)
-    }
-}
 
 #[derive(Default)]
 pub(crate) struct AnalyticsReducer {
@@ -162,75 +106,6 @@ impl ThreadAnalyticsState {
         }
         app_server_client
     }
-}
-
-#[derive(Clone, Copy)]
-struct AnalyticsDropSite<'a> {
-    event_name: &'static str,
-    thread_id: &'a str,
-    turn_id: Option<&'a str>,
-    review_id: Option<&'a str>,
-    item_id: Option<&'a str>,
-}
-
-impl<'a> AnalyticsDropSite<'a> {
-    fn review(input: &'a PendingReviewState) -> Self {
-        Self {
-            event_name: "review",
-            thread_id: &input.thread_id,
-            turn_id: Some(&input.turn_id),
-            review_id: Some(&input.review_id),
-            item_id: input.item_id.as_deref(),
-        }
-    }
-
-    fn compaction(input: &'a CodexCompactionEvent) -> Self {
-        Self {
-            event_name: "compaction",
-            thread_id: &input.thread_id,
-            turn_id: Some(&input.turn_id),
-            review_id: None,
-            item_id: None,
-        }
-    }
-
-
-
-    fn tool_item_parts(thread_id: &'a str, turn_id: &'a str, item_id: &'a str) -> Self {
-        Self {
-            event_name: "tool item",
-            thread_id,
-            turn_id: Some(turn_id),
-            review_id: None,
-            item_id: Some(item_id),
-        }
-    }
-
-    fn turn_steer(thread_id: &'a str) -> Self {
-        Self {
-            event_name: "turn steer",
-            thread_id,
-            turn_id: None,
-            review_id: None,
-            item_id: None,
-        }
-    }
-
-    fn turn(thread_id: &'a str, turn_id: &'a str) -> Self {
-        Self {
-            event_name: "turn",
-            thread_id,
-            turn_id: Some(turn_id),
-            review_id: None,
-            item_id: None,
-        }
-    }
-}
-
-enum MissingAnalyticsContext {
-    ThreadConnection,
-    Connection { connection_id: u64 },
-    ThreadMetadata,
 }
 
 #[derive(Clone)]
@@ -312,13 +187,6 @@ struct TurnState {
     accepted_line_counts: Option<crate::accepted_lines::AcceptedLineCounts>,
     steer_count: usize,
     tool_counts: TurnToolCounts,
-}
-
-#[derive(Clone, Hash, Eq, PartialEq)]
-struct ToolItemKey {
-    thread_id: String,
-    turn_id: String,
-    item_id: String,
 }
 
 struct PendingToolItem {
@@ -504,63 +372,6 @@ impl AnalyticsReducer {
         }));
     }
 
-    fn ingest_plugin_used(&mut self, input: PluginUsedInput, out: &mut DispatchEvents) {
-        let PluginUsedInput { tracking, plugin } = input;
-        out.push(TrackEventRequest::PluginUsed(CodexPluginUsedEventRequest {
-            event_type: "codex_plugin_used",
-            event_params: codex_plugin_used_metadata(&tracking, plugin),
-        }));
-    }
-
-    fn ingest_plugin_install_requested(
-        &mut self,
-        input: PluginInstallRequestedInput,
-        out: &mut DispatchEvents,
-    ) {
-        let PluginInstallRequestedInput { tracking, request } = input;
-        out.push(TrackEventRequest::PluginInstallRequested(
-            CodexPluginInstallRequestedEventRequest {
-                event_type: "codex_plugin_install_requested",
-                event_params: codex_plugin_install_requested_metadata(&tracking, request),
-            },
-        ));
-    }
-
-    fn ingest_plugin_state_changed(
-        &mut self,
-        input: PluginStateChangedInput,
-        out: &mut DispatchEvents,
-    ) {
-        let PluginStateChangedInput { plugin, state } = input;
-        let event = CodexPluginEventRequest {
-            event_type: plugin_state_event_type(state),
-            event_params: codex_plugin_metadata(plugin),
-        };
-        out.push(TrackEventRequest::PluginStateChanged(event));
-    }
-
-    fn ingest_plugin_install_failed(
-        &mut self,
-        input: PluginInstallFailedInput,
-        out: &mut DispatchEvents,
-    ) {
-        let PluginInstallFailedInput {
-            plugin,
-            source,
-            error_type,
-        } = input;
-        out.push(TrackEventRequest::PluginInstallFailed(
-            CodexPluginInstallFailedEventRequest {
-                event_type: "codex_plugin_install_failed",
-                event_params: CodexPluginInstallFailedMetadata {
-                    plugin: codex_plugin_metadata(plugin),
-                    source,
-                    error_type,
-                },
-            },
-        ));
-    }
-
     fn ingest_compaction(&mut self, input: CodexCompactionEvent, out: &mut DispatchEvents) {
         let Some((connection_state, thread_state, thread_metadata)) =
             self.thread_context_or_warn(AnalyticsDropSite::compaction(&input))
@@ -582,29 +393,6 @@ impl AnalyticsReducer {
             },
         )));
     }
-}
-
-fn warn_missing_analytics_context(
-    drop_site: &AnalyticsDropSite<'_>,
-    missing: MissingAnalyticsContext,
-) {
-    let (missing_context, connection_id) = match missing {
-        MissingAnalyticsContext::ThreadConnection => ("thread_connection", None),
-        MissingAnalyticsContext::Connection { connection_id } => {
-            ("connection", Some(connection_id))
-        }
-        MissingAnalyticsContext::ThreadMetadata => ("thread_metadata", None),
-    };
-    tracing::warn!(
-        thread_id = %drop_site.thread_id,
-        turn_id = ?drop_site.turn_id,
-        review_id = ?drop_site.review_id,
-        item_id = ?drop_site.item_id,
-        missing_context,
-        connection_id,
-        "dropping {} analytics event: missing analytics context",
-        drop_site.event_name
-    );
 }
 
 fn observed_duration_ms(started_at_ms: u64, completed_at_ms: u64) -> Option<u64> {

@@ -11,7 +11,7 @@ use codex_utils_output_truncation::truncate_text;
 use sha2::Digest;
 use sha2::Sha256;
 
-use crate::agent::control::completion::AgentAttemptResult;
+use crate::agent::attempt_result::AgentAttemptResult;
 use crate::agent::control::completion::{COMPLETE_ATTEMPT, PARTIAL_ATTEMPT};
 use crate::agent::status::AgentHandoff;
 use crate::context::InterAgentCompletionMessage;

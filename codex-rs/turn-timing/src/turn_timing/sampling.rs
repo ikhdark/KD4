@@ -1,181 +1,20 @@
-use std::sync::atomic::AtomicU32;
+//! Why the next sample cannot start yet: block reasons, ready-to-sample time and pending timer waits.
+
+mod live_phase;
+mod waiter_gauges;
+
 use std::sync::atomic::Ordering;
 
 use codex_protocol::protocol::NextSampleBlockReason;
-use codex_protocol::protocol::ToolLifecycleContext;
 use codex_protocol::protocol::ToolLifecycleTimerWait;
 
 use super::{
     ArchiveEvent, ArchiveProducer, PROCESS_WAIT_ATTRIBUTION_SEALED, TurnTimingState,
     TurnTimingStateInner, u128_to_u64_ms,
 };
-
-impl TurnTimingStateInner {
-    pub(super) fn current_generation_id(&self) -> codex_protocol::protocol::SamplingGenerationId {
-        codex_protocol::protocol::SamplingGenerationId(
-            self.current_generation_index.map(super::generation_id)
-                .unwrap_or_else(|| super::PENDING_GENERATION.to_owned()),
-        )
-    }
-}
-
-/// Only current wait counts and the existing event sink, not an execution history.
-#[derive(Default)]
-pub(super) struct LiveTurnPhase {
-    sink: Option<(
-        String,
-        async_channel::Sender<codex_protocol::protocol::Event>,
-    )>,
-    gates: [u32; 4],
-    sampling: Option<NextSampleBlockReason>,
-    published: Vec<codex_protocol::protocol::HarnessPhase>,
-}
-
-impl LiveTurnPhase {
-    fn publish(&mut self) {
-        use codex_protocol::protocol::HarnessPhase;
-        let mut phases = [
-            HarnessPhase::ResourceResolution,
-            HarnessPhase::DiffTracker,
-            HarnessPhase::WorkspaceGate,
-            HarnessPhase::EvidenceTracker,
-        ]
-        .into_iter()
-        .zip(self.gates)
-        .filter_map(|(phase, count)| (count > 0).then_some(phase))
-        .collect::<Vec<_>>();
-        let sampling = match self.sampling {
-            Some(NextSampleBlockReason::WaitingForDelivery) => Some(HarnessPhase::Delivery),
-            Some(NextSampleBlockReason::WaitingForProcessCleanup) => {
-                Some(HarnessPhase::ProcessCleanup)
-            }
-            Some(NextSampleBlockReason::WaitingForGate) => Some(HarnessPhase::WorkspaceGate),
-            Some(NextSampleBlockReason::ReadyToSample) if phases.is_empty() => {
-                Some(HarnessPhase::ReadyToSample)
-            }
-            _ => None,
-        };
-        if let Some(phase) = sampling
-            && !phases.contains(&phase)
-        {
-            phases.push(phase);
-        }
-        if phases == self.published {
-            return;
-        }
-        let Some((turn_id, sender)) = &self.sink else {
-            return;
-        };
-        // A full event queue can reject this offer. Keep the last accepted snapshot
-        // so a later update can retry the current phases without blocking.
-        let event = codex_protocol::protocol::Event {
-            id: turn_id.clone(),
-            msg: codex_protocol::protocol::EventMsg::TurnPhaseChanged(
-                codex_protocol::protocol::TurnPhaseChangedEvent {
-                    turn_id: turn_id.clone(),
-                    phases: phases.clone(),
-                },
-            ),
-        };
-        if sender.try_send(event).is_ok() {
-            self.published = phases;
-        }
-    }
-}
+pub(super) use live_phase::LiveTurnPhase;
 
 impl TurnTimingState {
-    pub fn bind_live_phase_events(
-        &self,
-        turn_id: String,
-        sender: async_channel::Sender<codex_protocol::protocol::Event>,
-    ) {
-        self.live_phase
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .sink = Some((turn_id, sender));
-    }
-
-    pub fn adjust_live_gate(&self, gate: usize, entering: bool) {
-        let mut live = self
-            .live_phase
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        live.gates[gate] = if entering {
-            live.gates[gate].saturating_add(1)
-        } else {
-            live.gates[gate].saturating_sub(1)
-        };
-        live.publish();
-    }
-
-    pub(super) fn set_live_sampling_phase(&self, reason: Option<NextSampleBlockReason>) {
-        let mut live = self
-            .live_phase
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        live.sampling = reason;
-        live.publish();
-    }
-
-    pub fn sampling_generation_id(&self) -> String {
-        self.state().current_generation_id().0
-    }
-
-    pub fn lifecycle_context(&self) -> ToolLifecycleContext {
-        ToolLifecycleContext {
-            relay_queue_depth: self.relay_queue_depth.load(Ordering::Acquire),
-            parallel_gate_waiter_count: self.parallel_gate_waiter_count.load(Ordering::Acquire),
-            sampling_gate_waiter_count: self.sampling_gate_waiter_count.load(Ordering::Acquire),
-            process_output_waiter_count: self.process_output_waiter_count.load(Ordering::Acquire),
-            active_tool_count: self.active_tool_count.load(Ordering::Acquire),
-        }
-    }
-
-    pub fn adjust_relay_queue_depth(&self, delta: i32) {
-        self.adjust_counter(&self.relay_queue_depth, delta);
-    }
-
-    pub fn adjust_parallel_gate_waiters(&self, delta: i32) {
-        self.adjust_counter(&self.parallel_gate_waiter_count, delta);
-    }
-
-    pub fn adjust_sampling_gate_waiters(&self, delta: i32) {
-        self.adjust_counter(&self.sampling_gate_waiter_count, delta);
-    }
-
-    pub fn adjust_process_output_waiters(&self, delta: i32) {
-        self.adjust_counter(&self.process_output_waiter_count, delta);
-    }
-
-    pub fn adjust_active_tools(&self, delta: i32) {
-        self.adjust_counter(&self.active_tool_count, delta);
-    }
-
-    #[expect(
-        clippy::expect_used,
-        reason = "The update closure unconditionally returns Some"
-    )]
-    fn adjust_counter(&self, counter: &AtomicU32, delta: i32) {
-        let magnitude = delta.unsigned_abs();
-        let previous = counter
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |value| {
-                Some(if delta >= 0 {
-                    value.saturating_add(magnitude)
-                } else {
-                    value.saturating_sub(magnitude)
-                })
-            })
-            .expect("counter updates always return a value");
-        let exact = if delta >= 0 {
-            previous.checked_add(magnitude)
-        } else {
-            previous.checked_sub(magnitude)
-        };
-        if exact.is_none() {
-            self.state().saturated();
-        }
-    }
-
     pub fn record_next_sample_block_reason(&self, reason: NextSampleBlockReason) {
         self.set_live_sampling_phase(Some(reason));
         self.record_tool_sample_block_reason(reason);

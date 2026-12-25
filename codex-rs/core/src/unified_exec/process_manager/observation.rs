@@ -7,7 +7,6 @@ use crate::unified_exec::process::OutputBuffer;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
-use super::CollectedOutput;
 use super::INITIAL_OUTPUT_QUIET_PERIOD;
 use super::OUTPUT_FINALIZATION_RESERVE;
 use tokio::sync::Notify;
@@ -347,4 +346,14 @@ impl UnifiedExecProcessManager {
         }
         std::future::pending::<()>().await;
     }
+}
+
+pub(super) struct CollectedOutput {
+    pub(super) bytes: Vec<u8>,
+    pub(super) collector_complete: Option<bool>,
+    pub(super) stream_ranges: Option<[std::ops::Range<u64>; 2]>,
+    pub(super) ranges: Option<crate::unified_exec::head_tail_buffer::OutputChunkRanges>,
+    pub(super) wake_reason: ToolLifecycleWakeReason,
+    pub(super) finalization_deadline: Instant,
+    pub(super) observed: bool,
 }

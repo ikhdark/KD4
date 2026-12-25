@@ -1,135 +1,17 @@
+//! Registering workspace evidence from a settled call, with its baseline marker.
+
 use std::sync::Arc;
 use std::sync::Mutex;
-use crate::FunctionCallError;
 use crate::session::session::Session;
-use crate::session::step_context::StepContext;
 use crate::session::turn_context::TurnContext;
-use crate::tools::context::ToolPayload;
-use crate::tools::router::ToolCall;
-use crate::tools::router::ToolRouter;
 use codex_protocol::models::ResponseInputItem;
 use codex_protocol::models::ResponseItem;
 
 use super::ToolCallRuntime;
 use super::workspace_gate::acquire_non_cohort_workspace_gate;
 use super::workspace_gate::WorkspaceGateGuard;
-
-/// What a call observes, and how its command may hold the workspace lease.
-pub(crate) type WorkspaceAdmission = (
-    crate::tool_history::WorkspaceCallClassification,
-    codex_command_analysis::command_mutation::CommandWorkspaceAccess,
-);
-
-/// Native dependency expansion may read Cargo/configuration files. Use only the
-/// frozen selected executor whose filesystem and complete read policy authorize
-/// host-native reads; matching path syntax alone does not prove local custody.
-pub(crate) fn native_workspace_analysis_cwd(
-    step: &StepContext,
-    payload: &ToolPayload,
-) -> Option<codex_utils_absolute_path::AbsolutePathBuf> {
-    if !step.turn.file_system_sandbox_policy().has_full_disk_read_access() {
-        return None;
-    }
-    let ToolPayload::Function { arguments } = payload else {
-        return None;
-    };
-    let arguments = serde_json::from_str::<serde_json::Value>(arguments).ok()?;
-    let arguments = arguments.as_object()?;
-    if arguments.contains_key("environment_id") {
-        // Stale selectors are rejected by the native decoder. Do not inspect
-        // a workspace on behalf of an invalid native request.
-        return None;
-    }
-    let environment = step.environments.primary()?;
-    environment.environment.get_filesystem().uses_host_native_paths()
-        .then(|| environment.native_cwd().clone())
-}
-
-/// A freeform payload cannot name an executor, so the analysis above never
-/// certifies it and an owner-declared native footprint could only take the
-/// global exclusive gate. The frozen primary executor owns such a call; require
-/// the same host-native filesystem and complete read policy before probing
-/// repository markers for it. This admits root discovery only: every endpoint
-/// must still be proven by `NativeAdditions`, or admission stays exclusive.
-pub(super) fn native_footprint_custody(step: &StepContext, payload: &ToolPayload) -> bool {
-    matches!(payload, ToolPayload::Custom { .. })
-        && step.turn.file_system_sandbox_policy().has_full_disk_read_access()
-        && step.environments.primary().is_some_and(|environment| {
-            environment.environment.get_filesystem().uses_host_native_paths()
-        })
-}
-
-pub(super) async fn classify_workspace_call_at_admission(
-    tool_identity: String,
-    payload: ToolPayload,
-    step: &StepContext,
-) -> Result<WorkspaceAdmission, tokio::task::JoinError> {
-    classify_workspace_call_at_admission_with_scope(tool_identity, payload, step, true).await
-}
-
-pub(super) async fn classify_workspace_call_at_admission_with_scope(
-    tool_identity: String,
-    payload: ToolPayload,
-    step: &StepContext,
-    expand_native: bool,
-) -> Result<WorkspaceAdmission, tokio::task::JoinError> {
-    let native_cwd = native_workspace_analysis_cwd(step, &payload);
-    crate::tool_history::classify_workspace_tool_call_at_admission(
-        tool_identity,
-        payload,
-        native_cwd.as_ref().unwrap_or(&step.turn.config.cwd).to_path_buf(),
-        expand_native && native_cwd.is_some(),
-    ).await
-}
-
-pub(super) fn refreshes_native_command_dependencies(tool: &str) -> bool {
-    tool == "exec_command"
-}
-
-/// Resolve native file dependencies using the same ready environment as the
-/// handler. Starting or unavailable environments have no host-watcher proof.
-pub(super) async fn native_file_classification(
-    original: crate::tool_history::WorkspaceCallClassification,
-    tool_identity: &str,
-    payload: &ToolPayload,
-    step: &StepContext,
-    reused_admission_hint: bool,
-) -> Result<crate::tool_history::WorkspaceCallClassification, FunctionCallError> {
-    if !matches!(tool_identity, "read_file" | "list_files")
-        && !refreshes_native_command_dependencies(tool_identity)
-    {
-        return Ok(original);
-    }
-    let Some(cwd) = native_workspace_analysis_cwd(step, payload) else {
-        let mut conservative = original;
-        conservative.source_dependencies.clear();
-        conservative.source_scope_complete = false;
-        return Ok(conservative);
-    };
-    if !matches!(tool_identity, "read_file" | "list_files") {
-        if !reused_admission_hint {
-            // Already analyzed on the blocking lane for this invocation.
-            return Ok(original);
-        }
-        // A streamed direct call can wait between analysis and dispatch.
-        // Preserve its dependency refresh without blocking the async worker.
-        let tool_identity = tool_identity.to_string();
-        let payload = payload.clone();
-        return codex_command_analysis::run_blocking_command_analysis(move || {
-            crate::tool_history::classify_workspace_tool_call(
-                &tool_identity,
-                &payload,
-                cwd.as_path(),
-                true,
-            )
-        })
-        .await
-        .map_err(|error| {
-            FunctionCallError::Fatal(format!("workspace dependency refresh failed: {error}"))
-        });
-    }
-    Ok(original)
-}
+use crate::tools::context::ToolDispatchState;
+use crate::tools::parallel::workspace_classification::WorkspaceAdmission;
 
 pub(super) fn workspace_evidence_baseline_is_compatible(
     original: &crate::tool_history::WorkspaceCallClassification,
@@ -138,36 +20,10 @@ pub(super) fn workspace_evidence_baseline_is_compatible(
     original == executed
 }
 
-pub(super) async fn executed_workspace_classification(
-    original: &crate::tool_history::WorkspaceCallClassification,
-    tool_identity: &str,
-    executed_payload: Option<&ToolPayload>,
-    step: &StepContext,
-) -> Result<crate::tool_history::WorkspaceCallClassification, FunctionCallError> {
-    let Some(payload) = executed_payload else {
-        return Ok(original.clone());
-    };
-    let (classification, _) = classify_workspace_call_at_admission(
-        tool_identity.to_string(),
-        payload.clone(),
-        step,
-    )
-    .await
-    .map_err(|error| FunctionCallError::Fatal(format!("executed payload analysis failed: {error}")))?;
-    native_file_classification(classification, tool_identity, payload, step, false).await
-}
-
 /// Records baseline admission without claiming a Git/source snapshot.
 /// Presence remains distinct from no baseline for dependency selection.
 #[derive(Clone)]
 pub(crate) struct WorkspaceEvidenceBaseline;
-
-/// Process bytes can predate admission. Passive polls keep their result and
-/// handle, but neither dispatch owner registers them as a fresh workspace read.
-pub(super) fn is_passive_workspace_poll(router: &ToolRouter, call: &ToolCall) -> bool {
-    router.semantic_tool_name(&call.tool_name) == codex_tools::ToolName::plain("write_stdin")
-        && router.permits_shared_workspace_observation(call)
-}
 
 pub(crate) type WorkspaceEvidenceBaselineSlot =
     Arc<Mutex<Option<(WorkspaceEvidenceBaseline, u64)>>>;
@@ -253,4 +109,19 @@ impl ToolCallRuntime {
             ).await;
         }
     }
+}
+
+type DirectWorkspaceClassifications = Arc<Mutex<Option<(
+    crate::tool_history::WorkspaceCallClassification,
+    Option<crate::tool_history::WorkspaceCallClassification>,
+)>>>;
+
+#[derive(Default)]
+pub(super) struct ToolCallWorkspaceEvidenceContext {
+    pub(super) workspace_admission_hint: Option<WorkspaceAdmission>,
+    pub(super) direct_workspace_classifications: Option<DirectWorkspaceClassifications>,
+    pub(super) baseline_slot: Option<WorkspaceEvidenceBaselineSlot>,
+    pub(super) history_gate_slot: Option<Arc<Mutex<Option<WorkspaceGateGuard>>>>,
+    pub(super) admitted_revision: Option<Arc<Mutex<Option<u64>>>>,
+    pub(super) dispatch_state: Option<Arc<ToolDispatchState>>,
 }

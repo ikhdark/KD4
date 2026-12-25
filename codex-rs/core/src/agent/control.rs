@@ -1,12 +1,11 @@
+//! The AgentControl handle: construction, tree scope, status lookup and reference resolution.
+
 use crate::agent::AgentStatus;
 use crate::agent::registry::AgentMetadata;
 use crate::agent::registry::AgentRegistry;
 use crate::agent::status::cold_agent_status_from_task;
 use crate::agent::task_coordinator::AgentTaskCoordinator;
-use crate::agent::task_coordinator::TypedFollowupAttempt;
 use crate::codex_thread::ThreadConfigSnapshot;
-use crate::config::Config;
-use crate::environment_selection::TurnEnvironmentSnapshot;
 use crate::session::emit_subagent_session_started;
 use crate::thread_manager::ResumeThreadWithHistoryOptions;
 use crate::thread_manager::ThreadManagerState;
@@ -24,7 +23,6 @@ use codex_protocol::protocol::SubAgentSource;
 use codex_protocol::protocol::ThreadSource;
 use codex_protocol::user_input::UserInput;
 use codex_thread_store::ReadThreadParams;
-use serde::Serialize;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::collections::VecDeque;
@@ -36,45 +34,21 @@ use tracing::warn;
 pub(crate) use self::execution::AgentExecutionGuard;
 use self::execution::AgentExecutionLimiter;
 use self::residency::V2Residency;
-
-const ROOT_LAST_TASK_MESSAGE: &str = "Main thread";
-pub(crate) const ANCESTOR_PROGRESS_REFUSAL: &str = "Sub-agents report to ancestors only at the end. Finish with one final answer, including any blockers; the host delivers the terminal result automatically. This progress message was not queued.";
-
-fn format_subagent_context_line(
-    agent_reference: &str,
-    agent_nickname: Option<&str>,
-) -> String {
-    match agent_nickname.filter(|nickname| !nickname.is_empty()) {
-        Some(agent_nickname) => format!("- {agent_reference}: {agent_nickname}"),
-        None => format!("- {agent_reference}"),
-    }
-}
-
-/// Whether `reference` can only mean an ancestor of `author`: a parent or
-/// root alias (`root` and `..` are reserved agent names), or an absolute path
-/// above it.
-pub(crate) fn is_ancestor_reference(author: &AgentPath, reference: &str) -> bool {
-    let reference = reference.trim();
-    let path = reference.trim_end_matches('/');
-    matches!(reference, "parent" | "root" | ".." | "/")
-        || (!path.is_empty() && is_strict_descendant(author.as_str(), path))
-}
-
-pub(crate) fn agent_parent(path: &str) -> Option<&str> {
-    path.rsplit_once('/').map(|(parent, _)| parent)
-}
-
-fn descendant_suffix<'a>(path: &'a str, ancestor: &str) -> Option<&'a str> {
-    path.strip_prefix(ancestor)?.strip_prefix('/')
-}
-
-pub(crate) fn is_strict_descendant(path: &str, ancestor: &str) -> bool {
-    descendant_suffix(path, ancestor).is_some()
-}
-
-pub(crate) fn is_self_or_descendant(path: &str, ancestor: &str) -> bool {
-    path == ancestor || is_strict_descendant(path, ancestor)
-}
+pub(crate) use communication::ANCESTOR_PROGRESS_REFUSAL;
+pub(crate) use communication::MailboxTaskMessage;
+pub(crate) use followup_wake::FollowupTurn;
+pub(crate) use followup_wake::FollowupWake;
+pub(crate) use listing::AgentReportIdentity;
+pub(crate) use listing::AgentReportSnapshot;
+pub(crate) use listing::ListedAgent;
+pub(crate) use path_relations::agent_matches_prefix;
+pub(crate) use path_relations::agent_parent;
+pub(crate) use path_relations::is_ancestor_reference;
+pub(crate) use path_relations::is_self_or_descendant;
+pub(crate) use path_relations::is_strict_descendant;
+pub(crate) use spawn::SpawnAgentOptions;
+use path_relations::descendant_suffix;
+use path_relations::paths_overlap;
 
 // Only thread-spawn workers participate in execution and residency admission.
 fn is_thread_spawn(source: &SessionSource) -> bool {
@@ -90,59 +64,8 @@ mod communication;
 mod listing;
 mod recovery;
 mod typed_actor;
-
-#[derive(Clone, Debug, Default)]
-pub(crate) struct SpawnAgentOptions {
-    pub(crate) parent_turn_id: Option<String>,
-    pub(crate) captured_environments: Option<TurnEnvironmentSnapshot>,
-}
-
-#[derive(Clone, Debug)]
-pub(crate) struct LiveAgent {
-    pub(crate) thread_id: ThreadId,
-    pub(crate) metadata: AgentMetadata,
-}
-
-#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
-pub(crate) struct ListedAgent {
-    pub(crate) agent_name: String,
-    pub(crate) agent_status: Arc<AgentStatus>,
-    #[serde(skip)]
-    pub(crate) cold_report_revision: Option<super::status::ColdAgentReportRevision>,
-    pub(crate) last_task_message: Option<String>,
-    pub(crate) runtime_loaded: bool,
-}
-
-pub(crate) enum AgentReportIdentity {
-    // Loaded actors already own their immutable status snapshots.
-    Loaded(std::sync::Weak<AgentStatus>),
-    // Store the sealed outcome inputs, not the reconstructed report body.
-    Cold(super::status::ColdAgentReportRevision),
-}
-
-impl AgentReportIdentity {
-    pub(crate) fn matches(
-        &self,
-        current: &Arc<AgentStatus>,
-        cold_revision: Option<&super::status::ColdAgentReportRevision>,
-    ) -> bool {
-        match self {
-            Self::Loaded(previous) => previous.as_ptr() == Arc::as_ptr(current),
-            Self::Cold(previous) => cold_revision == Some(previous),
-        }
-    }
-}
-
-pub(crate) struct AgentReportSnapshot {
-    pub(crate) reports: Vec<(String, AgentReportIdentity)>,
-    pub(crate) call_id: String,
-    pub(crate) bytes: u64,
-    pub(crate) sha256: String,
-}
-
-
-
-
+mod followup_wake;
+mod path_relations;
 
 #[derive(Clone, Debug)]
 enum V2AgentLoadCompletion {
@@ -188,38 +111,6 @@ pub(crate) struct AgentControl {
     /// Durable typed-task state shared by the root thread and all of its sub-agents.
     task_coordinator: AgentTaskCoordinator,
     pub(crate) inherited_validation_context: Option<super::task_coordinator::ValidationTurnContext>,
-}
-
-/// Ephemeral authority belonging to a single running parent turn. The lock
-/// orders sealing against final child installation; it is never held over I/O.
-#[derive(Debug, Default)]
-pub(crate) struct FollowupTurn(std::sync::Mutex<FollowupTurnState>);
-
-#[derive(Debug, Default)]
-pub(crate) struct FollowupTurnState {
-    sealed: bool,
-    wakes: Vec<Weak<FollowupWake>>,
-}
-
-/// A scheduling lease, not part of the durable envelope. The parent
-/// can revoke it even while the receiver is admitting or transferring mail.
-#[derive(Debug)]
-pub(crate) struct FollowupWake {
-    owner: Option<Arc<FollowupTurn>>,
-    registry: Weak<AgentRegistry>,
-    parent: ThreadId,
-    child: ThreadId,
-    started_turn: std::sync::Mutex<Option<String>>,
-}
-
-/// Receiver-owned admission effects. An absent effect preserves the preview;
-/// an effect with no preview explicitly clears it (including encrypted input).
-pub(crate) struct MailboxTaskMessage {
-    registry: Weak<AgentRegistry>,
-    thread_id: ThreadId,
-    preview: Option<String>,
-    followup_wake: Option<Arc<FollowupWake>>,
-    typed_followup: Option<(TypedFollowupAttempt, AgentTaskCoordinator)>,
 }
 
 impl AgentControl {
@@ -545,143 +436,10 @@ impl AgentControl {
         Ok(thread.subscribe_status())
     }
 
-    fn prepare_thread_spawn(
-        &self,
-        reservation: &mut crate::agent::registry::SpawnReservation,
-        parent_thread_id: ThreadId,
-        depth: i32,
-        agent_path: Option<AgentPath>,
-        preferred_agent_nickname: Option<String>,
-    ) -> CodexResult<(SessionSource, AgentMetadata)> {
-        if depth == 1 {
-            self.state.register_root_thread(parent_thread_id);
-        }
-        reservation.reserve_parent_thread(parent_thread_id)?;
-        if let Some(agent_path) = agent_path.as_ref() {
-            reservation.reserve_agent_path(agent_path)?;
-        }
-        let candidate_names = if preferred_agent_nickname.is_some() {
-            Vec::new()
-        } else {
-            spawn::default_agent_nickname_list()
-        };
-        let agent_nickname = Some(reservation.reserve_agent_nickname_with_preference(
-            &candidate_names,
-            preferred_agent_nickname.as_deref(),
-        )?);
-        let session_source = SessionSource::SubAgent(SubAgentSource::ThreadSpawn {
-            parent_thread_id,
-            depth,
-            agent_path: agent_path.clone(),
-            agent_nickname: agent_nickname.clone(),
-            agent_role: None,
-        });
-        let agent_metadata = AgentMetadata {
-            agent_id: None,
-            agent_path,
-            agent_nickname,
-            agent_role: None,
-            last_task_message: None,
-        };
-        Ok((session_source, agent_metadata))
-    }
-
     fn upgrade(&self) -> CodexResult<Arc<ThreadManagerState>> {
         self.manager
             .upgrade()
             .ok_or_else(|| CodexErr::UnsupportedOperation("thread manager dropped".to_string()))
-    }
-
-    async fn inherited_environments_for_parent(
-        &self,
-        state: &Arc<ThreadManagerState>,
-        parent_thread_id: ThreadId,
-    ) -> Option<TurnEnvironmentSnapshot> {
-        let parent_thread = state.get_thread(parent_thread_id).await.ok()?;
-        Some(
-            parent_thread
-                .codex
-                .session
-                .services
-                .turn_environments
-                .snapshot()
-                .await,
-        )
-    }
-
-    async fn inherited_exec_policy_for_parent(
-        &self,
-        state: &Arc<ThreadManagerState>,
-        parent_thread_id: ThreadId,
-        child_config: &Config,
-    ) -> Option<Arc<crate::exec_policy::ExecPolicyManager>> {
-        let parent_thread = state.get_thread(parent_thread_id).await.ok()?;
-        let parent_config = parent_thread.codex.session.get_config().await;
-        if !crate::exec_policy::child_uses_parent_exec_policy(&parent_config, child_config) {
-            return None;
-        }
-
-        Some(Arc::clone(
-            &parent_thread.codex.session.services.exec_policy,
-        ))
-    }
-
-    async fn open_thread_spawn_children(
-        &self,
-        parent_thread_id: ThreadId,
-    ) -> CodexResult<Vec<(ThreadId, AgentMetadata)>> {
-        let mut children_by_parent = self
-            .live_thread_spawn_children(Some(parent_thread_id))
-            .await?;
-        Ok(children_by_parent
-            .remove(&parent_thread_id)
-            .unwrap_or_default())
-    }
-
-    async fn live_thread_spawn_children(
-        &self,
-        requested_parent: Option<ThreadId>,
-    ) -> CodexResult<HashMap<ThreadId, Vec<(ThreadId, AgentMetadata)>>> {
-        let state = self.upgrade()?;
-        let mut children_by_parent = HashMap::<ThreadId, Vec<(ThreadId, AgentMetadata)>>::new();
-
-        let mut edges = state
-            .list_live_thread_spawn_edges()
-            .await
-            .into_iter()
-            .collect::<HashSet<_>>();
-        edges.extend(self.state.known_spawn_edges());
-        let edges = edges
-            .into_iter()
-            .filter(|(parent, _)| requested_parent.is_none_or(|requested| requested == *parent))
-            .collect::<Vec<_>>();
-        let child_ids = edges.iter().map(|(_, child)| *child).collect();
-        let mut metadata = self.state.agent_metadata_for_threads(&child_ids);
-        for (parent_thread_id, child_thread_id) in edges {
-            children_by_parent
-                .entry(parent_thread_id)
-                .or_default()
-                .push((
-                    child_thread_id,
-                    metadata.remove(&child_thread_id).unwrap_or(AgentMetadata {
-                        agent_id: Some(child_thread_id),
-                        ..Default::default()
-                    }),
-                ));
-        }
-
-        for children in children_by_parent.values_mut() {
-            children.sort_by(|left, right| {
-                left.1
-                    .agent_path
-                    .as_deref()
-                    .unwrap_or_default()
-                    .cmp(right.1.agent_path.as_deref().unwrap_or_default())
-                    .then_with(|| left.0.to_string().cmp(&right.0.to_string()))
-            });
-        }
-
-        Ok(children_by_parent)
     }
 
     fn require_agent_graph(
@@ -692,26 +450,4 @@ impl AgentControl {
             .ok_or_else(|| CodexErr::Fatal("durable agent graph backend unavailable".into()))
     }
 
-    async fn live_thread_spawn_descendants(
-        &self,
-        root_thread_id: ThreadId,
-    ) -> CodexResult<Vec<ThreadId>> {
-        Ok(self
-            .upgrade()?
-            .reconciled_agent_subtree(root_thread_id, Some(&self.state))
-            .await?
-            .into_iter()
-            .skip(1)
-            .collect())
-    }
-}
-
-fn paths_overlap(left: &AgentPath, right: &AgentPath) -> bool {
-    agent_matches_prefix(Some(left), right) || agent_matches_prefix(Some(right), left)
-}
-
-// Root listing includes even pathless live entries. It is not a grant of
-// descendant authority for waits, nudges or messages.
-pub(crate) fn agent_matches_prefix(agent_path: Option<&str>, prefix: &AgentPath) -> bool {
-    prefix.is_root() || agent_path.is_some_and(|path| is_self_or_descendant(path, prefix.as_str()))
 }

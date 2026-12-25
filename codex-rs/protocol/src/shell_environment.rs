@@ -1,10 +1,7 @@
-use crate::config_types::EnvironmentVariablePattern;
-use crate::config_types::ShellEnvironmentPolicy;
-use crate::config_types::ShellEnvironmentPolicyInherit;
-#[cfg(windows)]
-use std::cmp::Ordering;
-#[cfg(windows)]
-use std::collections::BTreeMap;
+//! Deriving the child environment from the shell environment policy.
+
+mod windows_names;
+
 #[cfg(windows)]
 use std::collections::BTreeSet;
 use std::collections::HashMap;
@@ -12,163 +9,20 @@ use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::ffi::OsString;
 #[cfg(windows)]
-use std::os::windows::ffi::OsStrExt;
-#[cfg(windows)]
 use std::sync::LazyLock;
+use schemars::JsonSchema;
+use serde::Deserialize;
+use serde::Serialize;
+use wildmatch::WildMatchPattern;
+#[cfg(windows)]
+pub use windows_names::WindowsEnvironmentKey;
+pub use windows_names::apply_env_overlay;
+pub use windows_names::env_name_eq_ignore_case;
+#[cfg(windows)]
+use windows_names::WindowsEnvironment;
 
 pub const CODEX_THREAD_ID_ENV_VAR: &str = "CODEX_THREAD_ID";
 const EXEC_SERVER_AUTH_TOKEN_ENV_VAR: &str = "CODEX_EXEC_SERVER_AUTH_TOKEN";
-
-/// Apply an explicit overlay after an earlier environment layer.
-/// Windows names use ordinal case-insensitive identity. Within a layer, the
-/// lexicographically last spelling wins; across layers, the overlay wins.
-/// On other platforms, case-distinct names remain independent.
-pub fn apply_env_overlay(env: &mut HashMap<String, String>, overlay: HashMap<String, String>) {
-    #[cfg(windows)]
-    {
-        *env = WindowsEnvironment::from_layer(std::mem::take(env))
-            .with_overlay(overlay)
-            .into_map();
-    }
-    #[cfg(not(windows))]
-    env.extend(overlay);
-}
-
-/// Runtime defaults and reserved names are case-insensitive. Match native
-/// Windows identity even when a caller supplies a non-ASCII spelling.
-pub fn env_name_eq_ignore_case(left: &str, right: &str) -> bool {
-    #[cfg(windows)]
-    if !left.is_ascii() || !right.is_ascii() {
-        return WindowsEnvironmentKey::new(left.as_ref()) == WindowsEnvironmentKey::new(right.as_ref());
-    }
-    left.eq_ignore_ascii_case(right)
-}
-
-/// The identity of a Windows environment name, with its UTF-16 representation
-/// prepared once for ordered lookups.
-#[cfg(windows)]
-pub struct WindowsEnvironmentKey(Vec<u16>);
-
-#[cfg(windows)]
-impl WindowsEnvironmentKey {
-    pub fn new(name: &OsStr) -> Self {
-        Self(name.encode_wide().collect())
-    }
-
-    pub fn utf16_len(&self) -> usize {
-        self.0.len()
-    }
-}
-
-#[cfg(windows)]
-impl Ord for WindowsEnvironmentKey {
-    fn cmp(&self, other: &Self) -> Ordering {
-        let (left, right) = (&self.0, &other.0);
-        if left.is_empty() || right.is_empty() {
-            return left.cmp(right);
-        }
-        let (Ok(left_len), Ok(right_len)) = (i32::try_from(left.len()), i32::try_from(right.len()))
-        else {
-            // Names this long cannot enter a Windows environment block.
-            return left.cmp(right);
-        };
-        // SAFETY: Both UTF-16 buffers remain live and are passed with their exact lengths.
-        let order = unsafe {
-            windows_sys::Win32::Globalization::CompareStringOrdinal(
-                left.as_ptr(),
-                left_len,
-                right.as_ptr(),
-                right_len,
-                1,
-            )
-        };
-        match order {
-            1 => Ordering::Less,
-            2 => Ordering::Equal,
-            3 => Ordering::Greater,
-            _ => left.cmp(right),
-        }
-    }
-}
-
-#[cfg(windows)]
-impl PartialOrd for WindowsEnvironmentKey {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-#[cfg(windows)]
-impl PartialEq for WindowsEnvironmentKey {
-    fn eq(&self, other: &Self) -> bool {
-        self.cmp(other).is_eq()
-    }
-}
-
-#[cfg(windows)]
-impl Eq for WindowsEnvironmentKey {}
-
-#[cfg(windows)]
-#[derive(Default)]
-struct WindowsEnvironment(BTreeMap<WindowsEnvironmentKey, (String, String)>);
-
-#[cfg(windows)]
-impl WindowsEnvironment {
-    fn from_layer(layer: impl IntoIterator<Item = (String, String)>) -> Self {
-        Self::from_filtered_layer(layer, |_| true)
-    }
-
-    fn from_filtered_layer(
-        layer: impl IntoIterator<Item = (String, String)>,
-        mut keep: impl FnMut(&WindowsEnvironmentKey) -> bool,
-    ) -> Self {
-        let mut indexed: BTreeMap<WindowsEnvironmentKey, (String, String)> = BTreeMap::new();
-        for (key, value) in layer {
-            let identity = WindowsEnvironmentKey::new(key.as_ref());
-            if !keep(&identity) {
-                continue;
-            }
-            match indexed.entry(identity) {
-                std::collections::btree_map::Entry::Occupied(mut entry) => {
-                    if key >= entry.get().0 {
-                        entry.insert((key, value));
-                    }
-                }
-                std::collections::btree_map::Entry::Vacant(entry) => {
-                    entry.insert((key, value));
-                }
-            }
-        }
-        Self(indexed)
-    }
-
-    fn with_overlay(mut self, overlay: impl IntoIterator<Item = (String, String)>) -> Self {
-        self.0.extend(Self::from_layer(overlay).0);
-        self
-    }
-
-    fn insert(&mut self, key: String, value: String) {
-        self.0
-            .insert(WindowsEnvironmentKey::new(key.as_ref()), (key, value));
-    }
-
-    fn contains_key(&self, key: &str) -> bool {
-        self.0
-            .contains_key(&WindowsEnvironmentKey::new(key.as_ref()))
-    }
-
-    fn remove(&mut self, key: &str) {
-        self.0.remove(&WindowsEnvironmentKey::new(key.as_ref()));
-    }
-
-    fn retain(&mut self, mut keep: impl FnMut(&str) -> bool) {
-        self.0.retain(|_, (key, _)| keep(key));
-    }
-
-    fn into_map(self) -> HashMap<String, String> {
-        self.0.into_values().collect()
-    }
-}
 
 /// Construct a shell environment from the supplied process environment and
 /// shell-environment policy.
@@ -333,3 +187,58 @@ pub const WINDOWS_CORE_ENV_VARS: &[&str] = &[
     "PWSH",
 ];
 
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, Default, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum ShellEnvironmentPolicyInherit {
+    /// "Core" environment variables for the platform. On UNIX, this would
+    /// include HOME, LOGNAME, PATH, SHELL, and USER, among others.
+    Core,
+
+    /// Inherits the full environment from the parent process.
+    #[default]
+    All,
+
+    /// Do not inherit any environment variables from the parent process.
+    None,
+}
+
+pub type EnvironmentVariablePattern = WildMatchPattern<'*', '?'>;
+
+/// Deriving the `env` based on this policy works as follows:
+/// 1. Create an initial map based on `inherit`, excluding executor credentials
+///    left in the parent process.
+/// 2. If `ignore_default_excludes` is false, filter the map using the default
+///    exclude pattern(s), which are: `"*KEY*"`, `"*SECRET*"`, and `"*TOKEN*"`.
+/// 3. If `exclude` is not empty, filter the map using the provided patterns.
+/// 4. Insert any entries from `r#set` into the map.
+/// 5. If non-empty, filter the map using the `include_only` patterns.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ShellEnvironmentPolicy {
+    /// Starting point when building the environment.
+    pub inherit: ShellEnvironmentPolicyInherit,
+
+    /// True to skip the check to exclude default environment variables that
+    /// contain "KEY", "SECRET", or "TOKEN" in their name. Defaults to true.
+    pub ignore_default_excludes: bool,
+
+    /// Environment variable names to exclude from the environment.
+    pub exclude: Vec<EnvironmentVariablePattern>,
+
+    /// (key, value) pairs to insert in the environment.
+    pub r#set: HashMap<String, String>,
+
+    /// Environment variable names to retain in the environment.
+    pub include_only: Vec<EnvironmentVariablePattern>,
+}
+
+impl Default for ShellEnvironmentPolicy {
+    fn default() -> Self {
+        Self {
+            inherit: ShellEnvironmentPolicyInherit::All,
+            ignore_default_excludes: true,
+            exclude: Vec::new(),
+            r#set: HashMap::new(),
+            include_only: Vec::new(),
+        }
+    }
+}

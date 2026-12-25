@@ -1,19 +1,18 @@
-use codex_protocol::models::DEFAULT_IMAGE_DETAIL;
-use codex_protocol::models::FunctionCallOutputBody;
-use codex_protocol::models::FunctionCallOutputContentItem;
+//! The ToolOutput contract with its Box forwarding.
+
 use codex_protocol::models::ResponseInputItem;
 use codex_protocol::protocol::TurnTimingDeterministicContinuationReceipt;
-use codex_utils_output_truncation::OutputOutcome;
-use serde::Deserialize;
-use serde::Serialize;
 use serde_json::Value as JsonValue;
-use std::sync::Arc;
 
 use crate::ToolPayload;
 
 mod canonical;
+mod code_mode_value;
 mod control_projection;
 mod json;
+mod mcp;
+mod outcome;
+mod projection_metadata;
 mod telemetry;
 
 pub use canonical::CanonicalByteRange;
@@ -24,184 +23,25 @@ pub use canonical::CanonicalToolResultKind;
 pub use canonical::ToolProjectionInclusion;
 pub use canonical::ToolProjectionSection;
 pub use canonical::ToolProjectionV1;
-use control_projection::essential_projection_fields;
-use control_projection::merge_projection_values;
 pub use json::JsonToolOutput;
 pub use telemetry::telemetry_preview;
 pub use telemetry::telemetry_preview_body;
 pub use telemetry::telemetry_preview_json;
 pub use telemetry::telemetry_preview_text_parts;
-use telemetry::telemetry_preview_joined_parts;
-
-/// Typed result state used by model-output projection.
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ToolOutputOutcome {
-    Success,
-    Failure,
-    TimedOut,
-    /// Execution is still live and can be resumed by the host.
-    Yielded,
-    Skipped,
-}
-
-impl ToolOutputOutcome {
-    pub const fn from_success(success: bool) -> Self {
-        if success { Self::Success } else { Self::Failure }
-    }
-
-    /// Live executions use the success budget, not a terminal success verdict.
-    pub const fn for_output_limit(self) -> OutputOutcome {
-        match self {
-            Self::Success | Self::Yielded => OutputOutcome::Success,
-            Self::Failure => OutputOutcome::Failure,
-            Self::TimedOut => OutputOutcome::TimedOut,
-            Self::Skipped => OutputOutcome::Skipped,
-        }
-    }
-
-    /// The projection envelope uses "timeout"; durable logging uses "timed_out".
-    pub const fn projection_label(self) -> &'static str {
-        match self {
-            Self::Success => "success",
-            Self::Failure => "failure",
-            Self::TimedOut => "timeout",
-            Self::Yielded => "yielded",
-            Self::Skipped => "skipped",
-        }
-    }
-}
-
-/// Why a tool result could not exercise the requested capability.
-///
-/// A skipped result is non-success, but only `BlockingRequiredOperation`
-/// constitutes failure evidence for the sampling governor.
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ToolOutputSkipDisposition {
-    Deferred,
-    Suppressed,
-    NotApplicable,
-    BlockingRequiredOperation,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct ToolOutputOutcomeContext {
-    pub outcome: ToolOutputOutcome,
-    pub skip_disposition: Option<ToolOutputSkipDisposition>,
-}
-
-impl ToolOutputOutcomeContext {
-    pub const fn new(outcome: ToolOutputOutcome) -> Self {
-        Self {
-            outcome,
-            skip_disposition: None,
-        }
-    }
-
-    pub const fn skipped(disposition: Option<ToolOutputSkipDisposition>) -> Self {
-        Self {
-            outcome: ToolOutputOutcome::Skipped,
-            skip_disposition: disposition,
-        }
-    }
-}
 
 /// Producer-supplied diagnostic classification used by model-output projection.
 pub use codex_utils_output_truncation::OutputDiagnosticClass as ToolOutputDiagnosticClass;
-
-/// Producer-owned category for a structured model-projection fragment.
-///
-/// Categories describe semantics only. They are not serialized into the public
-/// protocol and producers remain free to omit fragments entirely.
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-pub enum ToolOutputProjectionFragmentKind {
-    ErrorOrDiagnostic,
-    ValidationFailureOrFinalSummary,
-    ProcessFinalStatus,
-    ContextualSpillableText,
-}
-
-/// A typed, handler-supplied fragment eligible for the bounded model projection.
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
-pub struct ShellOutputProjectionSource {
-    pub exit_code: i32,
-    pub command_text: Option<String>,
-    /// Exact producer streams, only when they cover the same aggregate chunk.
-    pub streams: Option<(String, String)>,
-}
-
-/// A typed, handler-supplied fragment eligible for the bounded model projection.
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
-pub struct ToolOutputProjectionFragment {
-    /// Stable producer-owned identity for exact selection and recovery accounting.
-    pub id: Option<String>,
-    pub kind: ToolOutputProjectionFragmentKind,
-    pub text: Arc<str>,
-    /// Defer diagnostic selection until envelope/section overhead is known.
-    /// `text` remains canonical input, not an already-budgeted summary.
-    pub shell_output: Option<ShellOutputProjectionSource>,
-}
-
-impl ToolOutputProjectionFragment {
-    pub fn new(kind: ToolOutputProjectionFragmentKind, text: impl Into<Arc<str>>) -> Self {
-        Self {
-            id: None,
-            kind,
-            text: text.into(),
-            shell_output: None,
-        }
-    }
-
-    pub fn with_id(mut self, id: impl Into<String>) -> Self {
-        self.id = Some(id.into());
-        self
-    }
-}
-
-/// Typed inputs for reducing a textual model projection.
-///
-/// `spillable_text` is producer text that may be represented by an opaque
-/// artifact. `essential_inline` contains control/state data that must remain
-/// visible. The dispatcher must consume these fields directly and never infer
-/// them by parsing a rendered response.
-#[derive(Clone, Debug, PartialEq)]
-pub struct ToolOutputProjectionMetadata {
-    pub outcome: ToolOutputOutcome,
-    pub diagnostic_class: ToolOutputDiagnosticClass,
-    /// Optional structured high-signal content. An empty collection preserves
-    /// the generic spillable-text projection used by existing producers.
-    pub fragments: Vec<ToolOutputProjectionFragment>,
-    pub spillable_text: Vec<Arc<str>>,
-    pub essential_inline: JsonValue,
-    pub requested_limit: Option<usize>,
-    /// Producer-owned exact line ranges that are safe to drain from the raw
-    /// artifact without another model decision. Empty means fail open to the
-    /// existing model-driven `read_tool_output` path.
-    pub predetermined_ranges: Vec<ToolOutputProjectionRange>,
-    /// Producer-owned exact JSON Pointer selectors that are safe to drain from
-    /// the canonical JSON artifact without another model decision. Empty means
-    /// fail open to the existing model-driven `read_tool_output` path.
-    pub predetermined_json_pointers: Vec<ToolOutputProjectionJsonPointer>,
-}
-
-#[derive(Clone, Debug, Eq, Hash, PartialEq, Serialize)]
-pub struct ToolOutputProjectionRange {
-    /// Stable producer-owned range identity; never inferred from rendered text.
-    pub id: String,
-    /// Inclusive one-based line bounds in the canonical raw artifact.
-    pub start_line: usize,
-    pub end_line: usize,
-}
-
-#[derive(Clone, Debug, Eq, Hash, PartialEq, Serialize)]
-pub struct ToolOutputProjectionJsonPointer {
-    /// Stable producer-owned selector identity; never inferred from rendered text.
-    pub id: String,
-    /// RFC 6901 pointer into the canonical JSON artifact.
-    pub pointer: String,
-}
-
+pub use mcp::mcp_serialization_error;
+pub use outcome::ToolOutputOutcome;
+pub use outcome::ToolOutputOutcomeContext;
+pub use outcome::ToolOutputSkipDisposition;
+pub use projection_metadata::ShellOutputProjectionSource;
+pub use projection_metadata::ToolOutputProjectionFragment;
+pub use projection_metadata::ToolOutputProjectionFragmentKind;
+pub use projection_metadata::ToolOutputProjectionJsonPointer;
+pub use projection_metadata::ToolOutputProjectionMetadata;
+pub use projection_metadata::ToolOutputProjectionRange;
+use code_mode_value::response_input_to_code_mode_result;
 
 /// Model-facing output contract returned by executable tool runtimes.
 pub trait ToolOutput: Send {
@@ -489,195 +329,4 @@ where
     fn code_mode_failure_is_error(&self) -> bool {
         (**self).code_mode_failure_is_error()
     }
-}
-
-impl ToolOutputProjectionMetadata {
-    /// Build metadata from the immutable native MCP result and its raw JSON.
-    pub fn from_mcp_json(result: &codex_protocol::mcp::CallToolResult, value: &JsonValue) -> Self {
-        let serialized: Arc<str> = Arc::from(value.to_string());
-        let mut fragments = Vec::new();
-        if result.is_error == Some(true) {
-            fragments.push(ToolOutputProjectionFragment::new(
-                ToolOutputProjectionFragmentKind::ErrorOrDiagnostic,
-                "MCP tool result reported is_error=true",
-            ));
-        }
-        fragments.push(ToolOutputProjectionFragment::new(
-            ToolOutputProjectionFragmentKind::ContextualSpillableText,
-            Arc::clone(&serialized),
-        ));
-        Self {
-            outcome: ToolOutputOutcome::from_success(result.success()),
-            diagnostic_class: if result.is_error == Some(true) {
-                ToolOutputDiagnosticClass::HighSignal
-            } else {
-                ToolOutputDiagnosticClass::Normal
-            },
-            fragments,
-            spillable_text: vec![serialized],
-            essential_inline: {
-                let mut essential = serde_json::json!({
-                    "is_error": result.is_error,
-                    "content_items": result.content.len(),
-                    "has_structured_content": result.structured_content.is_some(),
-                    "has_meta": result.meta.is_some(),
-                });
-                merge_projection_values(&mut essential, essential_projection_fields(value));
-                essential
-            },
-            requested_limit: None,
-            predetermined_ranges: Vec::new(),
-            predetermined_json_pointers: Vec::new(),
-        }
-    }
-}
-
-impl ToolOutput for codex_protocol::mcp::CallToolResult {
-    fn log_preview(&self) -> String {
-        if self.structured_content.is_none()
-            && self.content.iter().all(|item| item["type"] == "text"
-                && item["text"].is_string()
-                && item.get("_meta").and_then(|meta| meta.get("codex/encryptedContent"))
-                    .and_then(JsonValue::as_bool) != Some(true))
-        {
-            // This provider shape is just a newline join. Borrow text directly
-            // instead of constructing and flattening a full provider payload.
-            let error = (!self.success()).then_some(Self::ERROR_NOTICE);
-            return telemetry_preview_joined_parts(error.into_iter().chain(
-                self.content.iter().filter_map(|item| item["text"].as_str()),
-            )).unwrap_or_default();
-        }
-        let output = self.as_function_call_output_payload();
-        telemetry_preview_body(&output.body).unwrap_or_else(|| {
-            telemetry_preview_json(&output).unwrap_or_else(|error| error.to_string())
-        })
-    }
-
-    fn success_for_logging(&self) -> bool {
-        self.success()
-    }
-
-    fn projection_metadata(&self) -> Option<ToolOutputProjectionMetadata> {
-        let value = serde_json::to_value(self).ok()?;
-        Some(ToolOutputProjectionMetadata::from_mcp_json(self, &value))
-    }
-
-    fn canonical_result(&self, _payload: &ToolPayload) -> Option<CanonicalToolResult> {
-        serde_json::to_value(self)
-            .ok()
-            .map(CanonicalToolResult::json)
-    }
-
-    fn to_response_item(&self, call_id: &str, _payload: &ToolPayload) -> ResponseInputItem {
-        ResponseInputItem::McpToolCallOutput {
-            call_id: call_id.to_string(),
-            output: self.clone(),
-        }
-    }
-
-    fn code_mode_result(&self, _payload: &ToolPayload) -> JsonValue {
-        mcp_code_mode_result(self)
-    }
-}
-
-pub fn mcp_serialization_error(err: impl std::fmt::Display) -> String {
-    format!("failed to serialize mcp result: {err}")
-}
-
-fn mcp_code_mode_result(output: &codex_protocol::mcp::CallToolResult) -> JsonValue {
-    serde_json::to_value(output)
-        .unwrap_or_else(|err| JsonValue::String(mcp_serialization_error(err)))
-}
-
-fn response_input_to_code_mode_result(response: ResponseInputItem) -> JsonValue {
-    match response {
-        ResponseInputItem::Message { content, .. } => content_items_to_code_mode_result(
-            content
-                .into_iter()
-                .map(|item| match item {
-                    codex_protocol::models::ContentItem::InputText { text }
-                    | codex_protocol::models::ContentItem::OutputText { text }
-                    | codex_protocol::models::ContentItem::Refusal { refusal: text } => {
-                        FunctionCallOutputContentItem::InputText { text }
-                    }
-                    codex_protocol::models::ContentItem::InputImage { image_url, detail, .. } => {
-                        FunctionCallOutputContentItem::InputImage {
-                            image_url,
-                            detail: detail.or(Some(DEFAULT_IMAGE_DETAIL)),
-                        }
-                    }
-                })
-                .collect::<Vec<_>>(),
-        ),
-        ResponseInputItem::FunctionCallOutput { output, .. }
-        | ResponseInputItem::CustomToolCallOutput { output, .. } => match output.body {
-            FunctionCallOutputBody::Text(text) => JsonValue::String(text),
-            FunctionCallOutputBody::ContentItems(items) => {
-                content_items_to_code_mode_result(items)
-            }
-        },
-        ResponseInputItem::ToolSearchOutput {
-            status,
-            execution,
-            tools,
-            omitted_result_count,
-            ..
-        } => serde_json::json!({
-            "status": status,
-            "execution": execution,
-            "tools": tools,
-            "omitted_result_count": omitted_result_count,
-        }),
-        ResponseInputItem::McpToolCallOutput { output, .. } => mcp_code_mode_result(&output),
-    }
-}
-
-fn content_items_to_code_mode_result(items: Vec<FunctionCallOutputContentItem>) -> JsonValue {
-    if items.iter().any(|item| {
-        matches!(item, FunctionCallOutputContentItem::InputImage { image_url, .. }
-            if !image_url.trim().is_empty())
-    }) {
-        // Keep media typed and ordered for the JS caller. The caller chooses
-        // whether to emit the image; converting to text here loses that choice.
-        let content = items
-            .into_iter()
-            .filter_map(|item| {
-                let mut fields = serde_json::Map::new();
-                match item {
-                    FunctionCallOutputContentItem::InputText { text } if !text.trim().is_empty() => {
-                        fields.insert("type".into(), JsonValue::String("input_text".into()));
-                        fields.insert("text".into(), JsonValue::String(text));
-                    }
-                    FunctionCallOutputContentItem::InputImage { image_url, detail }
-                        if !image_url.trim().is_empty() =>
-                    {
-                        fields.insert("type".into(), JsonValue::String("input_image".into()));
-                        fields.insert("image_url".into(), JsonValue::String(image_url));
-                        if let Some(detail) = detail {
-                            fields.insert("detail".into(), serde_json::json!(detail));
-                        }
-                    }
-                    _ => return None, // Includes opaque encrypted content.
-                }
-                Some(JsonValue::Object(fields))
-            })
-            .collect();
-        let mut result = serde_json::Map::new();
-        result.insert("content".into(), JsonValue::Array(content));
-        return JsonValue::Object(result);
-    }
-
-    let mut output = String::new();
-    for text in items.iter().filter_map(|item| match item {
-        FunctionCallOutputContentItem::InputText { text } if !text.trim().is_empty() => {
-            Some(text.as_str())
-        }
-        _ => None,
-    }) {
-        if !output.is_empty() {
-            output.push('\n');
-        }
-        output.push_str(text);
-    }
-    JsonValue::String(output)
 }

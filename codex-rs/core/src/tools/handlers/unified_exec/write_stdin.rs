@@ -1,3 +1,5 @@
+//! Coordinates one write_stdin call: arguments, handler registration, the dispatch loop.
+
 use crate::FunctionCallError;
 use crate::tools::context::ToolCallSource;
 use crate::tools::context::ToolInvocation;
@@ -10,7 +12,7 @@ use crate::tools::registry::PostToolUsePayload;
 use crate::tools::registry::PreToolUsePayload;
 use crate::tools::registry::ToolExecutor;
 use crate::unified_exec::DEFAULT_MAX_BACKGROUND_TERMINAL_TIMEOUT_MS;
-use crate::unified_exec::WriteStdinRequest;
+use crate::unified_exec::process_manager::interaction::WriteStdinRequest;
 use crate::unified_exec::process_inventory::ObservationStatus;
 use crate::unified_exec::process_inventory::observation_error;
 use codex_async_utils::OrCancelExt;
@@ -28,13 +30,16 @@ use super::super::shell_spec::create_write_stdin_tool_with_max_timeout;
 use super::post_unified_exec_tool_use_payload;
 use super::search_diagnostics::attach_search_advisories;
 
+mod interaction_event;
 mod outcome;
+mod retained_receipt;
 
-use outcome::completed_process_output;
-use outcome::durable_evidence_note;
-use outcome::publish_interaction;
+use crate::tools::handlers::unified_exec::write_stdin::retained_receipt::completed_process_output;
+use crate::tools::handlers::unified_exec::write_stdin::retained_receipt::durable_evidence_note;
+use crate::tools::handlers::unified_exec::write_stdin::interaction_event::publish_interaction;
 use outcome::stdin_failure;
-use outcome::unconfirmed_interaction_publication;
+use crate::tools::handlers::unified_exec::write_stdin::interaction_event::unconfirmed_interaction_publication;
+use crate::tools::handlers::unified_exec::observation_window::owner_wait_yield_time_ms;
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -656,27 +661,6 @@ impl WriteStdinHandler {
     }
 }
 
-fn owner_wait_yield_time_ms(
-    chars: &str,
-    requested_yield_time_ms: Option<u64>,
-    nested: bool,
-) -> u64 {
-    if chars.is_empty() {
-        // Omitted deadlines favor unattended waits. The process manager permits
-        // a short empty poll only when output is pending; otherwise it floors
-        // the requested wait at five seconds.
-        // A nested poll must still return before its code-mode cell yields.
-        requested_yield_time_ms.unwrap_or(if nested {
-            u64::try_from(crate::tools::code_mode::NESTED_DEFAULT_POLL.as_millis())
-                .unwrap_or(DEFAULT_MAX_BACKGROUND_TERMINAL_TIMEOUT_MS)
-        } else {
-            DEFAULT_MAX_BACKGROUND_TERMINAL_TIMEOUT_MS
-        })
-    } else {
-        requested_yield_time_ms.unwrap_or(super::DEFAULT_WRITE_STDIN_YIELD_TIME_MS)
-    }
-}
-
 impl CoreToolRuntime for WriteStdinHandler {
     fn waits_for_runtime_cancellation(&self) -> bool {
         // Preserve bounded observation cleanup and its recovery receipt. This
@@ -733,4 +717,3 @@ impl CoreToolRuntime for WriteStdinHandler {
         post_unified_exec_tool_use_payload(invocation, result, None)
     }
 }
-

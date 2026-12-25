@@ -1,17 +1,15 @@
+//! The effective Config value and its projections for other subsystems.
+
 use codex_config::ConfigLayerStack;
-use codex_config::ConfigLayerStackOrdering;
 use codex_config::ManagedAuthPolicy;
 use codex_config::ProfileV2Name;
 use codex_config::ResidencyRequirement;
 use codex_config::config_toml::ConfigLockfileToml;
-use codex_config::config_toml::ConfigToml;
 use codex_config::config_toml::DEFAULT_PROJECT_DOC_MAX_BYTES;
 use codex_config::config_toml::ProjectConfig;
 use codex_config::types::McpServerConfig;
 use codex_config::types::Notice;
 use codex_config::types::ToolSuggestConfig;
-use codex_config::types::ToolSuggestDisabledTool;
-use codex_config::types::ToolSuggestDiscoverable;
 use codex_core_plugins::PluginsConfigInput;
 use codex_features::Feature;
 use codex_http_client::HttpClientFactory;
@@ -32,7 +30,6 @@ use std::collections::HashSet;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
-use toml::Value as TomlValue;
 
 pub mod edit;
 mod loading;
@@ -46,6 +43,12 @@ mod resolution;
 pub use resolution::validate_runtime_settings;
 mod resolved_permission_profile;
 mod runtime_permissions;
+mod isolated_exec;
+mod sqlite_home;
+mod tool_suggest;
+mod session_rebuild;
+mod permission_selection;
+mod permission_admission;
 pub use codex_config::ConfigLoadOptions;
 pub use codex_config::Constrained;
 pub use codex_config::ConstraintError;
@@ -66,10 +69,10 @@ pub(crate) use permissions::is_builtin_permission_profile_name;
 pub use resolved_permission_profile::PermissionProfileSnapshot;
 pub use resolved_permission_profile::PermissionProfileState;
 pub use runtime_permissions::Permissions;
-use runtime_permissions::check_managed_profile_id;
-use runtime_permissions::ensure_backend_supports_profile;
-use runtime_permissions::merge_managed_permission_profiles;
-use runtime_permissions::permission_profile_is_available;
+use crate::config::permission_admission::check_managed_profile_id;
+use crate::config::permission_admission::ensure_backend_supports_profile;
+use crate::config::permission_selection::merge_managed_permission_profiles;
+use crate::config::permission_admission::permission_profile_is_available;
 
 /// Maximum number of source bytes retained across project documentation files.
 /// Model-visible separators, provenance labels, and notices receive a separate
@@ -86,37 +89,11 @@ use runtime_permissions::permission_profile_is_available;
 pub const AGENTS_MD_MAX_BYTES: usize = DEFAULT_PROJECT_DOC_MAX_BYTES; // 32 KiB
 
 pub use codex_config::CONFIG_TOML_FILE;
+pub use sqlite_home::sqlite_home_environment_applies;
+pub use tool_suggest::resolve_tool_suggest_config_from_layer_stack;
+use sqlite_home::resolve_sqlite_home_env;
+use tool_suggest::resolve_tool_suggest_config;
 const CONFIG_PROFILE_V2_SUFFIX: &str = ".config.toml";
-
-/// Whether the runtime SQLite home fallback has a usable environment value.
-pub fn sqlite_home_environment_applies(resolved_cwd: &Path) -> bool {
-    resolve_sqlite_home_env(resolved_cwd).is_some()
-}
-
-fn resolve_sqlite_home_env(resolved_cwd: &Path) -> Option<PathBuf> {
-    resolve_sqlite_home_env_value(
-        std::env::var_os(codex_state::SQLITE_HOME_ENV)?,
-        resolved_cwd,
-    )
-}
-
-fn resolve_sqlite_home_env_value(raw: std::ffi::OsString, resolved_cwd: &Path) -> Option<PathBuf> {
-    let path = match raw.to_str() {
-        Some(raw) => {
-            let trimmed = raw.trim();
-            if trimmed.is_empty() {
-                return None;
-            }
-            PathBuf::from(trimmed)
-        }
-        None => PathBuf::from(raw),
-    };
-    if path.is_absolute() {
-        Some(path)
-    } else {
-        Some(resolved_cwd.join(path))
-    }
-}
 
 /// Application configuration loaded from disk and merged with overrides.
 #[derive(Debug, Clone, PartialEq)]
@@ -361,41 +338,7 @@ impl AuthManagerConfig for Config {
     }
 }
 
-// A fresh JSON exec owns its process. Thread configuration is reloaded by the
-// embedded server, so bind the launch paths once, not from project settings.
-static ISOLATED_EXEC_PATHS: std::sync::OnceLock<(AbsolutePathBuf, AbsolutePathBuf)> =
-    std::sync::OnceLock::new();
-
 impl Config {
-    /// Only an isolated output capture can establish this presentation scope.
-    /// An explicit home or a workspace called "work" alone is not sufficient.
-    pub fn bind_isolated_exec_inputs(&self, output: &Path) {
-        let cwd = self.cwd.as_path();
-        let home = self.codex_home.as_path();
-        if output.parent() != cwd.parent()
-            || self.sqlite_home != home.join("sqlite")
-            || self.effective_workspace_roots() != [self.cwd.clone()]
-            || !codex_sandboxing::is_isolated_exec_layout(cwd, home).unwrap_or(false)
-            || dunce::canonicalize(cwd).as_deref().ok() != Some(cwd)
-            || dunce::canonicalize(home).as_deref().ok() != Some(home)
-        {
-            return;
-        }
-        let _ = ISOLATED_EXEC_PATHS.set((self.cwd.clone(), self.codex_home.clone()));
-    }
-
-    /// Recheck the effective scope on every config snapshot. A different
-    /// worktree, home, SQLite override or additional root keeps its native paths.
-    pub fn isolated_exec_inputs(&self) -> bool {
-        ISOLATED_EXEC_PATHS.get().is_some_and(|(cwd, home)| {
-            &self.cwd == cwd
-                && &self.codex_home == home
-                && self.sqlite_home == home.as_path().join("sqlite")
-                && self.workspace_roots.as_slice() == std::slice::from_ref(cwd)
-                && self.permissions.profile_workspace_roots().iter().all(|root| root == cwd)
-        })
-    }
-
     pub fn effective_workspace_roots(&self) -> Vec<AbsolutePathBuf> {
         let mut workspace_roots = self.workspace_roots.clone();
         workspace_roots.extend(self.permissions.profile_workspace_roots().iter().cloned());
@@ -439,90 +382,6 @@ pub fn resolve_profile_v2_config_path(
         format!("{profile_name}{CONFIG_PROFILE_V2_SUFFIX}"),
         codex_home,
     )
-}
-
-fn resolve_tool_suggest_config(
-    config_toml: &ConfigToml,
-    config_layer_stack: &ConfigLayerStack,
-) -> ToolSuggestConfig {
-    resolve_tool_suggest_config_from_config(config_toml.tool_suggest.as_ref(), config_layer_stack)
-}
-
-pub fn resolve_tool_suggest_config_from_layer_stack(
-    config_layer_stack: &ConfigLayerStack,
-) -> ToolSuggestConfig {
-    let tool_suggest = config_layer_stack
-        .effective_config()
-        .get("tool_suggest")
-        .cloned()
-        .and_then(|value| value.try_into::<ToolSuggestConfig>().ok());
-    resolve_tool_suggest_config_from_config(tool_suggest.as_ref(), config_layer_stack)
-}
-
-fn resolve_tool_suggest_config_from_config(
-    tool_suggest: Option<&ToolSuggestConfig>,
-    config_layer_stack: &ConfigLayerStack,
-) -> ToolSuggestConfig {
-    let discoverables = tool_suggest
-        .into_iter()
-        .flat_map(|tool_suggest| tool_suggest.discoverables.iter())
-        .filter_map(|discoverable| {
-            let trimmed = discoverable.id.trim();
-            if trimmed.is_empty() {
-                None
-            } else {
-                Some(ToolSuggestDiscoverable {
-                    kind: discoverable.kind,
-                    id: trimmed.to_string(),
-                })
-            }
-        })
-        .collect();
-    let mut seen_disabled_tools = HashSet::new();
-    let mut disabled_tools = Vec::new();
-    let mut add_disabled_tool = |disabled_tool: ToolSuggestDisabledTool| {
-        if let Some(disabled_tool) = disabled_tool.normalized()
-            && seen_disabled_tools.insert(disabled_tool.clone())
-        {
-            disabled_tools.push(disabled_tool);
-        }
-    };
-
-    let layers = config_layer_stack.get_layers(
-        ConfigLayerStackOrdering::LowestPrecedenceFirst,
-        /*include_disabled*/ false,
-    );
-    if layers.is_empty() {
-        for disabled_tool in tool_suggest
-            .into_iter()
-            .flat_map(|tool_suggest| tool_suggest.disabled_tools.iter().cloned())
-        {
-            add_disabled_tool(disabled_tool);
-        }
-    } else {
-        for layer in layers {
-            // This field is additive across layers. Decode entries independently so
-            // a masked malformed entry does not discard valid suppressions in its layer.
-            let Some(disabled_tools) = layer
-                .config
-                .get("tool_suggest")
-                .and_then(|value| value.get("disabled_tools"))
-                .and_then(TomlValue::as_array)
-            else {
-                continue;
-            };
-            for value in disabled_tools {
-                if let Ok(disabled_tool) = value.clone().try_into::<ToolSuggestDisabledTool>() {
-                    add_disabled_tool(disabled_tool);
-                }
-            }
-        }
-    }
-
-    ToolSuggestConfig {
-        discoverables,
-        disabled_tools,
-    }
 }
 
 fn dedupe_absolute_paths(paths: &mut Vec<AbsolutePathBuf>) {

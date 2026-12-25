@@ -1,3 +1,5 @@
+pub(super) mod rollout_location;
+
 use std::path::Path;
 use std::path::PathBuf;
 
@@ -17,7 +19,7 @@ use codex_state::ThreadGitCompatibilityPrepare;
 use tracing::warn;
 
 use super::LocalThreadStore;
-use super::rollout_path::resolve_git_compatibility_rollout_path;
+use crate::local::git_compatibility::rollout_location::resolve_git_compatibility_rollout_path;
 use crate::ThreadMetadataPatch;
 use crate::ThreadStoreError;
 use crate::ThreadStoreResult;

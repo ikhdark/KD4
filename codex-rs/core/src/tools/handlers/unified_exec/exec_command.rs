@@ -1,3 +1,5 @@
+//! Coordinates one exec_command call: handler registration plus the ordered launch. After the phase plan it only calls the children.
+
 use std::path::Path;
 use std::sync::Arc;
 
@@ -16,7 +18,6 @@ use crate::tools::handlers::command_argument_refusal;
 use crate::tools::handlers::command_not_started;
 use codex_command_analysis::command_preflight::preflight_invocation_in_environment;
 use codex_command_analysis::command_search::rg_search_no_match_for_launch;
-use codex_command_analysis::command_shape::CommandInvocation;
 use crate::tools::handlers::normalize_and_validate_additional_permissions_uri;
 use crate::tools::handlers::parse_arguments;
 use crate::tools::handlers::parse_arguments_with_base_path;
@@ -28,7 +29,7 @@ use crate::tools::registry::PreToolUsePayload;
 use crate::tools::registry::ToolExecutionTiming;
 use crate::tools::registry::ToolExecutor;
 use crate::unified_exec::ExecCommandRequest;
-use crate::unified_exec::ManagedBuildWaitKey;
+use crate::unified_exec::process_inventory::managed_build_wait::ManagedBuildWaitKey;
 use crate::unified_exec::UnifiedExecContext;
 use crate::unified_exec::UnifiedExecError;
 use crate::unified_exec::UnifiedExecProcessManager;
@@ -41,10 +42,6 @@ use codex_tools::ToolName;
 use codex_tools::ToolSpec;
 use codex_utils_output_truncation::approx_token_count;
 use codex_utils_path_uri::PathConvention;
-use serde::Deserialize;
-use sha2::Digest;
-use sha2::Sha256;
-use std::collections::HashMap;
 
 use super::super::shell_spec::CommandToolOptions;
 use super::super::shell_spec::create_exec_command_tool_for_policy;
@@ -53,101 +50,24 @@ use super::ExecCommandEnvironmentArgs;
 use super::get_command;
 use super::post_unified_exec_tool_use_payload;
 
+mod attempt_identity;
 mod diagnostics;
+mod hook_input;
+mod launch_analysis;
+mod launch_failure;
+mod launch_result;
+mod validation_reservation;
 
-use diagnostics::exec_command_error_output;
+use crate::tools::handlers::unified_exec::exec_command::launch_failure::exec_command_error_output;
 use super::search_diagnostics::attach_search_advisories;
 use diagnostics::attach_command_failure_advisory;
-pub(super) use diagnostics::finalize_sandbox_denial_artifact;
-
-#[derive(serde::Serialize)]
-#[serde(rename_all = "snake_case")]
-enum CargoAdmissionDecision {
-    Refused,
-    NoReservation,
-    InterruptionRetry,
-    Reserved,
-}
-
-fn validation_environment_hash(env: &HashMap<String, String>) -> String {
-    let mut entries = env.iter().collect::<Vec<_>>();
-    entries.sort_by_key(|(name, _)| *name);
-    let mut digest = Sha256::new();
-    for (name, value) in entries {
-        digest.update(name.as_bytes());
-        digest.update([0]);
-        digest.update(value.as_bytes());
-        digest.update([0xff]);
-    }
-    hex::encode(digest.finalize())
-}
-
-
-// Match an authenticated repository runner, never an executable/display
-// substring. Opaque shell sequences are not the same managed invocation.
-fn is_managed_build(
-    invocation: &CommandInvocation,
-    cwd: &Path,
-) -> bool {
-    use codex_shell_command::validation::standalone_powershell_argv;
-
-    let argv;
-    let (program, args) = match invocation {
-        CommandInvocation::Argv { program, args } => (program, args.as_slice()),
-        CommandInvocation::Script(script) | CommandInvocation::PowerShellScript(script) => {
-            argv = standalone_powershell_argv(script);
-            let Some((program, args)) = argv.as_ref().and_then(|argv| argv.split_first()) else {
-                return false;
-            };
-            (program, args)
-        }
-    };
-    crate::validation::repository_runners(cwd).iter().any(|runner| {
-        runner.is_rust_build_status() && runner.matches(program, args)
-    })
-}
-
-#[derive(Debug, Deserialize)]
-struct ExecCommandHookArgs {
-    #[serde(default)]
-    env: std::collections::HashMap<String, String>,
-    #[serde(default)]
-    cmd: Option<String>,
-    #[serde(default)]
-    kind: Option<String>,
-    #[serde(default)]
-    program: Option<String>,
-    #[serde(default)]
-    args: Option<Vec<String>>,
-    #[serde(default)]
-    script_body: Option<String>,
-}
-
-impl ExecCommandHookArgs {
-    fn command_invocation(&self) -> Result<CommandInvocation, FunctionCallError> {
-        CommandInvocation::from_parts(
-            "exec_command",
-            "cmd",
-            self.cmd.as_deref(),
-            self.kind.as_deref(),
-            self.program.as_deref(),
-            self.args.as_deref(),
-            self.script_body.as_deref(),
-        )
-    }
-}
-
-fn exec_command_hook_input(payload: &ToolPayload) -> Option<serde_json::Value> {
-    let ToolPayload::Function { arguments } = payload else {
-        return None;
-    };
-    let args = parse_arguments::<ExecCommandHookArgs>(arguments).ok()?;
-    let mut input = args.command_invocation().ok()?.hook_input();
-    if !args.env.is_empty() {
-        input["env"] = serde_json::to_value(args.env).ok()?;
-    }
-    Some(input)
-}
+pub(super) use crate::tools::handlers::unified_exec::exec_command::launch_result::finalize_sandbox_denial_artifact;
+use attempt_identity::validation_environment_hash;
+use hook_input::ExecCommandHookArgs;
+use hook_input::exec_command_hook_input;
+use launch_analysis::is_managed_build;
+use launch_result::record_nested_failure_cleanup_state;
+use validation_reservation::CargoAdmissionDecision;
 
 #[derive(Clone, Copy)]
 pub(crate) struct ExecCommandHandlerOptions {
@@ -1003,25 +923,6 @@ impl CoreToolRuntime for ExecCommandHandler {
             result,
             exec_command_hook_input(&invocation.payload),
         )
-    }
-}
-
-async fn record_nested_failure_cleanup_state(
-    session: &crate::session::Session,
-    process_id: u32,
-    background_process_expected: bool,
-    bound: tokio::time::Instant,
-) {
-    if let Ok(running) = super::bounded_failure_read(
-        Some(bound),
-        session.services.command_execution.running_process(process_id),
-    )
-    .await
-    {
-        crate::tools::tool_dispatch_trace::record_exec_cleanup_state(
-            background_process_expected,
-            running.is_some(),
-        );
     }
 }
 

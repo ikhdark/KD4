@@ -406,3 +406,10 @@ impl ToolRegistry {
         Some(tool.owns_unified_exec_processes())
     }
 }
+
+#[derive(serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(in crate::tools) enum ToolUnavailableReason {
+    ToolNotRegistered,
+    NetworkPolicyAmendment,
+}

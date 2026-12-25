@@ -1,134 +1,20 @@
 //! We do not do true JSON-RPC 2.0, as we neither send nor expect the
 //! "jsonrpc": "2.0" field.
 
+mod overload;
+mod request_id;
+
 use codex_protocol::protocol::W3cTraceContext;
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde::Serialize;
 use std::fmt;
 use ts_rs::TS;
-
-pub const OVERLOADED_ERROR_CODE: i64 = -32001;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, JsonSchema, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(rename_all = "camelCase")]
-pub enum OverloadReason {
-    TransportIngress,
-    TransportEgress,
-    SerializedRequestQueue,
-    InProcessRequestQueue,
-    InProcessServerRequestQueue,
-    RemoteAppServerEventQueue,
-    InProcessAppServerEventQueue,
-    InFlightTaskCapacity,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, JsonSchema, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(rename_all = "camelCase")]
-pub struct OverloadErrorData {
-    pub reason: OverloadReason,
-    /// Whether the rejected operation may be attempted again after backoff.
-    /// For `transportEgress`, the current server only emits a retryable error
-    /// for a read-only history page whose response could not be queued. A lost
-    /// reply or event is not by itself permission to replay a mutating request.
-    pub retryable: bool,
-}
-
-pub fn overloaded_error(reason: OverloadReason, message: impl Into<String>) -> JSONRPCErrorError {
-    JSONRPCErrorError {
-        code: OVERLOADED_ERROR_CODE,
-        message: message.into(),
-        data: Some(serde_json::json!({
-            "reason": reason,
-            "retryable": true,
-        })),
-    }
-}
-
-const MAX_SAFE_INTEGER_REQUEST_ID: i64 = 9_007_199_254_740_991;
-const INVALID_INTEGER_REQUEST_ID: &str =
-    "numeric request IDs must be between -9007199254740991 and 9007199254740991; use a string ID outside this range";
-
-/// A request identifier. Numeric IDs must be integers in the inclusive range
-/// -9007199254740991 to 9007199254740991 (JavaScript safe integers).
-/// Use a string ID outside this range to preserve identity in JavaScript clients.
-#[derive(
-    Debug, Clone, PartialEq, PartialOrd, Ord, Deserialize, Serialize, Hash, Eq, JsonSchema, TS,
-)]
-#[serde(untagged)]
-pub enum RequestId {
-    String(String),
-    #[ts(type = "number")]
-    Integer(
-        #[serde(
-            deserialize_with = "deserialize_request_id_integer",
-            serialize_with = "serialize_request_id_integer"
-        )]
-        #[schemars(schema_with = "request_id_integer_schema")]
-        i64,
-    ),
-}
-
-fn request_id_integer_is_safe(value: i64) -> bool {
-    (-MAX_SAFE_INTEGER_REQUEST_ID..=MAX_SAFE_INTEGER_REQUEST_ID).contains(&value)
-}
-
-fn deserialize_request_id_integer<'de, D>(deserializer: D) -> std::result::Result<i64, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    let value = i64::deserialize(deserializer)?;
-    if !request_id_integer_is_safe(value) {
-        return Err(serde::de::Error::custom(INVALID_INTEGER_REQUEST_ID));
-    }
-    Ok(value)
-}
-
-fn serialize_request_id_integer<S>(
-    value: impl std::borrow::Borrow<i64>,
-    serializer: S,
-) -> std::result::Result<S::Ok, S::Error>
-where
-    S: serde::Serializer,
-{
-    let value = *value.borrow();
-    if !request_id_integer_is_safe(value) {
-        return Err(serde::ser::Error::custom(INVALID_INTEGER_REQUEST_ID));
-    }
-    serializer.serialize_i64(value)
-}
-
-fn request_id_integer_schema(
-    generator: &mut schemars::r#gen::SchemaGenerator,
-) -> schemars::schema::Schema {
-    let mut schema = i64::json_schema(generator).into_object();
-    let validation = schema.number.get_or_insert_with(Default::default);
-    validation.minimum = Some(-9_007_199_254_740_991.0);
-    validation.maximum = Some(9_007_199_254_740_991.0);
-    schema.into()
-}
-
-impl From<i64> for RequestId {
-    /// Preserve integer identity, using a string outside the numeric wire range.
-    fn from(value: i64) -> Self {
-        if request_id_integer_is_safe(value) {
-            Self::Integer(value)
-        } else {
-            Self::String(value.to_string())
-        }
-    }
-}
-
-impl fmt::Display for RequestId {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::String(value) => f.write_str(value),
-            Self::Integer(value) => write!(f, "{value}"),
-        }
-    }
-}
+pub use overload::OVERLOADED_ERROR_CODE;
+pub use overload::OverloadErrorData;
+pub use overload::OverloadReason;
+pub use overload::overloaded_error;
+pub use request_id::RequestId;
 
 pub type Result = serde_json::Value;
 
@@ -197,7 +83,6 @@ pub struct RpcErrorShape {
     #[ts(flatten)]
     pub extensions: std::collections::HashMap<String, serde_json::Value>,
 }
-
 
 /// The same reserved-field rule is used by the union and standalone exports.
 pub fn rpc_envelope_exclusion(name: &str) -> Option<serde_json::Value> {
@@ -468,4 +353,3 @@ impl fmt::Debug for JSONRPCErrorError {
             .field("data", &self.data.as_ref().map(|_| "[REDACTED]")).finish()
     }
 }
-

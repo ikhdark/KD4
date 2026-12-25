@@ -1,141 +1,30 @@
+//! Loading the .codex layers between the project root and cwd in precedence order.
+
+mod boundary;
+mod denied_keys;
 mod discovery;
+mod trust;
+mod worktree_hooks;
 
 use self::discovery::discovery_metadata;
-use self::discovery::find_git_checkout_root;
-use self::discovery::find_project_root;
 use super::layer_io::validate_config_toml_strictly;
 use super::resolve_relative_paths_in_config_toml;
 use crate::CONFIG_TOML_FILE;
 use crate::ConfigLayerSource;
-use crate::config_toml::ProjectConfig;
-use crate::config_toml::ProjectLookup;
-use crate::config_toml::normalize_project_lookup_key;
-use crate::config_toml::normalized_project_lookup_keys;
 use crate::state::ConfigLayerEntry;
 use codex_file_system::ExecutorFileSystem;
-use codex_git_utils::resolve_root_git_project_for_trust_from_checkout;
-use codex_protocol::config_types::TrustLevel;
 use codex_utils_absolute_path::AbsolutePathBuf;
 use codex_utils_path_uri::PathUri;
 use std::io;
 use std::path::Path;
 use toml::Value as TomlValue;
-
-// Project-local config comes from repository contents, so it should not get to
-// choose where a user's credentials are sent or which local commands are run.
-// These settings are still supported from user, system, managed, and runtime
-// config layers.
-const PROJECT_LOCAL_CONFIG_DENYLIST: &[&str] = &["openai_base_url", "chatgpt_base_url", "otel"];
-
-pub(super) struct ProjectTrustContext {
-    pub(super) project_root: AbsolutePathBuf,
-    /// Whether `project_root` came from a marker rather than falling back to `cwd`.
-    pub(super) has_project_root_marker: bool,
-    project_root_key: String,
-    project_root_lookup_keys: Vec<String>,
-    pub(super) checkout_root: Option<AbsolutePathBuf>,
-    pub(super) repo_root: Option<AbsolutePathBuf>,
-    repo_root_key: Option<String>,
-    repo_root_lookup_keys: Option<Vec<String>>,
-    projects_trust: ProjectLookup<'static, TrustLevel>,
-    user_config_file: AbsolutePathBuf,
-}
-
-struct ProjectTrustDecision {
-    trust_level: Option<TrustLevel>,
-    trust_key: String,
-}
-
-impl ProjectTrustDecision {
-    fn is_trusted(&self) -> bool {
-        matches!(self.trust_level, Some(TrustLevel::Trusted))
-    }
-}
-
-impl ProjectTrustContext {
-    fn decision_for_lookup_keys(
-        &self,
-        lookup_keys: impl IntoIterator<Item = String>,
-    ) -> Option<ProjectTrustDecision> {
-        lookup_keys.into_iter().find_map(|lookup_key| {
-            self.projects_trust
-                .get(&lookup_key)
-                .map(|(trust_key, trust_level)| ProjectTrustDecision {
-                    trust_level: Some(*trust_level),
-                    trust_key: trust_key.to_string(),
-                })
-        })
-    }
-
-    pub(super) fn active_project_lookup_keys_for_cwd(&self, cwd: &AbsolutePathBuf) -> Vec<String> {
-        let mut lookup_keys = normalized_project_lookup_keys(cwd.as_path());
-        if let Some(repo_root_lookup_keys) = self.repo_root_lookup_keys.as_ref() {
-            for key in repo_root_lookup_keys {
-                if !lookup_keys.contains(key) {
-                    lookup_keys.push(key.clone());
-                }
-            }
-        }
-        lookup_keys
-    }
-
-    fn decision_for_dir(&self, dir: &AbsolutePathBuf) -> ProjectTrustDecision {
-        if let Some(decision) =
-            self.decision_for_lookup_keys(normalized_project_lookup_keys(dir.as_path()))
-        {
-            return decision;
-        }
-
-        if let Some(decision) = self.decision_for_lookup_keys(self.project_root_lookup_keys.clone())
-        {
-            return decision;
-        }
-
-        if let Some(repo_root_lookup_keys) = self.repo_root_lookup_keys.clone()
-            && let Some(decision) = self.decision_for_lookup_keys(repo_root_lookup_keys)
-        {
-            return decision;
-        }
-
-        ProjectTrustDecision {
-            trust_level: None,
-            trust_key: self
-                .repo_root_key
-                .clone()
-                .unwrap_or_else(|| self.project_root_key.clone()),
-        }
-    }
-
-    fn disabled_reason_for_decision(&self, decision: &ProjectTrustDecision) -> Option<String> {
-        if decision.is_trusted() {
-            return None;
-        }
-
-        let gated_features = "project-local config, hooks, and exec policies";
-        let trust_key = decision.trust_key.as_str();
-        let user_config_file = self.user_config_file.as_path().display();
-        match decision.trust_level {
-            Some(TrustLevel::Untrusted) => Some(format!(
-                "{trust_key} is marked as untrusted in {user_config_file}. To load {gated_features}, mark it trusted."
-            )),
-            _ => Some(format!(
-                "To load {gated_features}, add {trust_key} as a trusted project in {user_config_file}."
-            )),
-        }
-    }
-
-    fn root_checkout_hooks_folder_for_dir(&self, dir: &AbsolutePathBuf) -> Option<AbsolutePathBuf> {
-        let checkout_root = self.checkout_root.as_ref()?;
-        let repo_root = self.repo_root.as_ref()?;
-        // Regular checkouts resolve both paths to the same root; linked worktrees do not.
-        if checkout_root == repo_root {
-            return None;
-        }
-
-        let relative_dir = dir.as_path().strip_prefix(checkout_root.as_path()).ok()?;
-        Some(repo_root.join(relative_dir).join(".codex"))
-    }
-}
+pub use trust::project_trust_key;
+pub(super) use boundary::merge_project_discovery_layer;
+pub(super) use trust::ProjectTrustContext;
+pub(super) use trust::project_trust_context;
+use denied_keys::project_ignored_config_keys_warning;
+use denied_keys::sanitize_project_config;
+use worktree_hooks::merge_root_checkout_project_hooks;
 
 fn project_layer_entry(
     dot_codex_folder: &AbsolutePathBuf,
@@ -153,119 +42,6 @@ fn project_layer_entry(
         ConfigLayerEntry::new(source, config)
     };
     entry.with_hooks_config_folder_override(hooks_config_folder_override)
-}
-
-fn sanitize_project_config(config: &mut TomlValue) -> Vec<String> {
-    let Some(table) = config.as_table_mut() else {
-        return Vec::new();
-    };
-
-    let mut ignored_keys = Vec::new();
-    for key in PROJECT_LOCAL_CONFIG_DENYLIST {
-        if table.remove(*key).is_some() {
-            ignored_keys.push((*key).to_string());
-        }
-    }
-    // Lock replay replaces ordinary layers with authoritative user contents.
-    // Repository provenance must never select that replacement (or its output).
-    if let Some(debug) = table.get_mut("debug").and_then(TomlValue::as_table_mut)
-        && debug.remove("config_lockfile").is_some()
-    {
-        ignored_keys.push("debug.config_lockfile".to_string());
-    }
-
-    ignored_keys
-}
-
-fn project_ignored_config_keys_warning(
-    dot_codex_folder: &AbsolutePathBuf,
-    ignored_keys: &[String],
-) -> String {
-    let config_path = dot_codex_folder.join(CONFIG_TOML_FILE);
-    let ignored_keys = ignored_keys.join(", ");
-    format!(
-        concat!(
-            "Ignored unsupported project-local config keys in {config_path}: {ignored_keys}. ",
-            "If you want these settings to apply, manually set them in your ",
-            "user-level config.toml."
-        ),
-        config_path = config_path.display(),
-        ignored_keys = ignored_keys,
-    )
-}
-
-pub(super) async fn project_trust_context(
-    fs: &dyn ExecutorFileSystem,
-    projects: std::collections::HashMap<String, ProjectConfig>,
-    cwd: &AbsolutePathBuf,
-    project_root_markers: &[String],
-    user_config_file: &AbsolutePathBuf,
-) -> io::Result<ProjectTrustContext> {
-    let mut probes = std::collections::HashMap::new();
-    let discovered_root = find_project_root(fs, cwd, project_root_markers, &mut probes).await?;
-    let has_project_root_marker = discovered_root.is_some();
-    let project_root = discovered_root.unwrap_or_else(|| cwd.clone());
-
-    let project_root_lookup_keys = normalized_project_lookup_keys(project_root.as_path());
-    let project_root_key = project_root_lookup_keys
-        .first()
-        .cloned()
-        .unwrap_or_else(|| project_trust_key(project_root.as_path()));
-    let checkout_root = find_git_checkout_root(fs, cwd, &mut probes).await?;
-    let repo_root = match checkout_root.as_ref() {
-        Some(root) => resolve_root_git_project_for_trust_from_checkout(fs, root).await,
-        None => None,
-    };
-    let repo_root_lookup_keys = repo_root
-        .as_ref()
-        .map(|root| normalized_project_lookup_keys(root.as_path()));
-    let repo_root_key = repo_root_lookup_keys
-        .as_ref()
-        .and_then(|keys| keys.first().cloned());
-
-    let projects_trust = ProjectLookup::new(
-        projects
-            .into_iter()
-            .filter_map(|(key, project)| project.trust_level.map(|trust_level| (key, trust_level)))
-            .collect(),
-    );
-
-    Ok(ProjectTrustContext {
-        project_root,
-        has_project_root_marker,
-        project_root_key,
-        project_root_lookup_keys,
-        checkout_root,
-        repo_root,
-        repo_root_key,
-        repo_root_lookup_keys,
-        projects_trust,
-        user_config_file: user_config_file.clone(),
-    })
-}
-
-/// Canonicalize the path and convert it to a string to be used as a key in the
-/// projects trust map. On Windows, strips UNC, when possible, to try to ensure
-/// that different paths that point to the same location have the same key.
-pub fn project_trust_key(path: &Path) -> String {
-    normalized_project_lookup_keys(path)
-        .into_iter()
-        .next()
-        .unwrap_or_else(|| normalize_project_lookup_key(&path.to_string_lossy()))
-}
-
-// Discovery needs only these top-level values; full layers are retained for the final config.
-pub(super) fn merge_project_discovery_layer(base: &mut TomlValue, layer: &TomlValue) {
-    let discovery = match layer {
-        TomlValue::Table(table) => TomlValue::Table(
-            ["project_root_markers", "projects"]
-                .into_iter()
-                .filter_map(|key| table.get(key).map(|value| (key.to_owned(), value.clone())))
-                .collect(),
-        ),
-        value => value.clone(),
-    };
-    crate::merge::merge_owned_toml_values(base, discovery);
 }
 
 pub(super) struct LoadedProjectLayers {
@@ -527,76 +303,4 @@ async fn load_project_layer(
             )))
         }
     }
-}
-
-/// For linked worktrees, preserve ordinary worktree-local project config while
-/// replacing only hook declarations with the matching root-checkout layer.
-async fn merge_root_checkout_project_hooks(
-    fs: &dyn ExecutorFileSystem,
-    mut config: TomlValue,
-    hooks_config_folder_override: Option<&AbsolutePathBuf>,
-    is_trusted: bool,
-    strict_config: bool,
-) -> io::Result<TomlValue> {
-    if !is_trusted {
-        return Ok(config);
-    }
-    let Some(hooks_config_folder) = hooks_config_folder_override else {
-        return Ok(config);
-    };
-    let hooks_config_file = hooks_config_folder.join(CONFIG_TOML_FILE);
-    let hooks_config_file_uri = PathUri::from_abs_path(&hooks_config_file);
-    let root_hooks = match fs
-        .read_file_text(&hooks_config_file_uri, /*sandbox*/ None)
-        .await
-    {
-        Ok(contents) => {
-            let mut parsed: TomlValue = toml::from_str(&contents).map_err(|err| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!(
-                        "Error parsing project hooks config file {}: {err}",
-                        hooks_config_file.as_path().display()
-                    ),
-                )
-            })?;
-            if let Some(hooks) = parsed.as_table_mut().and_then(|table| table.remove("hooks")) {
-                // Only hooks are imported. Check the original value before path
-                // resolution, and use the root-checkout file for diagnostics.
-                let hooks = TomlValue::Table(toml::map::Map::from_iter([("hooks".into(), hooks)]));
-                if strict_config {
-                    validate_config_toml_strictly(
-                        hooks_config_file.as_path(),
-                        &contents,
-                        &hooks,
-                        hooks_config_folder.as_path(),
-                    )?;
-                }
-                let mut resolved =
-                    resolve_relative_paths_in_config_toml(hooks, hooks_config_folder.as_path())?;
-                resolved.as_table_mut().and_then(|table| table.remove("hooks"))
-            } else {
-                None
-            }
-        }
-        Err(err) if err.kind() == io::ErrorKind::NotFound => None,
-        Err(err) => {
-            return Err(io::Error::new(
-                err.kind(),
-                format!(
-                    "Failed to read project hooks config file {}: {err}",
-                    hooks_config_file.as_path().display()
-                ),
-            ));
-        }
-    };
-
-    let Some(config_table) = config.as_table_mut() else {
-        return Ok(config);
-    };
-    config_table.remove("hooks");
-    if let Some(hooks) = root_hooks {
-        config_table.insert("hooks".to_string(), hooks);
-    }
-    Ok(config)
 }

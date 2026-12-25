@@ -1,6 +1,3 @@
-use super::ConfiguredMarketplace;
-use super::ConfiguredMarketplaceListOutcome;
-use super::ConfiguredMarketplacePlugin;
 use super::PluginMarketplaceScope;
 use super::PluginsConfigInput;
 use super::PluginsManager;
@@ -32,6 +29,10 @@ use std::fs::File;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
+use crate::manifest::PluginManifestInterface;
+use crate::marketplace::MarketplaceInterface;
+use crate::marketplace::MarketplacePluginManifestFallback;
+use crate::marketplace::MarketplacePluginPolicy;
 
 impl PluginsManager {
     /// Blocking catalog listing. Async callers must use the async entry point.
@@ -487,4 +488,33 @@ impl CuratedToolSuggestSnapshot {
     pub(crate) fn contains_plugin(&self, plugin_id: &str) -> bool {
         self.plugin_ids.contains(plugin_id)
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfiguredMarketplace {
+    pub name: String,
+    pub path: AbsolutePathBuf,
+    pub interface: Option<MarketplaceInterface>,
+    pub plugins: Vec<ConfiguredMarketplacePlugin>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfiguredMarketplacePlugin {
+    pub id: String,
+    pub name: String,
+    pub local_version: Option<String>,
+    pub installed_version: Option<String>,
+    pub source: MarketplacePluginSource,
+    pub policy: MarketplacePluginPolicy,
+    pub interface: Option<PluginManifestInterface>,
+    pub keywords: Vec<String>,
+    pub manifest_fallback: Option<MarketplacePluginManifestFallback>,
+    pub installed: bool,
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ConfiguredMarketplaceListOutcome {
+    pub marketplaces: Vec<ConfiguredMarketplace>,
+    pub errors: Vec<MarketplaceListError>,
 }

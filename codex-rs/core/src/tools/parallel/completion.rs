@@ -1,24 +1,18 @@
-use codex_protocol::models::FunctionCallOutputPayload;
+//! How a joined dispatch becomes a ToolCallCompletion, including the interruption-settlement proof.
+
 use codex_protocol::models::ResponseInputItem;
 use codex_protocol::models::ResponseItem;
 use codex_protocol::tool_failure::ToolEffectsState;
 use codex_protocol::tool_failure::ToolExecutionState;
 use codex_tools::ToolOutputOutcome;
-use codex_tools::ToolOutputOutcomeContext;
-use codex_tools::ToolOutputSkipDisposition;
 use crate::FunctionCallError;
-use crate::tools::context::AbortedToolOutput;
-use crate::tools::context::RequiredToolTerminal;
-use crate::tools::context::RequiredToolTerminalCause;
+use crate::tools::parallel::required_terminal::RequiredToolTerminal;
 use crate::tools::context::ToolDispatchSettlement;
 use crate::tools::context::ToolDispatchState;
-use crate::tools::context::ToolInvocation;
-use crate::tools::context::ToolPayload;
 use crate::tools::registry::AnyToolResult;
 use crate::tools::router::ToolCall;
 use super::ToolCallRuntime;
 use tokio::task::JoinError;
-use tracing::warn;
 
 #[derive(Debug)]
 pub(crate) struct ToolCallCompletion {
@@ -72,112 +66,7 @@ pub(super) fn settles_interrupted_tool_call(
     }
 }
 
-pub(super) fn required_tool_terminal(
-    call: &ToolCall,
-    outcome_context: ToolOutputOutcomeContext,
-    signal: Option<&serde_json::Value>,
-) -> Option<RequiredToolTerminal> {
-    let cause = required_tool_terminal_cause(outcome_context, signal)?;
-    let label = cause.label();
-    let message = format!("required tool `{}` {label}", call.tool_name);
-    // A cell stopped by a nested tool names that tool and its reason. The cell's
-    // own name would tell the recipient nothing about what actually blocked it.
-    let message = match signal
-        .and_then(|signal| signal.get("nested_terminal_reason"))
-        .and_then(serde_json::Value::as_str)
-    {
-        Some(reason) => format!("{message}: {reason}"),
-        None => message,
-    };
-    Some(RequiredToolTerminal {
-        call_id: call.call_id.clone(),
-        cause,
-        message,
-    })
-}
-
-pub(crate) fn required_tool_terminal_cause(
-    outcome_context: ToolOutputOutcomeContext,
-    signal: Option<&serde_json::Value>,
-) -> Option<RequiredToolTerminalCause> {
-    if outcome_context.outcome == ToolOutputOutcome::Yielded {
-        return None;
-    }
-    let signalled = signal
-        .and_then(|value| value.get("outcome"))
-        .and_then(serde_json::Value::as_str)
-        .map(crate::session::turn_execution::SamplingToolOutcomeKind::from_signal);
-    if signalled == Some(crate::session::turn_execution::SamplingToolOutcomeKind::Blocked) {
-        return Some(RequiredToolTerminalCause::Blocked);
-    }
-    match outcome_context.outcome {
-        ToolOutputOutcome::Skipped
-            if outcome_context.skip_disposition
-                == Some(ToolOutputSkipDisposition::BlockingRequiredOperation) =>
-        {
-            Some(RequiredToolTerminalCause::Blocked)
-        }
-        ToolOutputOutcome::Success
-        | ToolOutputOutcome::Failure
-        | ToolOutputOutcome::TimedOut
-        | ToolOutputOutcome::Yielded
-        | ToolOutputOutcome::Skipped => None,
-    }
-}
-
-pub(crate) fn required_tool_error_terminal_cause(
-    error: &FunctionCallError,
-) -> Option<RequiredToolTerminalCause> {
-    match error {
-        // Refusal applies to this operation. Required-operation outcomes and
-        // turn cancellation have their own explicit terminal paths.
-        FunctionCallError::Structured(failure)
-            if failure.code == codex_protocol::tool_failure::ToolFailureCode::RequiredOperationBlocked =>
-        {
-            Some(RequiredToolTerminalCause::Blocked)
-        }
-        FunctionCallError::Structured(_) | FunctionCallError::DeniedToModel(_)
-        | FunctionCallError::RespondToModel(_) => None,
-        FunctionCallError::RequiredOperationBlocked(_) => Some(RequiredToolTerminalCause::Blocked),
-        FunctionCallError::Fatal(_) => Some(RequiredToolTerminalCause::Failure),
-    }
-}
-
-pub(super) fn reused_failure_diagnosis(
-    tool_name: &codex_tools::ToolName,
-    failure_fingerprint: &str,
-) -> String {
-    serde_json::json!({
-        "kind": "reused_failure_diagnosis",
-        "tool_name": tool_name.to_string(),
-        "failure_fingerprint": failure_fingerprint,
-        "executed": false,
-        "outcome": ToolOutputOutcome::Skipped,
-        "retry_condition": "changed_action_or_relevant_state",
-        "required_action": "change_route_or_state",
-        "reason": "Execution was suppressed because this action previously produced the same failure fingerprint against the observed unchanged state. This is reused failure evidence, not a new execution or a determination that the underlying failure is permanent.",
-        "next_action": "Do not repeat this call with unchanged arguments; change the action or relevant state before the next call.",
-    })
-    .to_string()
-}
-
 impl ToolCallRuntime {
-    pub(super) fn suppressed_function_response(
-        &self,
-        call: ToolCall,
-        timing: &super::ToolDispatchTiming,
-        message: String,
-        success: Option<bool>,
-    ) -> ResponseInputItem {
-        let output = crate::tools::context::FunctionToolOutput::from_text(message, success);
-        let result = AnyToolResult::new(call.call_id.clone(), call.payload, Box::new(output));
-        let response = result.response();
-        self.measure_undispatched_result(&call.call_id, timing, &Ok(result));
-        timing.record_outcome(codex_turn_timing::ToolDispatchOutcome::Skipped.as_str());
-        timing.mark_output_collected();
-        response
-    }
-
     pub(super) async fn joined_tool_result(
         result: Result<Result<AnyToolResult, FunctionCallError>, JoinError>,
         dispatch_state: &ToolDispatchState,
@@ -198,120 +87,4 @@ impl ToolCallRuntime {
         FunctionCallError::Fatal(format!("tool task failed to receive: {err:?}"))
     }
 
-    pub(crate) fn search_failure_detail(
-        call: &ToolCall,
-        error: &FunctionCallError,
-    ) -> Option<ResponseItem> {
-        if !matches!(call.payload, ToolPayload::ToolSearch { .. }) {
-            return None;
-        }
-        Some(Self::search_failure_detail_for_call_id(
-            &call.call_id,
-            error,
-        ))
-    }
-
-    pub(crate) fn search_failure_detail_for_call_id(
-        call_id: &str,
-        error: &FunctionCallError,
-    ) -> ResponseItem {
-        let (kind, message) = match error {
-            FunctionCallError::Structured(failure) => ("failed", failure.message.as_str()),
-            FunctionCallError::RespondToModel(message) => ("failed", message.as_str()),
-            FunctionCallError::DeniedToModel(message)
-            | FunctionCallError::RequiredOperationBlocked(message) => ("denied", message.as_str()),
-            FunctionCallError::Fatal(_) => (
-                "internal",
-                "Tool search could not complete because of an internal failure.",
-            ),
-        };
-        let end = message.floor_char_boundary(1_024.min(message.len()));
-        let mut failure = error.failure();
-        // Preserve discovery's bounded diagnostic and internal-error redaction
-        // in the structured channel as well as in the legacy message field.
-        failure.message = message[..end].to_string();
-        // Reuse the untrusted contextual envelope so discovery diagnostics do
-        // not become a new user turn in history projection or compaction.
-        crate::context::ContextualUserFragment::into(
-            crate::context::AdditionalContextUserFragment::new(
-                "tool_search_failure".to_string(),
-                serde_json::json!({
-                "tool_search_failure": {"call_id":call_id,"kind":kind,"message":&message[..end],"truncated":end < message.len(),"tool_failure":failure}
-                }).to_string(),
-            ),
-        )
-    }
-
-    pub(super) fn failure_response(call: ToolCall, err: FunctionCallError) -> ResponseInputItem {
-        Self::failure_response_for_message(&call, err.model_message())
-    }
-
-    pub(crate) fn failure_response_for_message(
-        call: &ToolCall,
-        message: String,
-    ) -> ResponseInputItem {
-        let failed_output = |message| FunctionCallOutputPayload {
-            body: codex_protocol::models::FunctionCallOutputBody::Text(message),
-            success: Some(false),
-        };
-        match &call.payload {
-            ToolPayload::ToolSearch { .. } => {
-                warn!(target: "codex_core::tools::parallel", call_id = call.call_id, %message, "tool search failed");
-                codex_tools::CodeModeToolSearchStatus::Incomplete
-                    .response_item(call.call_id.clone(), Vec::new(), None)
-            }
-            ToolPayload::Custom { .. } => ResponseInputItem::CustomToolCallOutput {
-                call_id: call.call_id.clone(),
-                name: None,
-                output: failed_output(message),
-            },
-            _ => ResponseInputItem::FunctionCallOutput {
-                call_id: call.call_id.clone(),
-                output: failed_output(message),
-            },
-        }
-    }
-
-    pub(super) fn aborted_response(call: &ToolCall, secs: f32, invocation: &ToolInvocation) -> AnyToolResult {
-        AnyToolResult::new(
-            call.call_id.clone(),
-            call.payload.clone(),
-            Box::new(AbortedToolOutput {
-                message: Self::abort_message_for(invocation, call, secs),
-                recovery: None,
-            }),
-        )
-    }
-
-    /// Renders a cancelled call from whatever origin recorded itself.
-    ///
-    /// The call's own cause wins over the turn's: a nested runtime deadline is
-    /// more specific than the turn tearing down around it. Only a cancellation
-    /// no origin recorded falls back to the historical user wording.
-    pub(super) fn abort_message_for(invocation: &ToolInvocation, call: &ToolCall, secs: f32) -> String {
-        let cause = invocation.source.cancellation_cause().or_else(|| {
-            invocation
-                .step_context
-                .turn
-                .cancellation_cause
-                .get()
-                .cloned()
-        });
-        match cause {
-            Some(cause) => Self::abort_message_with_reason(call, secs, &cause.describe()),
-            None => Self::abort_message(call, secs),
-        }
-    }
-
-    fn abort_message(call: &ToolCall, secs: f32) -> String {
-        Self::abort_message_with_reason(call, secs, "aborted by user")
-    }
-
-    fn abort_message_with_reason(call: &ToolCall, secs: f32, reason: &str) -> String {
-        if call.tool_name == codex_tools::ToolName::plain(crate::tools::EXEC_COMMAND_TOOL_NAME) {
-            format!("Wall time: {secs:.1} seconds\n{reason}")
-        } else {
-            format!("{reason} after {secs:.1}s")
-        }
-    }
 }

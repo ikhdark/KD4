@@ -1,4 +1,9 @@
+//! Running one hook command from admission to its recorded result.
+
 mod capture;
+mod command_line;
+mod launch_fence;
+mod process_custody;
 
 use std::future::Future;
 use std::io;
@@ -6,18 +11,12 @@ use std::path::Path;
 use std::process::ExitStatus;
 use std::process::Stdio;
 use std::sync::Arc;
-use std::sync::atomic::AtomicU8;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 use std::time::Instant;
 
-use anyhow::Context;
 use tokio::io::AsyncWriteExt;
-use tokio::process::ChildStderr;
-use tokio::process::ChildStdin;
-use tokio::process::ChildStdout;
 use tokio::process::Command;
-use tokio::task::JoinHandle;
 use tokio::time::Instant as TokioInstant;
 use tokio::time::timeout_at;
 use tracing::Span;
@@ -40,8 +39,16 @@ use codex_utils_pty::process_observation::ProcessObservationContext;
 use capture::CapturedOutput;
 use capture::capture_output;
 use capture::finish_captured_command;
+use command_line::build_command;
+use launch_fence::HOOK_LAUNCH_PENDING;
+use launch_fence::HookLaunchError;
+use launch_fence::HookLaunchFence;
+use launch_fence::begin_hook_launch;
+use process_custody::HookPipes;
+use process_custody::HookProcess;
 
-const HOOK_TERMINATION_TIMEOUT: Duration = Duration::from_secs(2);
+// Child modules log under this module's path, so existing log filters keep matching.
+const LOG_TARGET: &str = module_path!();
 
 #[derive(Debug)]
 pub(crate) struct CommandRunResult {
@@ -434,236 +441,6 @@ async fn run_owned_command(
     }
 }
 
-const HOOK_LAUNCH_PENDING: u8 = 0;
-const HOOK_LAUNCH_ENTERED: u8 = 1;
-const HOOK_LAUNCH_CANCELLED: u8 = 2;
-
-struct HookLaunchFence<'a> {
-    state: Arc<AtomicU8>,
-    execution: &'a HookExecution,
-}
-
-impl<'a> HookLaunchFence<'a> {
-    fn new(execution: &'a HookExecution) -> Self {
-        Self {
-            state: Arc::new(AtomicU8::new(HOOK_LAUNCH_PENDING)),
-            execution,
-        }
-    }
-}
-
-impl Drop for HookLaunchFence<'_> {
-    fn drop(&mut self) {
-        if self.state.compare_exchange(
-            HOOK_LAUNCH_PENDING,
-            HOOK_LAUNCH_CANCELLED,
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        ) == Err(HOOK_LAUNCH_ENTERED)
-        {
-            self.execution.mark_effects_possible();
-        }
-    }
-}
-
-enum HookLaunchError {
-    Deadline,
-    Spawn(io::Error),
-    #[cfg(windows)]
-    Containment(io::Error, Box<HookProcess>),
-}
-
-fn begin_hook_launch(state: &AtomicU8, deadline: TokioInstant) -> Result<(), HookLaunchError> {
-    if TokioInstant::now() >= deadline
-        || state
-            .compare_exchange(
-                HOOK_LAUNCH_PENDING,
-                HOOK_LAUNCH_ENTERED,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            )
-            .is_err()
-    {
-        return Err(HookLaunchError::Deadline);
-    }
-    Ok(())
-}
-
-// This wrapper is transferred from the blocking spawn worker to the waiter.
-// Dropping either side without accepting the handoff starts retained cleanup;
-// admission does not get released merely because the caller stopped waiting.
-type HookChild = tokio::process::Child;
-
-struct HookProcess {
-    running: Option<RunningHook>,
-    runtime: tokio::runtime::Handle,
-}
-
-impl HookProcess {
-    fn new(
-        child: HookChild,
-        managed: codex_utils_pty::ManagedRootProcess,
-        runtime: tokio::runtime::Handle,
-        #[cfg(windows)] plugin_snapshot: Option<Arc<super::plugin_trust::snapshot::PluginSnapshot>>,
-    ) -> Self {
-        Self {
-            running: Some(RunningHook {
-                child,
-                #[cfg(windows)]
-                managed: HookJobTermination::new(managed),
-                #[cfg(windows)]
-                _plugin_snapshot: plugin_snapshot,
-            }),
-            runtime,
-        }
-    }
-
-    #[cfg(windows)]
-    fn running(&self) -> &RunningHook {
-        self.running.as_ref().unwrap_or_else(|| unreachable!("owned hook process"))
-    }
-
-    fn running_mut(&mut self) -> &mut RunningHook {
-        self.running.as_mut().unwrap_or_else(|| unreachable!("owned hook process"))
-    }
-
-    fn reaped(&mut self) {
-        self.running = None;
-    }
-
-    fn spawn_cleanup(&mut self) -> Option<JoinHandle<Option<ExitStatus>>> {
-        let running = self.running.take()?;
-        Some(self.runtime.spawn(running.terminate_and_reap()))
-    }
-
-    async fn cleanup(mut self) -> Option<ExitStatus> {
-        let elapsed = Instant::now();
-        let deadline = TokioInstant::now() + HOOK_TERMINATION_TIMEOUT;
-        let mut cleanup = self.spawn_cleanup()?;
-        let status = match timeout_at(deadline, &mut cleanup).await {
-            Ok(Ok(status)) => status,
-            Ok(Err(err)) => {
-                tracing::warn!("hook process cleanup task failed: {err}");
-                None
-            }
-            Err(_) => {
-                tracing::warn!("timed out waiting for retained hook process cleanup");
-                None
-            }
-        };
-        let duration_ms = elapsed.elapsed().as_millis().try_into().unwrap_or(u64::MAX);
-        Span::current().record("hook.cleanup_duration_ms", duration_ms);
-        status
-    }
-}
-
-impl Drop for HookProcess {
-    fn drop(&mut self) {
-        // Dropping the join handle does not cancel the cleanup owner.
-        drop(self.spawn_cleanup());
-    }
-}
-
-struct RunningHook {
-    child: HookChild,
-    #[cfg(windows)]
-    managed: HookJobTermination,
-    // The exact version survives a cancelled caller and retained Job cleanup.
-    #[cfg(windows)]
-    _plugin_snapshot: Option<Arc<super::plugin_trust::snapshot::PluginSnapshot>>,
-}
-
-struct HookPipes {
-    stdin: Option<ChildStdin>,
-    stdout: ChildStdout,
-    stderr: ChildStderr,
-}
-
-impl RunningHook {
-    fn take_pipes(&mut self) -> io::Result<HookPipes> {
-        let stdin = self.child.stdin.take();
-        let stdout = self
-            .child
-            .stdout
-            .take()
-            .ok_or_else(|| io::Error::other("stdout was unavailable"))?;
-        let stderr = self
-            .child
-            .stderr
-            .take()
-            .ok_or_else(|| io::Error::other("stderr was unavailable"))?;
-        Ok(HookPipes {
-            stdin,
-            stdout,
-            stderr,
-        })
-    }
-
-    async fn wait_for_tree(&mut self, root_status: &mut Option<ExitStatus>) -> io::Result<()> {
-        *root_status = Some(self.child.wait().await?);
-        #[cfg(windows)]
-        self.managed.terminate().await?;
-        Ok(())
-    }
-
-    async fn terminate_and_reap(mut self) -> Option<ExitStatus> {
-        // Send the root kill immediately, rather than waiting out the Job
-        // termination budget before trying the fallback. Waiting for both
-        // operations happens under one caller budget; this task retains custody.
-        // On Windows forced termination can report an ordinary-looking
-        // numeric exit code. Only a status observed before our kill is
-        // authoritative for interpreting hook decisions.
-        let before_kill = self.child.try_wait().ok().flatten();
-        Self::log_root_kill(self.child.start_kill());
-        #[cfg(windows)]
-        if let Err(err) = self.managed.terminate().await {
-            tracing::warn!("failed to terminate hook process Job Object: {err:?}");
-        }
-        if let Err(err) = self.child.wait().await {
-            tracing::warn!("failed to reap hook process: {err:?}");
-        }
-        before_kill
-    }
-
-    fn log_root_kill(result: io::Result<()>) {
-        if let Err(err) = result
-            && err.kind() != io::ErrorKind::InvalidInput
-            && err.kind() != io::ErrorKind::NotFound
-        {
-            tracing::warn!("failed to kill hook process: {err:?}");
-        }
-    }
-}
-
-// The normal wait and its timeout recovery must observe the same native
-// termination attempt. Dropping their wait future leaves the blocking owner
-// in custody of the job and its admission.
-#[cfg(windows)]
-struct HookJobTermination {
-    root: Arc<codex_utils_pty::ManagedRootProcess>,
-    worker: Option<JoinHandle<io::Result<()>>>,
-}
-
-#[cfg(windows)]
-impl HookJobTermination {
-    fn new(root: codex_utils_pty::ManagedRootProcess) -> Self {
-        Self {
-            root: Arc::new(root),
-            worker: None,
-        }
-    }
-
-    async fn terminate(&mut self) -> io::Result<()> {
-        let worker = self.worker.get_or_insert_with(|| {
-            let root = Arc::clone(&self.root);
-            tokio::task::spawn_blocking(move || root.terminate())
-        });
-        let result = worker.await;
-        self.worker = None;
-        result.map_err(io::Error::other)?
-    }
-}
-
 enum CommandRunError {
     Stdin(io::Error),
     Wait(io::Error),
@@ -723,40 +500,4 @@ fn finish_timeout(started_at: i64, started: Instant, timeout_sec: u64) -> Comman
         format!("hook timed out after {timeout_sec}s"),
         "timeout",
     )
-}
-
-async fn build_command(
-    shell: &CommandShell,
-    handler: &ConfiguredHandler,
-    cwd: &Path,
-) -> anyhow::Result<Command> {
-    let host = shell
-        .host
-        .as_ref()
-        .context("PowerShell 7 is unavailable for hook execution")?;
-    let script = plugin_command(handler);
-    let mut command_line = host.command_line(&script).await?.into_iter();
-    let mut command = Command::new(command_line.next().context("hook command line is empty")?);
-    command
-        .args(command_line)
-        .envs(&handler.env)
-        .current_dir(cwd);
-    Ok(command)
-}
-
-// Keep plugin paths in the environment. Substituting their values into shell
-// source causes legal path characters to be interpreted as executable syntax.
-fn plugin_command(handler: &ConfiguredHandler) -> String {
-    let mut script = handler.command.clone();
-    for key in [
-        "PLUGIN_ROOT",
-        "CLAUDE_PLUGIN_ROOT",
-        "PLUGIN_DATA",
-        "CLAUDE_PLUGIN_DATA",
-    ] {
-        if handler.env.contains_key(key) {
-            script = script.replace(&format!("${{{key}}}"), &format!("${{env:{key}}}"));
-        }
-    }
-    script
 }

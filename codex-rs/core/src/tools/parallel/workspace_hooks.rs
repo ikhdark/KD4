@@ -1,62 +1,15 @@
+//! The lease, effects flag, task ownership and mutation receipt of a workspace hook.
+
 use crate::FunctionCallError;
 use crate::session::session::Session;
 use crate::session::turn_context::TurnContext;
 use crate::tools::context::SharedTurnDiffTracker;
 use std::sync::Arc;
-use super::HOOK_USER_INTENT;
-use super::HOOK_WORKSPACE_LEASE;
-use super::PRE_HOOK_DISPATCH;
-use super::TOOL_HOOK_EFFECTS;
 use super::workspace_gate::acquire_non_cohort_workspace_gate;
 use tokio_util::either::Either;
 use tokio_util::sync::CancellationToken;
-
-// Steering can win before packet admission, while waiting on a pre-hook,
-// or at the final handler fence. Never certify earlier hook effects as absent.
-pub(in crate::tools) fn input_change_refusal(
-    cell_id: &str,
-    authoring_epoch: u64,
-    current_epoch: u64,
-    runtime_call_id: Option<&str>,
-) -> codex_protocol::tool_failure::ToolFailure {
-    use codex_protocol::tool_failure::{ToolDispatchState, ToolFailure, ToolFailureCode};
-
-    let message = "Input changed before dispatch. Preserve completed results and incorporate the new input before continuing in a new cell. Do not replay prior effects.";
-    let hook_entered = TOOL_HOOK_EFFECTS.try_with(|effects|
-        effects.load(std::sync::atomic::Ordering::Acquire) & TOOL_HOOK_ENTERED != 0
-    ).unwrap_or(false);
-    let mut failure = if hook_entered {
-        ToolFailure::new(ToolFailureCode::StaleInput, message)
-    } else {
-        ToolFailure::no_effects(ToolFailureCode::StaleInput, message)
-    };
-    failure.dispatch_state = Some(ToolDispatchState::NotAdmitted);
-    let mut details = serde_json::json!({
-        "type": "input_changed_decision_required", "started": false,
-        "cell_id": cell_id, "authoring_epoch": authoring_epoch, "current_epoch": current_epoch,
-    });
-    if let Some(call_id) = runtime_call_id {
-        details["runtime_tool_call_id"] = call_id.into();
-    }
-    failure.details = Some(details);
-    failure
-}
-
-pub(super) fn admit_code_mode_user_intent<T>(
-    session: &Session,
-    intent: Option<&(String, u64)>,
-    admit: impl FnOnce() -> T,
-) -> Result<T, FunctionCallError> {
-    let Some((cell_id, epoch)) = intent else {
-        return Ok(admit());
-    };
-    session
-        .input_queue
-        .admit_code_mode_tool(*epoch, admit)
-        .map_err(|current_epoch| {
-            FunctionCallError::structured(input_change_refusal(cell_id, *epoch, current_epoch, None))
-        })
-}
+use tokio::sync::OwnedRwLockWriteGuard;
+use crate::tools::parallel::input_fence::admit_code_mode_user_intent;
 
 /// Arbitrary command hooks have unknown effects. Keep their lease and mutation
 /// accounting alive even if their caller is cancelled; hook timeouts still apply.
@@ -203,4 +156,14 @@ pub(crate) async fn run_workspace_hook_with_receipt<T: Send + 'static>(
     };
     terminal_tasks.spawn(owned_hook).await
         .map_err(|error| FunctionCallError::Fatal(format!("hook owner failed: {error}")))?
+}
+
+tokio::task_local! {
+    pub(super) static HOOK_USER_INTENT: Option<(String, u64)>;
+}
+
+tokio::task_local! {
+    pub(super) static HOOK_WORKSPACE_LEASE: Option<Arc<OwnedRwLockWriteGuard<()>>>;
+    pub(super) static TOOL_HOOK_EFFECTS: Arc<std::sync::atomic::AtomicU8>;
+    pub(super) static PRE_HOOK_DISPATCH: ();
 }

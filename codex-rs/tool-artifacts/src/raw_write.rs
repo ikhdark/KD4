@@ -13,18 +13,23 @@ use tokio::io::AsyncWriteExt;
 
 #[cfg(unix)]
 use crate::configure_no_follow_open;
-use crate::{
-    LAZY_RAW_OUTPUT_ARTIFACT_THRESHOLD_BYTES, MAX_RAW_OUTPUT_ARTIFACT_BYTES, RawCaptureMetadata,
-    RawOutputArtifact, ToolOutputArtifactId, acquire_artifact_residency,
-    defer_artifact_sync, logical_metadata_path, retire_pending_artifact_sync,
-    run_blocking_artifact_io,
-};
+use crate::LAZY_RAW_OUTPUT_ARTIFACT_THRESHOLD_BYTES;
+use crate::MAX_RAW_OUTPUT_ARTIFACT_BYTES;
+use crate::RawOutputArtifact;
+use crate::ToolOutputArtifactId;
+use crate::acquire_artifact_residency;
+use crate::defer_artifact_sync;
+use crate::logical_metadata_path;
+use crate::retire_pending_artifact_sync;
+use crate::run_blocking_artifact_io;
 use crate::retention::{
     enforce_retention, enforce_retention_after_observation, enforce_retention_after_upsert,
 };
 use crate::retention::index::{
     RetentionIndexToken, capture_retention_token_async, reject_stale_delta,
 };
+use serde::Deserialize;
+use serde::Serialize;
 
 const RAW_OUTPUT_WRITE_CHUNK_BYTES: usize = 2 * 1024 * 1024;
 
@@ -155,7 +160,6 @@ async fn lock_artifact_handle(handle: &Arc<File>, _path: &Path) -> std::io::Resu
     .await?;
     Ok(tokio::fs::File::from_std(locked.into_file()))
 }
-
 
 async fn unlock_created_output_file(file: File) -> std::io::Result<File> {
     run_blocking_artifact_io(move || {
@@ -585,4 +589,21 @@ async fn failed_with_owned_path(
 
 fn artifact_id_from_path(path: &Path) -> Option<ToolOutputArtifactId> {
     path.file_stem()?.to_str()?.parse().ok()
+}
+
+// A compact variant of the existing metadata sidecar. No stream reread/hash or
+// second retention object is needed just to preserve final capture status.
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct RawCaptureMetadata {
+    pub(crate) raw_capture_version: u8,
+    pub(crate) artifact_id: String,
+    pub(crate) retained_bytes: u64,
+    pub(crate) capture_complete: bool,
+    #[serde(default)]
+    pub(crate) retained_sha256: Option<String>,
+}
+
+pub(super) fn artifact_creation_error(path: &Path, err: std::io::Error) -> String {
+    format!("failed to create `{}`: {err}", path.display())
 }

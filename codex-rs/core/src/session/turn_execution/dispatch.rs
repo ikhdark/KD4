@@ -10,17 +10,19 @@ use serde_json::Value;
 
 use super::SamplingRequestSignalCollector;
 use super::SamplingRequestSignalState;
-use super::SamplingToolCallRegistration;
 use super::SamplingToolOutcome;
 use super::SamplingToolOutcomeKind;
 use super::StructuredActionClass;
-use super::SuppressedFailureGuard;
 use super::action_identity::canonical_tool_action;
 use super::action_identity::deterministic_action_identity;
 use super::action_identity::is_wait_tool;
 use super::action_identity::structured_action_identity_from_canonical;
 use super::action_identity::tool_name_matches;
 use super::tool_outcomes::response_evidence_identity;
+use crate::turn_timing::TurnTimingState;
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use super::wait_owner::BlockedWaitGuard;
 
 impl SamplingRequestSignalState {
     pub(super) fn register_tool_action(
@@ -240,4 +242,59 @@ impl SamplingRequestSignalCollector {
                 .record_accepted_deterministic_continuation_receipts(receipts);
         }
     }
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct BlockedWaitGate {
+    pub(super) action_identity: String,
+    pub(super) guard: BlockedWaitGuard,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct SuppressedFailureGuard {
+    pub(crate) failure_fingerprint: String,
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct RepeatedFailureGate {
+    pub(super) state_revision: String,
+    pub(super) action_identity: String,
+    pub(super) failure_fingerprint: String,
+    pub(super) failure_recovery: Option<Value>,
+}
+
+pub(super) struct DeterministicDispatchLedger {
+    pub(super) blocked_wait_gate: Option<BlockedWaitGate>,
+    pub(super) repeated_failure_gate: Option<RepeatedFailureGate>,
+    pub(super) argument_syntax_failures: BTreeMap<String, String>,
+    /// Settled failure call ID -> failure identity. A proven unchanged repeat
+    /// takes its predecessor's identity, so a chain of repeats stays one cycle.
+    pub(super) failure_identities: BTreeMap<String, String>,
+    /// Failures without an owner signature: (action, failure content, observed
+    /// state at request start) -> first identity. History cannot prove these
+    /// repeats because every command advances its observed-state revision.
+    pub(super) content_failure_identities: BTreeMap<String, String>,
+
+    pub(super) timing: Arc<TurnTimingState>,
+}
+
+impl DeterministicDispatchLedger {
+    pub(super) fn new(timing: Arc<TurnTimingState>) -> Self {
+        Self {
+            blocked_wait_gate: None,
+            repeated_failure_gate: None,
+            argument_syntax_failures: BTreeMap::new(),
+            failure_identities: BTreeMap::new(),
+            content_failure_identities: BTreeMap::new(),
+
+            timing,
+        }
+    }
+}
+
+pub(crate) struct SamplingToolCallRegistration {
+    pub(crate) ordinal: u64,
+    pub(crate) blocked_wait_guard: Option<BlockedWaitGuard>,
+    pub(crate) suppressed_failure: Option<SuppressedFailureGuard>,
+
 }

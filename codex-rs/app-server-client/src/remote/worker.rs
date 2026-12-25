@@ -1,27 +1,26 @@
 //! Coordinate socket reads, command admission, heartbeat and retirement in one task.
 
+mod pending_requests;
 mod socket;
+mod writer;
 
 use super::REMOTE_APP_SERVER_MAX_WEBSOCKET_MESSAGE_SIZE;
 use super::RemoteClientCommand;
 use super::events::BudgetedRemoteEvent;
 use super::events::PendingRemoteEvents;
 use super::events::RemoteEventBudget;
-use super::events::app_server_event_from_notification;
+use crate::remote::envelopes::app_server_event_from_notification;
 use super::events::deliver_disconnect;
 use super::events::forward_remote_event;
 use super::invalid_server_request;
 use super::jsonrpc_notification_from_client_notification;
 use socket::RemoteRead;
 use socket::RemoteWebSocket;
-use socket::RemoteWrite;
-use socket::RemoteWriteMessage;
-use socket::queue_remote_frame;
-use socket::queue_remote_write;
-use socket::spawn_writer;
-use std::collections::BTreeSet;
-use std::collections::HashMap;
-use std::collections::HashSet;
+use crate::remote::worker::writer::RemoteWrite;
+use crate::remote::worker::writer::RemoteWriteMessage;
+use crate::remote::worker::writer::queue_remote_frame;
+use crate::remote::worker::writer::queue_remote_write;
+use crate::remote::worker::writer::spawn_writer;
 use std::collections::VecDeque;
 use std::io::Error as IoError;
 use std::io::ErrorKind;
@@ -29,14 +28,11 @@ use std::io::Result as IoResult;
 use std::time::Duration;
 
 use crate::AppServerEvent;
-use crate::command::CONTROL_REQUEST_CAPACITY;
 use crate::command::ClientAction;
-use crate::command::ResponseSender;
 use codex_app_server_protocol_types::JSONRPCError;
 use codex_app_server_protocol_types::JSONRPCMessage;
 use codex_app_server_protocol_types::JSONRPCResponse;
 use codex_app_server_protocol_types::OverloadReason;
-use codex_app_server_protocol_types::RequestId;
 use codex_app_server_protocol_types::ServerRequest;
 use codex_app_server_protocol_types::overloaded_error;
 use futures::StreamExt;
@@ -47,62 +43,10 @@ use tokio::sync::oneshot;
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Message;
 use tracing::warn;
+use pending_requests::PendingRemoteRequests;
 
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(30);
 const HEARTBEAT_PONG_TIMEOUT: Duration = Duration::from_secs(30);
-
-#[derive(Default)]
-struct PendingRemoteRequests {
-    // Keep dispatched IDs reserved through caller cancellation: a late reply
-    // must not be routed to a newer request with the same ID.
-    responses: HashMap<RequestId, ResponseSender>,
-    control_requests: HashSet<RequestId>,
-    possible_waiters: BTreeSet<RequestId>,
-}
-
-impl PendingRemoteRequests {
-    fn contains_key(&self, id: &RequestId) -> bool {
-        self.responses.contains_key(id)
-    }
-
-    fn at_capacity(&self, control: bool, channel_capacity: usize) -> bool {
-        if control {
-            self.control_requests.len() >= CONTROL_REQUEST_CAPACITY
-        } else {
-            self.responses.len().saturating_sub(self.control_requests.len()) >= channel_capacity
-        }
-    }
-
-    fn insert(&mut self, id: RequestId, sender: ResponseSender, control: bool) {
-        if control {
-            self.control_requests.insert(id.clone());
-        }
-        self.possible_waiters.insert(id.clone());
-        self.responses.insert(id, sender);
-    }
-
-    fn remove(&mut self, id: &RequestId) -> Option<ResponseSender> {
-        self.control_requests.remove(id);
-        self.possible_waiters.remove(id);
-        self.responses.remove(id)
-    }
-
-    fn has_waiter(&mut self) -> bool {
-        // Once a receiver closes it cannot reopen. Remove each canceled ID
-        // from the liveness index at most once, without releasing its tombstone.
-        while let Some(id) = self.possible_waiters.last() {
-            if self
-                .responses
-                .get(id)
-                .is_some_and(|sender| !sender.is_closed())
-            {
-                return true;
-            }
-            self.possible_waiters.pop_last();
-        }
-        false
-    }
-}
 
 pub(super) fn spawn_remote_worker<S>(
     stream: WebSocketStream<S>,

@@ -10,7 +10,6 @@ use serde_json::Value;
 use crate::tool_history::SourceDependencyV1;
 use crate::tools::context::ToolDispatchSettlement;
 
-use super::CodeModeToolResult;
 use super::SamplingRequestSignalCollector;
 use super::SamplingToolOutcome;
 use super::SamplingToolOutcomeKind;
@@ -27,6 +26,8 @@ use super::tool_outcomes::sampling_plan;
 use super::tool_outcomes::unstructured_failure_recovery;
 use super::tool_outcomes::validation_failure_excerpt;
 use super::tool_outcomes::value_evidence_identity;
+use codex_protocol::protocol::TurnTimingDeterministicContinuationReceipt;
+use codex_tools::ToolOutputOutcomeContext;
 
 impl SamplingRequestSignalCollector {
     pub(crate) fn record_code_mode_parent(&self, cell_id: &str, parent_call_id: Option<&str>) {
@@ -227,4 +228,24 @@ impl SamplingRequestSignalCollector {
             state.structured_actions.insert(ordinal, structured_action);
         }
     }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct PendingOwnerDrainedContinuation {
+    pub(crate) preserved_content: Vec<Value>,
+    pub(crate) receipt: TurnTimingDeterministicContinuationReceipt,
+}
+
+pub(crate) struct CodeModeToolResult<'a> {
+    pub(crate) cell_id: &'a str,
+    pub(crate) tool_name: &'a ToolName,
+    pub(crate) payload: &'a ToolPayload,
+    pub(crate) source_dependencies: Option<BTreeSet<SourceDependencyV1>>,
+    pub(crate) outcome_context: ToolOutputOutcomeContext,
+    pub(crate) signal: Option<&'a Value>,
+    pub(crate) result: &'a Value,
+    pub(crate) settlement: Option<&'a ToolDispatchSettlement>,
+    pub(crate) canonical_artifact_required: bool,
+    pub(crate) scoped_artifact_recovery: bool,
+    pub(crate) scoped_wait_recovery: bool,
 }

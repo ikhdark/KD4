@@ -6,10 +6,10 @@ use std::sync::Arc;
 
 use serde_json::Value;
 
-use crate::{
-    COMMAND_LOG_CEILING_RECOVERY_HINT, MAX_COMMAND_LOG_BYTES, MAX_RAW_OUTPUT_ARTIFACT_BYTES,
-    RetentionLimitReason, RetrievalAvailability, ToolOutputArtifactId,
-};
+use crate::MAX_RAW_OUTPUT_ARTIFACT_BYTES;
+use crate::RetentionLimitReason;
+use crate::RetrievalAvailability;
+use crate::ToolOutputArtifactId;
 
 /// Producer bytes a plain command log did not append after reaching
 /// [`MAX_COMMAND_LOG_BYTES`].
@@ -314,3 +314,10 @@ impl RawOutputArtifact {
         }
     }
 }
+
+/// Per-command ceiling for a plain command log (user decision, 2026-11-15).
+/// Below it every producer byte is kept; past it nothing is appended and the
+/// omitted byte count is recorded as an explicit gap.
+pub const MAX_COMMAND_LOG_BYTES: u64 = 1024 * 1024 * 1024;
+
+pub(super) const COMMAND_LOG_CEILING_RECOVERY_HINT: &str = "Bytes after the per-command log ceiling were not captured and cannot be recovered from this artifact. Read the retained prefix with read_tool_output. Do not repeat the same command to see later output; run a narrower one (filter, limit, or write to a file) only if it is read-only or safely repeatable.";

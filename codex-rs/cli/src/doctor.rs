@@ -11,41 +11,39 @@
 //! issue or while diagnosing a broken local installation.
 
 use std::env;
-use std::future::Future;
 use std::io::IsTerminal;
 use std::io::Read;
 use std::path::Path;
 use std::path::PathBuf;
-use std::sync::Arc;
-use std::time::Duration;
-use std::time::Instant;
 
 use crate::RootOptions;
-use anyhow::Context;
 use clap::Parser;
 use codex_arg0::Arg0DispatchPaths;
 use codex_core::config::Config;
-use codex_core::config::ConfigBuilder;
-use codex_core::config::ConfigOverrides;
 use codex_core::config::find_codex_home_async;
 use codex_login::AuthManager;
 use codex_http_client::HttpClientFactory;
 use codex_login::load_auth_dot_json;
 use codex_utils_cli::CliConfigOverrides;
-use serde::Serialize;
 use supports_color::Stream;
 
 mod auth;
+mod check_execution;
+mod companion_binaries;
 mod config;
+mod config_load;
 mod desktop;
 mod git;
 mod installation;
 mod json;
+mod local_publish;
 mod mcp;
 mod network;
 mod output;
+mod probe_command;
 mod progress;
 mod redaction;
+mod report;
 mod runtime;
 mod state;
 mod system;
@@ -66,10 +64,9 @@ use network::provider_reachability_check;
 use network::websocket_reachability_check;
 use output::HumanOutputOptions;
 use output::render_human_report;
-use progress::DoctorProgress;
 use progress::doctor_progress;
 use runtime::runtime_check;
-use runtime::search_check;
+use crate::doctor::companion_binaries::search_check;
 use state::fallback_state_check;
 use state::state_check;
 use system::system_check;
@@ -77,9 +74,16 @@ use terminal::terminal_check;
 use thread_inventory::thread_inventory_check;
 use title::terminal_title_check;
 use updates::updates_check;
+use check_execution::run_async_check;
+use check_execution::run_sync_check;
+use config_load::load_config;
+use report::CheckHighlight;
+use report::DoctorCheck;
+use report::DoctorIssue;
+use report::DoctorReport;
+use report::generated_at;
+use report::overall_status;
 
-const SLOW_CHECK_PROGRESS_THRESHOLD: Duration = Duration::from_secs(2);
-const SLOW_CHECK_PROGRESS_INTERVAL: Duration = Duration::from_secs(1);
 const LOCALE_ENV_VARS: &[&str] = &["LC_ALL", "LC_CTYPE", "LANG"];
 
 /// Options for building a local Codex diagnostic report.
@@ -114,138 +118,6 @@ pub struct DoctorCommand {
 }
 
 use codex_protocol::doctor::CheckStatus;
-
-/// Typed observations for the human report; never infer a status from redacted text.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum CheckHighlight {
-    UpdateAvailable,
-    DatabasesHealthy,
-    SandboxAccess,
-}
-
-/// Machine-readable doctor output shared by human and JSON renderers.
-///
-/// The schema is intentionally flat: each check carries its own category,
-/// status, details, remediation, and duration so support tooling can filter or
-/// redact individual rows without understanding the renderer's section layout.
-#[derive(Clone, Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct DoctorReport {
-    schema_version: u32,
-    generated_at: String,
-    overall_status: CheckStatus,
-    codex_version: String,
-    checks: Vec<DoctorCheck>,
-}
-
-/// One diagnostic result in the doctor report.
-///
-/// Summaries are safe for compact human output. Details may include local paths
-/// or command output and are redacted before rendering or JSON serialization.
-#[derive(Clone, Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct DoctorCheck {
-    id: String,
-    category: String,
-    status: CheckStatus,
-    #[serde(skip)]
-    highlight: Option<CheckHighlight>,
-    summary: String,
-    details: Vec<String>,
-    issues: Vec<DoctorIssue>,
-    remediation: Option<String>,
-    duration_ms: u64,
-}
-
-/// Structured cause/remedy metadata for a non-ok doctor check.
-///
-/// Human output uses issues to make warnings and failures self-explanatory:
-/// the row headline says what is wrong, matching detail rows show measured vs.
-/// expected values, and remedies are printed as explicit next actions.
-#[derive(Clone, Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct DoctorIssue {
-    severity: CheckStatus,
-    cause: String,
-    measured: Option<String>,
-    expected: Option<String>,
-    remedy: Option<String>,
-    fields: Vec<String>,
-}
-
-impl DoctorIssue {
-    fn new(severity: CheckStatus, cause: impl Into<String>) -> Self {
-        Self {
-            severity,
-            cause: cause.into(),
-            measured: None,
-            expected: None,
-            remedy: None,
-            fields: Vec::new(),
-        }
-    }
-
-    fn measured(mut self, measured: impl Into<String>) -> Self {
-        self.measured = Some(measured.into());
-        self
-    }
-
-    fn expected(mut self, expected: impl Into<String>) -> Self {
-        self.expected = Some(expected.into());
-        self
-    }
-
-    fn remedy(mut self, remedy: impl Into<String>) -> Self {
-        self.remedy = Some(remedy.into());
-        self
-    }
-
-    fn field(mut self, field: impl Into<String>) -> Self {
-        self.fields.push(field.into());
-        self
-    }
-}
-
-impl DoctorCheck {
-    fn new(
-        id: impl Into<String>,
-        category: impl Into<String>,
-        status: CheckStatus,
-        summary: impl Into<String>,
-    ) -> Self {
-        Self {
-            id: id.into(),
-            category: category.into(),
-            status,
-            highlight: None,
-            summary: summary.into(),
-            details: Vec::new(),
-            issues: Vec::new(),
-            remediation: None,
-            duration_ms: 0,
-        }
-    }
-
-    fn detail(mut self, detail: impl Into<String>) -> Self {
-        self.details.push(detail.into());
-        self
-    }
-
-    fn details(mut self, details: Vec<String>) -> Self {
-        self.details.extend(details);
-        self
-    }
-
-    fn remediation(mut self, remediation: impl Into<String>) -> Self {
-        self.remediation = Some(remediation.into());
-        self
-    }
-
-    fn issue(mut self, issue: DoctorIssue) -> Self {
-        self.issues.push(issue);
-        self
-    }
-}
 
 /// Builds, renders, and exits according to the current doctor report.
 ///
@@ -490,122 +362,6 @@ async fn build_report(
     }
 }
 
-async fn load_config(
-    root_config_overrides: CliConfigOverrides,
-    interactive: &RootOptions,
-    arg0_paths: &Arg0DispatchPaths,
-) -> anyhow::Result<Config> {
-    load_config_for_home(
-        root_config_overrides,
-        interactive,
-        arg0_paths,
-        find_codex_home_async().await?.to_path_buf(),
-    )
-    .await
-}
-
-async fn load_config_for_home(
-    root_config_overrides: CliConfigOverrides,
-    interactive: &RootOptions,
-    arg0_paths: &Arg0DispatchPaths,
-    codex_home: PathBuf,
-) -> anyhow::Result<Config> {
-    let cli_kv_overrides = root_config_overrides
-        .parse_overrides()
-        .map_err(anyhow::Error::msg)?;
-
-    let overrides = ConfigOverrides {
-        ..config_overrides_from_interactive(interactive, arg0_paths)
-    };
-    ConfigBuilder::default()
-        .codex_home(codex_home)
-        .cli_overrides(cli_kv_overrides)
-        .harness_overrides(overrides)
-        .strict_config(interactive.strict_config)
-        .build()
-        .await
-        .context("failed to load Codex config")
-}
-
-fn config_overrides_from_interactive(
-    interactive: &RootOptions,
-    arg0_paths: &Arg0DispatchPaths,
-) -> ConfigOverrides {
-    ConfigOverrides {
-        model: interactive.model.clone(),
-        cwd: interactive.cwd.clone(),
-        approval_policy: interactive.approval_policy.map(Into::into),
-        default_permissions: interactive.permissions.clone(),
-        codex_self_exe: arg0_paths.codex_self_exe.clone(),
-        additional_writable_roots: interactive.add_dir.clone(),
-        ..Default::default()
-    }
-}
-
-fn run_sync_check(
-    label: &'static str,
-    progress: Arc<dyn DoctorProgress>,
-    f: impl FnOnce() -> DoctorCheck,
-) -> DoctorCheck {
-    progress.begin(label);
-    let start = Instant::now();
-    let mut check = f();
-    check.duration_ms = start.elapsed().as_millis().try_into().unwrap_or(u64::MAX);
-    check
-}
-
-async fn run_async_check<Fut>(
-    label: &'static str,
-    progress: Arc<dyn DoctorProgress>,
-    future: Fut,
-) -> DoctorCheck
-where
-    Fut: Future<Output = DoctorCheck>,
-{
-    progress.begin(label);
-    let start = Instant::now();
-    tokio::pin!(future);
-    let mut progress_interval = tokio::time::interval(SLOW_CHECK_PROGRESS_INTERVAL);
-    progress_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    loop {
-        tokio::select! {
-            mut check = &mut future => {
-                check.duration_ms = start.elapsed().as_millis().try_into().unwrap_or(u64::MAX);
-                return check;
-            }
-            _ = progress_interval.tick() => {
-                let elapsed = start.elapsed();
-                if elapsed >= SLOW_CHECK_PROGRESS_THRESHOLD {
-                    progress.heartbeat(label, elapsed);
-                }
-            }
-        }
-    }
-}
-
-fn overall_status(checks: &[DoctorCheck]) -> CheckStatus {
-    if checks.iter().any(|check| check.status == CheckStatus::Fail) {
-        CheckStatus::Fail
-    } else if checks
-        .iter()
-        .any(|check| check.status == CheckStatus::Warning)
-    {
-        CheckStatus::Warning
-    } else {
-        CheckStatus::Ok
-    }
-}
-
-fn generated_at() -> String {
-    match std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
-        Ok(duration) => {
-            let seconds = duration.as_secs();
-            format!("{seconds}s since unix epoch")
-        }
-        Err(_) => "unknown".to_string(),
-    }
-}
-
 fn read_probe_file(path: &Path) -> std::io::Result<()> {
     let mut file = std::fs::File::open(path)?;
     let mut buffer = [0_u8; 1];
@@ -650,4 +406,3 @@ fn should_enable_color(
         && stdout_is_tty
         && stream_supports_color
 }
-

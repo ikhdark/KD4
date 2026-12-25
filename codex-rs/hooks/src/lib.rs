@@ -16,7 +16,7 @@ pub use declarations::plugin_hook_declarations;
 pub use engine::HookListEntry;
 pub use engine::HookShell;
 pub use engine::observe_command_effects;
-pub use events::common::ContextInjectingHookOutcome;
+pub use events::added_context::ContextInjectingHookOutcome;
 pub use events::common::StatelessHookOutcome;
 pub use events::common::SubagentHookContext;
 pub use events::compact::PostCompactRequest;

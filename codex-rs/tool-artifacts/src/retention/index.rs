@@ -8,11 +8,11 @@ use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::time::SystemTime;
 
-use crate::{
-    MAX_RAW_OUTPUT_ARTIFACT_BYTES, MAX_RETAINED_ARTIFACT_BYTES_PER_THREAD,
-    MAX_RETAINED_ARTIFACT_BYTES_TOTAL, MAX_RETENTION_INDEX_ROOTS, RetentionRegistry,
-    lock_retention_registry, run_blocking_artifact_io,
-};
+use crate::MAX_RAW_OUTPUT_ARTIFACT_BYTES;
+use crate::MAX_RETENTION_INDEX_ROOTS;
+use crate::RetentionRegistry;
+use crate::lock_retention_registry;
+use crate::run_blocking_artifact_io;
 
 const RETENTION_BYTE_GUARD_BAND: u64 = MAX_RAW_OUTPUT_ARTIFACT_BYTES as u64;
 
@@ -442,3 +442,10 @@ pub(crate) fn invalidate_root_after_ambiguous_failure(root: &Path) {
         }
     }
 }
+
+pub(crate) const MAX_RETAINED_ARTIFACT_BYTES_PER_THREAD: u64 = 256 * 1024 * 1024;
+
+// Both byte budgets apply to evictable cache bytes, like the artifact-count
+// limits. Durable protected history must not exhaust admission for its own
+// thread's recovery directory or for other resumable threads.
+pub(crate) const MAX_RETAINED_ARTIFACT_BYTES_TOTAL: u64 = 2 * 1024 * 1024 * 1024;

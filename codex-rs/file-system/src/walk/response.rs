@@ -1,6 +1,6 @@
 //! Bounded walk results, diagnostic accounting and truncation markers.
 
-use crate::WalkFileMetadata;
+use crate::walk::entry::WalkFileMetadata;
 use crate::WalkFilters;
 use codex_utils_path_uri::PathUri;
 use std::collections::BTreeMap;

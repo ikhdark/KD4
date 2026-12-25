@@ -24,9 +24,15 @@ use super::dependency::{
     request_inventory_complete, tool_inventory_complete,
 };
 
+mod concurrency;
 mod critical_path;
+mod delegation;
 mod execution;
+mod initialization_burden;
+mod material_progress;
+mod queueing;
 mod scheduling;
+mod synchronization_wait;
 
 use critical_path::{
     analyze_graph, critical_path_duration, critical_share, recovery_amplification,

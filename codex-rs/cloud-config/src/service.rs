@@ -3,38 +3,36 @@
 //! Each loader retains one authenticated startup snapshot. Disk bundles are not
 //! policy authority: the backend does not yet supply a verifiable signed envelope.
 
+mod auth_recovery;
+mod bundle_validation;
+mod retry_pacing;
+
 use crate::backend::BackendBundleClient;
 use crate::backend::BundleRequestError;
-use crate::backend::RetryableFailureKind;
 use crate::metrics::FetchFailure;
 use crate::metrics::FetchPhase;
 use crate::metrics::FetchProgress;
 use crate::metrics::emit_fetch_final_metric;
 use crate::metrics::emit_load_metric;
-use crate::validation::validate_bundle;
-use codex_client::capped_backoff;
 use codex_config::AbsolutePathBuf;
 use codex_config::CloudConfigBundle;
 use codex_config::CloudConfigBundleLoadError;
 use codex_config::CloudConfigBundleLoadErrorCode;
 use codex_login::AuthManager;
 use codex_login::CodexAuth;
-use codex_login::RefreshTokenError;
-use codex_login::UnauthorizedRecovery;
 use codex_protocol::account::PlanType;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 use std::time::Instant;
-use tokio::sync::Semaphore;
-use tokio::time::sleep;
 use tokio::time::timeout_at;
+use auth_recovery::UnauthorizedRecoveryAction;
+use retry_pacing::CLOUD_CONFIG_BUNDLE_MAX_ATTEMPTS;
+
+// Child modules log under this module's path, so existing log filters keep matching.
+const LOG_TARGET: &str = module_path!();
 
 pub(crate) const CLOUD_CONFIG_BUNDLE_TIMEOUT: Duration = Duration::from_secs(15);
-const CLOUD_CONFIG_BUNDLE_MAX_ATTEMPTS: usize = 5;
-// A blocking validation that has already started cannot be cancelled. Keep its
-// permit until the worker exits, including after the startup observer times out.
-static BUNDLE_VALIDATION_SLOTS: Semaphore = Semaphore::const_new(2);
 
 fn timeout_error(timeout: Duration) -> CloudConfigBundleLoadError {
     CloudConfigBundleLoadError::new(
@@ -48,19 +46,6 @@ fn timeout_error(timeout: Duration) -> CloudConfigBundleLoadError {
 }
 const CLOUD_CONFIG_BUNDLE_LOAD_FAILED_MESSAGE: &str =
     "Failed to load cloud config bundle (workspace-managed policies).";
-const CLOUD_CONFIG_BUNDLE_AUTH_RECOVERY_FAILED_MESSAGE: &str = concat!(
-    "Your authentication session could not be refreshed automatically. ",
-    "Please log out and sign in again."
-);
-
-// Keep this service's retry policy without depending on the core agent harness.
-fn backoff(attempt: u64) -> Duration {
-    capped_backoff(
-        Duration::from_millis(200),
-        attempt.max(1),
-        Duration::from_secs(30),
-    )
-}
 
 fn cloud_config_eligible_auth(auth: &CodexAuth) -> bool {
     let Some(plan_type) = auth.account_plan_type() else {
@@ -83,11 +68,6 @@ fn optional_bundle(bundle: CloudConfigBundle) -> Option<CloudConfigBundle> {
     } else {
         Some(bundle)
     }
-}
-
-enum UnauthorizedRecoveryAction {
-    RetrySameAttempt,
-    RetryNextAttempt,
 }
 
 pub(crate) struct CloudConfigBundleService {
@@ -321,179 +301,4 @@ impl CloudConfigBundleService {
         Ok(())
     }
 
-    async fn validate_remote_bundle(
-        &self,
-        deadline: tokio::time::Instant,
-        progress: &mut FetchProgress,
-        bundle: CloudConfigBundle,
-    ) -> Result<CloudConfigBundle, CloudConfigBundleLoadError> {
-        progress.phase = FetchPhase::Validation;
-        self.validate_current()?;
-        let permit = BUNDLE_VALIDATION_SLOTS
-            .acquire()
-            .await
-            .unwrap_or_else(|_| unreachable!("the process-wide validation semaphore is never closed"));
-        self.check_deadline(deadline)?;
-        self.validate_current()?;
-
-        let service = self.clone();
-        let validated = tokio::task::spawn_blocking(move || {
-            let _permit = permit;
-            service.check_deadline(deadline)?;
-            service.validate_current()?;
-            validate_bundle(&bundle, &service.codex_home)?;
-            Ok(bundle)
-        })
-        .await
-        .map_err(|err| {
-            progress.failure_reason = FetchFailure::ValidationWorkerFailed;
-            CloudConfigBundleLoadError::new(
-                CloudConfigBundleLoadErrorCode::Internal,
-                None,
-                format!("cloud config bundle validation task failed: {err}"),
-            )
-        })?;
-        let bundle = validated.inspect_err(|error: &CloudConfigBundleLoadError| {
-            if error.code() == CloudConfigBundleLoadErrorCode::InvalidBundle {
-                progress.failure_reason = FetchFailure::InvalidBundle;
-            }
-        })?;
-
-        progress.phase = FetchPhase::Publication;
-        // Keep the exact auth fence, and never admit a late validation result.
-        // The loader fences publication separately.
-        self.publish_if_current(|| {
-            self.check_deadline(deadline)?;
-            Ok(bundle)
-        })?
-    }
-
-    async fn retry_after_request_failure(
-        &self,
-        attempt: usize,
-        status: RetryableFailureKind,
-    ) -> bool {
-        if attempt < CLOUD_CONFIG_BUNDLE_MAX_ATTEMPTS {
-            tracing::warn!(
-                status = ?status,
-                attempt,
-                max_attempts = CLOUD_CONFIG_BUNDLE_MAX_ATTEMPTS,
-                "Failed to fetch cloud config bundle; retrying"
-            );
-            let local_deadline = tokio::time::Instant::now() + backoff(attempt as u64);
-            let deadline = status.retry_after()
-                .map_or(local_deadline, |advice| local_deadline.max(advice.deadline()));
-            // The enclosing startup deadline remains authoritative. Advice
-            // beyond it exhausts that budget instead of causing an early retry.
-            tokio::time::sleep_until(deadline).await;
-            true
-        } else {
-            false
-        }
-    }
-
-    async fn handle_unauthorized(
-        &self,
-        (auth, auth_recovery): (&mut CodexAuth, &mut UnauthorizedRecovery),
-        rejected_revision: Option<u64>,
-        attempt: usize,
-        status_code: Option<u16>,
-        message: &str,
-        progress: &mut FetchProgress,
-    ) -> Result<UnauthorizedRecoveryAction, CloudConfigBundleLoadError> {
-        if auth_recovery.has_next() {
-            tracing::warn!(
-                attempt,
-                max_attempts = CLOUD_CONFIG_BUNDLE_MAX_ATTEMPTS,
-                "Cloud config bundle request was unauthorized; attempting auth recovery"
-            );
-            let mut owned_recovery = std::mem::replace(
-                auth_recovery,
-                self.auth_manager.unauthorized_recovery(),
-            );
-            let rejected_auth = auth.clone();
-            let (completed_recovery, recovery) = tokio::spawn(async move {
-                let result = match rejected_revision {
-                    Some(revision) => owned_recovery
-                        .next_with_auth_revision(revision, Some(&rejected_auth))
-                        .await,
-                    None => owned_recovery.next_with_auth(&rejected_auth).await,
-                };
-                (owned_recovery, result)
-            })
-            .await
-            .map_err(|error| {
-                CloudConfigBundleLoadError::new(
-                    CloudConfigBundleLoadErrorCode::Auth,
-                    status_code,
-                    format!("cloud config auth recovery task failed: {error}"),
-                )
-            })?;
-            *auth_recovery = completed_recovery;
-            match recovery {
-                Ok(_) => {
-                    let refreshed_auth = self.load_auth().await?;
-                    self.validate_current()?;
-                    let Some(refreshed_auth) = refreshed_auth else {
-                        tracing::error!(
-                            "Auth recovery succeeded but no auth is available for cloud config bundle"
-                        );
-                        progress.failure_reason = FetchFailure::AuthRecoveryMissingAuth;
-                        return Err(CloudConfigBundleLoadError::new(
-                            CloudConfigBundleLoadErrorCode::Auth,
-                            status_code,
-                            CLOUD_CONFIG_BUNDLE_AUTH_RECOVERY_FAILED_MESSAGE,
-                        ));
-                    };
-                    *auth = refreshed_auth;
-                    if !cloud_config_eligible_auth(auth) {
-                        progress.failure_reason = FetchFailure::AuthRecoveryIneligible;
-                        return Err(CloudConfigBundleLoadError::new(
-                            CloudConfigBundleLoadErrorCode::Auth,
-                            status_code,
-                            "auth recovery changed managed policy eligibility",
-                        ));
-                    }
-                    return Ok(UnauthorizedRecoveryAction::RetrySameAttempt);
-                }
-                Err(RefreshTokenError::Permanent(failed)) => {
-                    tracing::warn!(
-                        error = %failed,
-                        "Failed to recover from unauthorized cloud config bundle request"
-                    );
-                    progress.failure_reason = FetchFailure::AuthRecoveryUnrecoverable;
-                    return Err(CloudConfigBundleLoadError::new(
-                        CloudConfigBundleLoadErrorCode::Auth,
-                        status_code,
-                        failed.message,
-                    ));
-                }
-                Err(RefreshTokenError::Transient(recovery_err)) => {
-                    if attempt < CLOUD_CONFIG_BUNDLE_MAX_ATTEMPTS {
-                        tracing::warn!(
-                            error = %recovery_err,
-                            attempt,
-                            max_attempts = CLOUD_CONFIG_BUNDLE_MAX_ATTEMPTS,
-                            "Failed to recover from unauthorized cloud config bundle request; retrying"
-                        );
-                        progress.phase = FetchPhase::AuthRecoveryBackoff;
-                        sleep(backoff(attempt as u64)).await;
-                    }
-                    return Ok(UnauthorizedRecoveryAction::RetryNextAttempt);
-                }
-            }
-        }
-
-        tracing::warn!(
-            error = %message,
-            "Cloud config bundle request was unauthorized and no auth recovery is available"
-        );
-        progress.failure_reason = FetchFailure::AuthRecoveryUnavailable;
-        Err(CloudConfigBundleLoadError::new(
-            CloudConfigBundleLoadErrorCode::Auth,
-            status_code,
-            CLOUD_CONFIG_BUNDLE_AUTH_RECOVERY_FAILED_MESSAGE,
-        ))
-    }
 }
-

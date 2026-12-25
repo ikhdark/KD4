@@ -17,8 +17,12 @@ use crate::plan_store::PlanUpdateEffect;
 use crate::unified_exec::process_inventory::ProcessWaitStatus;
 
 use super::AuthoritativeWaitDisposition;
-use super::SamplingToolOutcome;
-use super::SamplingToolOutcomeKind;
+use codex_tools::ToolName;
+use codex_tools::ToolPayload;
+use crate::tool_history::SourceDependencyV1;
+use std::collections::BTreeSet;
+use super::action_identity::canonical_tool_action;
+use super::action_identity::tool_name_matches;
 
 pub(super) fn is_validation_policy_refusal(signal: Option<&Value>) -> bool {
     signal.is_some_and(|signal| signal["validation_policy_refusal"] == true)
@@ -288,8 +292,6 @@ pub(super) fn response_evidence_identity(response: &ResponseInputItem) -> Option
     }
 }
 
-
-
 pub(super) fn value_evidence_identity(value: &Value) -> Option<String> {
     serialized_evidence_identity(&canonicalize_json(value))
 }
@@ -405,4 +407,117 @@ pub(super) fn response_output_text(response: &ResponseInputItem) -> Option<Cow<'
             output.body.to_text().map(Cow::Owned)
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum SamplingToolOutcomeKind {
+    Success,
+    Yielded,
+    Unknown,
+    Failure,
+    Blocked,
+    Timeout,
+    RecoverableCancellation,
+    Skipped,
+}
+
+impl SamplingToolOutcomeKind {
+    pub(crate) const fn from_control_success(success: bool) -> Self {
+        if success { Self::Success } else { Self::Failure }
+    }
+
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Success => "success",
+            Self::Yielded => "yielded",
+            Self::Unknown => "unknown",
+            Self::Failure => "failure",
+            Self::Blocked => "blocked",
+            Self::Timeout => "timeout",
+            Self::RecoverableCancellation => "recoverable_cancellation",
+            Self::Skipped => "skipped",
+        }
+    }
+
+    // Only the transport can certify a yield. An unrecognized signal is not
+    // equivalent to an absent signal on a successful transport.
+    pub(crate) fn from_signal(value: &str) -> Self {
+        [
+            Self::Blocked,
+            Self::Timeout,
+            Self::RecoverableCancellation,
+            Self::Failure,
+            Self::Skipped,
+            Self::Success,
+        ]
+        .into_iter()
+        .find(|kind| kind.as_str() == value)
+        .unwrap_or(Self::Unknown)
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct SamplingToolOutcome {
+    pub(super) ordinal: u64,
+    pub(super) kind: SamplingToolOutcomeKind,
+    skip_disposition: Option<ToolOutputSkipDisposition>,
+    pub(super) compilation_evidence_reused: bool,
+    pub(super) plan: Option<UpdatePlanArgs>,
+    pub(super) plan_status_revision: Option<String>,
+    pub(super) review_gap: bool,
+    pub(super) quiet_code_mode_result: bool,
+    pub(super) source_evidence: Option<Value>,
+    pub(super) source_artifact_id: Option<String>,
+    pub(super) failure_fingerprint: Option<String>,
+    pub(super) failure_recovery: Option<Value>,
+    pub(super) failure_is_terminal: bool,
+    pub(super) failure_diagnosis_reused: bool,
+    /// Operation history proves an identical failure of the same operation
+    /// and input against unchanged observed state; not new failure evidence.
+    pub(super) failure_repeats_unchanged_attempt: bool,
+    pub(super) canonical_artifact_required: bool,
+    pub(super) nested_in_code_mode: bool,
+    pub(super) scoped_artifact_recovery: bool,
+    pub(super) scoped_wait_recovery: bool,
+    pub(super) code_mode_cell_id: Option<String>,
+    pub(super) wraps_nested_terminal: bool,
+    pub(super) tests_executed: bool,
+    pub(super) validation_failure_excerpt: Option<String>,
+    pub(super) command_log_capture_incomplete: bool,
+    pub(super) process_observation_progress: bool,
+    /// Per-handle observations from a settled group, never proof of collection.
+    pub(super) settled_process_wait: Vec<String>,
+    pub(super) validation_mutation_revision: Option<u64>,
+    pub(super) background_process_id: Option<u64>,
+    pub(super) observed_process_id: Option<u64>,
+    pub(super) collected_command_passed: Option<bool>,
+    /// The authoritative wait owner reported its dependency already terminal.
+    pub(super) owner_wait_terminal: bool,
+}
+
+/// Bind validation settlement to a command owner's definitive collection, never
+/// to successful status/event subscriptions, input acknowledgements or stale handles.
+pub(crate) fn validation_scope_signal(
+    tool_name: &ToolName,
+    payload: &ToolPayload,
+    signal: Option<Value>,
+    _dependencies: Option<&BTreeSet<SourceDependencyV1>>,
+    _default_cwd: &std::path::Path,
+    _environment_id: &str,
+) -> Option<Value> {
+    if !tool_name_matches(tool_name, "write_stdin") {
+        return signal;
+    }
+    let mut signal = signal?;
+    // A collection may carry the original command's public validation
+    // metadata, but cannot register a fresh launch (even across turns).
+    if let Some(fields) = signal.as_object_mut() {
+        fields.remove("command_validation");
+    }
+    if signal["collected_command_passed"].is_boolean()
+        && let Some(process_id) = canonical_tool_action(payload).value["session_id"].as_u64()
+    {
+        signal["observed_process_id"] = serde_json::json!(process_id);
+    }
+    Some(signal)
 }

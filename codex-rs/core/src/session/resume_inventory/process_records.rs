@@ -1,5 +1,10 @@
 use super::*;
 use codex_code_mode::command_outcome::ExecutionState;
+use crate::unified_exec::process_inventory::ObservationStatus;
+use serde_json::Value;
+use serde_json::json;
+use std::collections::BTreeMap;
+use std::sync::Arc;
 
 #[derive(Clone, Copy)]
 pub(super) enum DurableOrigin {
@@ -514,4 +519,18 @@ impl Session {
         }
         Some(result)
     }
+}
+
+pub(super) type ProcessHandles = std::collections::HashSet<(u32, uuid::Uuid)>;
+
+pub(in crate::session) struct DurableProcessCache {
+    source: codex_rollout::RolloutHistoryVersion,
+    dependencies: Arc<[codex_rollout::PayloadDependencyVersion]>,
+    handles: ProcessHandles,
+    records: Arc<DurableProcessRecords>,
+}
+
+pub(crate) struct DurableProcessRecords {
+    terminal_records: BTreeMap<(u32, uuid::Uuid), Value>,
+    incomplete_history: Option<String>,
 }

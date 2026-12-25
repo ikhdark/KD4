@@ -9,12 +9,12 @@ use std::path::PathBuf;
 use serde::Serialize;
 
 use crate::classification::literal_pathspec_batch;
-use crate::historical::git_diagnostic;
-use crate::historical::read_git_command;
-use crate::historical::read_git_command_with_input;
-use crate::historical::relative_git_paths;
-use crate::historical::spawn_git_read;
-use crate::historical::valid_oid;
+use crate::operations::read::git_diagnostic;
+use crate::operations::read::read_git_command;
+use crate::operations::read::read_git_command_with_input;
+use crate::git_path::relative_git_paths;
+use crate::operations::read::spawn_git_read;
+use crate::revision::valid_oid;
 use crate::inspection::MAX_INSPECTION_ENTRIES;
 use crate::inspection::bounded_warnings;
 use crate::inspection::repository_root;

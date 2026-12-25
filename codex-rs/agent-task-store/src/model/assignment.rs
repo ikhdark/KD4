@@ -1,5 +1,7 @@
 //! Assignment admission, immutable task capsules, and additive corrections.
 
+mod admission_overlap;
+
 use chrono::DateTime;
 use chrono::Utc;
 use serde::Deserialize;
@@ -8,8 +10,6 @@ use std::borrow::Cow;
 use std::collections::HashSet;
 use std::path::Path;
 
-use super::Attempt;
-use super::DependencyAdmission;
 use super::evidence::is_inspection_requirement;
 use super::evidence::required_command_argv;
 use crate::AssignmentId;
@@ -19,6 +19,12 @@ use crate::StoreError;
 use crate::StoreResult;
 use crate::normalize_repo_scopes;
 use crate::scope::repository_identity;
+pub use admission_overlap::AdmissionOverlapSummary;
+pub use admission_overlap::AdmittedAssignment;
+pub use admission_overlap::IntegrationPlan;
+pub use admission_overlap::ReadWriteDependency;
+pub use admission_overlap::TaskOverlapKind;
+pub use admission_overlap::TaskOverlapWarning;
 
 task_wire_enum! {
     #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
@@ -161,71 +167,6 @@ pub struct AssignmentDraft {
     pub prohibited_changes: Vec<crate::WriteProhibition>,
     #[serde(default)]
     pub contract_claims: Vec<String>,
-}
-
-#[doc(hidden)]
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub struct AdmissionOverlapSummary {
-    pub benign_read_overlap_count: u32,
-    pub warnings: Vec<TaskOverlapWarning>,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
-pub struct TaskOverlapWarning {
-    pub assignment_id: AssignmentId,
-    pub attempt_id: AttemptId,
-    pub task_name: Option<String>,
-    pub agent_path: Option<String>,
-    pub thread_id: Option<String>,
-    pub kind: TaskOverlapKind,
-    pub objective_matches: bool,
-    pub deliverable_overlap: bool,
-    pub contract_overlap: bool,
-    pub scope_overlap: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub existing_write_scope: Option<RepoScope>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub requested_write_scope: Option<RepoScope>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub existing_write_requested_read: Option<ReadWriteDependency>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub requested_write_existing_read: Option<ReadWriteDependency>,
-    pub next_action: &'static str,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum TaskOverlapKind {
-    PotentialDuplicate,
-    RelatedWork,
-    WriteScopeConflict,
-    ReadWriteDependency,
-    ContractOverlap,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
-pub struct ReadWriteDependency {
-    pub write_scope: RepoScope,
-    pub read_scope: RepoScope,
-}
-
-#[doc(hidden)]
-#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum IntegrationPlan {
-    #[default]
-    SingleWriter,
-    RootOwned,
-}
-
-#[doc(hidden)]
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct AdmittedAssignment {
-    pub assignment: Assignment,
-    pub attempt: Attempt,
-    pub dependency_admissions: Vec<DependencyAdmission>,
-    pub overlaps: AdmissionOverlapSummary,
-    pub integration_plan: IntegrationPlan,
 }
 
 // Admission counts acquisitions, not criterion IDs or argv spellings.
@@ -505,7 +446,6 @@ pub struct AttemptAmendment {
     pub acceptance_criteria: Option<Vec<AcceptanceCriterion>>,
     pub stop_condition: Option<String>,
 }
-
 
 /// Current specification, distinct from the immutable original assignment.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]

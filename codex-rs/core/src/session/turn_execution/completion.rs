@@ -14,7 +14,6 @@ use sha2::Sha256;
 use super::AuthoritativeWaitDisposition;
 use super::AuthoritativeWaitObservation;
 use super::AuthoritativeWaitOwnerResult;
-use super::ExplicitCompletion;
 use super::SamplingRequestSignalCollector;
 use super::SamplingRequestSignalState;
 use super::SamplingToolOutcome;
@@ -429,4 +428,42 @@ pub(super) fn delivered_agent_progress(result: &Value) -> Vec<String> {
         .filter_map(|delta| delta.get("event_id").and_then(Value::as_str))
         .map(|event_id| format!("agent_event:{event_id}"))
         .collect()
+}
+
+pub(super) struct ExplicitCompletion {
+    pub(super) ordinal: u64,
+    pub(super) message: String,
+    pub(super) text_tokens: usize,
+    pub(super) delivery_verified: bool,
+}
+
+impl SamplingRequestSignalCollector {
+    pub(crate) fn completion_evidence_key(&self) -> Option<String> {
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let evidence = state
+            .outcomes
+            .iter()
+
+            // Unrelated reads are not progress against a completion blocker.
+            // The turn owner separately keys the actual candidate and revisions.
+            .filter(|outcome| {
+                state.validation_ordinals.contains(&outcome.ordinal)
+            })
+            .map(|outcome| {
+                format!(
+                    "{:?}:{:?}:{:?}:{}:{:?}",
+                    outcome.kind,
+                    outcome.source_evidence,
+                    outcome.failure_fingerprint,
+                    outcome.tests_executed,
+                    state.evidence_items.get(&outcome.ordinal)
+                )
+            })
+            .collect::<BTreeSet<_>>();
+        (!evidence.is_empty())
+            .then(|| hex::encode(Sha256::digest(format!("{evidence:?}").as_bytes())))
+    }
 }

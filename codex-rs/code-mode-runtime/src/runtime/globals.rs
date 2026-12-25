@@ -1,16 +1,17 @@
 //! Compile immutable bootstrap scripts and install the cell's global bindings.
 
+mod bootstrap_scripts;
 mod evidence;
 mod tool_bindings;
+mod tool_metadata;
 
 use std::sync::Arc;
-use std::sync::OnceLock;
 
 use super::RuntimeState;
-use super::callbacks::clear_timeout_callback;
+use crate::runtime::timers::clear_timeout_callback;
 use super::callbacks::exit_callback;
 use super::callbacks::notify_callback;
-use super::callbacks::set_timeout_callback;
+use crate::runtime::timers::set_timeout_callback;
 use super::callbacks::yield_control_callback;
 use super::output_callbacks::console_log_callback;
 use super::output_callbacks::format_tool_result_callback;
@@ -21,154 +22,16 @@ use super::storage_callbacks::load_callback;
 use super::storage_callbacks::store_callback;
 
 use evidence::output_projections_callback;
-use tool_bindings::all_tools_callback;
+use crate::runtime::globals::tool_metadata::all_tools_callback;
 use tool_bindings::build_all_tool_names_value;
 use tool_bindings::build_tools_object;
 use tool_bindings::install_tool_aliases;
 use tool_bindings::resolve_tool_callback;
+pub(super) use bootstrap_scripts::BootstrapScript;
+pub(super) use bootstrap_scripts::PreparedHelpers;
+pub(super) use bootstrap_scripts::prepare_helpers;
 
 const CONSOLE_METHODS: &[&str] = &["log", "info", "warn", "error", "debug"];
-// An invariant script of this binary. The first isolate to compile one keeps
-// V8's code cache for the process; cell source is never compiled through it.
-pub(super) struct BootstrapScript {
-    source: &'static str,
-    label: &'static str,
-    cache: OnceLock<Option<Box<[u8]>>>,
-}
-
-impl BootstrapScript {
-    pub(super) const fn new(source: &'static str, label: &'static str) -> Self {
-        Self { source, label, cache: OnceLock::new() }
-    }
-
-    pub(super) fn prepare<'s>(&self, scope: &mut v8::PinScope<'s, '_>) -> Result<v8::Local<'s, v8::Script>, String> {
-        use v8::script_compiler::{self, CachedData, CompileOptions, NoCacheReason, Source};
-
-        let source = v8::String::new(scope, self.source)
-            .ok_or_else(|| format!("failed to allocate {}", self.label))?;
-        let script = if let Some(Some(cache)) = self.cache.get() {
-            // V8 validates these bytes against the exact source and can fall
-            // back to compiling the source if it rejects the cache.
-            script_compiler::compile(
-                scope,
-                &mut Source::new_with_cached_data(source, None, CachedData::new(cache)),
-                CompileOptions::ConsumeCodeCache,
-                NoCacheReason::NoReason,
-            )
-        } else {
-            v8::Script::compile(scope, source, None)
-        }
-        .ok_or_else(|| format!("failed to compile {}", self.label))?;
-        // Only immutable code data is shared between isolates. Do not hold
-        // other startups waiting for a compiler or cache producer.
-        if self.cache.get().is_none() {
-            let cache = script.get_unbound_script(scope).create_code_cache()
-                .map(|data| data.to_vec().into_boxed_slice());
-            let _ = self.cache.set(cache);
-        }
-        Ok(script)
-    }
-}
-
-static TEXT_ENCODING: BootstrapScript =
-    BootstrapScript::new(include_str!("globals/text_encoding.js"), "text encoding helpers");
-static AGGREGATES: BootstrapScript =
-    BootstrapScript::new(include_str!("globals/promise_aggregates.js"), "promise aggregate provenance");
-static GRAPH: BootstrapScript = BootstrapScript::new(
-    concat!(
-        "((classifyCommandExit, statuses) => {\n",
-        "const {BatchStatus, ExecutionState, ExecShutdownStatus, GroupWaitMode, SelectionStatus} = statuses;\n",
-        include_str!("selection.js"), "\n",
-        include_str!("globals/command_facts.js"), "\n",
-        include_str!("globals/graph/dependency_graph.js"), "\n",
-        include_str!("globals/graph/decision_frontier.js"), "\n",
-        "return { closedCommand, commandNeedsDecision, shutdownConfirmed, expectedNonzeroExit };\n})",
-    ),
-    "dependency graph helper",
-);
-// The domain folders below share one closure. Keep the include order and
-// separators stable: installers share bindings and V8 caches the combined source.
-static ORCHESTRATION: BootstrapScript = BootstrapScript::new(
-    concat!(
-        "((registerSearchProjection, registerCommandEvidence, observeHelper, readFileFullSnapshot, canAdmitCallback, expiredSearchKeys, snapshotBytes, undoubledRegex, resolveNativeTool, commandFacts, statuses) => {\n",
-        "const {BatchStatus, ExecutionState, PatchChangeKind, PatchOutcome, RetrievalAvailability, StepStatus, ToolDispatchState, ToolEffectsState, ToolExecutionState, ToolFailureCode} = statuses;\n",
-        "const {ContinuationStopReason, FeatureStatus, HistoricalAuthenticity: Authenticity} = statuses;\n",
-        "const {CommandReturnMarginMs: returnMarginMs, DependencyCoverage, ExecObservationReason, ValidationReceiptStatus} = statuses;\n",
-        include_str!("selection.js"), "\n",
-        include_str!("globals/orchestration/discovery.js"), "\n",
-        include_str!("globals/orchestration/search/search_pagination.js"), "\n",
-        include_str!("globals/orchestration/sources/batch_workflows.js"), "\n",
-        include_str!("globals/orchestration/files/guarded_line.js"), "\n",
-        include_str!("globals/orchestration/output/output_recovery.js"), "\n",
-        include_str!("globals/orchestration/sources/source_lines.js"), "\n",
-        include_str!("globals/orchestration/output/output_selection.js"), "\n",
-        include_str!("globals/orchestration/output/recovery_directory.js"), "\n",
-        include_str!("globals/orchestration/sources/structured_reads.js"), "\n",
-        include_str!("globals/orchestration/sources/file_reads.js"), "\n",
-        include_str!("globals/orchestration/files/range_order.js"), "\n",
-        include_str!("globals/orchestration/sources/source_batch.js"), "\n",
-        include_str!("globals/orchestration/sources/source_compose.js"), "\n",
-        include_str!("globals/orchestration/sources/line_pattern.js"), "\n",
-        include_str!("globals/orchestration/sources/source_focus.js"), "\n",
-        include_str!("globals/orchestration/sources/source_view.js"), "\n",
-        include_str!("globals/orchestration/sources/source_window_display.js"), "\n",
-        include_str!("globals/orchestration/sources/range_pins.js"), "\n",
-        include_str!("globals/orchestration/search/search_files.js"), "\n",
-        include_str!("globals/orchestration/search/search_literals.js"), "\n",
-        include_str!("globals/orchestration/search/search_hydration.js"), "\n",
-        include_str!("globals/orchestration/commands/command_collection.js"), "\n",
-        include_str!("globals/orchestration/commands/command_packets.js"), "\n",
-        include_str!("globals/orchestration/orchestration.js"), "\n",
-        include_str!("globals/orchestration/sources/source_retrieval.js"), "\n",
-        include_str!("globals/orchestration/sources/rust_diagnostics.js"), "\n",
-        include_str!("../../../verification/src/runtime/workload.js"), "\n",
-        include_str!("globals/orchestration/prototypes.js"), "\n",
-        include_str!("globals/orchestration/files/patch_plans.js"), "\n",
-        include_str!("globals/orchestration/files/patch_drafts.js"), "\n",
-        include_str!("globals/orchestration/files/file_bytes.js"), "\n",
-        include_str!("globals/orchestration/files/patch_preview.js"), "\n",
-        include_str!("globals/orchestration/files/diff_history.js"), "\n",
-        include_str!("globals/orchestration/files/patch_hunks.js"), "\n",
-        include_str!("globals/orchestration/files/scratch_files.js"), "\n",
-        include_str!("globals/orchestration/files/patch_review.js"), "\n",
-        include_str!("globals/orchestration/files/review_pagination.js"), "\n",
-        include_str!("globals/orchestration/files/verified_files.js"), "\n",
-        include_str!("globals/orchestration/files/compensated_replace.js"), "\n",
-        include_str!("globals/orchestration/files/json_files.js"), "\n",
-        include_str!("globals/orchestration/files/file_workflows.js"), "\n",
-        include_str!("globals/orchestration/context_evidence.js"), "\n",
-        include_str!("globals/orchestration/commands/command_workflows.js"), "\n",
-        include_str!("globals/orchestration/engineering_diff.js"), "\n",
-        include_str!("globals/orchestration/diagnostic_inputs.js"), "\n",
-        include_str!("globals/orchestration/evidence_values.js"), "\n",
-        "})",
-    ),
-    "orchestration helpers",
-);
-
-
-// Prepared on the one-use isolate's thread beside the output projector. The
-// scripts are only run after admission, when cell-specific globals are bound.
-pub(super) struct PreparedHelpers<'s> {
-    statuses: v8::Local<'s, v8::Value>,
-    text_encoding: v8::Local<'s, v8::Script>,
-    aggregates: v8::Local<'s, v8::Script>,
-    graph: v8::Local<'s, v8::Script>,
-    orchestration: v8::Local<'s, v8::Script>,
-}
-
-pub(super) fn prepare_helpers<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    statuses: v8::Local<'s, v8::Value>,
-) -> Result<PreparedHelpers<'s>, String> {
-    Ok(PreparedHelpers {
-        statuses,
-        text_encoding: TEXT_ENCODING.prepare(scope)?,
-        aggregates: AGGREGATES.prepare(scope)?,
-        graph: GRAPH.prepare(scope)?,
-        orchestration: ORCHESTRATION.prepare(scope)?,
-    })
-}
 
 pub(super) fn install_globals<'s>(
     scope: &mut v8::PinScope<'s, '_>,

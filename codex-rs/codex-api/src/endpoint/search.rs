@@ -1,7 +1,7 @@
 use crate::auth::SharedAuthProvider;
 use crate::endpoint::session::SEARCH_REPLAY_STOPPED;
 use crate::endpoint::session::EndpointSession;
-use crate::endpoint::session::process_json_response;
+use crate::endpoint::json_jobs::process_json_response;
 use crate::endpoint::session::search_deadline_before_dispatch;
 use crate::error::ApiError;
 use crate::provider::Provider;

@@ -6,17 +6,17 @@ use std::path::PathBuf;
 
 use serde::Serialize;
 
-use crate::historical::disabled_filter_config;
-use crate::historical::git_diagnostic;
-use crate::historical::read_git;
-use crate::historical::read_git_command;
-use crate::historical::read_git_command_with;
-use crate::historical::read_git_lossy;
-use crate::historical::relative_git_path;
-use crate::historical::resolve_read_revision;
-use crate::historical::spawn_git_read;
-use crate::historical::strip_git_line_ending;
-use crate::historical::valid_oid;
+use crate::filter_config::disabled_filter_config;
+use crate::operations::read::git_diagnostic;
+use crate::operations::read::read_git;
+use crate::operations::read::read_git_command;
+use crate::operations::read::read_git_command_with;
+use crate::operations::read::read_git_lossy;
+use crate::git_path::relative_git_path;
+use crate::revision::resolve_read_revision;
+use crate::operations::read::spawn_git_read;
+use crate::operations::read::strip_git_line_ending;
+use crate::revision::valid_oid;
 use crate::inspection::repository_root;
 use crate::operations::GitCommandControl;
 

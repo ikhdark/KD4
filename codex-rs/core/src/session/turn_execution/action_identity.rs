@@ -11,9 +11,6 @@ use codex_command_analysis::command_shape::CommandInvocation;
 use crate::validation::ValidationClassification;
 use crate::validation::classify_validation;
 
-use super::StructuredActionClass;
-use super::StructuredActionIdentity;
-
 #[derive(Clone, Copy, Eq, PartialEq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 enum ActionKind {
@@ -63,7 +60,6 @@ pub(super) fn canonical_tool_action(payload: &ToolPayload) -> CanonicalToolActio
     }
 }
 
-
 pub(super) fn deterministic_action_identity(
     tool_name: &ToolName,
     action: &CanonicalToolAction,
@@ -81,7 +77,6 @@ pub(super) fn deterministic_action_identity(
     let action_class = serde_json::to_string(tool_name).ok()?;
     Some(format!("{action_class}\n{arguments}"))
 }
-
 
 pub(super) fn structured_action_identity_from_canonical(
     tool_name: &ToolName,
@@ -180,7 +175,6 @@ fn command_invocation(tool_name: &ToolName, arguments: &Value) -> Option<Command
     .ok()
 }
 
-
 pub(super) fn validation_status_from_arguments(tool_name: &ToolName, arguments: &Value) -> bool {
     let Some(invocation) = command_invocation(tool_name, arguments) else {
         return false;
@@ -194,7 +188,6 @@ pub(super) fn validation_status_from_arguments(tool_name: &ToolName, arguments: 
 pub(super) fn is_wait_tool(tool_name: &ToolName) -> bool {
     tool_name_matches(tool_name, "wait")
 }
-
 
 fn source_invocation_class_from_canonical(
     tool_name: &ToolName,
@@ -332,4 +325,19 @@ fn classify_read_only_evidence_program(program: &str, args: &[&str]) -> Structur
 
 pub(super) fn tool_name_matches(tool_name: &ToolName, candidate: &str) -> bool {
     tool_name.namespace.is_none() && tool_name.name == candidate
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum StructuredActionClass {
+    BroadSource,
+    PreciseSource,
+    InvalidArguments,
+    Other,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct StructuredActionIdentity {
+    pub(super) identity: String,
+    pub(super) evidence_identity: String,
+    pub(super) class: StructuredActionClass,
 }

@@ -1,4 +1,8 @@
+//! Launching a typed child agent from consumed capacity.
+
+mod cleanup;
 mod cold_load;
+mod reservation;
 
 use super::*;
 use crate::session::PendingDelegation;
@@ -7,178 +11,35 @@ use crate::context::TaskCapsuleFragment;
 use codex_agent_task_store::AgentTaskBindingDraft;
 use codex_extension_api::ExtensionDataInit;
 use codex_turn_timing::CausalAgentKind;
+use codex_protocol::AgentPath;
+use codex_protocol::ThreadId;
+use codex_protocol::error::Result as CodexResult;
+use codex_protocol::protocol::SessionSource;
+use codex_protocol::protocol::SubAgentSource;
+use crate::agent::registry::AgentMetadata;
+use crate::config::Config;
+use crate::environment_selection::TurnEnvironmentSnapshot;
+use crate::thread_manager::ThreadManagerState;
+use std::collections::HashMap;
+use std::sync::Arc;
+use super::AgentControl;
+use super::spawn;
+use tokio::sync::watch;
+use tracing::warn;
+pub(crate) use reservation::ConsumedTypedSpawn;
+pub(crate) use reservation::PreparedTypedSpawn;
+use cleanup::PendingSpawnCleanup;
+use cleanup::PendingSpawnCleanupAction;
+use cleanup::PendingSpawnCleanupAdmission;
+
+// Child modules log under this module's path, so existing log filters keep matching.
+const LOG_TARGET: &str = module_path!();
 
 const AGENT_NAMES: &str = include_str!("../agent_names.txt");
 
 struct SpawnAgentThreadInheritance {
     environments: Option<TurnEnvironmentSnapshot>,
     exec_policy: Option<Arc<crate::exec_policy::ExecPolicyManager>>,
-}
-
-/// Logical capacity reserved before a durable typed assignment is prepared.
-///
-/// Each field is an RAII token backed by bounded in-memory state. No registry,
-/// capacity, workspace, or database lock is retained while this value crosses
-/// asynchronous worktree or task-store preparation. Dropping an unconsumed value
-/// releases every reservation exactly once.
-pub(crate) struct PreparedTypedSpawn {
-    reservation: crate::agent::registry::SpawnReservation,
-    session_source: SessionSource,
-    agent_metadata: AgentMetadata,
-    residency_slot: super::residency::V2ResidencySlot,
-    cleanup_admission: PendingSpawnCleanupAdmission,
-}
-
-impl std::fmt::Debug for PreparedTypedSpawn {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str("PreparedTypedSpawn { .. }")
-    }
-}
-
-/// Revalidated logical capacity consumed immediately before durable assignment creation.
-pub(crate) struct ConsumedTypedSpawn(PreparedTypedSpawn);
-
-impl PreparedTypedSpawn {
-    fn consume(
-        self,
-        requested_source: &SessionSource,
-        parent_thread_id: Option<ThreadId>,
-    ) -> CodexResult<ConsumedTypedSpawn> {
-        if !typed_spawn_sources_match(&self.session_source, requested_source) {
-            return Err(CodexErr::InvalidRequest(
-                "prepared typed spawn no longer matches the requested source".to_string(),
-            ));
-        }
-        if !matches!(requested_source,
-            SessionSource::SubAgent(SubAgentSource::ThreadSpawn { parent_thread_id: source_parent, .. })
-                if Some(*source_parent) == parent_thread_id)
-        {
-            return Err(CodexErr::InvalidRequest(
-                "prepared typed spawn parent does not match the requested parent".to_string(),
-            ));
-        }
-        Ok(ConsumedTypedSpawn(self))
-    }
-}
-
-fn typed_spawn_sources_match(prepared: &SessionSource, requested: &SessionSource) -> bool {
-    match (prepared, requested) {
-        (
-            SessionSource::SubAgent(SubAgentSource::ThreadSpawn {
-                parent_thread_id: prepared_parent,
-                depth: prepared_depth,
-                agent_path: prepared_path,
-                agent_role: prepared_role,
-                ..
-            }),
-            SessionSource::SubAgent(SubAgentSource::ThreadSpawn {
-                parent_thread_id: requested_parent,
-                depth: requested_depth,
-                agent_path: requested_path,
-                agent_role: requested_role,
-                ..
-            }),
-        ) => {
-            prepared_parent == requested_parent
-                && prepared_depth == requested_depth
-                && prepared_path == requested_path
-                && prepared_role == requested_role
-        }
-        _ => false,
-    }
-}
-
-// Before publication, capacity belongs to the created child even when its caller
-// is cancelled. Foreground rollback and loop termination can finish before the
-// accepted session owners drain.
-struct PendingSpawnCapacity {
-    reservation: Option<crate::agent::registry::SpawnReservation>,
-    residency_slot: Option<super::residency::V2ResidencySlot>,
-}
-
-// Bound process-wide custody, including admitted spawns that have not yet
-// exposed a child, queued rollback, and cleanup still waiting for retirement.
-const MAX_ADMITTED_SPAWN_CLEANUPS: usize = 64;
-static SPAWN_CLEANUP_ADMISSION: tokio::sync::Semaphore =
-    tokio::sync::Semaphore::const_new(MAX_ADMITTED_SPAWN_CLEANUPS);
-static SPAWN_CLEANUP_ROLLBACKS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(32);
-static SPAWN_CLEANUP_RUNTIME: std::sync::Mutex<Option<tokio::runtime::Handle>> =
-    std::sync::Mutex::new(None);
-
-struct PendingSpawnCleanupAdmission {
-    runtime: tokio::runtime::Handle,
-    permit: tokio::sync::SemaphorePermit<'static>,
-}
-
-impl PendingSpawnCleanupAdmission {
-    fn try_reserve() -> CodexResult<Self> {
-        let permit = SPAWN_CLEANUP_ADMISSION.try_acquire().map_err(|_| {
-            CodexErr::InvalidRequest(format!(
-                "agent cleanup capacity is full ({MAX_ADMITTED_SPAWN_CLEANUPS} admitted); wait for an existing cleanup to retire"
-            ))
-        })?;
-        let mut runtime = SPAWN_CLEANUP_RUNTIME
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let runtime = match runtime.as_ref() {
-            Some(handle) => handle.clone(),
-            None => {
-                let handle = start_pending_spawn_cleanup_runtime()?;
-                *runtime = Some(handle.clone());
-                handle
-            }
-        };
-        Ok(Self { runtime, permit })
-    }
-}
-
-fn start_pending_spawn_cleanup_runtime() -> CodexResult<tokio::runtime::Handle> {
-    let (ready_sender, ready_receiver) = std::sync::mpsc::sync_channel(1);
-    std::thread::Builder::new()
-        .name("codex-spawn-cleanup".to_string())
-        .spawn(move || {
-            let runtime = match tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-            {
-                Ok(runtime) => runtime,
-                Err(error) => {
-                    let _ = ready_sender.send(Err(error));
-                    return;
-                }
-            };
-            if ready_sender.send(Ok(runtime.handle().clone())).is_ok() {
-                // Process-owned, not tied to the runtime that admitted the child.
-                // Keep driving drains and closing-guard tasks even when idle.
-                runtime.block_on(std::future::pending::<()>());
-            }
-        })
-        .map_err(|error| CodexErr::Fatal(format!("failed to start agent spawn cleanup: {error}")))?;
-    ready_receiver
-        .recv()
-        .map_err(|error| CodexErr::Fatal(format!("spawn cleanup startup was interrupted: {error}")))?
-        .map_err(|error| CodexErr::Fatal(format!("failed to create spawn cleanup runtime: {error}")))
-}
-
-struct PendingSpawnCleanup {
-    control: AgentControl,
-    child_thread: Arc<crate::CodexThread>,
-    child_thread_id: ThreadId,
-    admission: Option<PendingSpawnCleanupAdmission>,
-    capacity: PendingSpawnCapacity,
-    pre_submission: Option<PendingDelegation>,
-}
-
-struct PendingSpawnCleanupJob {
-    control: AgentControl,
-    child_thread: Arc<crate::CodexThread>,
-    child_thread_id: ThreadId,
-    runtime: tokio::runtime::Handle,
-    rollback_pending: bool,
-    release_logical_identity: bool,
-    pre_submission: Option<PendingDelegation>,
-    _capacity: PendingSpawnCapacity,
-    _permit: tokio::sync::SemaphorePermit<'static>,
 }
 
 // Only a confirmed refusal of the initial UserInput can release parent
@@ -203,175 +64,6 @@ impl TypedSpawnFailure {
     }
 }
 
-enum PendingSpawnCleanupAction {
-    Rollback {
-        error: Box<CodexErr>,
-        result: Option<tokio::sync::oneshot::Sender<TypedSpawnFailure>>,
-    },
-    ConfirmDetach,
-}
-
-// The process-owned runtime carries the admitted charge through positive
-// retirement. Even an unwound observer hands the exact job back to that owner.
-struct PendingSpawnCleanupCustody(Option<PendingSpawnCleanupJob>);
-
-impl Drop for PendingSpawnCleanupCustody {
-    fn drop(&mut self) {
-        if let Some(job) = self.0.take() {
-            let runtime = job.runtime.clone();
-            let action = if job.rollback_pending {
-                PendingSpawnCleanupAction::Rollback { error: Box::new(CodexErr::TurnAborted), result: None }
-            } else {
-                PendingSpawnCleanupAction::ConfirmDetach
-            };
-            runtime.spawn(Box::pin(Self(Some(job)).run(action)));
-        }
-    }
-}
-
-impl PendingSpawnCleanupCustody {
-    async fn run(mut self, action: PendingSpawnCleanupAction) {
-        let Some(job) = self.0.as_mut() else {
-            return;
-        };
-        if let PendingSpawnCleanupAction::Rollback { error, result } = action {
-            let Ok(rollback) = SPAWN_CLEANUP_ROLLBACKS.acquire().await else {
-                return;
-            };
-            let cleanup = match job.control.upgrade() {
-                Ok(state) => job.control
-                    .rollback_current_agent_tree(&state, job.child_thread_id, &job.child_thread)
-                    .await,
-                Err(error) => Err(error),
-            };
-            job.rollback_pending = false;
-            drop(rollback);
-            // The caller may have been cancelled after binding. A successful
-            // rollback proves refusal only while the job owns pre-enqueue custody.
-            let failure = match cleanup {
-                Ok(()) => {
-                    if let Some(coverage) = job.pre_submission.take()
-                        && let Err(error) = coverage.refused().await
-                    {
-                        warn!(%error, "could not settle rolled-back spawn coverage");
-                    }
-                    TypedSpawnFailure::NotSubmitted(*error)
-                }
-                Err(cleanup) => TypedSpawnFailure::Unconfirmed(CodexErr::Fatal(format!(
-                    "initial submission to spawned agent {} failed ({error}); cleanup was incomplete: {cleanup}",
-                    job.child_thread_id,
-                ))),
-            };
-            drop(job.pre_submission.take());
-            if let Some(result) = result {
-                let _ = result.send(failure);
-            } else if let TypedSpawnFailure::Unconfirmed(error) = failure {
-                warn!(child_thread_id = %job.child_thread_id, %error, "cancelled agent spawn cleanup was incomplete");
-            }
-        }
-        let mut delay = std::time::Duration::from_secs(1);
-        loop {
-            let retirement = async {
-                let receipt = job.child_thread.retire_stopped_generation().await?;
-                AgentControl::confirm_stopped_v2_residency(&job.child_thread)?;
-                if job.release_logical_identity && let Ok(state) = job.control.upgrade() {
-                    state.remove_stopped_thread_if_same(
-                        job.child_thread_id,
-                        &job.child_thread,
-                        &receipt,
-                        || job.control.state.release_spawned_thread(job.child_thread_id),
-                    ).await?;
-                }
-                CodexResult::Ok(())
-            }.await;
-            match retirement {
-                Ok(()) => break,
-                Err(error) => {
-                    warn!(child_thread_id = %job.child_thread_id, %error,
-                        "pending agent spawn retirement remains unconfirmed; custody retained for retry");
-                    tokio::time::sleep(delay).await;
-                    delay = (delay * 2).min(std::time::Duration::from_secs(30));
-                }
-            }
-        }
-        drop(self.0.take());
-    }
-}
-
-impl PendingSpawnCleanup {
-    fn new(
-        control: AgentControl,
-        child_thread: Arc<crate::CodexThread>,
-        child_thread_id: ThreadId,
-        reservation: Option<crate::agent::registry::SpawnReservation>,
-        residency_slot: super::residency::V2ResidencySlot,
-        admission: PendingSpawnCleanupAdmission,
-    ) -> Self {
-        Self {
-            pre_submission: None,
-            control,
-            child_thread,
-            child_thread_id,
-            admission: Some(admission),
-            capacity: PendingSpawnCapacity {
-                reservation,
-                residency_slot: Some(residency_slot),
-            },
-        }
-    }
-
-    async fn rollback(mut self, error: CodexErr) -> TypedSpawnFailure {
-        let (result, completion) = tokio::sync::oneshot::channel();
-        self.dispatch(PendingSpawnCleanupAction::Rollback {
-            error: Box::new(error),
-            result: Some(result),
-        });
-        completion.await.unwrap_or_else(|error| {
-            TypedSpawnFailure::Unconfirmed(CodexErr::Fatal(format!(
-                "spawn rollback for {} did not report its result: {error}",
-                self.child_thread_id,
-            )))
-        })
-    }
-
-    fn dispatch(&mut self, action: PendingSpawnCleanupAction) {
-        let Some(PendingSpawnCleanupAdmission { runtime, permit }) = self.admission.take() else {
-            return;
-        };
-        let rollback_pending = matches!(action, PendingSpawnCleanupAction::Rollback { .. });
-        let custody = PendingSpawnCleanupCustody(Some(PendingSpawnCleanupJob {
-            control: self.control.clone(),
-            child_thread: Arc::clone(&self.child_thread),
-            child_thread_id: self.child_thread_id,
-            runtime: runtime.clone(),
-            rollback_pending,
-            release_logical_identity: rollback_pending,
-            pre_submission: self.pre_submission.take(),
-            _capacity: PendingSpawnCapacity {
-                reservation: self.capacity.reservation.take(),
-                residency_slot: self.capacity.residency_slot.take(),
-            },
-            _permit: permit,
-        }));
-        // Spawn uses the process-owned runtime and does not depend on the
-        // caller's runtime during Drop. Every submitted future is precharged.
-        runtime.spawn(Box::pin(custody.run(action)));
-    }
-
-    fn disarm(&mut self) {
-        self.admission = None;
-    }
-}
-
-impl Drop for PendingSpawnCleanup {
-    fn drop(&mut self) {
-        self.dispatch(PendingSpawnCleanupAction::Rollback {
-            error: Box::new(CodexErr::TurnAborted),
-            result: None,
-        });
-    }
-}
-
 pub(super) fn default_agent_nickname_list() -> Vec<&'static str> {
     AGENT_NAMES
         .lines()
@@ -381,88 +73,6 @@ pub(super) fn default_agent_nickname_list() -> Vec<&'static str> {
 }
 
 impl AgentControl {
-    /// Reserves all bounded logical capacity needed by a typed spawn before any durable
-    /// assignment is created.
-    pub(crate) async fn prepare_typed_spawn(
-        &self,
-        session_source: SessionSource,
-        parent_thread_id: Option<ThreadId>,
-    ) -> CodexResult<PreparedTypedSpawn> {
-        let SessionSource::SubAgent(SubAgentSource::ThreadSpawn {
-            parent_thread_id: source_parent_thread_id,
-            depth,
-            agent_path,
-            agent_role,
-            ..
-        }) = session_source
-        else {
-            return Err(CodexErr::InvalidRequest(
-                "typed assignments require a thread-spawn session source".to_string(),
-            ));
-        };
-        if agent_role.is_some() {
-            return Err(CodexErr::InvalidRequest(
-                "new typed assignments do not accept an agent role".to_string(),
-            ));
-        }
-        if parent_thread_id != Some(source_parent_thread_id) {
-            return Err(CodexErr::InvalidRequest(
-                "typed spawn parent changed during admission".to_string(),
-            ));
-        }
-        let requested_source = SessionSource::SubAgent(SubAgentSource::ThreadSpawn {
-            parent_thread_id: source_parent_thread_id,
-            depth,
-            agent_path,
-            agent_nickname: None,
-            agent_role: None,
-        });
-        let state = self.upgrade()?;
-        let cleanup_admission = PendingSpawnCleanupAdmission::try_reserve()?;
-        self.check_execution_capacity(&requested_source)?;
-        // V2 residency owns the configured resident limit. The registry token still reserves
-        // identity/path state, but must not apply that same bound a second time.
-        let mut reservation = self.state.reserve_spawn();
-        let (prepared_source, agent_metadata) = match requested_source {
-            SessionSource::SubAgent(SubAgentSource::ThreadSpawn {
-                parent_thread_id,
-                depth,
-                agent_path,
-                ..
-            }) => self.prepare_thread_spawn(
-                &mut reservation,
-                parent_thread_id,
-                depth,
-                agent_path,
-                /*preferred_agent_nickname*/ None,
-            )?,
-            _ => unreachable!("requested source was validated above"),
-        };
-        let residency_slot = self
-            .reserve_v2_residency_slot(&state, /*protected_thread_id*/ None)
-            .await?;
-        Ok(PreparedTypedSpawn {
-            reservation,
-            session_source: prepared_source,
-            agent_metadata,
-            residency_slot,
-            cleanup_admission,
-        })
-    }
-
-    /// Atomically consumes and revalidates a prepared typed reservation immediately before the
-    /// caller creates its durable assignment. The consumed value continues to own every logical
-    /// capacity token until thread retention succeeds or the operation unwinds.
-    pub(crate) fn consume_prepared_typed_spawn(
-        &self,
-        prepared: PreparedTypedSpawn,
-        session_source: &SessionSource,
-        parent_thread_id: Option<ThreadId>,
-    ) -> CodexResult<ConsumedTypedSpawn> {
-        let _manager = self.upgrade()?;
-        prepared.consume(session_source, parent_thread_id)
-    }
-
 
     pub(crate) async fn spawn_agent_with_prepared_typed_task_capsule(
         &self,
@@ -744,4 +354,93 @@ impl AgentControl {
         })
     }
 
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct SpawnAgentOptions {
+    pub(crate) parent_turn_id: Option<String>,
+    pub(crate) captured_environments: Option<TurnEnvironmentSnapshot>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct LiveAgent {
+    pub(crate) thread_id: ThreadId,
+    pub(crate) metadata: AgentMetadata,
+}
+
+impl AgentControl {
+    pub(super) fn prepare_thread_spawn(
+        &self,
+        reservation: &mut crate::agent::registry::SpawnReservation,
+        parent_thread_id: ThreadId,
+        depth: i32,
+        agent_path: Option<AgentPath>,
+        preferred_agent_nickname: Option<String>,
+    ) -> CodexResult<(SessionSource, AgentMetadata)> {
+        if depth == 1 {
+            self.state.register_root_thread(parent_thread_id);
+        }
+        reservation.reserve_parent_thread(parent_thread_id)?;
+        if let Some(agent_path) = agent_path.as_ref() {
+            reservation.reserve_agent_path(agent_path)?;
+        }
+        let candidate_names = if preferred_agent_nickname.is_some() {
+            Vec::new()
+        } else {
+            spawn::default_agent_nickname_list()
+        };
+        let agent_nickname = Some(reservation.reserve_agent_nickname_with_preference(
+            &candidate_names,
+            preferred_agent_nickname.as_deref(),
+        )?);
+        let session_source = SessionSource::SubAgent(SubAgentSource::ThreadSpawn {
+            parent_thread_id,
+            depth,
+            agent_path: agent_path.clone(),
+            agent_nickname: agent_nickname.clone(),
+            agent_role: None,
+        });
+        let agent_metadata = AgentMetadata {
+            agent_id: None,
+            agent_path,
+            agent_nickname,
+            agent_role: None,
+            last_task_message: None,
+        };
+        Ok((session_source, agent_metadata))
+    }
+
+    pub(super) async fn inherited_environments_for_parent(
+        &self,
+        state: &Arc<ThreadManagerState>,
+        parent_thread_id: ThreadId,
+    ) -> Option<TurnEnvironmentSnapshot> {
+        let parent_thread = state.get_thread(parent_thread_id).await.ok()?;
+        Some(
+            parent_thread
+                .codex
+                .session
+                .services
+                .turn_environments
+                .snapshot()
+                .await,
+        )
+    }
+
+    pub(super) async fn inherited_exec_policy_for_parent(
+        &self,
+        state: &Arc<ThreadManagerState>,
+        parent_thread_id: ThreadId,
+        child_config: &Config,
+    ) -> Option<Arc<crate::exec_policy::ExecPolicyManager>> {
+        let parent_thread = state.get_thread(parent_thread_id).await.ok()?;
+        let parent_config = parent_thread.codex.session.get_config().await;
+        if !crate::exec_policy::child_uses_parent_exec_policy(&parent_config, child_config) {
+            return None;
+        }
+
+        Some(Arc::clone(
+            &parent_thread.codex.session.services.exec_policy,
+        ))
+    }
 }

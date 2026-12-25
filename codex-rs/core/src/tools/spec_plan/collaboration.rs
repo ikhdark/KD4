@@ -33,8 +33,8 @@ use std::sync::Arc;
 use tracing::instrument;
 
 use super::CoreToolPlanContext;
-use super::active_collaboration_namespace;
 use super::PlannedTools;
+use tracing::warn;
 
 const MULTI_AGENT_V2_NAMESPACE_DESCRIPTION: &str = "Tools for spawning and managing sub-agents.";
 
@@ -269,4 +269,14 @@ impl CoreToolRuntime for MultiAgentV2NamespaceOverride {
     fn matches_kind(&self, payload: &crate::tools::context::ToolPayload) -> bool {
         self.handler.matches_kind(payload)
     }
+}
+
+pub(crate) fn active_collaboration_namespace(
+    turn_context: &TurnContext,
+    agent_surface_stage: AgentSurfaceStage,
+) -> Option<&str> {
+    if agent_surface_stage == AgentSurfaceStage::Prohibited {
+        return None;
+    }
+    turn_context.config.multi_agent_v2.tool_namespace.as_deref()
 }

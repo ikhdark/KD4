@@ -32,7 +32,7 @@ fn minimum_routine_reclaim(limit: i64) -> i64 {
 /// Whether this window will soon need a summary: little room is left, and all
 /// that retirement could free is under one and a half times what it must
 /// reclaim. The margin covers results that become retirable on the way there.
-pub(in crate::session::turn) async fn summary_is_coming(
+pub(in crate::session) async fn summary_is_coming(
     sess: &Session,
     status: &context_window::ContextWindowTokenStatus,
 ) -> bool {

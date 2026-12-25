@@ -1,18 +1,23 @@
 //! Coordinate patch admission, retry ownership and execution in the selected environment.
+mod conflict;
 pub(super) mod execution;
+mod literal_review;
 pub(crate) mod operations;
 pub(super) mod policy;
+mod preview;
+mod pinned_upstream;
+mod publication;
 pub(crate) mod retries;
+mod workspace_admission;
 
 const APPLY_PATCH_TRACE_TARGET: &str = module_path!();
 
 use execution::run_owned_patch;
 use policy::effective_patch_permissions;
-use policy::refuse_test_creation;
-pub(crate) use policy::publication_refusal;
+use crate::tools::handlers::apply_patch::publication::refuse_test_creation;
+pub(crate) use crate::tools::handlers::apply_patch::publication::publication_refusal;
 
 use std::collections::BTreeSet;
-use std::collections::HashMap;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -20,9 +25,6 @@ use std::sync::Arc;
 use crate::FunctionCallError;
 use crate::apply_patch;
 use crate::apply_patch::convert_apply_patch_to_protocol;
-use crate::session::session::Session;
-use crate::session::turn_context::TurnEnvironment;
-use crate::tool_history::EvidenceAttribution;
 use crate::tools::context::ApplyPatchToolOutput;
 use crate::tools::context::ToolInvocation;
 use crate::tools::context::ToolPayload;
@@ -41,129 +43,21 @@ use crate::tools::runtimes::apply_patch::ApplyPatchRequest;
 use crate::tools::runtimes::apply_patch::ApplyPatchRuntime;
 use crate::tools::sandboxing::ToolCtx;
 use codex_apply_patch::Hunk;
-use codex_protocol::protocol::Event;
-use codex_protocol::protocol::EventMsg;
-use codex_protocol::protocol::FileChange;
-use codex_protocol::protocol::PatchApplyUpdatedEvent;
-use codex_protocol::tool_failure::ToolFailure;
-use codex_protocol::tool_failure::ToolFailureCode;
 use codex_tools::ToolName;
 use codex_tools::ToolSpec;
-use codex_utils_path_uri::PathUri;
+pub(super) use preview::PatchPreview;
+use conflict::read_snapshot_note;
+use preview::convert_apply_patch_hunks_to_protocol;
+use workspace_admission::PATCH_WORKSPACE_CANCELLED;
+use workspace_admission::PatchWorkspaceWaitError;
+use workspace_admission::acquire_patch_workspace;
+use workspace_admission::native_addition_paths;
+use workspace_admission::patch_workspace_cancelled;
 
 /// Handles freeform `apply_patch` requests and routes verified patches to the
 /// selected environment filesystem.
 #[derive(Default)]
 pub struct ApplyPatchHandler;
-
-/// An empty snapshot withdraws only the provisional item. Keep ownership
-/// through admission, including early returns and cancellation, until the
-/// real file-change lifecycle has started.
-pub(super) struct PatchPreview {
-    session: Arc<Session>,
-    turn_id: String,
-    call_id: String,
-    started: bool,
-}
-
-impl PatchPreview {
-    fn publish(&self, changes: HashMap<PathBuf, FileChange>) {
-        self.session.try_send_live_event(Event {
-            id: self.turn_id.clone(),
-            msg: EventMsg::PatchApplyUpdated(PatchApplyUpdatedEvent {
-                call_id: self.call_id.clone(),
-                changes,
-            }),
-        });
-    }
-
-    fn started(mut self) {
-        self.started = true;
-    }
-}
-
-impl Drop for PatchPreview {
-    fn drop(&mut self) {
-        if !self.started {
-            self.publish(HashMap::new());
-        }
-    }
-}
-
-fn convert_apply_patch_hunks_to_protocol(hunks: &[Hunk]) -> HashMap<PathBuf, FileChange> {
-    let mut changes = HashMap::new();
-    for hunk in hunks {
-        let path = hunk.source_path().to_path_buf();
-        let change = match hunk {
-            Hunk::AddFile { contents, .. } => FileChange::Add {
-                content: contents.clone(),
-            },
-            Hunk::DeleteFile { .. } => FileChange::Delete {
-                content: String::new(),
-            },
-            Hunk::UpdateFile {
-                chunks, move_path, ..
-            } => FileChange::Update {
-                unified_diff: format_update_chunks_for_progress(chunks),
-                move_path: move_path.clone(),
-                // A parsed progress hunk has no resolved destination identity.
-                move_path_uri: None,
-            },
-        };
-        // Repeated in-place updates of one file apply in sequence; preview
-        // all of their chunks rather than only the last hunk's.
-        if let (
-            Some(FileChange::Update {
-                unified_diff,
-                move_path: None,
-                ..
-            }),
-            FileChange::Update {
-                unified_diff: next,
-                move_path: None,
-                ..
-            },
-        ) = (changes.get_mut(&path), &change)
-        {
-            unified_diff.push_str(next);
-            continue;
-        }
-        changes.insert(path, change);
-    }
-    changes
-}
-
-fn format_update_chunks_for_progress(chunks: &[codex_apply_patch::UpdateFileChunk]) -> String {
-    let mut unified_diff = String::new();
-    for chunk in chunks {
-        match &chunk.change_context {
-            Some(context) => {
-                unified_diff.push_str("@@ ");
-                unified_diff.push_str(context);
-                unified_diff.push('\n');
-            }
-            None => {
-                unified_diff.push_str("@@");
-                unified_diff.push('\n');
-            }
-        }
-        for line in &chunk.old_lines {
-            unified_diff.push('-');
-            unified_diff.push_str(line);
-            unified_diff.push('\n');
-        }
-        for line in &chunk.new_lines {
-            unified_diff.push('+');
-            unified_diff.push_str(line);
-            unified_diff.push('\n');
-        }
-        if chunk.is_end_of_file {
-            unified_diff.push_str("*** End of File");
-            unified_diff.push('\n');
-        }
-    }
-    unified_diff
-}
 
 /// Extracts the raw patch text used as the command-shaped hook input for apply_patch.
 fn apply_patch_payload_command(payload: &ToolPayload) -> Option<String> {
@@ -171,68 +65,6 @@ fn apply_patch_payload_command(payload: &ToolPayload) -> Option<String> {
         ToolPayload::Custom { input } => Some(input.clone()),
         _ => None,
     }
-}
-
-/// Says whether each mismatched file still has the content of this session's
-/// latest read_file snapshot of it. Only exact snapshot hashes count: shell
-/// reads leave no snapshot, and a hunk that edits an earlier hunk's result has
-/// no file content to compare.
-async fn read_snapshot_note(
-    session: &Session,
-    environment: &TurnEnvironment,
-    mismatches: &[codex_apply_patch::PatchContextMismatch],
-) -> String {
-    let mut targets = Vec::<(PathBuf, &str)>::new();
-    for mismatch in mismatches {
-        let Ok(uri) = PathUri::parse(&mismatch.canonical_path) else {
-            continue;
-        };
-        let path = PathBuf::from(uri.inferred_native_path_string());
-        if mismatch.edits_result_of_hunk.is_none() && !targets.iter().any(|(seen, _)| *seen == path)
-        {
-            targets.push((path, mismatch.current_content_sha256.as_str()));
-            if targets.len() == 4 {
-                break;
-            }
-        }
-    }
-    if targets.is_empty() {
-        return String::new();
-    }
-    let paths = targets
-        .iter()
-        .map(|(path, _)| path.clone())
-        .collect::<Vec<_>>();
-    let status = session.clone_history().await.read_status_page(
-        &paths,
-        Some(&environment.environment_id),
-        &Default::default(),
-    );
-    let rows = status["paths"]
-        .as_array()
-        .map(Vec::as_slice)
-        .unwrap_or_default();
-    let mut note = String::new();
-    for ((path, current), row) in targets.iter().zip(rows) {
-        // Snapshots are newest first; without recorded recency and source
-        // attribution, the first one is not known to be this file's latest.
-        let latest = &row["snapshots"][0];
-        let Some(read) = latest["source_sha256"].as_str() else {
-            continue;
-        };
-        if latest["observation_recency"] != EvidenceAttribution::Recorded.as_str()
-            || latest["source_attribution"] != EvidenceAttribution::Recorded.as_str()
-        {
-            continue;
-        }
-        let finding = if read == *current {
-            "has the same SHA-256 as this session's latest recorded read_file snapshot; the patch does not match that content"
-        } else {
-            "has a different SHA-256 from this session's latest recorded read_file snapshot; compare the same source representation before reconciling"
-        };
-        note.push_str(&format!("\n{} {finding}.", path.display()));
-    }
-    note
 }
 
 fn unsupported_patch_payload() -> FunctionCallError {
@@ -890,80 +722,3 @@ impl CoreToolRuntime for ApplyPatchHandler {
         })
     }
 }
-
-fn patch_admission_refused(message: String, kind: &str) -> FunctionCallError {
-    let mut failure = ToolFailure::handler_refusal(ToolFailureCode::Failed, message, kind);
-    failure.safe_next_actions = vec![
-        "Resolve the reported admission issue through the owning checkout and native guarded workflow before submitting a patch.".into(),
-    ];
-    FunctionCallError::structured(failure)
-}
-
-const PATCH_WORKSPACE_CANCELLED: &str = "apply_patch cancelled while waiting for the workspace";
-
-fn patch_workspace_cancelled() -> ToolFailure {
-    let mut failure = ToolFailure::no_effects(ToolFailureCode::Cancelled, PATCH_WORKSPACE_CANCELLED);
-    failure.safe_next_actions = vec![
-        "Respect the cancellation; do not reissue the patch automatically.".into(),
-    ];
-    failure
-}
-
-enum PatchWorkspaceWaitError {
-    Cancelled,
-    Admission(String),
-}
-
-impl From<PatchWorkspaceWaitError> for FunctionCallError {
-    fn from(error: PatchWorkspaceWaitError) -> Self {
-        match error {
-            PatchWorkspaceWaitError::Cancelled => Self::structured(patch_workspace_cancelled()),
-            PatchWorkspaceWaitError::Admission(error) => {
-                patch_admission_refused(error, "workspace_admission")
-            }
-        }
-    }
-}
-
-async fn acquire_patch_workspace(
-    cwd: &codex_utils_absolute_path::AbsolutePathBuf,
-    additions: Option<&[PathBuf]>,
-    cancellation_token: &tokio_util::sync::CancellationToken,
-    turn_timing_state: &Arc<crate::turn_timing::TurnTimingState>,
-    holder: crate::scoped_workspace_gate::WorkspaceGateCall,
-) -> Result<crate::scoped_workspace_gate::WorkspaceLease, PatchWorkspaceWaitError> {
-    // Waiting for another patch is tool activity, not model orchestration or
-    // executor setup. Validation has a separate gate.
-    let _tool_wait = turn_timing_state.begin_tool_execution();
-    let _phase = crate::tools::tool_dispatch_trace::begin_tool_phase("patch_gate_wait");
-    // The admitted lease names this call, so a patch that times out behind it
-    // in any session of this process can attribute its wait.
-    let acquisition = crate::scoped_workspace_gate::WORKSPACE_GATE_CALL.scope(
-        holder,
-        crate::workspace_operation_gate::acquire_patch_additions_with_timeout(cwd, additions),
-    );
-    tokio::select! {
-        biased;
-        _ = cancellation_token.cancelled() => Err(PatchWorkspaceWaitError::Cancelled),
-        permit = acquisition => permit.map_err(PatchWorkspaceWaitError::Admission),
-    }
-}
-
-fn native_addition_paths(hunks: &[Hunk]) -> Option<Vec<PathBuf>> {
-    if hunks.is_empty() || hunks.len() > 64 {
-        return None;
-    }
-    hunks
-        .iter()
-        .map(|hunk| match hunk {
-            Hunk::AddFile { path, .. } => Some(path.clone()),
-            Hunk::UpdateFile {
-                path,
-                move_path: None,
-                ..
-            } => Some(path.clone()),
-            _ => None,
-        })
-        .collect()
-}
-

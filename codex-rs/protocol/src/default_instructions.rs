@@ -11,6 +11,10 @@ use std::sync::RwLock;
 use std::sync::TryLockError;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
+use schemars::JsonSchema;
+use serde::Deserialize;
+use serde::Serialize;
+use ts_rs::TS;
 
 mod embedded_policy;
 
@@ -258,5 +262,20 @@ fn default_instructions(mode: RefreshMode) -> Arc<str> {
     match default_source() {
         Source::Embedded(text) => Arc::clone(text),
         Source::Override(source) => source.acquire(mode),
+    }
+}
+
+/// Base instructions for the model in a thread. Corresponds to the `instructions` field in the ResponsesAPI.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, JsonSchema, TS)]
+#[serde(rename = "base_instructions", rename_all = "snake_case")]
+pub struct BaseInstructions {
+    pub text: String,
+}
+
+impl Default for BaseInstructions {
+    fn default() -> Self {
+        Self {
+            text: default_base_instructions(),
+        }
     }
 }

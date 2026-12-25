@@ -12,8 +12,6 @@ use std::sync::OnceLock;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU32;
 use std::time::Duration;
-use std::time::SystemTime;
-use std::time::UNIX_EPOCH;
 
 use tokio::sync::Notify;
 
@@ -24,10 +22,7 @@ use codex_protocol::protocol::TurnTimingDeterministicContinuationReceipt;
 use codex_protocol::protocol::TurnTimingGenerationDisposition;
 use codex_protocol::protocol::TurnTimingGenerationPurpose;
 use codex_protocol::protocol::TurnTimingGenerationReason;
-use codex_protocol::protocol::TurnTimingProgressKind;
 use codex_protocol::protocol::TurnTimingProviderTokenUsage;
-use codex_protocol::protocol::TurnTimingRequestDiagnosticsStatus;
-use codex_protocol::protocol::TurnTimingRequestTokenCategories;
 use codex_protocol::protocol::TurnTimingToolCall;
 use codex_protocol::protocol::TurnTimingToolCallSource;
 use sha2::Digest;
@@ -39,6 +34,8 @@ mod accounting;
 mod activity;
 mod app_server;
 mod blocking;
+mod client_critical_path;
+mod clock;
 mod dependency;
 mod detail_archive;
 mod generation;
@@ -48,6 +45,7 @@ mod legacy;
 mod measurements;
 mod milestones;
 mod model_dispatch;
+mod model_request;
 mod operations;
 mod performance;
 mod profile_types;
@@ -87,8 +85,35 @@ pub use snapshot::{attach_wall_clock_profile, retain_turn_timing_details};
 use tools::closure::ToolClosureLedger;
 use tools::output::ProjectionTiming;
 pub use tools::{ToolCallTimingLineage, tool_counts_as_useful_first_action};
+pub use client_critical_path::PreFirstModelOutputTiming;
+pub use clock::TimeSample;
+pub use clock::now_unix_timestamp_ms;
+pub use generation::ContinuationCause;
+pub use guards::InteractiveWaitKind;
+pub use guards::TurnLocalPhase;
+pub use guards::TurnPreparationPhaseGuard;
+pub use guards::TurnTimingGuard;
+pub use model_request::ModelRequestTiming;
+pub use model_request::ModelRequestTimingFields;
+pub(crate) use generation::sampling_generation_index;
+use activity::ActiveSet;
+use client_critical_path::ClientCriticalPhaseTiming;
+use clock::ClockSample;
+use clock::NANOS_PER_MILLISECOND;
+use clock::SystemTurnClock;
+use clock::add_saturating;
+use clock::duration_from_nanos;
+use clock::u128_to_i64_ms;
+use clock::u128_to_u64_ms;
+use generation::GENERATION_PREFIX;
+use generation::PENDING_GENERATION;
+use generation::generation_id;
+use guards::GuardKind;
+use model_request::MAX_MODEL_REQUEST_PHYSICAL_ATTEMPT_IDS;
+use model_request::MAX_MODEL_REQUEST_PROGRESS_KINDS;
+use model_request::MAX_MODEL_REQUEST_TIMINGS;
+use model_request::ModelAttemptUsage;
 
-const NANOS_PER_MILLISECOND: u128 = 1_000_000;
 // Schema 37 counts retries/fallbacks only at unique physical transport entry.
 // Schema 36 adds paired await suspensions and explicit dependency edges.
 // Schema 35 separates host assistant-text publication from reasoning/completion
@@ -98,50 +123,6 @@ const NANOS_PER_MILLISECOND: u128 = 1_000_000;
 // nonempty model content for TTFT. Schemas <=32 aliased TTFT to visible output.
 // Schema 38 removes cross-transport fallback attempts and counters.
 pub const TIMING_SCHEMA_VERSION: u16 = 38;
-const MAX_DETERMINISTIC_CONTINUATION_RECEIPTS: usize = 64;
-// These records are diagnostic histories, not the source of truth for the
-// additive counters above. Retain a useful tail while keeping a long-running
-// turn from accumulating identifiers and request metadata without bound.
-const MAX_MODEL_REQUEST_TIMINGS: usize = 1_024;
-const MAX_MODEL_REQUEST_PHYSICAL_ATTEMPT_IDS: usize = 64;
-const MAX_MODEL_REQUEST_PROGRESS_KINDS: usize = 64;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ContinuationCause {
-    Compaction,
-    ToolResult,
-    ServerEndTurnFalse,
-    PendingInput,
-    StopHook,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct TimeSample {
-    pub monotonic_ns: u128,
-    pub wall_unix_ms: i64,
-}
-
-#[derive(Clone, Copy, Debug)]
-struct ClockSample {
-    time: TimeSample,
-}
-
-#[derive(Debug, Default)]
-struct SystemTurnClock;
-
-impl SystemTurnClock {
-    fn domain_id(&self) -> Option<&str> {
-        Some(codex_protocol::timing::process_clock_domain_id())
-    }
-    fn sample(&self) -> ClockSample {
-        ClockSample {
-            time: TimeSample {
-                monotonic_ns: codex_protocol::timing::process_monotonic_ns(),
-                wall_unix_ms: now_unix_timestamp_ms(),
-            },
-        }
-    }
-}
 
 const PROCESS_WAIT_ATTRIBUTION_SEALED: u32 = 1 << 31;
 
@@ -187,182 +168,6 @@ impl std::fmt::Debug for TurnTimingState {
             .debug_struct("TurnTimingState")
             .finish_non_exhaustive()
     }
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct ModelRequestTiming(Arc<ModelRequestTimingFields>);
-
-impl std::ops::Deref for ModelRequestTiming {
-    type Target = ModelRequestTimingFields;
-
-    fn deref(&self) -> &Self::Target {
-        &self.0
-    }
-}
-
-impl std::ops::DerefMut for ModelRequestTiming {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        Arc::make_mut(&mut self.0)
-    }
-}
-
-/// Immutable request detail shared with checkpoints until a callback changes it.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct ModelRequestTimingFields {
-    logical_context_sha256: Option<String>,
-    stream_delivery_by_attempt: BTreeMap<String, String>,
-    response_queue_timing_by_attempt:
-        BTreeMap<String, BTreeMap<String, codex_protocol::timing::ResponseQueueTiming>>,
-    setup_phases: Option<ClientCriticalPhaseTiming>,
-    request_sha256_by_attempt: BTreeMap<String, String>,
-    request_section_sha256_by_attempt: BTreeMap<String, BTreeMap<String, String>>,
-    response_id_by_attempt: BTreeMap<String, String>,
-    generation_index: u32,
-    generation_reason: TurnTimingGenerationReason,
-    generation_purpose: Option<TurnTimingGenerationPurpose>,
-    disposition: TurnTimingGenerationDisposition,
-    relevant_state_fingerprint: Option<String>,
-    failure_fingerprint: Option<String>,
-    sampling_request_id: Option<String>,
-    logical_request_sequence: u64,
-    estimator_model: Option<String>,
-    /// Registered once; lower HTTP retries share this logical measurement.
-    diagnostics_owner_attempt_id: Option<String>,
-    physical_attempt_ids: Vec<String>,
-    dispatched_attempt_ids: BTreeSet<String>,
-    proven_unsent_attempt_ids: BTreeSet<String>,
-    retry_source_response_created_ids: BTreeSet<String>,
-    dispatched_attempt_count: u32,
-    progress_kinds: Vec<TurnTimingProgressKind>,
-    structured_action_fingerprint: Option<String>,
-    next_structured_action_changed: bool,
-    unchanged_relevant_state: bool,
-    final_answer_emitted: bool,
-    unphased_message_emitted: bool,
-    attempt_kind: TurnTimingAttemptKind,
-    generation_owner: bool,
-    model_stream_wait_ns: u128,
-    tool_active_union_ns: u128,
-    tool_call_count: u32,
-    model_emitted_tool_call_count: u32,
-    executor_admitted_tool_call_count: u32,
-    executor_max_concurrent_tool_calls: u32,
-    executor_active_tool_call_count: u32,
-    output_tokens: u64,
-    reasoning_output_tokens: u64,
-    token_usage: Option<TurnTimingProviderTokenUsage>,
-    token_usage_physical_attempt_id: Option<String>,
-    token_usage_by_attempt: BTreeMap<String, ModelAttemptUsage>,
-    request_token_categories: Option<TurnTimingRequestTokenCategories>,
-    request_diagnostics_status: TurnTimingRequestDiagnosticsStatus,
-    fixed_prefix_reuse_eligible: Option<bool>,
-    prompt_cache_key_fingerprint: Option<String>,
-    dispatch_ns: Option<u128>,
-    ready_to_dispatch_span_ns: Option<(String, u128, u128)>,
-    first_model_output_ns: Option<u128>,
-    first_actionable_output_ns: Option<u128>,
-    completed_ns: Option<u128>,
-    is_continuation: bool,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct ModelAttemptUsage {
-    receipt: TurnTimingProviderTokenUsage,
-    output_tokens: u64,
-}
-
-impl ModelRequestTiming {
-    fn owns_generation(&self, index: u32) -> bool {
-        self.generation_owner && self.generation_index == index
-    }
-
-    fn has_attempt(&self, request: &str, attempt: &str) -> bool {
-        self.sampling_request_id.as_deref() == Some(request)
-            && self.physical_attempt_ids.iter().any(|id| id == attempt)
-    }
-
-    fn owns_diagnostics(&self, request: &str, attempt: &str) -> bool {
-        self.sampling_request_id.as_deref() == Some(request)
-            && self.diagnostics_owner_attempt_id.as_deref() == Some(attempt)
-    }
-
-    fn is_retry_source(&self, generation: Option<u32>, source: &codex_api::ResponseAttemptIdentity) -> bool {
-        Some(self.generation_index) == generation
-            && self.sampling_request_id.as_deref() == Some(source.sampling_request_id.as_str())
-            && self.dispatched_attempt_ids.contains(&source.physical_attempt_id)
-    }
-
-    fn aggregate_usage(&self) -> impl Iterator<Item = (&TurnTimingProviderTokenUsage, u64)> {
-        let legacy = self.token_usage.as_ref().filter(|_| self.token_usage_by_attempt.is_empty())
-            .map(|usage| (usage, self.output_tokens));
-        legacy.into_iter().chain(self.dispatched_attempt_ids.iter().filter_map(|id| {
-            self.token_usage_by_attempt.get(id).map(|usage| (&usage.receipt, usage.output_tokens))
-        }))
-    }
-
-    fn usage_for_dispatched_attempt(&self, id: &str) -> Option<&TurnTimingProviderTokenUsage> {
-        self.token_usage_by_attempt.get(id).map(|usage| &usage.receipt).or_else(|| {
-            (self.token_usage_by_attempt.is_empty() && self.expected_usage_count() == 1
-                && self.token_usage_physical_attempt_id.as_deref().is_none_or(|owner| owner == id))
-                .then_some(self.token_usage.as_ref()).flatten()
-        })
-    }
-
-    fn set_compatibility_token_usage(&mut self, usage: &TokenUsage) {
-        self.output_tokens = u64::try_from(usage.output_tokens.max(0)).unwrap_or(u64::MAX);
-        let receipt = TurnTimingProviderTokenUsage::from(usage);
-        self.reasoning_output_tokens = receipt.reasoning_tokens;
-        self.token_usage = Some(receipt);
-    }
-
-    fn physical_attempt_count(&self) -> usize {
-        self.dispatched_attempt_count as usize
-    }
-
-    fn expected_usage_count(&self) -> usize {
-        self.physical_attempt_count().saturating_sub(self.proven_unsent_attempt_ids.len())
-    }
-
-    fn usage_attempt_ids(&self) -> impl Iterator<Item = &String> {
-        self.dispatched_attempt_ids.difference(&self.proven_unsent_attempt_ids)
-    }
-
-    fn decision_latency_ns(&self) -> Option<u128> {
-        Some(
-            self.first_actionable_output_ns?
-                .saturating_sub(self.dispatch_ns?),
-        )
-    }
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct PreFirstModelOutputTiming {
-    captured_at_ns: u128,
-    first_request_dispatch_ready_ns: u128,
-    client_critical_path_ns: u128,
-    attributed_client_union_ns: u128,
-    unattributed_pre_output_ns: u128,
-    history_snapshot_ns: u128,
-    normalization_ns: u128,
-    prompt_construction_ns: u128,
-    request_transformation_ns: u128,
-    serialization_ns: u128,
-    transport_readiness_ns: u128,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-struct ClientCriticalPhaseTiming {
-    preparation_ns: u128,
-    router_build_ns: u128,
-    executor_readiness_wait_ns: u128,
-    startup_prewarm_wait_ns: u128,
-    persistence_ns: u128,
-    history_snapshot_ns: u128,
-    normalization_ns: u128,
-    prompt_construction_ns: u128,
-    request_transformation_ns: u128,
-    serialization_ns: u128,
-    transport_readiness_ns: u128,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -435,92 +240,6 @@ struct TurnTimingStateInner {
     /// Its replacement is the same request retried and reuses the cause when
     /// the caller supplies none.
     undispatched_continuation_cause: Option<ContinuationCause>,
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct ActiveSet {
-    observed_processes: u32,
-    model: u32,
-    model_request_wait: u32,
-    /// Mirrors active_provider_attempt across the request-to-stream handoff.
-    provider_request_dispatched: bool,
-    model_stream_wait: u32,
-    model_stream_processing: u32,
-    tool: u32,
-    interactive: u32,
-    retry: u32,
-    standalone: u32,
-    preparation: u32,
-    planning: u32,
-    history_snapshot: u32,
-    normalization: u32,
-    prompt_construction: u32,
-    request_transformation: u32,
-    compaction: u32,
-    persistence: u32,
-    serialization: u32,
-    router_build: u32,
-    startup_prewarm_wait: u32,
-    executor_readiness_wait: u32,
-    transport_readiness: u32,
-    finalizing: bool,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum GuardKind {
-    LegacySampling,
-    LegacyToolBlocking,
-    ModelRequestWait,
-    ModelStreamWait,
-    ModelStreamProcessing,
-    ToolExecution(Option<u32>),
-    InteractiveWait(InteractiveWaitKind),
-    RetryBackoff,
-    StandaloneWork,
-    Local(TurnLocalPhase),
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum InteractiveWaitKind {
-    Approval,
-    Permission,
-    UserInput,
-    McpElicitation,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum TurnLocalPhase {
-    Preparation,
-    Planning,
-    HistorySnapshot,
-    Normalization,
-    PromptConstruction,
-    RequestTransformation,
-    Compaction,
-    Persistence,
-    Serialization,
-    RouterBuild,
-    StartupPrewarmWait,
-    ExecutorReadinessWait,
-    TransportReadiness,
-}
-
-#[must_use]
-pub struct TurnTimingGuard {
-    timing: Arc<TurnTimingState>,
-    kind: GuardKind,
-    active: bool,
-}
-
-/// Temporarily attributes a non-preparation phase outside the request-preparation lane.
-/// Dropping the guard restores preparation only when it was active before the operation.
-#[must_use]
-pub struct TurnPreparationPhaseGuard<'a> {
-    timing: Arc<TurnTimingState>,
-    preparation: &'a mut Option<TurnTimingGuard>,
-    phase: TurnLocalPhase,
-    phase_guard: Option<TurnTimingGuard>,
-    resume_preparation: bool,
 }
 
 impl TurnTimingState {
@@ -626,11 +345,6 @@ impl TurnTimingState {
 }
 
 impl TurnTimingStateInner {
-    fn current_generation_owner_mut(&mut self) -> Option<&mut ModelRequestTiming> {
-        let generation = self.current_generation_index?;
-        self.model_requests.iter_mut().find(|request| request.owns_generation(generation))
-    }
-
     fn start(&mut self, sample: ClockSample) -> i64 {
         if self.started_sample.is_some() || self.completed_snapshot.is_some() {
             self.invalid_transition();
@@ -696,55 +410,4 @@ impl TurnTimingStateInner {
     fn saturated(&mut self) {
         self.counters.saturation_count = self.counters.saturation_count.saturating_add(1);
     }
-}
-
-const GENERATION_PREFIX: &str = "generation-";
-const PENDING_GENERATION: &str = "generation-pending";
-
-fn generation_id(index: u32) -> String {
-    format!("{GENERATION_PREFIX}{index}")
-}
-
-pub(crate) fn sampling_generation_index(id: &codex_protocol::protocol::SamplingGenerationId) -> Option<u32> {
-    id.0.strip_prefix(GENERATION_PREFIX)?.parse().ok()
-}
-
-fn add_saturating(target: &mut u128, value: u128, saturation_count: &mut u32) {
-    if target.checked_add(value).is_none() {
-        *saturation_count = saturation_count.saturating_add(1);
-    }
-    *target = target.saturating_add(value);
-}
-
-fn duration_from_nanos(nanos: u128) -> Duration {
-    Duration::from_nanos(u64::try_from(nanos).unwrap_or(u64::MAX))
-}
-
-fn u128_to_u64_ms(nanos: u128) -> u64 {
-    u64::try_from(nanos / NANOS_PER_MILLISECOND).unwrap_or(u64::MAX)
-}
-
-fn u128_to_i64_ms(nanos: u128) -> i64 {
-    i64::try_from(nanos / NANOS_PER_MILLISECOND).unwrap_or(i64::MAX)
-}
-
-fn public_ns(nanos: u128, saturation_count: &mut u32) -> u64 {
-    match u64::try_from(nanos) {
-        Ok(nanos) => nanos,
-        Err(_) => {
-            *saturation_count = saturation_count.saturating_add(1);
-            u64::MAX
-        }
-    }
-}
-
-fn public_ms(nanos: u128, saturation_count: &mut u32) -> u64 {
-    public_ns(nanos / NANOS_PER_MILLISECOND, saturation_count)
-}
-
-pub fn now_unix_timestamp_ms() -> i64 {
-    let duration = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default();
-    i64::try_from(duration.as_millis()).unwrap_or(i64::MAX)
 }

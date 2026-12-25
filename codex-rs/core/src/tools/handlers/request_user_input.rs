@@ -1,3 +1,8 @@
+//! Asks the user a question and returns the accepted answer.
+
+mod arguments;
+mod artifact_handoff;
+
 use crate::FunctionCallError;
 use crate::plan_store::SCOPE_REDUCTION_QUESTION_PREFIX;
 use crate::state::UserInputOutcome;
@@ -5,11 +10,6 @@ use crate::tools::context::ToolCallSource;
 use crate::tools::context::ToolInvocation;
 use crate::tools::context::ToolPayload;
 use crate::tools::context::boxed_tool_output;
-use crate::tools::handlers::checksum_file::FileChecksum;
-use crate::tools::handlers::checksum_file::checksum_source;
-use crate::tools::handlers::checksum_file::is_sha256_hex;
-use crate::tools::handlers::deserialize_argument_value;
-use crate::tools::handlers::parse_function_argument_value;
 use codex_tools::builtin_specs::ArtifactHandoffStatus;
 use codex_tools::builtin_specs::REQUEST_USER_INPUT_TOOL_NAME;
 use codex_tools::builtin_specs::create_request_user_input_tool;
@@ -17,7 +17,6 @@ use codex_tools::builtin_specs::normalize_request_user_input_args;
 use crate::tools::registry::CoreToolRuntime;
 use crate::tools::registry::ToolExecutionTiming;
 use crate::tools::registry::ToolExecutor;
-use codex_protocol::request_user_input::RequestUserInputArgs;
 use codex_protocol::request_user_input::RequestUserInputDisposition;
 use codex_protocol::request_user_input::RequestUserInputQuestion;
 use codex_protocol::request_user_input::RequestUserInputResponse;
@@ -26,8 +25,12 @@ use codex_protocol::tool_failure::ToolFailureCode;
 use codex_tools::JsonToolOutput;
 use codex_tools::ToolName;
 use codex_tools::ToolSpec;
-
-const ARTIFACT_PICKER_TIMEOUT_MS: u64 = 5 * 60 * 1_000;
+use arguments::parse_tool_args;
+use arguments::scope_reduction_error;
+use artifact_handoff::ARTIFACT_PICKER_TIMEOUT_MS;
+use artifact_handoff::handoff_error;
+use artifact_handoff::observe_artifacts;
+use artifact_handoff::same_artifacts;
 
 pub struct RequestUserInputHandler;
 
@@ -245,94 +248,12 @@ fn input_output(
     }
 }
 
-#[derive(serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ArtifactBinding {
-    path: String,
-    sha256: String,
-}
-
-type ArtifactBindings = [ArtifactBinding; 2];
-
-#[derive(serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ScopeReductionBinding {
-    expected_revision: String,
-    target_ids: Vec<String>,
-}
-
 fn user_input_not_started(
     code: ToolFailureCode,
     message: impl Into<String>,
     kind: &str,
 ) -> FunctionCallError {
     FunctionCallError::structured(ToolFailure::handler_refusal(code, message, kind))
-}
-
-fn scope_reduction_error(message: &str) -> FunctionCallError {
-    user_input_not_started(
-        ToolFailureCode::InvalidInput,
-        format!("Scope reduction not authorized: {message}"),
-        "scope_reduction_question_rejected",
-    )
-}
-
-fn handoff_error(message: &str) -> FunctionCallError {
-    user_input_not_started(
-        ToolFailureCode::InvalidInput,
-        format!("No artifact selected: {message}"),
-        "artifact_handoff_rejected",
-    )
-}
-
-fn parse_tool_args(
-    arguments: &str,
-) -> Result<(RequestUserInputArgs, Option<ArtifactBindings>, Option<ScopeReductionBinding>), FunctionCallError> {
-    let mut value = parse_function_argument_value(arguments)?;
-    let Some(fields) = value.as_object_mut() else {
-        return parse_user_input_with_header_fallback(value).map(|args| (args, None, None));
-    };
-    let reduction = fields.remove("scope_reduction").map(|value| {
-        serde_json::from_value(value).map_err(|_| scope_reduction_error("expected an exact revision and target IDs"))
-    }).transpose()?;
-    let artifact_handoff = fields.remove("artifact_handoff").map(|value| {
-        let artifacts: ArtifactBindings = serde_json::from_value(value)
-            .map_err(|_| handoff_error("expected exactly two path and SHA-256 bindings"))?;
-        if !artifacts.iter().all(|artifact| {
-            std::path::Path::new(&artifact.path).is_absolute()
-                && is_sha256_hex(&artifact.sha256)
-        }) {
-            return Err(handoff_error("expected two absolute paths and 64-hex SHA-256 values"));
-        }
-        Ok(artifacts)
-    }).transpose()?;
-    parse_user_input_with_header_fallback(value).map(|args| (args, artifact_handoff, reduction))
-}
-
-async fn observe_artifacts(
-    invocation: &ToolInvocation,
-    artifacts: &ArtifactBindings,
-) -> Option<[FileChecksum; 2]> {
-    async fn observe(invocation: &ToolInvocation, artifact: &ArtifactBinding) -> Option<FileChecksum> {
-        let current = checksum_source(invocation, &artifact.path).await.ok()?;
-        current.sha256.eq_ignore_ascii_case(&artifact.sha256).then_some(current)
-    }
-    // Use the same cancellable, sandboxed owner as the ordinary checksum tool.
-    let (first, second) = tokio::join!(
-        observe(invocation, &artifacts[0]),
-        observe(invocation, &artifacts[1]),
-    );
-    Some([first?, second?])
-}
-
-fn same_artifacts(offered: &[FileChecksum; 2], verified: &[FileChecksum; 2]) -> bool {
-    offered.iter().zip(verified).all(|(offered, verified)| {
-        offered.source_identity == verified.source_identity
-            && offered.environment_id == verified.environment_id
-            && offered.path == verified.path
-            && offered.sha256 == verified.sha256
-            && offered.bytes_hashed == verified.bytes_hashed
-    })
 }
 
 fn selected_option(
@@ -355,50 +276,8 @@ fn selected_option(
     (label == &option.label).then_some(index)
 }
 
-/// A display label must not buy a model round to regenerate the whole question.
-/// Keep the public protocol strict; repair only this tool's presentation field,
-/// preserving its complete text in the question before validating again.
-fn parse_user_input_with_header_fallback(
-    mut value: serde_json::Value,
-) -> Result<RequestUserInputArgs, FunctionCallError> {
-    let original_error = match deserialize_argument_value(&value) {
-        Ok(args) => return Ok(args),
-        Err(error) => error,
-    };
-    let Some(questions) = value
-        .get_mut("questions")
-        .and_then(serde_json::Value::as_array_mut)
-    else {
-        return Err(original_error);
-    };
-    let mut repaired = false;
-    for question in questions {
-        let (Some(header), Some(prompt)) = (
-            question.get("header").and_then(serde_json::Value::as_str),
-            question.get("question").and_then(serde_json::Value::as_str),
-        ) else {
-            continue;
-        };
-        if !codex_protocol::request_user_input::question_header_too_long(header) {
-            continue;
-        }
-        let prefix_len = codex_protocol::request_user_input::MAX_QUESTION_HEADER_CHARS - 1;
-        let short = format!("{}…", header.chars().take(prefix_len).collect::<String>());
-        let full_prompt = format!("{header}\n\n{prompt}");
-        question["header"] = short.into();
-        question["question"] = full_prompt.into();
-        repaired = true;
-    }
-    if !repaired {
-        return Err(original_error);
-    }
-    // Never relax IDs, choice counts, unknown fields, or approval semantics.
-    deserialize_argument_value(&value)
-}
-
 impl CoreToolRuntime for RequestUserInputHandler {
     fn tool_execution_timing(&self) -> ToolExecutionTiming {
         ToolExecutionTiming::Interactive
     }
 }
-

@@ -1,19 +1,20 @@
+//! Building the configured log, trace and metric providers.
+
+mod export_failure;
+mod global_publication;
+mod resource_identity;
+mod shutdown;
+mod span_attributes;
+
 use crate::config::OtelExporter;
 use crate::config::OtelSettings;
 use crate::config::OtelTlsConfig;
 use crate::metrics::MetricsClient;
 use crate::metrics::MetricsConfig;
-use crate::metrics::MetricsError;
 use crate::targets::is_log_export_target;
 use crate::targets::is_trace_safe_target;
-use gethostname::gethostname;
-use opentelemetry::Context;
 use opentelemetry::KeyValue;
-use opentelemetry::global;
-use opentelemetry::logs::Severity;
-use opentelemetry::trace::Span as _;
 use opentelemetry::trace::TracerProvider as _;
-use opentelemetry::trace::noop::NoopTracerProvider;
 use opentelemetry_appender_tracing::layer::OpenTelemetryTracingBridge;
 use opentelemetry_otlp::LogExporter;
 use opentelemetry_otlp::OTEL_EXPORTER_OTLP_LOGS_ENDPOINT;
@@ -28,116 +29,30 @@ use opentelemetry_otlp::WithHttpConfig;
 use opentelemetry_otlp::WithTonicConfig;
 use opentelemetry_otlp::tonic_types::metadata::MetadataMap;
 use opentelemetry_sdk::Resource;
-use opentelemetry_sdk::error::OTelSdkError;
-use opentelemetry_sdk::error::OTelSdkResult;
-use opentelemetry_sdk::logs::LogBatch;
-use opentelemetry_sdk::logs::LogExporter as SdkLogExporter;
 use opentelemetry_sdk::logs::SdkLoggerProvider;
-use opentelemetry_sdk::propagation::TraceContextPropagator;
 use opentelemetry_sdk::runtime;
 use opentelemetry_sdk::trace::BatchSpanProcessor;
 use opentelemetry_sdk::trace::SdkTracerProvider;
-use opentelemetry_sdk::trace::Span;
-use opentelemetry_sdk::trace::SpanData;
-use opentelemetry_sdk::trace::SpanExporter as SdkSpanExporter;
 use opentelemetry_sdk::trace::SpanProcessor;
 use opentelemetry_sdk::trace::Tracer;
 use opentelemetry_sdk::trace::TracerProviderBuilder;
 use opentelemetry_sdk::trace::span_processor_with_async_runtime::BatchSpanProcessor as TokioBatchSpanProcessor;
-use opentelemetry_semantic_conventions as semconv;
 use std::collections::BTreeMap;
 use std::error::Error;
-use std::panic::AssertUnwindSafe;
-use std::panic::catch_unwind;
 use std::sync::Arc;
-use std::sync::Mutex;
 use std::sync::OnceLock;
-use std::sync::mpsc;
-use std::thread;
-use std::time::Duration;
-use std::time::Instant;
 use tokio::sync::watch;
 use tracing::debug;
-use tracing::warn;
 use tracing_subscriber::Layer;
 use tracing_subscriber::registry::LookupSpan;
-
-const ENV_ATTRIBUTE: &str = "env";
-const HOST_NAME_ATTRIBUTE: &str = "host.name";
-const SHUTDOWN_BUDGET: Duration = Duration::from_secs(5);
-
-// Serialize Codex publications and disable only the provider Codex owns.
-static GLOBAL_PUBLICATION: Mutex<()> = Mutex::new(());
-static CODEX_GLOBAL_TRACER: std::sync::RwLock<Option<SdkTracerProvider>> =
-    std::sync::RwLock::new(None);
-
-struct CodexGlobalTracer;
-
-impl opentelemetry::trace::TracerProvider for CodexGlobalTracer {
-    type Tracer = global::BoxedTracer;
-
-    fn tracer_with_scope(&self, scope: opentelemetry::InstrumentationScope) -> Self::Tracer {
-        let provider = CODEX_GLOBAL_TRACER
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
-        match provider {
-            Some(provider) => global::BoxedTracer::new(Box::new(provider.tracer_with_scope(scope))),
-            None => global::BoxedTracer::new(Box::new(
-                NoopTracerProvider::new().tracer_with_scope(scope),
-            )),
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum ResourceKind {
-    Logs,
-    Traces,
-}
-
-/// The outcome of one signal's final drain.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum OtelSignalShutdown {
-    Disabled,
-    /// The SDK acknowledged shutdown without a known error in the drain. This
-    /// does not prove collector persistence or account for SDK queue drops.
-    SdkComplete,
-    /// Completion could not be confirmed within the shutdown budget.
-    TimedOut,
-    Failed(String),
-}
-
-/// Final shutdown outcome for every configured telemetry signal.
-#[derive(Clone, Debug, PartialEq, Eq)]
-#[must_use = "inspect the shutdown report for incomplete telemetry"]
-pub struct OtelShutdownReport {
-    pub traces: OtelSignalShutdown,
-    pub metrics: OtelSignalShutdown,
-    pub logs: OtelSignalShutdown,
-}
-
-impl OtelShutdownReport {
-    /// Whether every enabled signal acknowledged shutdown without a known error.
-    pub fn is_complete(&self) -> bool {
-        [&self.traces, &self.metrics, &self.logs]
-            .into_iter()
-            .all(|status| {
-                matches!(
-                    status,
-                    OtelSignalShutdown::Disabled | OtelSignalShutdown::SdkComplete
-                )
-            })
-    }
-
-    fn from_signals([traces, metrics, logs]: [OtelSignalShutdown; 3]) -> Self {
-        Self {
-            traces,
-            metrics,
-            logs,
-        }
-    }
-}
+pub use shutdown::OtelShutdownReport;
+pub use shutdown::OtelSignalShutdown;
+use export_failure::ExportFailure;
+use export_failure::TrackedExporter;
+use global_publication::publish_globals;
+use resource_identity::ResourceKind;
+use resource_identity::make_resource;
+use span_attributes::SpanAttributesProcessor;
 
 pub struct OtelProvider {
     pub logger: Option<SdkLoggerProvider>,
@@ -150,92 +65,6 @@ pub struct OtelProvider {
 }
 
 impl OtelProvider {
-    /// Stop the enabled signals concurrently, allowing their Tokio exporters to
-    /// make progress. The single deadline covers all three signals.
-    ///
-    /// Dropping this future after polling does not cancel shutdown. Calling it
-    /// again awaits the same report; a timeout does not restart any SDK work.
-    pub async fn shutdown(&self) -> OtelShutdownReport {
-        let mut report = self.start_shutdown(/*best_effort*/ false).clone();
-        let ready = report.wait_for(Option::is_some).await;
-        ready.ok().and_then(|report| report.clone()).unwrap_or_else(|| {
-            self.failed_shutdown_report("telemetry shutdown coordinator stopped")
-        })
-    }
-
-    fn failed_shutdown_report(&self, message: &str) -> OtelShutdownReport {
-        OtelShutdownReport::from_signals(
-            [
-                self.tracer_provider.is_some(),
-                self.metrics.is_some(),
-                self.logger.is_some(),
-            ]
-            .map(|enabled| {
-                if enabled {
-                    OtelSignalShutdown::Failed(message.to_owned())
-                } else {
-                    OtelSignalShutdown::Disabled
-                }
-            }),
-        )
-    }
-
-    fn start_shutdown(&self, best_effort: bool) -> &watch::Receiver<Option<OtelShutdownReport>> {
-        self.shutdown_report.get_or_init(|| {
-            let deadline = Instant::now() + SHUTDOWN_BUDGET;
-            if let Some(metrics) = &self.metrics {
-                // Only remove this provider's publication; a newer provider
-                // may have already installed a different client.
-                crate::metrics::uninstall_global(metrics);
-            }
-            let trace_failure = self.trace_failure.clone();
-            let log_failure = self.log_failure.clone();
-            let trace: Option<ShutdownJob> = self.tracer_provider.clone().map(|provider| {
-                Box::new(move |remaining| {
-                    trace_failure.shutdown_status(provider.shutdown_with_timeout(remaining))
-                }) as ShutdownJob
-            });
-            let metrics: Option<ShutdownJob> = self.metrics.clone().map(|metrics| {
-                Box::new(move |_| match metrics.shutdown() {
-                    Ok(()) => OtelSignalShutdown::SdkComplete,
-                    Err(MetricsError::ProviderShutdown { source }) => sdk_shutdown_status(source),
-                    Err(error) => OtelSignalShutdown::Failed(error.to_string()),
-                }) as ShutdownJob
-            });
-            let logs: Option<ShutdownJob> = self.logger.clone().map(|provider| {
-                Box::new(move |remaining| {
-                    log_failure.shutdown_status(provider.shutdown_with_timeout(remaining))
-                }) as ShutdownJob
-            });
-            let (sender, report) = watch::channel(None);
-            let completion = sender.clone();
-            let dispatch = best_effort.then(|| tracing::dispatcher::get_default(Clone::clone));
-            // Some SDK paths ignore the passed timeout. A detached OS thread
-            // also avoids making Tokio's runtime teardown join a stuck
-            // spawn_blocking task after we have reported a deadline expiry.
-            let coordinator = thread::Builder::new()
-                .name("codex-otel-drain".into())
-                .spawn(move || {
-                    let report = drain_signals([trace, metrics, logs], deadline);
-                    let incomplete = dispatch.filter(|_| !report.is_complete());
-                    completion.send_replace(Some(report.clone()));
-                    if let Some(dispatch) = incomplete {
-                        tracing::dispatcher::with_default(&dispatch, || warn_incomplete(&report));
-                    }
-                });
-            if let Err(error) = coordinator {
-                let report = self.failed_shutdown_report(&format!(
-                    "could not start telemetry shutdown coordinator: {error}"
-                ));
-                if best_effort {
-                    warn_incomplete(&report);
-                }
-                sender.send_replace(Some(report));
-            }
-            report
-        })
-    }
-
     pub fn from(settings: &OtelSettings) -> Result<Option<Self>, Box<dyn Error>> {
         if matches!(settings.exporter, OtelExporter::Statsig)
             || matches!(settings.trace_exporter, OtelExporter::Statsig)
@@ -357,224 +186,6 @@ impl OtelProvider {
     }
 }
 
-fn publish_globals(
-    tracestate: BTreeMap<String, BTreeMap<String, String>>,
-    tracer: Option<SdkTracerProvider>,
-    metrics: Option<MetricsClient>,
-) -> Result<(), Box<dyn Error>> {
-    let publication = GLOBAL_PUBLICATION
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    crate::trace_context::set_tracestate_entries(tracestate)?;
-    let enabled = tracer.is_some();
-    let displaced_tracer = std::mem::replace(
-        &mut *CODEX_GLOBAL_TRACER
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner),
-        tracer,
-    );
-    if enabled {
-        global::set_tracer_provider(CodexGlobalTracer);
-        global::set_text_map_propagator(TraceContextPropagator::new());
-    }
-    let displaced = crate::metrics::replace_global(metrics);
-    drop(publication);
-    drop(displaced_tracer);
-    // Destruction can drain the displaced metric provider. Do not hold either
-    // the publication mutex or the metrics lock while it runs.
-    drop(displaced);
-    Ok(())
-}
-
-impl Drop for OtelProvider {
-    fn drop(&mut self) {
-        // Do not wait in Drop: this may be the exporter runtime's only
-        // worker. Normal process owners explicitly await shutdown.
-        self.start_shutdown(/*best_effort*/ true);
-    }
-}
-
-type ShutdownJob = Box<dyn FnOnce(Duration) -> OtelSignalShutdown + Send>;
-
-fn drain_signals(jobs: [Option<ShutdownJob>; 3], deadline: Instant) -> OtelShutdownReport {
-    let mut outcomes = jobs.each_ref().map(|job| {
-        if job.is_some() {
-            OtelSignalShutdown::TimedOut
-        } else {
-            OtelSignalShutdown::Disabled
-        }
-    });
-    let (complete, completed) = mpsc::channel();
-    for (index, job) in jobs.into_iter().enumerate() {
-        let Some(job) = job else {
-            continue;
-        };
-        let complete = complete.clone();
-        let worker = thread::Builder::new()
-            .name("codex-otel-signal".into())
-            .spawn(move || {
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                let outcome = catch_unwind(AssertUnwindSafe(|| job(remaining)))
-                    .unwrap_or_else(|_| OtelSignalShutdown::Failed("shutdown panicked".into()));
-                let _ = complete.send((index, Instant::now(), outcome));
-            });
-        if let Err(error) = worker {
-            outcomes[index] =
-                OtelSignalShutdown::Failed(format!("could not start shutdown worker: {error}"));
-        }
-    }
-    drop(complete);
-
-    // Wait only until the common deadline. An SDK call may finish later, but
-    // must not retroactively turn an incomplete capture into a successful one.
-    while let Ok((index, finished, outcome)) =
-        completed.recv_timeout(deadline.saturating_duration_since(Instant::now()))
-    {
-        if finished <= deadline {
-            outcomes[index] = outcome;
-        }
-    }
-    OtelShutdownReport::from_signals(outcomes)
-}
-
-fn warn_incomplete(report: &OtelShutdownReport) {
-    // Avoid sending a diagnostic through the exporters that just failed.
-    warn!(target: "otel_shutdown", ?report, "OpenTelemetry shutdown incomplete");
-}
-
-fn sdk_shutdown_status(error: OTelSdkError) -> OtelSignalShutdown {
-    match error {
-        OTelSdkError::Timeout(_) => OtelSignalShutdown::TimedOut,
-        error => OtelSignalShutdown::Failed(error.to_string()),
-    }
-}
-
-// SDK 0.33's standard trace and log batch processors acknowledge shutdown
-// without forwarding the final export result. Remember the first known export
-// error reported by the exporter, including errors in earlier batches.
-#[derive(Clone, Debug, Default)]
-struct ExportFailure(Arc<OnceLock<OtelSignalShutdown>>);
-
-impl ExportFailure {
-    fn observe(&self, result: OTelSdkResult) -> OTelSdkResult {
-        if let Err(error) = &result {
-            self.0.get_or_init(|| match error {
-                OTelSdkError::Timeout(_) => OtelSignalShutdown::TimedOut,
-                error => OtelSignalShutdown::Failed(error.to_string()),
-            });
-        }
-        result
-    }
-
-    fn shutdown_status(&self, result: OTelSdkResult) -> OtelSignalShutdown {
-        match result {
-            Ok(()) => self
-                .0
-                .get()
-                .cloned()
-                .unwrap_or(OtelSignalShutdown::SdkComplete),
-            Err(error @ OTelSdkError::Timeout(_)) => sdk_shutdown_status(error),
-            Err(error) => self
-                .0
-                .get()
-                .cloned()
-                .unwrap_or_else(|| sdk_shutdown_status(error)),
-        }
-    }
-}
-
-#[derive(Debug)]
-struct TrackedExporter<E> {
-    inner: E,
-    failure: ExportFailure,
-}
-
-impl<E: SdkSpanExporter> SdkSpanExporter for TrackedExporter<E> {
-    async fn export(&self, batch: Vec<SpanData>) -> OTelSdkResult {
-        self.failure.observe(self.inner.export(batch).await)
-    }
-
-    fn shutdown_with_timeout(&self, timeout: Duration) -> OTelSdkResult {
-        self.failure.observe(self.inner.shutdown_with_timeout(timeout))
-    }
-
-    fn shutdown(&self) -> OTelSdkResult {
-        self.failure.observe(self.inner.shutdown())
-    }
-
-    fn force_flush(&self) -> OTelSdkResult {
-        self.inner.force_flush()
-    }
-
-    fn set_resource(&mut self, resource: &Resource) {
-        self.inner.set_resource(resource);
-    }
-}
-
-impl<E: SdkLogExporter> SdkLogExporter for TrackedExporter<E> {
-    async fn export(&self, batch: LogBatch<'_>) -> OTelSdkResult {
-        self.failure.observe(self.inner.export(batch).await)
-    }
-
-    fn shutdown_with_timeout(&self, timeout: Duration) -> OTelSdkResult {
-        self.failure.observe(self.inner.shutdown_with_timeout(timeout))
-    }
-
-    fn shutdown(&self) -> OTelSdkResult {
-        self.failure.observe(self.inner.shutdown())
-    }
-
-    fn event_enabled(&self, level: Severity, target: &str, name: Option<&str>) -> bool {
-        self.inner.event_enabled(level, target, name)
-    }
-
-    fn set_resource(&mut self, resource: &Resource) {
-        self.inner.set_resource(resource);
-    }
-}
-
-fn make_resource(settings: &OtelSettings, kind: ResourceKind) -> Resource {
-    let host_name = (kind == ResourceKind::Logs).then(detected_host_name).flatten();
-    Resource::builder()
-        .with_service_name(settings.service_name.clone())
-        .with_attributes(resource_attributes(
-            settings,
-            host_name.as_deref(),
-            kind,
-        ))
-        .build()
-}
-
-fn resource_attributes(
-    settings: &OtelSettings,
-    host_name: Option<&str>,
-    kind: ResourceKind,
-) -> Vec<KeyValue> {
-    let mut attributes = vec![
-        KeyValue::new(
-            semconv::attribute::SERVICE_VERSION,
-            settings.service_version.clone(),
-        ),
-        KeyValue::new(ENV_ATTRIBUTE, settings.environment.clone()),
-    ];
-    if kind == ResourceKind::Logs
-        && let Some(host_name) = host_name.and_then(normalize_host_name)
-    {
-        attributes.push(KeyValue::new(HOST_NAME_ATTRIBUTE, host_name));
-    }
-    attributes
-}
-
-fn detected_host_name() -> Option<String> {
-    let host_name = gethostname();
-    normalize_host_name(host_name.to_string_lossy().as_ref())
-}
-
-fn normalize_host_name(host_name: &str) -> Option<String> {
-    let host_name = host_name.trim();
-    (!host_name.is_empty()).then(|| host_name.to_owned())
-}
-
 fn tracer_provider_builder<P: SpanProcessor + 'static>(
     resource: &Resource,
     span_attributes: BTreeMap<String, String>,
@@ -591,43 +202,6 @@ fn tracer_provider_builder<P: SpanProcessor + 'static>(
                 .collect(),
             inner: processor,
         })
-    }
-}
-
-/// Applies configured attributes when spans start.
-///
-/// Resource attributes describe the provider process. These attributes are
-/// per-span metadata, so they need to be attached before each span is exported.
-/// Wrap the exporter processor so the SDK can move completed span data into one
-/// processor instead of cloning it for a separate attribute-only processor.
-#[derive(Debug)]
-struct SpanAttributesProcessor<P> {
-    inner: P,
-    attributes: Vec<KeyValue>,
-}
-
-impl<P: SpanProcessor> SpanProcessor for SpanAttributesProcessor<P> {
-    fn on_start(&self, span: &mut Span, cx: &Context) {
-        for attribute in &self.attributes {
-            span.set_attribute(attribute.clone());
-        }
-        self.inner.on_start(span, cx);
-    }
-
-    fn on_end(&self, span: SpanData) {
-        self.inner.on_end(span);
-    }
-
-    fn force_flush(&self) -> OTelSdkResult {
-        self.inner.force_flush()
-    }
-
-    fn shutdown_with_timeout(&self, timeout: Duration) -> OTelSdkResult {
-        self.inner.shutdown_with_timeout(timeout)
-    }
-
-    fn set_resource(&mut self, resource: &Resource) {
-        self.inner.set_resource(resource);
     }
 }
 
@@ -785,4 +359,3 @@ fn build_tracer_provider(
 
     Ok(tracer_provider_builder(resource, span_attributes, processor).build())
 }
-

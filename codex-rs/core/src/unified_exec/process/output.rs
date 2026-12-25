@@ -8,7 +8,7 @@ use std::sync::atomic::Ordering;
 use super::UnifiedExecProcess;
 use super::super::head_tail_buffer::HeadTailBuffer;
 use super::super::head_tail_buffer::StreamLayout;
-use super::super::head_tail_buffer::split_valid_utf8_prefix_with_max;
+use crate::unified_exec::utf8_chunks::split_valid_utf8_prefix_with_max;
 use tokio::sync::Mutex;
 use tokio::sync::Notify;
 use tokio::sync::broadcast;

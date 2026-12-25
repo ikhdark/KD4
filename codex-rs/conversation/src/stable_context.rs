@@ -1,18 +1,29 @@
-mod classification;
-mod filtering;
-mod manifest;
-mod projection;
+//! Projection of stable context: marker constants, target and disposition types, occurrences, edits and the projection entry points.
 
-pub use filtering::configured_developer_instructions_sections;
-pub use filtering::disabled_builtin_retractions;
+mod classification;
+mod envelope_shared;
+mod filtering;
+mod identity_sections;
+mod item_identity;
+mod item_sections;
+mod manifest;
+mod multi_agent_policy;
+mod projection;
+mod replayed;
+mod retractions;
+mod slots;
+mod turn_contribution;
+
+pub use crate::stable_context::identity_sections::configured_developer_instructions_sections;
+pub use crate::stable_context::retractions::disabled_builtin_retractions;
 pub use filtering::filter_unchanged_stable_context_items;
-pub use filtering::is_redundant_retraction;
-pub use filtering::multi_agent_usage_hint_sections;
-pub use filtering::retractable_markers;
-pub use filtering::turn_contribution_authority_retractions;
+pub use crate::stable_context::retractions::is_redundant_retraction;
+pub use crate::stable_context::identity_sections::multi_agent_usage_hint_sections;
+pub use crate::stable_context::retractions::retractable_markers;
+pub use crate::stable_context::retractions::turn_contribution_authority_retractions;
 pub(crate) use filtering::filter_unchanged_sampling_context_items;
-pub(crate) use filtering::retain_current_multi_agent_policy;
-pub(crate) use filtering::stable_content_sections;
+pub(crate) use crate::stable_context::multi_agent_policy::retain_current_multi_agent_policy;
+pub(crate) use crate::stable_context::item_sections::stable_content_sections;
 pub(crate) use filtering::has_trusted_repository_diff;
 pub use manifest::RequestScaffoldPrefix;
 pub use manifest::StableContextComponent;
@@ -29,13 +40,25 @@ use manifest::component_from_text;
 use manifest::semantic_id;
 use crate::context::UserInstructions;
 use crate::context::world_state::AgentsMdState;
-use codex_context_fragments::is_trusted_stable_context_id;
-use codex_protocol::ResponseItemId;
 use codex_protocol::models::ContentItem;
 use codex_protocol::models::ResponseItem;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::sync::Arc;
+pub use envelope_shared::envelope_shared_context_indices;
+pub use item_identity::is_trusted_stable_context_item;
+pub use item_identity::is_unsettled_tool_recovery_notice;
+pub use item_identity::mark_trusted_stable_context_item;
+pub use item_identity::normalize_provider_context_item_id;
+pub use item_identity::provider_context_item_id_needs_normalization;
+pub use replayed::replayed_system_item;
+pub use replayed::retire_replayed_instructions;
+pub use slots::StableContextKind;
+pub use turn_contribution::turn_contribution_removal;
+pub use turn_contribution::turn_contribution_text;
+pub(crate) use replayed::is_empty_replayed_context;
+pub(crate) use replayed::is_retired_user_context;
+use slots::StableContextSlot;
 
 pub(crate) const PERMISSIONS_REMOVED: &str = "<permissions instructions state=\"removed\" />";
 pub(crate) const ENVIRONMENT_REMOVED: &str = "<environment_context state=\"removed\" />";
@@ -53,241 +76,6 @@ const DEVELOPER_INSTRUCTIONS_REMOVED_MARKER: &str =
     "<configured_developer_instructions state=\"removed\" />";
 const MULTI_AGENT_USAGE_HINT_PRESENT_MARKER: &str = "<multi_agent_usage_hint state=\"present\" />";
 const MULTI_AGENT_USAGE_HINT_REMOVED_MARKER: &str = "<multi_agent_usage_hint state=\"removed\" />";
-const TRUSTED_STABLE_CONTEXT_ITEM_ID_BASE: &str = "msg_sctx";
-
-pub fn turn_contribution_text(index: usize, text: &str) -> String {
-    format!(
-        "<turn_context_contribution index=\"{index}\">\nCurrent contribution for this source; replaces earlier values with the same index.\n{text}\n</turn_context_contribution>"
-    )
-}
-
-pub fn turn_contribution_removal(index: usize) -> String {
-    format!("<turn_context_contribution index=\"{index}\" state=\"removed\" />")
-}
-
-/// Marks a message as stable context emitted by a trusted core producer.
-///
-/// The marker uses the existing durable response-item ID field so it survives
-/// rollout persistence and compaction without extending strongly typed
-/// Responses metadata. Ordinary user messages receive `msg_<item-id>` IDs at
-/// ingestion and therefore cannot acquire this core-owned prefix from text.
-/// Provider output is normalized at the response-stream boundary to reserve it.
-pub fn mark_trusted_stable_context_item(item: &mut ResponseItem) {
-    let ResponseItem::Message { id, .. } = item else {
-        return;
-    };
-    if id.as_ref().is_some_and(is_trusted_stable_context_id) {
-        return;
-    }
-    *id = Some(ResponseItemId::new(TRUSTED_STABLE_CONTEXT_ITEM_ID_BASE));
-}
-
-/// Keep provider IDs outside the namespaces reserved for local context, user input,
-/// and loader-owned integrity diagnostics.
-/// The deterministic replacement keeps added/done events and response history
-/// aligned without changing ordinary provider IDs or durable local context IDs.
-pub fn normalize_provider_context_item_id(item: &mut ResponseItem) {
-    if !provider_context_item_id_needs_normalization(item) {
-        return;
-    }
-    if let ResponseItem::Message { id: Some(id), .. } = item {
-        *id = ResponseItemId::with_suffix("msg_provider", id.as_str());
-    }
-}
-
-pub fn provider_context_item_id_needs_normalization(item: &ResponseItem) -> bool {
-    if let ResponseItem::Message { id: Some(id), .. } = item
-        && (is_trusted_stable_context_id(id)
-            || codex_context_fragments::is_code_mode_notification_id(id)
-            || crate::event_mapping::is_user_input_item_id(id)
-            || codex_rollout::is_rollout_reconstruction_notice_id(id)
-            || id.as_str().starts_with("msg_turn_advice_")
-            || id.as_str().starts_with("msg_provider_"))
-    {
-        true
-    } else {
-        false
-    }
-}
-
-pub fn is_trusted_stable_context_item(item: &ResponseItem) -> bool {
-    item.id().is_some_and(is_trusted_stable_context_id)
-}
-
-fn all_retired_text(content: &[ContentItem], retired: fn(&str) -> bool) -> bool {
-    !content.is_empty()
-        && content.iter().all(|part| {
-            matches!(part, ContentItem::InputText { text } if retired(text))
-        })
-}
-
-pub(crate) fn is_retired_user_context(item: &ResponseItem) -> bool {
-    matches!(item, ResponseItem::Message { role, content, .. }
-        if role == "user" && is_trusted_stable_context_item(item)
-            && all_retired_text(content, classification::retired_instructions))
-}
-
-/// Old histories counted only trusted, all-selection system messages. Convert
-/// those before normal history admission rejects system messages, not after
-/// generation end positions have already been checked.
-pub fn replayed_system_item(item: &ResponseItem) -> std::borrow::Cow<'_, ResponseItem> {
-    if let ResponseItem::Message { role, content, id, phase, internal_chat_message_metadata_passthrough } = item
-        && role == "system"
-        && is_trusted_stable_context_item(item)
-        && all_retired_text(content, classification::retired_selection)
-    {
-        return std::borrow::Cow::Owned(ResponseItem::Message {
-            id: id.clone(),
-            role: "developer".into(),
-            content: Vec::new(),
-            phase: phase.clone(),
-            internal_chat_message_metadata_passthrough: internal_chat_message_metadata_passthrough.clone(),
-        });
-    }
-    std::borrow::Cow::Borrowed(item)
-}
-
-/// Project only host-authored historical fragments out of reconstructed
-/// context. A paired payload belongs to its marker even if it resembles XML.
-pub fn retire_replayed_instructions(item: &mut ResponseItem) {
-    if !is_trusted_stable_context_item(item) {
-        return;
-    }
-    let ResponseItem::Message { role, content, .. } = item else {
-        return;
-    };
-    if !matches!(role.as_str(), "user" | "developer") || content.is_empty() {
-        return;
-    }
-    let mut payload = false;
-    content.retain_mut(|part| {
-        let protected = std::mem::take(&mut payload);
-        let ContentItem::InputText { text } = part else {
-            return true;
-        };
-        if protected {
-            return true;
-        }
-        if role == "developer" {
-            payload = matches!(
-                text.trim(),
-                DEVELOPER_INSTRUCTIONS_PRESENT_MARKER | MULTI_AGENT_USAGE_HINT_PRESENT_MARKER
-            );
-            if classification::retired_developer_notice(text) {
-                return false;
-            }
-            if let Some(range) = classification::retired_plugin_hint(text) {
-                text.replace_range(range, "");
-                return !text.is_empty();
-            }
-        }
-        !classification::retired_instructions(text)
-    });
-    // An empty trusted developer message holds its canonical index without
-    // acting as a user turn, search anchor, or executable instruction.
-    if content.is_empty() {
-        *role = "developer".into();
-    }
-}
-
-pub(crate) fn is_empty_replayed_context(item: &ResponseItem) -> bool {
-    matches!(item, ResponseItem::Message { role, content, .. }
-        if role == "developer" && content.is_empty() && is_trusted_stable_context_item(item))
-}
-
-/// Resume-owned uncertainty, not a quoted warning or a provider-created message.
-/// The enclosing stable-context namespace is already reserved at provider ingress.
-pub fn is_unsettled_tool_recovery_notice(item: &ResponseItem) -> bool {
-    matches!(item, ResponseItem::Message { id: Some(id), role, .. }
-        if role == "developer" && id.as_str().starts_with("msg_sctx_unsettled_tools_"))
-}
-
-/// Indices of the leading history items that a request builder may send
-/// with its envelope: trusted developer items that carry only the present
-/// multi-agent usage hint or only the multi-agent mode block. Their text does
-/// not depend on the workspace, unlike permissions, environment or repository
-/// context. Only the leading developer run is searched, so no user or later
-/// item changes relative order.
-pub fn envelope_shared_context_indices<'a>(
-    history: impl IntoIterator<Item = &'a ResponseItem>,
-) -> Vec<usize> {
-    history
-        .into_iter()
-        .take_while(|item| matches!(item, ResponseItem::Message { role, .. } if role == "developer"))
-        .enumerate()
-        .filter(|(_, item)| is_envelope_shared_context_item(item))
-        .map(|(index, _)| index)
-        .collect()
-}
-
-fn is_envelope_shared_context_item(item: &ResponseItem) -> bool {
-    let ResponseItem::Message { role, content, .. } = item else {
-        return false;
-    };
-    role == "developer"
-        && is_trusted_stable_context_item(item)
-        && match content.as_slice() {
-            [ContentItem::InputText { text: marker }, ContentItem::InputText { .. }] => {
-                marker.trim() == MULTI_AGENT_USAGE_HINT_PRESENT_MARKER
-            }
-            [ContentItem::InputText { text }] => classify_stable_text(role, text)
-                .is_some_and(|classification| classification.slot == StableContextSlot::MultiAgent),
-            _ => false,
-        }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub enum StableContextKind {
-    BaseModel,
-    Repository,
-    DesktopApp,
-    AppContext,
-    Plugins,
-    RecommendedPlugins,
-    Environment,
-    EnvironmentPermissions,
-    ModelSwitch,
-    Personality,
-    DeveloperInstructions,
-    RootCoordinator,
-    MultiAgent,
-    MultiAgentUsageHint,
-    ToolSchemas,
-    RequestUserInput,
-    Wait,
-    TurnContribution,
-    DynamicHistory,
-    TaskState,
-    RepositoryObservation,
-}
-
-impl StableContextKind {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::BaseModel => "base_model",
-            Self::Repository => "repository",
-            Self::DesktopApp => "desktop_app",
-            Self::AppContext => "app_context",
-            Self::Plugins => "plugins",
-            Self::RecommendedPlugins => "recommended_plugins",
-            Self::Environment => "environment",
-            Self::EnvironmentPermissions => "environment_permissions",
-            Self::ModelSwitch => "model_switch",
-            Self::Personality => "personality",
-            Self::DeveloperInstructions => "developer_instructions",
-            Self::RootCoordinator => "root_coordinator",
-            Self::MultiAgent => "multi_agent",
-            Self::MultiAgentUsageHint => "multi_agent_usage_hint",
-            Self::ToolSchemas => "tool_schemas",
-            Self::RequestUserInput => "request_user_input",
-            Self::Wait => "wait",
-            Self::TurnContribution => "turn_contribution",
-            Self::DynamicHistory => "dynamic_history",
-            Self::TaskState => "task_state",
-            Self::RepositoryObservation => "repository_observation",
-        }
-    }
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StableContextDisposition {
@@ -327,129 +115,6 @@ pub(crate) struct StableContextProjection {
     pub(crate) items: Arc<[ResponseItem]>,
     pub(crate) fallback_items: Arc<[ResponseItem]>,
     pub(crate) manifest: StableContextManifest,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-enum StableContextSlot {
-    TurnContribution(usize),
-    Repository,
-    Apps,
-    AppContext,
-    Plugins,
-    RecommendedPlugins,
-    Environment,
-    EnvironmentTime,
-    Subagents,
-    Permissions,
-    ModelSwitch,
-    Personality,
-    DeveloperInstructions,
-    MultiAgent,
-    MultiAgentUsageHint,
-    RootCoordinator,
-    TaskState,
-    RepositoryObservation,
-}
-
-impl StableContextSlot {
-    fn kind(self) -> StableContextKind {
-        match self {
-            Self::TurnContribution(_) => StableContextKind::TurnContribution,
-            Self::Repository => StableContextKind::Repository,
-            Self::Apps => StableContextKind::DesktopApp,
-            Self::AppContext => StableContextKind::AppContext,
-            Self::Plugins => StableContextKind::Plugins,
-            Self::RecommendedPlugins => StableContextKind::RecommendedPlugins,
-            Self::Environment | Self::EnvironmentTime | Self::Subagents => {
-                StableContextKind::Environment
-            }
-            Self::Permissions => StableContextKind::EnvironmentPermissions,
-            Self::ModelSwitch => StableContextKind::ModelSwitch,
-            Self::Personality => StableContextKind::Personality,
-            Self::DeveloperInstructions => StableContextKind::DeveloperInstructions,
-            Self::MultiAgent => StableContextKind::MultiAgent,
-            Self::MultiAgentUsageHint => StableContextKind::MultiAgentUsageHint,
-            Self::RootCoordinator => StableContextKind::RootCoordinator,
-            Self::TaskState => StableContextKind::TaskState,
-            Self::RepositoryObservation => StableContextKind::RepositoryObservation,
-        }
-    }
-
-    fn semantic_key(self) -> std::borrow::Cow<'static, str> {
-        match self {
-            Self::TurnContribution(index) => format!("turn_contribution:{index}").into(),
-            Self::Apps => "apps".into(),
-            Self::EnvironmentTime => "environment_time".into(),
-            Self::Subagents => "subagents".into(),
-            Self::Repository
-            | Self::AppContext
-            | Self::Plugins
-            | Self::RecommendedPlugins
-            | Self::Environment
-            | Self::Permissions
-            | Self::ModelSwitch
-            | Self::Personality
-            | Self::DeveloperInstructions
-            | Self::MultiAgent
-            | Self::MultiAgentUsageHint
-            | Self::RootCoordinator
-            | Self::TaskState
-            | Self::RepositoryObservation => self.kind().as_str().into(),
-        }
-    }
-
-    /// Canonical ordering for the reusable model-visible prefix. Keep this
-    /// independent from producer registration order so concurrent contributors
-    /// and reconstructed histories yield the same prompt layout.
-    fn canonical_order(self) -> u8 {
-        match self {
-            Self::TurnContribution(_) => 22,
-            Self::Repository => 0,
-            Self::DeveloperInstructions => 1,
-            Self::RootCoordinator => 3,
-            Self::MultiAgent => 4,
-            Self::MultiAgentUsageHint => 5,
-            Self::Permissions => 8,
-            Self::Apps => 14,
-            Self::Plugins => 15,
-            Self::Personality => 16,
-            Self::AppContext => 18,
-            Self::ModelSwitch => 19,
-            Self::Environment => 20,
-            Self::RecommendedPlugins => 21,
-            Self::Subagents => 23,
-            Self::TaskState => 24,
-            Self::RepositoryObservation => 25,
-            Self::EnvironmentTime => 26,
-        }
-    }
-
-    /// Turn-scoped manifests and runtime observations remain attached to the
-    /// turn that introduced them. This preserves an unchanged request prefix
-    /// across turns while a replacement still appears immediately before its
-    /// corresponding user input.
-    fn is_volatile(self) -> bool {
-        self.keeps_only_latest_value() || matches!(
-            self,
-            Self::TaskState
-                | Self::RepositoryObservation
-                | Self::RecommendedPlugins
-        )
-    }
-
-    /// Volatile slots whose sampling projection keeps only the latest value,
-    /// with no turn or order gate and no snapshot history. An identical
-    /// earlier occurrence already carries that value.
-    fn keeps_only_latest_value(self) -> bool {
-        matches!(
-            self,
-            Self::AppContext
-                | Self::ModelSwitch
-                | Self::Environment
-                | Self::EnvironmentTime
-                | Self::Subagents
-        )
-    }
 }
 
 #[derive(Clone, Copy, Debug)]

@@ -16,7 +16,6 @@ use sha2::Digest;
 use sha2::Sha256;
 
 use super::AgentPath;
-use super::AuthoritativeWaitSnapshot;
 use super::JsonValue;
 use super::assignment_local_failure;
 use super::sha256_text;
@@ -357,4 +356,10 @@ pub(crate) async fn inspect_authoritative_wait_snapshot(
     }
     let states = authoritative_wait_states(&assignments)?;
     authoritative_wait_snapshot(Some(&root_session_id), &consuming_agent_path, &states)
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct AuthoritativeWaitSnapshot {
+    pub(crate) owner: String,
+    pub(crate) state_revision: String,
 }

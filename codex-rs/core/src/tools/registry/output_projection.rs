@@ -12,11 +12,13 @@ mod admission;
 mod fragments;
 mod recovery;
 mod rendering;
+mod source_dependencies;
+mod cell_paging;
+mod response_text;
 
 use std::sync::Arc;
 use codex_protocol::models::ResponseInputItem;
 use codex_tools::CanonicalToolResult;
-use codex_tools::ToolName;
 use codex_tools::ToolOutputOutcome;
 use codex_tools::ToolOutputProjectionFragment;
 use codex_tools::ToolOutputProjectionJsonPointer;
@@ -29,25 +31,26 @@ use crate::tools::command_output_artifact::attach_canonical_output_artifact;
 
 use admission::admission_only_artifact_is_profitable;
 pub(super) use admission::admission_tracking_enabled;
-pub(crate) use admission::precomputed_projection_source_dependencies;
+pub(crate) use crate::tools::registry::output_projection::source_dependencies::precomputed_projection_source_dependencies;
 pub(super) use admission::projection_admission_required;
 pub(super) use admission::projection_is_provider_visible;
-pub(crate) use admission::with_precomputed_projection_source_dependencies;
+pub(crate) use crate::tools::registry::output_projection::source_dependencies::with_precomputed_projection_source_dependencies;
 pub(super) use admission::prepare_model_projection;
 use fragments::bounded_fragment_text;
 use recovery::append_projection_recovery;
-use recovery::cell_recovery_note;
-use recovery::cell_recovery_pages;
-use recovery::cell_recovery_section_selector;
-use recovery::CELL_RECOVERY_START;
+use crate::tools::registry::output_projection::cell_paging::cell_recovery_note;
+use crate::tools::registry::output_projection::cell_paging::cell_recovery_pages;
+use crate::tools::registry::output_projection::cell_paging::cell_recovery_section_selector;
+use crate::tools::registry::output_projection::cell_paging::CELL_RECOVERY_START;
 use recovery::drain_predetermined_artifact_selectors;
 use recovery::drained_content_survived;
 use recovery::mark_delivered_recovery_sections;
 use recovery::validated_omitted_predetermined_selectors;
-pub(super) use rendering::preserved_non_text_content;
-use rendering::projected_response_item;
+pub(super) use crate::tools::registry::output_projection::response_text::preserved_non_text_content;
+use crate::tools::registry::output_projection::response_text::projected_response_item;
 use rendering::render_projection_with_exact_metrics;
 use rendering::serialize_projection_fragments;
+use rendering::refresh_omitted_sections;
 
 const MIN_PROJECTION_ENVELOPE_TOKENS: usize = 64;
 
@@ -121,40 +124,6 @@ struct ProjectionSelectionFacts {
     selected_ids: Vec<String>,
     omitted_inline_ids: Vec<String>,
     partial_ids: Vec<String>,
-}
-
-fn refresh_omitted_sections(envelope: &mut ToolProjectionV1) {
-    envelope.omitted_sections = envelope
-        .sections
-        .iter()
-        .filter(|section| section.inclusion == ToolProjectionInclusion::Omitted)
-        .map(|section| section.id.clone())
-        .collect();
-}
-
-pub(super) fn generic_projection_is_exempt(tool_name: &ToolName, force_inline_carrier: bool) -> bool {
-    (tool_name.namespace.is_none() && tool_name.name == "read_tool_output")
-        // MCP handlers already own provider-safe truncation and typed content
-        // shaping. Re-projecting their results can replace image content with
-        // a text artifact and can supersede distinct parallel call/output
-        // pairs when their arguments and results happen to be identical.
-        || tool_name
-            .namespace
-            .as_deref()
-            .is_some_and(|namespace| namespace.starts_with("mcp__"))
-        || (crate::tools::code_mode::is_orchestration_tool_name(tool_name) && !force_inline_carrier)
-}
-
-fn projection_packet_token_limit(
-    has_owner_drained_continuations: bool,
-    ordinary_limit: usize,
-    hard_limit: usize,
-) -> usize {
-    if has_owner_drained_continuations {
-        hard_limit
-    } else {
-        ordinary_limit
-    }
 }
 
 pub(super) async fn project_model_output(input: ModelProjectionInput) -> Option<ModelToolProjection> {

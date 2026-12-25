@@ -1,7 +1,7 @@
 use serde_json::Value as JsonValue;
 use std::collections::HashSet;
 
-use super::super::metadata::normalize_code_mode_identifier;
+use crate::description::identifiers::normalize_code_mode_identifier;
 use super::PositionOutput;
 use super::RenderBudget;
 use super::Rendered;

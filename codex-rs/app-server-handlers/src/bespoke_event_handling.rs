@@ -1,34 +1,41 @@
 //! Translate core events in listener order. The match coordinates turn state and
 //! publication; client replies, command decoding and terminal effects have separate owners.
 
+mod approvals;
 mod client_responses;
+mod closed_agent_watch;
 mod command_output;
+mod elicitation;
+mod permission_request;
+mod rollback;
+mod turn_completion;
 mod turn_events;
+mod user_input;
 
-pub(crate) use self::client_responses::with_startup_mcp_elicitation;
+pub(crate) use crate::bespoke_event_handling::elicitation::with_startup_mcp_elicitation;
 pub(crate) use self::command_output::CommandOutputDecoder;
 
-use self::client_responses::McpElicitationResponseMode;
-use self::client_responses::PendingRequestPermissionsResponse;
-use self::client_responses::mcp_server_elicitation_response_from_client_result;
-use self::client_responses::on_command_execution_request_approval_response;
-use self::client_responses::on_file_change_request_approval_response;
-use self::client_responses::on_mcp_server_elicitation_response;
-use self::client_responses::on_request_permissions_response;
-use self::client_responses::on_request_user_input_response;
-use self::client_responses::recommended_user_input_response;
-use self::client_responses::request_user_input_response_from_client_result;
-use self::turn_events::apply_canonical_item_completed_side_effects;
+use crate::bespoke_event_handling::elicitation::McpElicitationResponseMode;
+use crate::bespoke_event_handling::permission_request::PendingRequestPermissionsResponse;
+use crate::bespoke_event_handling::elicitation::mcp_server_elicitation_response_from_client_result;
+use crate::bespoke_event_handling::approvals::on_command_execution_request_approval_response;
+use crate::bespoke_event_handling::approvals::on_file_change_request_approval_response;
+use crate::bespoke_event_handling::elicitation::on_mcp_server_elicitation_response;
+use crate::bespoke_event_handling::permission_request::on_request_permissions_response;
+use crate::bespoke_event_handling::user_input::on_request_user_input_response;
+use crate::bespoke_event_handling::user_input::recommended_user_input_response;
+use crate::bespoke_event_handling::user_input::request_user_input_response_from_client_result;
+use crate::bespoke_event_handling::closed_agent_watch::apply_canonical_item_completed_side_effects;
 use self::turn_events::handle_error_notification;
-use self::turn_events::handle_thread_rollback_failed;
+use crate::bespoke_event_handling::rollback::handle_thread_rollback_failed;
 use self::turn_events::handle_token_count_event;
-use self::turn_events::handle_turn_complete;
+use crate::bespoke_event_handling::turn_completion::handle_turn_complete;
 use self::turn_events::handle_turn_diff;
-use self::turn_events::handle_turn_interrupted;
+use crate::bespoke_event_handling::turn_completion::handle_turn_interrupted;
 use self::turn_events::handle_turn_plan_update;
 use self::turn_events::maybe_emit_raw_response_item_completed;
-use self::turn_events::respond_to_pending_interrupts;
-use self::turn_events::thread_rollback_response_from_stored_thread;
+use crate::bespoke_event_handling::turn_completion::respond_to_pending_interrupts;
+use crate::bespoke_event_handling::rollback::thread_rollback_response_from_stored_thread;
 
 use crate::error_code::internal_error;
 use crate::outgoing_message::ThreadScopedOutgoingMessageSender;

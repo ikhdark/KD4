@@ -19,46 +19,38 @@
 //! # }
 //! ```
 
-use std::collections::VecDeque;
-use std::fmt;
-use std::fmt::Write as _;
-use std::sync::Arc;
+mod body_format;
+mod inserter;
+
 use std::sync::OnceLock;
 use std::time::Duration;
 use std::time::SystemTime;
 use std::time::UNIX_EPOCH;
 
-use tokio::sync::Mutex;
 use tokio::sync::mpsc;
 use tokio::sync::oneshot;
-use tokio::time::MissedTickBehavior;
 use tracing::Event;
-use tracing::field::Field;
-use tracing::field::Visit;
 use tracing::level_filters::LevelFilter;
 use tracing::span::Attributes;
 use tracing::span::Id;
 use tracing::span::Record;
 use tracing_subscriber::Layer;
-use tracing_subscriber::field::RecordFields;
 use tracing_subscriber::filter::Targets;
-use tracing_subscriber::fmt::FormatFields;
-use tracing_subscriber::fmt::format::DefaultFields;
-use tracing_subscriber::fmt::format::Writer;
 use tracing_subscriber::registry::LookupSpan;
 use uuid::Uuid;
 
 use crate::LogEntry;
 use crate::StateRuntime;
-use crate::runtime::LogRetentionScope;
-use crate::telemetry::LogRetentionEvent;
+use body_format::SpanFieldVisitor;
+use body_format::SpanLogContext;
+use body_format::event_thread_id;
+use body_format::format_feedback_log_body;
+use body_format::format_span_fields;
+use inserter::LogDbCommand;
+use inserter::run_inserter;
 
 const LOG_QUEUE_CAPACITY: usize = 512;
 const LOG_BATCH_SIZE: usize = 128;
-// The queue has a bounded count; cap the variable-size body in each slot.
-// Flush very large batches sooner without changing normal count-based batching.
-const MAX_LOG_BODY_BYTES: usize = 64 * 1024;
-const TARGET_LOG_BATCH_BODY_BYTES: usize = 2 * 1024 * 1024;
 const LOG_FLUSH_INTERVAL: Duration = Duration::from_secs(2);
 /// Longest a request handler waits in [`LogDbLayer::flush_within`] for queued log inserts to settle
 /// before proceeding without confirmation. A healthy flush completes in milliseconds; the bound only
@@ -66,9 +58,6 @@ const LOG_FLUSH_INTERVAL: Duration = Duration::from_secs(2);
 /// timeout.
 pub const REQUEST_FLUSH_TIMEOUT: Duration = Duration::from_secs(2);
 const SQLX_LOG_TARGETS: [&str; 3] = ["sqlx", "sqlx_core", "sqlx_sqlite"];
-// Span records are diagnostic history, not an unbounded event log. Retain the
-// newest UTF-8 suffix; thread identity is stored separately in SpanLogContext.
-const MAX_SPAN_FIELDS_BYTES: usize = 16 * 1024;
 
 pub fn default_filter() -> Targets {
     Targets::new()
@@ -298,259 +287,6 @@ where
     }
 }
 
-// Flush replies share a claim on the error at their queue barrier, not on
-// whatever error the inserter might record next.
-type InsertErrorClaim = Arc<Mutex<Option<anyhow::Error>>>;
-
-enum LogDbCommand {
-    Entry(Box<LogEntry>),
-    Flush(oneshot::Sender<Option<InsertErrorClaim>>),
-}
-
-#[derive(Debug)]
-struct SpanLogContext {
-    formatted_fields: String,
-    thread_id: Option<Option<String>>,
-}
-
-#[derive(Default)]
-struct SpanFieldVisitor {
-    // Some(None) is a present, oversized ID. Do not misattribute such an
-    // event to an ancestor or invent an ID by truncating into another one.
-    thread_id: Option<Option<String>>,
-}
-
-impl SpanFieldVisitor {
-    fn record_field(&mut self, field: &Field, value: fmt::Arguments<'_>) {
-        if field.name() == "thread_id" && self.thread_id.is_none() {
-            let mut id = LogBodyPrefix::new(4 * 1024);
-            self.thread_id = Some(id.write_fmt(value).ok().map(|()| id.text));
-        }
-    }
-}
-
-impl Visit for SpanFieldVisitor {
-    fn record_i64(&mut self, field: &Field, value: i64) {
-        self.record_field(field, format_args!("{value}"));
-    }
-
-    fn record_u64(&mut self, field: &Field, value: u64) {
-        self.record_field(field, format_args!("{value}"));
-    }
-
-    fn record_bool(&mut self, field: &Field, value: bool) {
-        self.record_field(field, format_args!("{value}"));
-    }
-
-    fn record_f64(&mut self, field: &Field, value: f64) {
-        self.record_field(field, format_args!("{value}"));
-    }
-
-    fn record_str(&mut self, field: &Field, value: &str) {
-        self.record_field(field, format_args!("{value}"));
-    }
-
-    fn record_error(&mut self, field: &Field, value: &(dyn std::error::Error + 'static)) {
-        self.record_field(field, format_args!("{value}"));
-    }
-
-    fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
-        self.record_field(field, format_args!("{value:?}"));
-    }
-}
-
-fn event_thread_id<S>(
-    event: &Event<'_>,
-    ctx: &tracing_subscriber::layer::Context<'_, S>,
-) -> Option<String>
-where
-    S: tracing::Subscriber + for<'a> LookupSpan<'a>,
-{
-    for span in ctx.event_scope(event)? {
-        let extensions = span.extensions();
-        if let Some(log_context) = extensions.get::<SpanLogContext>()
-            && let Some(thread_id) = &log_context.thread_id
-        {
-            return thread_id.clone();
-        }
-    }
-    None
-}
-
-fn format_feedback_log_body<S>(
-    event: &Event<'_>,
-    ctx: &tracing_subscriber::layer::Context<'_, S>,
-) -> String
-where
-    S: tracing::Subscriber + for<'a> LookupSpan<'a>,
-{
-    const MARKER: &str = "[log body truncated]";
-    // Leave room for the message first, but retain the existing span: message
-    // layout. Deep or verbose span context must not crowd the event out.
-    let mut message = LogBodyPrefix::new(MAX_LOG_BODY_BYTES);
-    let _ = DefaultFields::default().format_fields(Writer::new(&mut message), event);
-    if message.truncated {
-        let end = message.text.floor_char_boundary(MAX_LOG_BODY_BYTES - MARKER.len());
-        message.text.truncate(end);
-        message.text.push_str(MARKER);
-        return message.text;
-    }
-    if let Some(scope) = ctx.event_scope(event) {
-        let available = MAX_LOG_BODY_BYTES - message.text.len();
-        let mut context = LogBodyPrefix::new(available);
-        for span in scope.from_root() {
-            let extensions = span.extensions();
-            let result = match extensions.get::<SpanLogContext>() {
-                Some(log) if !log.formatted_fields.is_empty() => {
-                    write!(context, "{}{{{}}}:", span.metadata().name(), log.formatted_fields)
-                }
-                _ => write!(context, "{}:", span.metadata().name()),
-            };
-            if result.is_err() {
-                break;
-            }
-        }
-        if !context.text.is_empty() && context.text.len() == available {
-            context.truncated = true;
-        }
-        if context.truncated {
-            // Preserve a complete event even if only a few bytes remain.
-            if available < MARKER.len() {
-                return message.text;
-            }
-            let budget = available.saturating_sub(MARKER.len() + 1);
-            context.text.truncate(context.text.floor_char_boundary(budget));
-        }
-        if !context.text.is_empty() {
-            context.text.push(' ');
-        }
-        context.text.push_str(&message.text);
-        if context.truncated {
-            context.text.push_str(MARKER);
-        }
-        return context.text;
-    }
-    message.text
-}
-
-struct LogBodyPrefix {
-    text: String,
-    limit: usize,
-    truncated: bool,
-}
-
-impl LogBodyPrefix {
-    fn new(limit: usize) -> Self {
-        Self {
-            text: String::new(),
-            limit,
-            truncated: false,
-        }
-    }
-}
-
-impl fmt::Write for LogBodyPrefix {
-    fn write_str(&mut self, text: &str) -> fmt::Result {
-        if self.truncated {
-            return Err(fmt::Error);
-        }
-        let remaining = self.limit - self.text.len();
-        if text.len() <= remaining {
-            self.text.push_str(text);
-            return Ok(());
-        }
-        let mut end = remaining;
-        while !text.is_char_boundary(end) {
-            end -= 1;
-        }
-        self.text.push_str(&text[..end]);
-        self.truncated = true;
-        Err(fmt::Error)
-    }
-}
-
-const SPAN_TRUNCATION_MARKER: &str = "[earlier span fields truncated] ";
-const SPAN_FORMAT_STOP_MARKER: &str = " [span formatting stopped]";
-
-fn format_span_fields<R: RecordFields>(previous: String, fields: R) -> String {
-    let mut tail = SpanFieldsTail {
-        bytes: VecDeque::from(previous.into_bytes()),
-        truncated: false,
-        work_remaining: MAX_LOG_BODY_BYTES,
-        stopped: false,
-    };
-    if !tail.bytes.is_empty() {
-        let _ = tail.write_char(' ');
-    }
-    let _ = DefaultFields::default().format_fields(Writer::new(&mut tail), fields);
-    if tail.stopped {
-        tail.keep_suffix(
-            MAX_SPAN_FIELDS_BYTES
-                - SPAN_FORMAT_STOP_MARKER.len()
-                - if tail.truncated { SPAN_TRUNCATION_MARKER.len() } else { 0 },
-        );
-    }
-    if tail.truncated {
-        for byte in SPAN_TRUNCATION_MARKER.bytes().rev() {
-            tail.bytes.push_front(byte);
-        }
-    }
-    if tail.stopped {
-        tail.bytes.extend(SPAN_FORMAT_STOP_MARKER.bytes());
-    }
-    String::from_utf8(Vec::from(tail.bytes))
-        .unwrap_or_else(|_| unreachable!("span fields contain only valid UTF-8"))
-}
-
-// Retain the same newest suffix as before, without allocating the whole
-// formatted record or repeatedly copying the retained prefix.
-struct SpanFieldsTail {
-    bytes: VecDeque<u8>,
-    truncated: bool,
-    work_remaining: usize,
-    stopped: bool,
-}
-
-impl SpanFieldsTail {
-    fn keep_suffix(&mut self, limit: usize) {
-        let excess = self.bytes.len().saturating_sub(limit);
-        self.bytes.drain(..excess);
-        while self.bytes.front().is_some_and(|byte| *byte & 0xc0 == 0x80) {
-            self.bytes.pop_front();
-        }
-    }
-}
-
-impl fmt::Write for SpanFieldsTail {
-    fn write_str(&mut self, mut text: &str) -> fmt::Result {
-        // A contiguous large value still contributes its suffix. Bound work for
-        // formatters that instead emit an arbitrarily long stream of fragments.
-        let cost = text.len().min(MAX_SPAN_FIELDS_BYTES) + 1;
-        if self.stopped || cost > self.work_remaining {
-            self.stopped = true;
-            return Err(fmt::Error);
-        }
-        self.work_remaining -= cost;
-        if !self.truncated && text.len() > MAX_SPAN_FIELDS_BYTES - self.bytes.len() {
-            self.truncated = true;
-        }
-        let limit = MAX_SPAN_FIELDS_BYTES
-            - if self.truncated { SPAN_TRUNCATION_MARKER.len() } else { 0 };
-        if text.len() >= limit {
-            let mut start = text.len() - limit;
-            while !text.is_char_boundary(start) {
-                start += 1;
-            }
-            self.bytes.clear();
-            text = &text[start..];
-        } else {
-            self.keep_suffix(limit - text.len());
-        }
-        self.bytes.extend(text.bytes());
-        Ok(())
-    }
-}
-
 fn current_process_log_uuid() -> &'static str {
     static PROCESS_LOG_UUID: OnceLock<String> = OnceLock::new();
     PROCESS_LOG_UUID.get_or_init(|| {
@@ -559,215 +295,3 @@ fn current_process_log_uuid() -> &'static str {
         format!("pid:{pid}:{process_uuid}")
     })
 }
-
-async fn run_inserter(
-    state_db: std::sync::Arc<StateRuntime>,
-    mut receiver: mpsc::Receiver<LogDbCommand>,
-    config: LogSinkQueueConfig,
-) {
-    let mut buffer = Vec::with_capacity(config.batch_size.min(LOG_BATCH_SIZE));
-    let mut buffered_body_bytes = 0;
-    let mut insert_error = None;
-    let mut ticker = tokio::time::interval(config.flush_interval);
-    // Flush once after a stall, then wait a full interval rather than replaying
-    // elapsed ticks and reopening retention retries back-to-back.
-    ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
-    let mut pending_retention = Some(LogRetentionScope::for_reconciliation());
-    let mut continuations = VecDeque::new();
-    let mut maintenance = None;
-    let mut resume_on_tick = false;
-    // Consume the immediate startup tick so entries flush after the interval.
-    ticker.tick().await;
-    start_retention_maintenance(
-        &state_db,
-        &mut continuations,
-        &mut pending_retention,
-        &mut maintenance,
-    );
-    loop {
-        tokio::select! {
-            maybe_command = receiver.recv() => {
-                match maybe_command {
-                    Some(LogDbCommand::Entry(entry)) => {
-                        buffered_body_bytes += entry.feedback_log_body.as_ref().map_or(0, String::len);
-                        buffer.push(*entry);
-                        if tracing::enabled!(target: "codex_state::log_batch_observation", tracing::Level::TRACE)
-                            && let Some(thread_id) = buffer.last().and_then(|entry| entry.thread_id.as_deref())
-                        {
-                            tracing::trace!(
-                                target: "codex_state::log_batch_observation",
-                                thread_id,
-                                pending_entries = buffer.len(),
-                                batch_limit = config.batch_size,
-                                "log_entry_buffered"
-                            );
-                        }
-                        if buffer.len() >= config.batch_size
-                            || buffered_body_bytes >= TARGET_LOG_BATCH_BODY_BYTES
-                        {
-                            buffered_body_bytes = 0;
-                            flush(&state_db, &mut buffer, &mut insert_error, &mut pending_retention).await;
-                        }
-                    }
-                    Some(LogDbCommand::Flush(reply)) => {
-                        buffered_body_bytes = 0;
-                        flush(&state_db, &mut buffer, &mut insert_error, &mut pending_retention).await;
-                        let _ = reply.send(insert_error.clone());
-                    }
-                    None => {
-                        flush(&state_db, &mut buffer, &mut insert_error, &mut pending_retention).await;
-                        break;
-                    }
-                }
-            }
-            _ = ticker.tick() => {
-                buffered_body_bytes = 0;
-                resume_on_tick = false;
-                flush(&state_db, &mut buffer, &mut insert_error, &mut pending_retention).await;
-            }
-            maintenance_result = async {
-                if let Some(handle) = maintenance.as_mut() {
-                    Some(handle.await)
-                } else {
-                    None
-                }
-            }, if maintenance.is_some() => {
-                maintenance = None;
-                let Some(maintenance_result) = maintenance_result else {
-                    continue;
-                };
-                let unfinished = settle_retention_maintenance(&state_db, maintenance_result);
-                resume_on_tick = unfinished.is_some();
-                continuations.extend(unfinished);
-            }
-        }
-        if !resume_on_tick {
-            start_retention_maintenance(
-                &state_db,
-                &mut continuations,
-                &mut pending_retention,
-                &mut maintenance,
-            );
-        }
-    }
-
-    if let Some(handle) = maintenance.take() {
-        continuations.extend(settle_retention_maintenance(&state_db, handle.await));
-    }
-    // Preserve the final cleanup opportunity after the queue closes. Keep
-    // each quantum bounded and yield between quanta, even without the ticker.
-    for mut scope in continuations.into_iter().chain(pending_retention) {
-        loop {
-            state_db.record_log_retention_event(LogRetentionEvent::Started);
-            match state_db.prune_log_retention(&mut scope).await {
-                Ok(true) => {
-                    state_db.record_log_retention_event(LogRetentionEvent::Completed);
-                    break;
-                }
-                Ok(false) => {
-                    state_db.record_log_retention_event(LogRetentionEvent::ProgressPending);
-                    tokio::task::yield_now().await;
-                }
-                Err(_err) => {
-                    state_db.record_log_retention_event(LogRetentionEvent::Failed);
-                    break;
-                }
-            }
-        }
-    }
-}
-
-type RetentionResult = (LogRetentionScope, anyhow::Result<bool>);
-
-fn settle_retention_maintenance(
-    state_db: &StateRuntime,
-    result: Result<RetentionResult, tokio::task::JoinError>,
-) -> Option<LogRetentionScope> {
-    match result {
-        Ok((_scope, Ok(true))) => {
-            state_db.record_log_retention_event(LogRetentionEvent::Completed);
-            None
-        }
-        Ok((scope, Ok(false))) => {
-            state_db.record_log_retention_event(LogRetentionEvent::ProgressPending);
-            Some(scope)
-        }
-        Ok((scope, Err(_err))) => {
-            state_db.record_log_retention_event(LogRetentionEvent::Failed);
-            state_db.record_log_retention_event(LogRetentionEvent::RetryPending);
-            Some(scope)
-        }
-        Err(_join_err) => {
-            state_db.record_log_retention_event(LogRetentionEvent::Failed);
-            state_db.record_log_retention_event(LogRetentionEvent::RetryPending);
-            Some(LogRetentionScope::for_reconciliation())
-        }
-    }
-}
-
-fn start_retention_maintenance(
-    state_db: &std::sync::Arc<StateRuntime>,
-    continuations: &mut VecDeque<LogRetentionScope>,
-    pending: &mut Option<LogRetentionScope>,
-    maintenance: &mut Option<tokio::task::JoinHandle<RetentionResult>>,
-) {
-    if maintenance.is_some() {
-        return;
-    }
-    // Let new dirty keys make progress alongside a long-running reconciliation
-    // without allowing an unbounded queue of parked work or resetting either cursor.
-    if continuations.len() < 2
-        && let Some(scope) = pending.take()
-    {
-        continuations.push_back(scope);
-    }
-    let Some(mut scope) = continuations.pop_front() else {
-        return;
-    };
-    state_db.record_log_retention_event(LogRetentionEvent::Started);
-    let state_db = std::sync::Arc::clone(state_db);
-    *maintenance = Some(tokio::spawn(async move {
-        let result = state_db.prune_log_retention(&mut scope).await;
-        (scope, result)
-    }));
-}
-
-async fn flush(
-    state_db: &StateRuntime,
-    buffer: &mut Vec<LogEntry>,
-    insert_error: &mut Option<InsertErrorClaim>,
-    pending: &mut Option<LogRetentionScope>,
-) {
-    if buffer.is_empty() {
-        return;
-    }
-    let result = state_db
-        .insert_logs_deferred_retention(buffer.as_slice())
-        .await;
-    // Logging remains best-effort; replay after an ambiguous commit could
-    // duplicate entries. Retain capacity and surface failure to explicit flush.
-    buffer.clear();
-    match result {
-        Ok(scope) => {
-            if let Some(pending) = pending.as_mut() {
-                pending.merge(scope);
-                state_db.record_log_retention_event(LogRetentionEvent::Coalesced);
-            } else {
-                *pending = Some(scope);
-            }
-        }
-        Err(error) => {
-            if let Some(claim) = insert_error.as_mut().and_then(Arc::get_mut) {
-                // With no outstanding replies, coalesce failures as before,
-                // or reuse the empty slot if its previous error was claimed.
-                claim.get_mut().get_or_insert(error);
-            } else {
-                // An older reply cannot claim an error after its own barrier.
-                // Keep that reply's slot intact and publish a new one.
-                *insert_error = Some(Arc::new(Mutex::new(Some(error))));
-            }
-        }
-    }
-}
-
-

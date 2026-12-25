@@ -1,10 +1,7 @@
-use std::collections::HashMap;
-use std::collections::VecDeque;
+//! The loop that drives one connection.
+
 use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
-use std::sync::Mutex;
-use std::sync::MutexGuard;
-use std::sync::PoisonError;
 
 use codex_code_mode_protocol::CellId;
 use codex_code_mode_protocol::CodeModeSessionDelegate;
@@ -13,7 +10,6 @@ use codex_code_mode_protocol::host::MAX_CONTROL_REQUESTS;
 use codex_code_mode_protocol::host::MAX_IN_FLIGHT_REQUESTS;
 use codex_code_mode_protocol::host::MAX_PENDING_DELEGATE_REQUESTS;
 use codex_code_mode_protocol::host::RequestId;
-use tokio::sync::Notify;
 use tokio::sync::OwnedSemaphorePermit;
 use tokio::sync::Semaphore;
 use tokio::sync::mpsc;
@@ -30,110 +26,24 @@ use super::ConnectionLifecycle;
 use super::backend_stall;
 use super::transport::NegotiatedCapabilities;
 
+mod abandoned_requests;
 mod cell_ids;
 mod cleanup;
 mod commands;
 mod delegate_runtime;
+mod execute_claims;
 mod messages;
 mod request_tracker;
 mod responses;
 mod session_registry;
 
 use codex_code_mode_protocol::REQUEST_CANCELLED;
+pub(super) use execute_claims::ExecuteClaims;
 
 struct ClientToolCatalog {
     revision: u64,
     tools: Arc<[codex_code_mode_protocol::ToolDefinition]>,
     confirmed: bool,
-}
-
-/// Execute-result claims in caller submission order. Only IDs backed by a
-/// tracker obligation can enter the queue; tracker retirement revokes even a
-/// claim that is already queued. Each eligible ID is charged to a tracker
-/// operation, and stale submissions never consume capacity.
-#[derive(Default)]
-pub(super) struct ExecuteClaims {
-    state: Mutex<ExecuteClaimState>,
-    ready: Notify,
-}
-
-#[derive(Default)]
-struct ExecuteClaimState {
-    closed: bool,
-    // Whether each eligible request ID has already been queued.
-    live: HashMap<RequestId, bool>,
-    queued: VecDeque<RequestId>,
-}
-
-impl ExecuteClaims {
-    fn state(&self) -> MutexGuard<'_, ExecuteClaimState> {
-        self.state.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    fn register(&self, id: RequestId) {
-        let replaced = self.state().live.insert(id, false);
-        debug_assert!(replaced.is_none());
-    }
-
-    pub(super) fn submit(&self, id: RequestId) -> bool {
-        let mut state = self.state();
-        if state.closed {
-            return false;
-        }
-        let Some(queued) = state.live.get_mut(&id) else {
-            // Shutdown can retire the row before the caller sees the result.
-            // Such a claim was already a no-op in the driver.
-            return true;
-        };
-        if !*queued {
-            *queued = true;
-            state.queued.push_back(id);
-            drop(state);
-            self.ready.notify_one();
-        }
-        true
-    }
-
-    fn retire(&self, id: RequestId) {
-        let mut state = self.state();
-        if state.live.remove(&id) == Some(true) {
-            state.queued.retain(|queued| *queued != id);
-        }
-    }
-
-    fn retire_many(&self, ids: impl IntoIterator<Item = RequestId>) {
-        let mut state = self.state();
-        let mut queued_removed = false;
-        for id in ids {
-            queued_removed |= state.live.remove(&id) == Some(true);
-        }
-        if queued_removed {
-            let ExecuteClaimState { queued, live, .. } = &mut *state;
-            queued.retain(|id| live.contains_key(id));
-        }
-    }
-
-    async fn recv(&self) -> RequestId {
-        loop {
-            {
-                let mut state = self.state();
-                if let Some(id) = state.queued.pop_front() {
-                    state.live.remove(&id);
-                    return id;
-                }
-            }
-            // The single receiver rechecks the queue after a wake; notify_one
-            // also keeps a permit for a submission before it starts waiting.
-            self.ready.notified().await;
-        }
-    }
-
-    fn close(&self) {
-        let mut state = self.state();
-        state.closed = true;
-        state.live.clear();
-        state.queued.clear();
-    }
 }
 
 /// Pause notifications share wire order with results, but cannot spend

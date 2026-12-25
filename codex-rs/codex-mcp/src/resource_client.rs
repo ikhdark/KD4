@@ -2,6 +2,16 @@ use anyhow::Context;
 use anyhow::Result;
 use codex_protocol::mcp::Resource;
 use codex_protocol::mcp::ResourceContent;
+use async_channel::unbounded;
+use codex_protocol::models::PermissionProfile;
+use crate::connection_manager::McpConnectionManager;
+use crate::mcp::McpConfig;
+use crate::mcp::plugin_provenance::ToolPluginProvenance;
+use crate::mcp::selected_mcp_servers;
+use crate::runtime::McpRuntimeContext;
+use rmcp::model::ReadResourceRequestParams;
+use rmcp::model::ReadResourceResult;
+use tokio_util::sync::CancellationToken;
 
 /// Contents returned after reading one MCP resource.
 #[derive(Clone, Debug, PartialEq)]
@@ -94,4 +104,43 @@ pub(crate) fn resource_from_rmcp(resource: rmcp::model::Resource) -> Result<Reso
         icons,
         meta: meta.map(|meta| serde_json::Value::Object(meta.0)),
     })
+}
+
+pub async fn read_mcp_resource(
+    config: &McpConfig,
+    workspace_access: tokio::sync::watch::Receiver<codex_config::types::WorkspacePluginPolicy>,
+    runtime_context: McpRuntimeContext,
+    server: &str,
+    uri: &str,
+) -> anyhow::Result<ReadResourceResult> {
+    let mcp_servers = selected_mcp_servers(config, std::iter::once(server));
+    let (tx_event, rx_event) = unbounded();
+    drop(rx_event);
+    let cancel_token = CancellationToken::new();
+    let _cancel_on_exit = cancel_token.clone().drop_guard();
+    let manager = McpConnectionManager::new_with_tool_discovery(
+        &mcp_servers,
+        &config.approval_policy,
+        String::new(),
+        tx_event,
+        cancel_token.clone(),
+        PermissionProfile::default(),
+        runtime_context,
+        config.prefix_mcp_tool_names,
+        config.client_elicitation_capability.clone(),
+        /*supports_openai_form_elicitation*/ false,
+        ToolPluginProvenance::for_servers(config, Some(&mcp_servers)).with_workspace_access(workspace_access),
+        /*elicitation_lifecycle*/ None,
+        crate::elicitation::ElicitationRequestRouter::default(),
+        /*previous_manager*/ None,
+        /*discover_tools*/ false,
+        /*defer_optional_servers*/ false,
+    )
+    .await;
+
+    let result = manager
+        .read_resource(server, ReadResourceRequestParams::new(uri))
+        .await;
+    cancel_token.cancel();
+    result
 }

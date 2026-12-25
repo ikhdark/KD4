@@ -4,11 +4,14 @@
 //! request ID over one ordered connection. Optional capabilities are negotiated
 //! before sending extension fields; legacy peers retain the original V1 shape.
 
+mod admission_limits;
 mod catalog;
 mod codec;
 mod identifiers;
 mod message;
+mod negotiation;
 mod payload;
+mod request_kind;
 
 pub use catalog::WireToolCatalog;
 pub use catalog::WireToolDefinition;
@@ -20,18 +23,18 @@ pub use codec::EncodedFrame;
 pub use codec::FramedReader;
 pub use codec::FramedWriter;
 pub use codec::MAX_FRAME_BYTES;
-pub use identifiers::Capability;
-pub use identifiers::CapabilitySet;
+pub use crate::host::negotiation::Capability;
+pub use crate::host::negotiation::CapabilitySet;
 pub use identifiers::DelegateRequestId;
-pub use identifiers::DuplicateCapability;
+pub use crate::host::negotiation::DuplicateCapability;
 pub use identifiers::InvalidIdentifier;
-pub use identifiers::InvalidSupportedProtocolVersions;
+pub use crate::host::negotiation::InvalidSupportedProtocolVersions;
 pub use identifiers::MAX_SESSION_ID_BYTES;
-pub use identifiers::ProtocolVersion;
+pub use crate::host::negotiation::ProtocolVersion;
 pub use identifiers::RecentIds;
 pub use identifiers::RequestId;
 pub use identifiers::SessionId;
-pub use identifiers::SupportedProtocolVersions;
+pub use crate::host::negotiation::SupportedProtocolVersions;
 pub use message::ClientHello;
 pub use message::ClientHelloError;
 pub use message::ClientToHost;
@@ -52,6 +55,13 @@ pub use payload::WireNestedToolCall;
 pub use payload::WireRuntimeResponse;
 pub use payload::WireWaitOutcome;
 pub use payload::WireWaitRequest;
+pub use admission_limits::MAX_CONTROL_REQUESTS;
+pub use admission_limits::MAX_IN_FLIGHT_REQUESTS;
+pub use admission_limits::MAX_OPEN_SESSIONS;
+pub use admission_limits::MAX_PENDING_DELEGATE_REQUESTS;
+pub use admission_limits::REQUEST_CAPACITY;
+pub use admission_limits::SESSION_OPEN_CAPACITY;
+pub use request_kind::RequestKind;
 
 crate::status::wire_status!(LifecycleStage {
     Spawned => "spawned",
@@ -62,59 +72,6 @@ crate::status::wire_status!(LifecycleStage {
     OpenAcknowledged => "open_acknowledged",
 });
 
-#[derive(Clone, Copy)]
-pub enum RequestKind {
-    OpenSession,
-    Execute,
-    Wait,
-    Terminate,
-    ShutdownSession,
-}
-
-impl From<&HostRequest> for RequestKind {
-    fn from(request: &HostRequest) -> Self {
-        match request {
-            HostRequest::OpenSession { .. } => Self::OpenSession,
-            HostRequest::Execute { .. } => Self::Execute,
-            HostRequest::Wait { .. } => Self::Wait,
-            HostRequest::Terminate { .. } => Self::Terminate,
-            HostRequest::ShutdownSession { .. } => Self::ShutdownSession,
-        }
-    }
-}
-
-impl RequestKind {
-    pub fn is_control(self) -> bool {
-        match self {
-            Self::Terminate | Self::ShutdownSession => true,
-            Self::OpenSession | Self::Execute | Self::Wait => false,
-        }
-    }
-
-    /// Open cancellation is handled by the client after observing admission.
-    pub fn is_host_cancellable(self) -> bool {
-        match self {
-            Self::Execute | Self::Wait => true,
-            Self::OpenSession | Self::Terminate | Self::ShutdownSession => false,
-        }
-    }
-}
-
-/// Operation requests a V1 host runs at once; it rejects requests beyond this.
-pub const MAX_IN_FLIGHT_REQUESTS: usize = 256;
-/// Pre-admission refusal. An automatic termination can retry this exact V1
-/// response; a refused session close instead reports SESSION_SHUTDOWN_PENDING.
-pub const REQUEST_CAPACITY: &str = "code-mode host has too many in-flight requests";
-/// Additional operation capacity for termination and session shutdown.
-pub const MAX_CONTROL_REQUESTS: usize = 16;
-/// Delegate requests a V1 host leaves awaiting client responses at once;
-/// further nested calls fail inside the host without reaching the client.
-pub const MAX_PENDING_DELEGATE_REQUESTS: usize = 256;
-/// Per-host bound on retained session storage, independent of active cells.
-pub const MAX_OPEN_SESSIONS: usize = 256;
-/// The host rejected an open before admitting that session. The client may
-/// open it on another host without replaying a cell. Keep the V1 wire text.
-pub const SESSION_OPEN_CAPACITY: &str = "code-mode host has too many open sessions";
 pub const TOOL_CATALOG_CAPABILITY: &str = "tool-catalog-v1";
 pub const NAMED_STATE_CAPABILITY: &str = "named-state-v1";
 pub const RECEIPT_RECOVERY_CAPABILITY: &str = "terminal-receipt-recovery-v1";

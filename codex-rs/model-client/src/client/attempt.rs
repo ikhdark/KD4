@@ -3,8 +3,10 @@
 //! all finish the same state.
 
 mod delivery;
+mod provider_observations;
 mod response_relay;
 mod terminal;
+mod token_receipts;
 
 pub(super) use delivery::ModelStreamDeliveryObserver;
 pub(super) use terminal::{ModelAttemptGuard, ModelAttemptState, finish_failed_model_attempt};
@@ -19,137 +21,15 @@ use std::time::Instant;
 
 use codex_api::ProviderPhase;
 use codex_api::ResponseCreateWsRequest;
-use codex_api::ScopedTokenScope;
 pub use codex_api::is_service_tier_label;
 use codex_protocol::openai_models::ReasoningEffort as ReasoningEffortConfig;
 use http::HeaderValue;
 
 use terminal::finish_with_deferred_diagnostics;
-
-#[derive(Debug, Default, Clone, serde::Serialize)]
-struct ProviderPhaseReceipt {
-    first_us: u64,
-    last_us: u64,
-    count: u64,
-}
-
-/// Bounded control-event receipts before API-to-core delivery; never server phase durations.
-#[derive(Debug, Default, Clone, serde::Serialize)]
-struct ProviderObservations {
-    version: u32,
-    response_id: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    response_service_tier: Option<String>,
-    /// The accepted completion's own evidence, not an earlier phase or the request.
-    /// Null means that completion did not report a tier. Check the conflict flags
-    /// before using a reported value; omission means no usable completion evidence.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    completed_response_service_tier: Option<Option<String>>,
-    response_service_tier_invalid: bool,
-    // Fixed-size per-attempt phase history; overflow isn't complete coverage.
-    service_tier_observations: Vec<ProviderTierObservation>,
-    service_tier_observations_dropped: u64,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    prompt_cache_diagnostics: Option<serde_json::Value>,
-    prompt_cache_diagnostics_invalid: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    reasoning_input: Option<serde_json::Value>,
-    /// First server-reported timing report for this attempt (`responsesapi.websocket_timing`).
-    /// Present only when the provider sent one (runtime metrics requested); never client-derived.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    server_timing: Option<serde_json::Value>,
-    server_timing_events: u64,
-    server_timing_invalid: bool,
-    created_at: Option<f64>,
-    completed_at: Option<f64>,
-    invalid: bool,
-    safety_buffering_events: u64,
-    first_safety_buffering_us: Option<u64>,
-    phases: std::collections::BTreeMap<&'static str, ProviderPhaseReceipt>,
-    /// Summed arrival spans of paired provider reasoning items (`output_item.added` to
-    /// `output_item.done`), for any number of strictly alternating items. Observed at the
-    /// client like `phases`; never derived from reasoning tokens. An unpaired or
-    /// overlapping boundary sets `reasoning_item_spans_invalid` instead of guessing.
-    reasoning_item_span_us: u64,
-    reasoning_item_spans_paired: u64,
-    reasoning_item_spans_invalid: bool,
-    #[serde(skip)]
-    reasoning_item_open_us: Option<u64>,
-}
-
-impl ProviderObservations {
-    fn record_service_tier(
-        &mut self,
-        phase: ProviderPhase,
-        observation: &mut codex_api::ProviderObservation,
-        now_us: u64,
-    ) {
-        let phase = match phase {
-            ProviderPhase::ScopedOutputTokens => ProviderPhase::InProgress,
-            phase => phase,
-        };
-        let id = observation.response_id.as_deref();
-        let invalid = observation.response_service_tier_invalid
-            || observation.invalid_source_fields
-            || now_us == u64::MAX
-            || id.is_none()
-            || self.response_id.as_deref().is_some_and(|previous| Some(previous) != id);
-        let tier = observation.response_service_tier.take();
-        if phase == ProviderPhase::Completed && !invalid {
-            self.completed_response_service_tier = Some(tier.clone());
-        }
-        if tier.is_none() && !observation.response_service_tier_invalid {
-            return;
-        }
-
-        self.response_service_tier_invalid |= invalid
-            || self.service_tier_observations.iter().any(|previous| {
-                previous.service_tier.as_deref().zip(tier.as_deref())
-                    .is_some_and(|(earlier, current)| {
-                        earlier != current
-                            && (previous.phase == phase
-                                || (earlier != "auto" && current != "auto"))
-                    })
-            });
-        if !self.response_service_tier_invalid
-            && let Some(tier) = tier.as_ref()
-            && (phase == ProviderPhase::Completed || self.response_service_tier.is_none())
-        {
-            self.response_service_tier = Some(tier.clone());
-        }
-        if self.service_tier_observations.len() < 16 {
-            self.service_tier_observations.push(ProviderTierObservation {
-                phase,
-                at_us: now_us,
-                response_id: observation.response_id.clone(),
-                service_tier: tier,
-                invalid,
-            });
-        } else {
-            // Dropped detail precludes a qualified completed tier; it
-            // does not turn a consistent raw label into a conflict.
-            self.service_tier_observations_dropped =
-                self.service_tier_observations_dropped.saturating_add(1);
-        }
-    }
-}
-
-#[derive(Debug, Clone, serde::Serialize)]
-struct ProviderTierObservation {
-    phase: ProviderPhase,
-    at_us: u64,
-    response_id: Option<String>,
-    service_tier: Option<String>,
-    invalid: bool,
-}
-
-#[derive(Debug, Clone, Copy, serde::Serialize)]
-#[serde(rename_all = "snake_case")]
-enum RequestServiceTierStatus {
-    Present,
-    Omitted,
-    Redacted,
-}
+use provider_observations::ProviderObservations;
+use provider_observations::RequestServiceTierStatus;
+use token_receipts::ModelTokenReceipts;
+use token_receipts::TokenReceiptBasis;
 
 #[derive(Debug, Default)]
 struct ModelAttemptOffsets {
@@ -526,128 +406,6 @@ impl ModelAttemptClock {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .first_visible_output_us
             .get_or_insert_with(|| self.elapsed_us());
-    }
-}
-
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, serde::Serialize)]
-enum TokenReceiptBasis {
-    #[default]
-    #[serde(rename = "provider_output_text_logprobs")]
-    TextLogprobs,
-    #[serde(rename = "provider_scoped_token_receipts_v1")]
-    Scoped,
-}
-
-/// Complete, provider-identified token receipts, aggregated without token content.
-/// Tokens in one provider batch share the same client receipt timestamp.
-#[derive(Debug, Default, Clone, serde::Serialize)]
-struct ModelTokenReceipts {
-    version: u32,
-    basis: TokenReceiptBasis,
-    token_count: u64,
-    first_token_us: Option<u64>,
-    last_token_us: Option<u64>,
-    max_inter_token_gap_us: Option<u64>,
-    inter_token_stall_count: u64,
-    inter_token_stall_us: u64,
-    reported_output_tokens: Option<u64>,
-    complete: bool,
-    text_complete: bool,
-    text_delta_bytes: u64,
-    text_final_bytes: u64,
-    invalid: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    scopes: Option<ModelTokenScopes>,
-}
-
-#[derive(Debug, Default, Clone, serde::Serialize)]
-struct ModelTokenScopes {
-    response_id: String,
-    evidence_ref: String,
-    next_sequence: u64,
-    counts: [u64; 3],
-    reported_counts: Option<[u64; 3]>,
-    reported_reasoning_tokens: Option<u64>,
-}
-
-impl ModelTokenReceipts {
-    fn record_batch(&mut self, count: u64, now_us: u64) {
-        if let Some(previous) = self.last_token_us {
-            self.invalid |= now_us < previous;
-            let gap = now_us.saturating_sub(previous);
-            self.max_inter_token_gap_us = Some(self.max_inter_token_gap_us.unwrap_or(0).max(gap));
-            if gap >= 1_000_000 {
-                self.inter_token_stall_count = self.inter_token_stall_count.saturating_add(1);
-                self.inter_token_stall_us = self.inter_token_stall_us.saturating_add(gap);
-            }
-        }
-        self.token_count = self.token_count.saturating_add(count);
-        self.first_token_us.get_or_insert(now_us);
-        self.last_token_us = Some(now_us);
-        if self.token_count > 1 {
-            self.max_inter_token_gap_us.get_or_insert(0);
-        }
-        let ceiling = if self.basis == TokenReceiptBasis::Scoped {
-            codex_api::MAX_SCOPED_RECEIPT_OUTPUT_TOKENS
-        } else {
-            262_144
-        };
-        self.invalid |= count == 0 || self.token_count > ceiling
-            || now_us == u64::MAX || self.inter_token_stall_us == u64::MAX;
-    }
-
-    fn record_scoped(&mut self, packet: &serde_json::Value, expected: Option<&str>, phase: ProviderPhase,
-                     observation: &codex_api::ProviderObservation, now_us: u64) {
-        self.invalid |= self.basis != TokenReceiptBasis::Scoped || self.complete;
-        let identity = packet.get("response_id").and_then(serde_json::Value::as_str);
-        let reference = packet.get("evidence_ref").and_then(serde_json::Value::as_str);
-        let Some(scope) = packet.get("scope").and_then(serde_json::Value::as_str)
-            .and_then(ScopedTokenScope::from_wire)
-        else {
-            self.invalid = true;
-            return;
-        };
-        let count = packet.get("token_count").and_then(serde_json::Value::as_u64);
-        let sequence = packet.get("sequence").and_then(serde_json::Value::as_u64);
-        let scopes = self.scopes.get_or_insert_with(ModelTokenScopes::default);
-        self.invalid |= packet.get("version").and_then(serde_json::Value::as_u64) != Some(1)
-            || expected.is_none() || identity != expected || observation.response_id.as_deref() != expected
-            || !reference.is_some_and(|value| !value.trim().is_empty() && value.len() <= 256)
-            || sequence != Some(scopes.next_sequence) || scopes.next_sequence > codex_api::MAX_SCOPED_RECEIPT_OUTPUT_TOKENS;
-        if self.invalid {
-            return;
-        }
-        let identity = identity.unwrap_or_default();
-        let reference = reference.unwrap_or_default();
-        if scopes.next_sequence == 0 {
-            scopes.response_id = identity.to_owned();
-            scopes.evidence_ref = reference.to_owned();
-        }
-        self.invalid |= scopes.response_id != identity || scopes.evidence_ref != reference;
-        scopes.next_sequence = scopes.next_sequence.saturating_add(1);
-        let Some(index) = scope.index() else {
-            let reported = packet.get("scope_counts").cloned()
-                .and_then(|value| serde_json::from_value::<[u64; 3]>(value).ok());
-            scopes.reported_counts = reported;
-            scopes.reported_reasoning_tokens = observation.reported_reasoning_tokens;
-            self.reported_output_tokens = observation.reported_output_tokens;
-            self.complete = !self.invalid && phase == ProviderPhase::Completed && count == Some(0)
-                && reported == Some(scopes.counts)
-                && scopes.reported_reasoning_tokens == Some(scopes.counts[1])
-                && self.reported_output_tokens == Some(self.token_count)
-                && scopes.counts.iter().copied().sum::<u64>() == self.token_count;
-            self.invalid |= !self.complete;
-            return;
-        };
-        if phase != ProviderPhase::ScopedOutputTokens
-            || !count.is_some_and(|value| (1..=codex_api::MAX_SCOPED_RECEIPT_OUTPUT_TOKENS).contains(&value))
-        {
-            self.invalid = true;
-            return;
-        }
-        let count = count.unwrap_or_default();
-        scopes.counts[index] = scopes.counts[index].saturating_add(count);
-        self.record_batch(count, now_us);
     }
 }
 

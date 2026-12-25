@@ -1,3 +1,8 @@
+//! The generation lifecycle: start, undispatched release, outcome, receipts and identity.
+
+mod convergence_counts;
+mod planning_counts;
+
 use std::time::Duration;
 
 use codex_protocol::protocol::SessionSource;
@@ -12,11 +17,11 @@ use codex_protocol::protocol::TurnTimingGenerationReason;
 use codex_protocol::protocol::TurnTimingGenerationReasonCounts;
 use codex_protocol::protocol::TurnTimingProgressKind;
 
-use super::{
-    ContinuationCause, ConvergenceGuardNotice, MAX_DETERMINISTIC_CONTINUATION_RECEIPTS,
-    MAX_MODEL_REQUEST_PROGRESS_KINDS, ModelAttemptGenerationMetadata, TurnTimingState,
-    TurnTimingStateInner,
-};
+use super::MAX_MODEL_REQUEST_PROGRESS_KINDS;
+use super::ModelAttemptGenerationMetadata;
+use super::TurnTimingState;
+use super::TurnTimingStateInner;
+use super::model_request::ModelRequestTiming;
 
 /// What starting the current generation changed. A generation that never
 /// records a model request (admission refusal, cancellation or another failure
@@ -166,48 +171,6 @@ impl TurnTimingState {
             disposition: request.disposition,
             relevant_state_fingerprint: request.relevant_state_fingerprint.clone(),
         })
-    }
-
-    pub fn record_initial_plan_generation(&self) {
-        let mut state = self.state();
-        state.counters.planning_generation_count =
-            state.counters.planning_generation_count.saturating_add(1);
-    }
-
-    pub fn record_plan_revision_generation(&self) {
-        let mut state = self.state();
-        state.counters.plan_revision_generation_count = state
-            .counters
-            .plan_revision_generation_count
-            .saturating_add(1);
-    }
-
-    pub fn record_planning_fixed_point_iteration(&self) {
-        let mut state = self.state();
-        state.counters.planning_fixed_point_iteration_count = state
-            .counters
-            .planning_fixed_point_iteration_count
-            .saturating_add(1);
-    }
-
-    pub fn record_planning_invalidation(&self) {
-        let mut state = self.state();
-        state.counters.planning_invalidation_count =
-            state.counters.planning_invalidation_count.saturating_add(1);
-    }
-
-    pub fn record_planning_semantic_effect(&self) {
-        let mut state = self.state();
-        state.counters.planning_semantic_effect_count = state
-            .counters
-            .planning_semantic_effect_count
-            .saturating_add(1);
-    }
-
-    pub fn record_planning_failure(&self) {
-        let mut state = self.state();
-        state.counters.planning_failure_count =
-            state.counters.planning_failure_count.saturating_add(1);
     }
 
     pub fn record_wait_only_generation(&self) {
@@ -389,32 +352,6 @@ impl TurnTimingState {
         }
     }
 
-    pub fn record_no_progress_directive(&self) {
-        let mut state = self.state();
-        state.counters.no_progress_directive_count =
-            state.counters.no_progress_directive_count.saturating_add(1);
-    }
-
-    pub fn record_proven_loop_activation(&self) {
-        let mut state = self.state();
-        state.counters.proven_loop_activation_count = state
-            .counters
-            .proven_loop_activation_count
-            .saturating_add(1);
-    }
-
-    /// A delivered cross-continuation guard notice (also counted as a directive).
-    pub fn record_convergence_guard_notice(&self, notice: ConvergenceGuardNotice) {
-        let mut state = self.state();
-        let counter = match notice {
-            ConvergenceGuardNotice::ProgressAssessment => {
-                &mut state.counters.progress_assessment_count
-            }
-            ConvergenceGuardNotice::BatchingAdvice => &mut state.counters.batching_advice_count,
-            ConvergenceGuardNotice::WaitAdvice => &mut state.counters.wait_advice_count,
-        };
-        *counter = counter.saturating_add(1);
-    }
 }
 
 impl TurnTimingStateInner {
@@ -587,5 +524,50 @@ impl TurnTimingStateInner {
         self.current_relevant_state_fingerprint = undo.current_relevant_state_fingerprint;
         self.current_failure_fingerprint = undo.current_failure_fingerprint;
         self.next_attempt_kind = undo.next_attempt_kind;
+    }
+}
+
+pub(super) const MAX_DETERMINISTIC_CONTINUATION_RECEIPTS: usize = 64;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ContinuationCause {
+    Compaction,
+    ToolResult,
+    ServerEndTurnFalse,
+    PendingInput,
+    StopHook,
+}
+
+impl TurnTimingStateInner {
+    pub(super) fn current_generation_owner_mut(&mut self) -> Option<&mut ModelRequestTiming> {
+        let generation = self.current_generation_index?;
+        self.model_requests.iter_mut().find(|request| request.owns_generation(generation))
+    }
+}
+
+pub(super) const GENERATION_PREFIX: &str = "generation-";
+
+pub(super) const PENDING_GENERATION: &str = "generation-pending";
+
+pub(super) fn generation_id(index: u32) -> String {
+    format!("{GENERATION_PREFIX}{index}")
+}
+
+pub(crate) fn sampling_generation_index(id: &codex_protocol::protocol::SamplingGenerationId) -> Option<u32> {
+    id.0.strip_prefix(GENERATION_PREFIX)?.parse().ok()
+}
+
+impl TurnTimingStateInner {
+    pub(in crate::turn_timing) fn current_generation_id(&self) -> codex_protocol::protocol::SamplingGenerationId {
+        codex_protocol::protocol::SamplingGenerationId(
+            self.current_generation_index.map(crate::turn_timing::generation_id)
+                .unwrap_or_else(|| crate::turn_timing::PENDING_GENERATION.to_owned()),
+        )
+    }
+}
+
+impl TurnTimingState {
+    pub fn sampling_generation_id(&self) -> String {
+        self.state().current_generation_id().0
     }
 }

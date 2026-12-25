@@ -1,3 +1,5 @@
+//! The install transaction: stage, publish, commit, roll back.
+
 use super::DEFAULT_PLUGIN_VERSION;
 use super::INSTALL_OWNER_FILE;
 use super::InstallManifest;
@@ -7,14 +9,12 @@ use super::PluginInstallMetadata;
 use super::PluginInstallResult;
 use super::PluginStore;
 use super::PluginStoreError;
-use super::RetiredPluginRoot;
 use super::plugin_manifest_for_source_at;
 use super::plugin_manifest_version_from_text;
 use super::plugin_version_for_install_manifest;
 use super::recovery::INSTALL_TRANSACTION_PREFIX;
 use super::recovery::TransactionPhase;
 use super::recovery::TransactionRecovery;
-use super::recovery::UNINSTALL_TRANSACTION_PREFIX;
 use super::recovery::config_plugin_state;
 use super::recovery::plugin_path_exists;
 use super::resolve_install_manifest;
@@ -32,12 +32,8 @@ use std::io;
 use std::path::Path;
 use std::path::PathBuf;
 use tracing::warn;
-
-// A local source directory is the package, including dependencies and ordinary
-// dotfiles. Budget traversal rather than guessing which names are disposable.
-pub(crate) const MAX_LOCAL_PLUGIN_SOURCE_ENTRIES: usize = 100_000;
-pub(crate) const MAX_LOCAL_PLUGIN_SOURCE_BYTES: u64 = 4 * 1024 * 1024 * 1024;
-pub(crate) const MAX_LOCAL_PLUGIN_SOURCE_DEPTH: usize = 128;
+use crate::store::source_copy::CopyBudget;
+use crate::store::source_copy::copy_dir_recursive;
 
 #[derive(Debug)]
 pub(crate) struct PendingPluginInstall<G = ()> {
@@ -200,85 +196,6 @@ impl<G> Drop for PendingPluginInstall<G> {
             );
         } else {
             self.recovery.release(&mut self.transaction_dir);
-        }
-    }
-}
-
-#[derive(Debug)]
-pub(crate) struct PendingPluginUninstall {
-    target_root: PathBuf,
-    backup_root: Option<PathBuf>,
-    transaction_dir: Option<tempfile::TempDir>,
-    committed: bool,
-    _entry_lock: fs::File,
-    recovery: Option<TransactionRecovery>,
-}
-
-impl PendingPluginUninstall {
-    pub(crate) fn prepare_config_clear(
-        &mut self,
-        codex_home: &Path,
-        plugin_id: &PluginId,
-    ) -> Result<(), PluginStoreError> {
-        if let Some(recovery) = self.recovery.as_mut() {
-            let key = plugin_id.as_key();
-            let (present, _) = config_plugin_state(codex_home, &self.target_root, &key)
-                .map_err(|err| PluginStoreError::io("failed to inspect plugin config before clearing", err))?;
-            // A missing key cannot attest to this removal. Keep the backup
-            // recoverable until the normal cache-only commit removes its record.
-            if present {
-                recovery.set_phase(TransactionPhase::Clearing(key))
-                    .map_err(|err| PluginStoreError::io("failed to record plugin config clear intent", err))?;
-            }
-        }
-        Ok(())
-    }
-
-    pub(crate) fn commit(self) -> Result<(), PluginStoreError> {
-        // The retired tree is cleaned up after the per-entry lock is released.
-        drop(self.commit_with_retired_root()?);
-        Ok(())
-    }
-
-    pub(crate) fn commit_with_retired_root(mut self) -> Result<Option<RetiredPluginRoot>, PluginStoreError> {
-        if let Some(recovery) = self.recovery.as_ref()
-            && let Err(error) = fs::remove_file(&recovery.path)
-        {
-            if matches!(recovery.record.phase, TransactionPhase::Clearing(_)) {
-                // The caller cleared config. Leave recovery ownership intact
-                // rather than resurrect a durably cleared plugin.
-                self.committed = true;
-                let _ = self.transaction_dir.take().map(tempfile::TempDir::keep);
-            }
-            return Err(PluginStoreError::io("failed to commit plugin cache removal", error));
-        }
-        self.committed = true;
-        Ok(self.backup_root.take().zip(self.transaction_dir.take())
-            .map(|(base, transaction_dir)| RetiredPluginRoot { base, _transaction_dir: transaction_dir }))
-    }
-}
-
-impl Drop for PendingPluginUninstall {
-    fn drop(&mut self) {
-        if self.committed {
-            return;
-        }
-        let Some(backup_root) = self.backup_root.as_ref() else {
-            return;
-        };
-        if let Err(err) = fs::rename(backup_root, &self.target_root) {
-            let preserved_at = self.transaction_dir.take().map(tempfile::TempDir::keep);
-            warn!(
-                target: "codex_core_plugins::store",
-                "failed to roll back plugin uninstall at {}: {err}; plugin files preserved at {}",
-                self.target_root.display(),
-                preserved_at.as_deref().map_or_else(
-                    || "<unknown>".to_string(),
-                    |path| path.display().to_string()
-                )
-            );
-        } else if let Some(recovery) = self.recovery.as_ref() {
-            recovery.release(&mut self.transaction_dir);
         }
     }
 }
@@ -554,140 +471,4 @@ fn cache_entry_containing_source(
     AbsolutePathBuf::try_from(canonical_cache.join(marketplace).join(plugin))
         .map(Some)
         .map_err(|err| PluginStoreError::Invalid(format!("invalid cached plugin source: {err}")))
-}
-
-pub(super) fn stage_plugin_uninstall(store: &PluginStore, path: &Path, remote_id: Option<&str>) -> Result<PendingPluginUninstall, PluginStoreError> {
-    let entry_lock = try_lock_plugin_cache_entry(path)
-        .map_err(|err| PluginStoreError::io("plugin cache entry is busy or unavailable", err))?;
-    store.recover_under_entry_lock(path)
-        .map_err(|err| PluginStoreError::io("failed to recover plugin transaction", err))?;
-    // Remote and local installations share a Windows cache namespace. Check
-    // the recovered publication under the same lock that owns the rename.
-    let present = plugin_path_exists(path)
-        .map_err(|err| PluginStoreError::io("failed to inspect plugin cache entry before removal", err))?;
-    if !present || (remote_id.is_some() && super::read_remote_plugin_install_metadata_at(
-        &path.join(super::REMOTE_PLUGIN_INSTALL_METADATA_FILE),
-    )?.as_deref() != remote_id) {
-        return Ok(PendingPluginUninstall {
-            target_root: path.to_path_buf(),
-            backup_root: None,
-            transaction_dir: None,
-            committed: false,
-            _entry_lock: entry_lock,
-            recovery: None,
-        });
-    }
-    let parent = path.parent().ok_or_else(|| {
-        PluginStoreError::Invalid(format!(
-            "plugin cache path has no parent: {}",
-            path.display()
-        ))
-    })?;
-    let transaction_dir = tempfile::Builder::new()
-        .prefix(UNINSTALL_TRANSACTION_PREFIX)
-        .tempdir_in(parent)
-        .map_err(|err| {
-            PluginStoreError::io("failed to create plugin uninstall staging directory", err)
-        })?;
-    let backup_root = transaction_dir.path().join("removed-plugin-root");
-    let recovery = TransactionRecovery::begin(
-        path, transaction_dir.path(), TransactionPhase::Uninstalling, true,
-    ).map_err(|err| PluginStoreError::io("failed to record plugin uninstall intent", err))?;
-    if let Err(err) = fs::rename(path, &backup_root) {
-        recovery.release(&mut Some(transaction_dir));
-        return Err(PluginStoreError::io("failed to stage plugin cache removal", err));
-    }
-    Ok(PendingPluginUninstall {
-        target_root: path.to_path_buf(),
-        backup_root: Some(backup_root),
-        transaction_dir: Some(transaction_dir),
-        committed: false,
-        _entry_lock: entry_lock,
-        recovery: Some(recovery),
-    })
-}
-
-#[derive(Default)]
-struct CopyBudget {
-    entries: usize,
-    bytes: u64,
-}
-
-fn local_copy_budget_exceeded(dimension: &str, limit: impl std::fmt::Display) -> PluginStoreError {
-    PluginStoreError::Invalid(format!("local plugin source exceeds {dimension} limit of {limit}"))
-}
-
-fn copy_dir_recursive(
-    source: &Path,
-    target: &Path,
-    mut budget: Option<&mut CopyBudget>,
-    depth: usize,
-) -> Result<(), PluginStoreError> {
-    if budget.is_some() && depth > MAX_LOCAL_PLUGIN_SOURCE_DEPTH {
-        return Err(local_copy_budget_exceeded(
-            "depth",
-            MAX_LOCAL_PLUGIN_SOURCE_DEPTH,
-        ));
-    }
-    fs::create_dir_all(target)
-        .map_err(|err| PluginStoreError::io("failed to create plugin target directory", err))?;
-
-    for entry in fs::read_dir(source)
-        .map_err(|err| PluginStoreError::io("failed to read plugin source directory", err))?
-    {
-        let entry =
-            entry.map_err(|err| PluginStoreError::io("failed to enumerate plugin source", err))?;
-        if let Some(budget) = budget.as_deref_mut() {
-            if budget.entries == MAX_LOCAL_PLUGIN_SOURCE_ENTRIES {
-                return Err(local_copy_budget_exceeded(
-                    "entry count",
-                    MAX_LOCAL_PLUGIN_SOURCE_ENTRIES,
-                ));
-            }
-            budget.entries += 1;
-        }
-        let source_path = entry.path();
-        let target_path = target.join(entry.file_name());
-        let file_type = entry
-            .file_type()
-            .map_err(|err| PluginStoreError::io("failed to inspect plugin source entry", err))?;
-
-        if file_type.is_dir() {
-            copy_dir_recursive(&source_path, &target_path, budget.as_deref_mut(), depth + 1)?;
-        } else if file_type.is_file() {
-            if let Some(budget) = budget.as_deref_mut() {
-                let size = entry
-                    .metadata()
-                    .map_err(|err| PluginStoreError::io("failed to inspect plugin source file", err))?
-                    .len();
-                if size > MAX_LOCAL_PLUGIN_SOURCE_BYTES - budget.bytes {
-                    return Err(local_copy_budget_exceeded(
-                        "total file bytes",
-                        MAX_LOCAL_PLUGIN_SOURCE_BYTES,
-                    ));
-                }
-            }
-            // Preserve filesystem copy semantics (including permissions and
-            // filesystem acceleration). Check actual bytes as well as the
-            // preflight size in case an independently edited source grew.
-            let copied = fs::copy(&source_path, &target_path)
-                .map_err(|err| PluginStoreError::io("failed to copy plugin file", err))?;
-            if let Some(budget) = budget.as_deref_mut() {
-                if copied > MAX_LOCAL_PLUGIN_SOURCE_BYTES - budget.bytes {
-                    return Err(local_copy_budget_exceeded(
-                        "total file bytes",
-                        MAX_LOCAL_PLUGIN_SOURCE_BYTES,
-                    ));
-                }
-                budget.bytes += copied;
-            }
-        } else {
-            return Err(PluginStoreError::Invalid(format!(
-                "unsupported plugin source entry type: {}",
-                source_path.display()
-            )));
-        }
-    }
-
-    Ok(())
 }

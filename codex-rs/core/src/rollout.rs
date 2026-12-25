@@ -14,4 +14,5 @@ pub use codex_rollout::parse_cursor;
 pub use codex_rollout::read_session_meta_line;
 pub use codex_rollout::rollout_date_parts;
 
+pub(crate) mod instruction_turns;
 pub(crate) mod truncation;

@@ -1,12 +1,5 @@
-use super::LoadedPlugin;
-use super::PluginLoadOutcome;
-use crate::manifest::PluginManifestInterface;
-use crate::marketplace::MarketplaceInterface;
-use crate::marketplace::MarketplaceListError;
-use crate::marketplace::MarketplacePluginAuthPolicy;
-use crate::marketplace::MarketplacePluginManifestFallback;
-use crate::marketplace::MarketplacePluginPolicy;
-use crate::marketplace::MarketplacePluginSource;
+//! The PluginsManager handle: its fields, construction, account state, and starting its background work.
+
 use crate::remote::RecommendedPluginsMode;
 use crate::remote::RemoteInstalledPlugin;
 use crate::remote::RemotePluginServiceConfig;
@@ -14,15 +7,9 @@ use crate::store::PluginStore;
 use crate::tool_suggest_metadata::ToolSuggestMetadataCache;
 use codex_analytics::AnalyticsEventsClient;
 use codex_config::ConfigLayerStack;
-use codex_config::types::ToolSuggestDisabledTool;
 use codex_http_client::HttpClientFactory;
 use codex_login::CodexAuth;
-use codex_plugin::AppConnectorId;
-use codex_plugin::PluginCapabilitySummary;
-use codex_plugin::PluginId;
-use codex_plugin::prompt_safe_plugin_description;
 use codex_protocol::auth::AuthMode;
-use codex_protocol::protocol::HookEventName;
 use codex_protocol::protocol::Product;
 use codex_utils_absolute_path::AbsolutePathBuf;
 use std::collections::HashMap;
@@ -36,12 +23,17 @@ use tokio::sync::Semaphore;
 
 mod catalog;
 mod detail;
+mod featured;
+mod global_catalog_refresh;
 mod installed_cache;
 mod lifecycle;
+mod lifecycle_telemetry;
 mod loading;
 mod marketplace_refresh;
+mod non_curated_refresh;
 mod recommendations;
 mod remote_refresh;
+mod workspace_access;
 
 pub(crate) use catalog::CuratedToolSuggestSnapshot;
 pub(crate) use detail::remote_plugin_install_required_description;
@@ -50,15 +42,29 @@ use installed_cache::RemoteInstalledPluginsSeed;
 pub use lifecycle::PluginInstallError;
 pub use lifecycle::PluginUninstallError;
 use marketplace_refresh::ConfiguredMarketplaceUpgradeState;
-use marketplace_refresh::NonCuratedCacheRefreshState;
-use recommendations::CachedFeaturedPluginIds;
+use crate::manager::non_curated_refresh::NonCuratedCacheRefreshState;
+use crate::manager::featured::CachedFeaturedPluginIds;
 use recommendations::CachedRecommendations;
-use recommendations::FeaturedPluginIdsCacheKey;
-use recommendations::FeaturedPluginIdsRefresh;
+use crate::manager::featured::FeaturedPluginIdsCacheKey;
+use crate::manager::featured::FeaturedPluginIdsRefresh;
 use recommendations::RecommendedPluginsCacheKey;
-use remote_refresh::GlobalRemoteCatalogCacheRefreshState;
+use crate::manager::global_catalog_refresh::GlobalRemoteCatalogCacheRefreshState;
 use remote_refresh::RemoteInstalledPluginsCacheRefreshNotify;
 use remote_refresh::RemoteInstalledPluginsCacheRefreshState;
+pub use catalog::ConfiguredMarketplace;
+pub use catalog::ConfiguredMarketplaceListOutcome;
+pub use catalog::ConfiguredMarketplacePlugin;
+pub use detail::PluginDetail;
+pub use detail::PluginDetailsUnavailableReason;
+pub use detail::PluginReadOutcome;
+pub use detail::PluginReadRequest;
+pub use lifecycle::PluginInstallOutcome;
+pub use lifecycle::PluginInstallRequest;
+pub use recommendations::RecommendedPluginCandidatesInput;
+use loading::ConfigLayerStackIdentity;
+use loading::LoadedPluginsCache;
+use loading::PluginLoadCacheKey;
+use workspace_access::WorkspacePolicy;
 
 #[derive(Debug, Clone)]
 pub struct PluginsConfigInput {
@@ -92,15 +98,6 @@ impl PluginsConfigInput {
     }
 }
 
-/// Inputs used to select endpoint-backed plugin install candidates.
-pub struct RecommendedPluginCandidatesInput<'a> {
-    pub plugins_config: &'a PluginsConfigInput,
-    pub loaded_plugins: &'a PluginLoadOutcome,
-    pub auth: Option<&'a CodexAuth>,
-    pub disabled_tools: &'a [ToolSuggestDisabledTool],
-    pub app_server_client_name: Option<&'a str>,
-}
-
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PluginListBackgroundTaskOptions {
     pub refresh_global_remote_catalog_cache: bool,
@@ -113,111 +110,11 @@ fn remote_plugin_service_config(config: &PluginsConfigInput) -> RemotePluginServ
     )
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PluginInstallRequest {
-    pub plugin_name: String,
-    pub marketplace_path: AbsolutePathBuf,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PluginReadRequest {
-    pub plugin_name: String,
-    pub marketplace_path: AbsolutePathBuf,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PluginInstallOutcome {
-    pub plugin_id: PluginId,
-    pub plugin_version: String,
-    pub installed_path: AbsolutePathBuf,
-    pub auth_policy: MarketplacePluginAuthPolicy,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct PluginReadOutcome {
-    pub marketplace_name: String,
-    pub marketplace_path: Option<AbsolutePathBuf>,
-    pub plugin: PluginDetail,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct PluginDetail {
-    pub id: String,
-    pub name: String,
-    pub local_version: Option<String>,
-    pub description: Option<String>,
-    pub source: MarketplacePluginSource,
-    pub policy: MarketplacePluginPolicy,
-    pub interface: Option<PluginManifestInterface>,
-    pub keywords: Vec<String>,
-    pub installed: bool,
-    pub enabled: bool,
-    pub hooks: Vec<PluginHookSummary>,
-    pub apps: Vec<AppConnectorId>,
-    pub app_category_by_id: HashMap<String, String>,
-    pub mcp_server_names: Vec<String>,
-    pub details_unavailable_reason: Option<PluginDetailsUnavailableReason>,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct PluginHookSummary {
-    pub key: String,
-    pub event_name: HookEventName,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PluginDetailsUnavailableReason {
-    InstallRequiredForRemoteSource,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ConfiguredMarketplace {
-    pub name: String,
-    pub path: AbsolutePathBuf,
-    pub interface: Option<MarketplaceInterface>,
-    pub plugins: Vec<ConfiguredMarketplacePlugin>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ConfiguredMarketplacePlugin {
-    pub id: String,
-    pub name: String,
-    pub local_version: Option<String>,
-    pub installed_version: Option<String>,
-    pub source: MarketplacePluginSource,
-    pub policy: MarketplacePluginPolicy,
-    pub interface: Option<PluginManifestInterface>,
-    pub keywords: Vec<String>,
-    pub manifest_fallback: Option<MarketplacePluginManifestFallback>,
-    pub installed: bool,
-    pub enabled: bool,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct ConfiguredMarketplaceListOutcome {
-    pub marketplaces: Vec<ConfiguredMarketplace>,
-    pub errors: Vec<MarketplaceListError>,
-}
-
 #[derive(Debug, Clone)]
 pub struct PluginMarketplaceScope {
     pub config: PluginsConfigInput,
     pub roots: Vec<AbsolutePathBuf>,
 }
-
-impl From<PluginDetail> for PluginCapabilitySummary {
-    fn from(value: PluginDetail) -> Self {
-        Self {
-            config_name: value.id,
-            display_name: value.name,
-            description: prompt_safe_plugin_description(value.description.as_deref()),
-            mcp_server_names: value.mcp_server_names,
-            app_connector_ids: value.apps,
-        }
-    }
-}
-
-type WorkspacePolicy = Box<dyn Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send>> + Send + Sync>;
 
 pub struct PluginsManager {
     workspace_policy: std::sync::OnceLock<WorkspacePolicy>,
@@ -254,49 +151,6 @@ pub struct PluginsManager {
     auth_mode: RwLock<Option<AuthMode>>,
     analytics_events_client: RwLock<Option<AnalyticsEventsClient>>,
     plugin_telemetry_tail: std::sync::Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
-}
-
-struct LoadedPluginsCacheEntry {
-    key: PluginLoadCacheKey,
-    plugins: Vec<LoadedPlugin>,
-    remote_ids: HashMap<String, String>,
-    resolved_auth_mode: Option<AuthMode>,
-    resolved_outcome: PluginLoadOutcome,
-    retry_after: Option<std::time::Instant>,
-}
-
-#[derive(Default)]
-struct LoadedPluginsCache {
-    generation: u64,
-    entries: Vec<LoadedPluginsCacheEntry>,
-}
-
-#[derive(Clone, Debug)]
-struct ConfigLayerStackIdentity(Arc<ConfigLayerStack>);
-
-impl PartialEq for ConfigLayerStackIdentity {
-    fn eq(&self, other: &Self) -> bool {
-        // Independent config loads can describe the exact same layers.
-        // Keep origins, requirements, and discovery context in the comparison.
-        Arc::ptr_eq(&self.0, &other.0) || self.0.as_ref() == other.0.as_ref()
-    }
-}
-
-impl Eq for ConfigLayerStackIdentity {}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct PluginLoadCacheKey {
-    config_layer_stack: ConfigLayerStackIdentity,
-    remote_global_catalog_active: bool,
-}
-
-impl PluginLoadCacheKey {
-    fn from_config(config: &PluginsConfigInput, remote_global_catalog_active: bool) -> Self {
-        Self {
-            config_layer_stack: ConfigLayerStackIdentity(Arc::clone(&config.config_layer_stack)),
-            remote_global_catalog_active,
-        }
-    }
 }
 
 impl PluginsManager {
@@ -358,55 +212,6 @@ impl PluginsManager {
         }
     }
 
-    /// Bind the host's account-aware settings reader before loading plugins. The host
-    /// owns the settings cache and the distinction between denial and a failed read.
-    pub fn set_workspace_policy<F, Fut>(&self, policy: F, changed: Arc<dyn Fn() + Send + Sync>)
-    where
-        F: Fn() -> Fut + Send + Sync + 'static,
-        Fut: std::future::Future<Output = bool> + Send + 'static,
-    {
-        self.workspace_changed.get_or_init(|| changed);
-        self.workspace_policy.get_or_init(|| Box::new(move || Box::pin(policy())));
-    }
-
-    pub async fn workspace_plugins_enabled(&self) -> bool {
-        let Some(policy) = self.workspace_policy.get() else {
-            return true;
-        };
-        loop {
-            use std::sync::atomic::Ordering;
-            let generation = self.remote_installed_plugins_cache_generation.load(Ordering::Acquire);
-            let revision = self.workspace_access.borrow().revision;
-            let allowed = policy().await;
-            // Do not publish a late observation over a newer decision. Retry
-            // through the host reader, which reacquires the current account.
-            let mut stale = false;
-            let changed = self.workspace_access.send_if_modified(|state| {
-                stale = state.revision != revision
-                    || self.remote_installed_plugins_cache_generation.load(Ordering::Acquire) != generation;
-                if stale || state.enabled == allowed {
-                    return false;
-                }
-                state.enabled = allowed;
-                state.revision = state.revision.wrapping_add(1);
-                true
-            });
-            if stale {
-                continue;
-            }
-            if changed && let Some(changed) = self.workspace_changed.get() {
-                // The shared settings cache may observe a change after startup.
-                // Reconcile previously published hooks and managers as for a plugin toggle.
-                changed();
-            }
-            return allowed;
-        }
-    }
-
-    pub fn workspace_access(&self) -> tokio::sync::watch::Receiver<codex_config::types::WorkspacePluginPolicy> {
-        self.workspace_access.subscribe()
-    }
-
     pub fn set_auth_mode(&self, auth_mode: Option<AuthMode>) -> bool {
         let mut stored_auth_mode = match self.auth_mode.write() {
             Ok(auth_mode_guard) => auth_mode_guard,
@@ -451,16 +256,6 @@ impl PluginsManager {
         self.clear_featured_plugin_ids_cache();
         self.clear_recommended_plugins_cache();
         self.clear_remote_installed_plugins_cache() || self.workspace_policy.get().is_some()
-    }
-
-    fn clear_loaded_plugins_cache(&self) {
-        self.tool_suggest_metadata_cache.clear();
-        let mut cache = match self.loaded_plugins_cache.write() {
-            Ok(cache) => cache,
-            Err(err) => err.into_inner(),
-        };
-        cache.generation = cache.generation.wrapping_add(1);
-        cache.entries.clear();
     }
 
     pub fn maybe_start_remote_plugin_caches_refresh(

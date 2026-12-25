@@ -1,11 +1,13 @@
+//! The coordinator handle: task store, root scope and assignment admission with its per-assignment update lock.
+
+mod attempt_writes;
 mod bindings;
+mod launch_lease;
 mod metrics;
 mod terminal;
 
 pub(crate) use terminal::TerminalRecovery;
 
-use chrono::DateTime;
-use chrono::Utc;
 use codex_agent_task_store::AdmittedAssignment;
 use codex_agent_task_store::AgentTask;
 use codex_agent_task_store::AgentTaskBinding;
@@ -19,28 +21,22 @@ use codex_agent_task_store::StoreResult;
 use codex_agent_task_store::TaskActor;
 use codex_protocol::AgentPath;
 use codex_protocol::ThreadId;
-use codex_protocol::protocol::AgentStatus;
-use codex_protocol::protocol::EventMsg;
-use codex_protocol::protocol::TurnCompletionAssessment;
 use codex_state::StateRuntime;
-use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::collections::HashSet;
-use std::fs::File;
-use std::fs::OpenOptions;
-use std::fs::TryLockError;
-use std::io;
 use std::path::Path;
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::RwLock;
 use tokio::sync::OnceCell;
-use tracing::warn;
-use uuid::Uuid;
 
-use super::task_metrics::TaskMetricRuntime;
-use super::task_metrics::TerminalMetricFacts;
+pub(crate) use bindings::ActiveTypedFollowup;
+pub(crate) use bindings::TypedFollowupAttempt;
+pub(crate) use launch_lease::TaskLaunchLease;
+pub(crate) use terminal::TerminalDispatchOwner;
+pub(crate) use terminal::terminal_completion_diagnostics;
+use metrics::TaskMetricIndex;
+use terminal::TerminalDispatchRetry;
 
 #[derive(Default)]
 struct BindingIndex {
@@ -56,96 +52,8 @@ struct BindingIndex {
     attempt_writes: HashMap<AttemptId, std::collections::BTreeSet<String>>,
 }
 
-#[derive(Default)]
-struct TaskMetricIndex {
-    runtimes: HashMap<AssignmentId, TaskMetricRuntime>,
-    active: HashSet<AssignmentId>,
-    live_usage: HashMap<(ThreadId, String), LiveTaskUsage>,
-    pending_terminal_metrics: HashMap<AssignmentId, PendingTerminalMetrics>,
-    first_progress_attempts: AttemptDiagnosticWindow,
-    hydrated_receipt_attempts: AttemptDiagnosticWindow,
-    configured_capacity: Option<u32>,
-}
-
-#[derive(Clone, Copy)]
-struct PendingTerminalMetrics {
-    attempt_id: AttemptId,
-    ready_facts: Option<TerminalMetricFacts>,
-}
-
-struct LiveTaskUsage {
-    assignment_id: AssignmentId,
-    attempt_id: AttemptId,
-    worker_stopped: bool,
-    final_usage_settled: bool,
-    runtime_unavailable: bool,
-}
-
-#[derive(Clone)]
-struct TerminalDispatchRetry {
-    binding: AgentTaskBinding,
-    status: AgentStatus,
-    event: EventMsg,
-}
-
-pub(crate) struct TerminalDispatchOwner {
-    coordinator: AgentTaskCoordinator,
-    binding: AgentTaskBinding,
-    turn_id: String,
-}
-
-impl Drop for TerminalDispatchOwner {
-    fn drop(&mut self) {
-        self.coordinator.finish_terminal_dispatch(self.binding.attempt_id, &self.turn_id);
-    }
-}
-
-const MAX_DIAGNOSTIC_ATTEMPT_IDENTITIES: usize = 4_096;
-
-/// Keep the newest observed UUIDv7 attempt IDs. A delayed ID at or below the
-/// retired floor is skipped rather than counted again after eviction.
-#[derive(Default)]
-struct AttemptDiagnosticWindow {
-    recent: BTreeSet<AttemptId>,
-    retired_through: Option<AttemptId>,
-}
-
-impl AttemptDiagnosticWindow {
-    fn insert(&mut self, attempt_id: AttemptId) -> bool {
-        if self.retired_through.is_some_and(|floor| attempt_id <= floor)
-            || !self.recent.insert(attempt_id)
-        {
-            return false;
-        }
-        if self.recent.len() > MAX_DIAGNOSTIC_ATTEMPT_IDENTITIES {
-            self.retired_through = self.recent.pop_first();
-        }
-        true
-    }
-}
-
 type AssignmentUpdates = HashMap<AssignmentId, Arc<tokio::sync::Mutex<()>>>;
 type ReconciledTerminalOutcomes = HashMap<(AttemptId, String), i64>;
-
-/// Host-only identity of the typed attempt that authorized a follow-up.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
-pub(crate) struct TypedFollowupAttempt {
-    pub(crate) assignment_id: AssignmentId,
-    pub(crate) attempt_id: AttemptId,
-}
-
-impl TypedFollowupAttempt {
-    pub(crate) fn matches(self, binding: &AgentTaskBinding) -> bool {
-        self.assignment_id == binding.assignment_id && self.attempt_id == binding.attempt_id
-    }
-}
-
-pub(crate) struct ActiveTypedFollowup {
-    pub(crate) binding: AgentTaskBinding,
-    // Drop the guard before releasing the indexed slot owner.
-    _guard: tokio::sync::OwnedMutexGuard<()>,
-    _update: AssignmentUpdate,
-}
 
 /// Keeps the exact assignment entry alive across cancellation and queued acquisition.
 struct AssignmentUpdate {
@@ -180,88 +88,6 @@ impl Drop for AssignmentUpdate {
         // Drop this owner's reference before unlocking the index, so two
         // simultaneous drops cannot both leave a counted owner behind.
         drop(lock);
-    }
-}
-
-const TASK_LAUNCH_LEASE_DIR: &str = "agent-task-launch-leases";
-
-/// Custody of one provisional assignment until the launch or rollback settles.
-/// A process exit releases the OS lock even if the pathname remains.
-pub(crate) struct TaskLaunchLease {
-    owner: String,
-    path: PathBuf,
-    file: Option<File>,
-}
-
-impl TaskLaunchLease {
-    async fn acquire(home: &Path) -> StoreResult<Self> {
-        let owner = Uuid::new_v4().to_string();
-        let directory = home.join(TASK_LAUNCH_LEASE_DIR);
-        tokio::task::spawn_blocking(move || -> io::Result<Self> {
-            std::fs::create_dir_all(&directory)?;
-            let path = directory.join(&owner);
-            let file = OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create_new(true)
-                .open(&path)?;
-            let lease = Self {
-                owner,
-                path,
-                file: Some(file),
-            };
-            if let Some(file) = &lease.file {
-                file.try_lock().map_err(io::Error::other)?;
-            }
-            Ok(lease)
-        })
-        .await
-        .map_err(io::Error::other)?
-        .map_err(StoreError::from)
-    }
-
-    async fn is_live(home: &Path, owner: &str) -> StoreResult<bool> {
-        // Only canonical launch IDs may select a pathname.
-        let Ok(id) = Uuid::parse_str(owner) else {
-            return Ok(false);
-        };
-        if id.to_string() != owner {
-            return Ok(false);
-        }
-        let path = home.join(TASK_LAUNCH_LEASE_DIR).join(owner);
-        let owner = owner.to_owned();
-        tokio::task::spawn_blocking(move || -> io::Result<bool> {
-            let file = match OpenOptions::new().read(true).write(true).open(&path) {
-                Ok(file) => file,
-                Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
-                Err(error) => return Err(error),
-            };
-            match file.try_lock() {
-                Ok(()) => {
-                    // This ID cannot be acquired again: launch uses create_new
-                    // on a freshly generated ID. Reclaim the unlocked marker.
-                    drop(Self {
-                        owner,
-                        path,
-                        file: Some(file),
-                    });
-                    Ok(false)
-                }
-                Err(TryLockError::WouldBlock) => Ok(true),
-                Err(TryLockError::Error(error)) => Err(error),
-            }
-        })
-        .await
-        .map_err(io::Error::other)?
-        .map_err(StoreError::from)
-    }
-}
-
-impl Drop for TaskLaunchLease {
-    fn drop(&mut self) {
-        // Close before unlinking so cleanup also works on Windows.
-        drop(self.file.take());
-        let _ = std::fs::remove_file(&self.path);
     }
 }
 
@@ -312,29 +138,6 @@ pub(crate) struct AgentTaskCoordinator {
     /// Settled sequences still visible in the durable pending set.
     reconciled_terminal_outcomes: Arc<Mutex<ReconciledTerminalOutcomes>>,
     heartbeat_receipts: Arc<Mutex<HeartbeatReceipts>>,
-}
-
-fn terminal_assessment(event: &EventMsg) -> Option<&TurnCompletionAssessment> {
-    match event {
-        EventMsg::TurnComplete(event) => event.timing.as_ref(),
-        EventMsg::TurnAborted(event) => event.timing.as_ref(),
-        _ => None,
-    }
-    .and_then(|timing| timing.completion_assessment.as_ref())
-}
-
-pub(crate) fn terminal_completion_diagnostics(turn_id: &str, event: &EventMsg) -> Option<String> {
-    match event {
-        EventMsg::TurnComplete(completed) => Some(
-            terminal_assessment(event)
-                .and_then(|assessment| assessment.bounded_summary(&completed.turn_id))
-                .unwrap_or_else(|| crate::agent::status::NO_COMPLETION_DIAGNOSTICS.to_string()),
-        ),
-        EventMsg::TurnAborted(_) => Some(format!(
-            "Host terminal boundary for turn {turn_id}: turn aborted; partial effects may remain."
-        )),
-        _ => None,
-    }
 }
 
 struct TypedActorHeartbeatReceipt {
@@ -502,48 +305,6 @@ impl AgentTaskCoordinator {
         });
         self.start_task_metrics(&admitted.assignment, admitted.attempt.attempt_id);
         Ok((admitted, launch_lease))
-    }
-
-    /// Start only for a newly committed local attempt, before publishing its binding.
-    fn start_attempt_writes(&self, attempt_id: AttemptId) {
-        self.bindings
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .attempt_writes
-            .entry(attempt_id)
-            .or_default();
-    }
-
-    /// Record paths a patch of this attempt wrote. Ignored for an attempt this
-    /// process did not admit: a partial ledger must not look complete.
-    pub(crate) fn record_attempt_writes(&self, attempt_id: AttemptId, paths: Vec<String>) {
-        if let Some(written) = self
-            .bindings
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .attempt_writes
-            .get_mut(&attempt_id)
-        {
-            written.extend(paths);
-        }
-    }
-
-    /// The attempt's own patched paths, or `None` when they are not fully known.
-    pub(crate) fn attempt_written_paths(&self, attempt_id: AttemptId) -> Option<Vec<String>> {
-        self.bindings
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .attempt_writes
-            .get(&attempt_id)
-            .map(|written| written.iter().cloned().collect())
-    }
-
-    pub(crate) fn forget_attempt_writes(&self, attempt_id: AttemptId) {
-        self.bindings
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .attempt_writes
-            .remove(&attempt_id);
     }
 
     pub(crate) async fn get_agent_task(

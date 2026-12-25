@@ -11,6 +11,8 @@ use crate::turn_timing::TurnTimingState;
 use super::super::search_slices;
 use super::bounded_failed_nested_json;
 use super::bounded_serialized_json;
+use sha2::Digest;
+use sha2::Sha256;
 
 pub(in crate::tools::code_mode) struct NestedScriptPacket {
     pub(in crate::tools::code_mode) result_value: JsonValue,
@@ -171,4 +173,31 @@ pub(in crate::tools::code_mode) fn deliver_result(
         fields.insert("success".into(), JsonValue::Bool(false));
     }
     Ok(script_result)
+}
+
+/// Remove nondeterministic diagnostics, not lifecycle or recovery controls.
+/// The unprojected result has already been retained for session diagnostics.
+pub(in crate::tools::code_mode) fn script_visible_nested_result(
+    mut value: JsonValue,
+    call_id: &str,
+    position: usize,
+) -> JsonValue {
+    if let Some(object) = value.as_object_mut() {
+        for key in [
+            "wall_time_seconds",
+            "original_token_count",
+            "original_token_count_is_approximate",
+        ] {
+            object.remove(key);
+        }
+        if object.contains_key("chunk_id") {
+            let mut hash = Sha256::new();
+            hash.update(b"command-chunk-v1\0");
+            hash.update((call_id.len() as u64).to_be_bytes());
+            hash.update(call_id.as_bytes());
+            hash.update((position as u64).to_be_bytes());
+            object.insert("chunk_id".to_string(), hex::encode(hash.finalize()).into());
+        }
+    }
+    value
 }

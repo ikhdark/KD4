@@ -1,9 +1,21 @@
 use super::*;
 use futures::FutureExt;
 use crate::tools::tool_dispatch_trace::scope_tool_dispatch_timing;
-use crate::unified_exec::async_watcher::emit_exec_end_for_unified_exec;
+use crate::unified_exec::command_end::emit_exec_end_for_unified_exec;
 use crate::unified_exec::async_watcher::wait_for_process_output_drain;
 use codex_protocol::protocol::ToolLifecycleTimerWait;
+use codex_protocol::protocol::EventMsg;
+use codex_utils_path_uri::PathUri;
+use crate::session::turn_context::TurnContext;
+use crate::tools::context::SharedTurnDiffTracker;
+use crate::tools::context::ToolCallSource;
+use crate::tools::tool_dispatch_trace::ToolDispatchTiming;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
+use super::terminal_append::AppendFailureKind;
+use tokio::time::Duration;
+use tokio::time::Instant;
 
 impl PendingStartupCompletion {
     pub(super) async fn deliver_begin(&mut self, session: &Arc<Session>) {
@@ -231,4 +243,33 @@ pub(super) async fn wait_for_direct_completion(
                 Err("direct command completion owner closed before finalization".into())
             })
         })
+}
+
+type StartupDispatch =
+    std::pin::Pin<Box<dyn std::future::Future<Output = std::thread::Result<()>> + Send>>;
+
+pub(super) enum StartupBegin {
+    LiveOnly,
+    Appending(tokio::task::JoinHandle<std::io::Result<()>>),
+    Persisted,
+    Dispatching {
+        dispatch: StartupDispatch,
+        accepted: Arc<AtomicBool>,
+    },
+    Accepted,
+    Unconfirmed { kind: AppendFailureKind, message: String },
+}
+
+pub(super) struct PendingStartupCompletion {
+    pub(super) begin: StartupBegin,
+    pub(super) event: Option<EventMsg>,
+    pub(super) turn: Arc<TurnContext>,
+    pub(super) call_id: String,
+    pub(super) command: Vec<String>,
+    pub(super) cwd: PathUri,
+    pub(super) started_at: Instant,
+    pub(super) tty: bool,
+    pub(super) source: ToolCallSource,
+    pub(super) tracker: Option<SharedTurnDiffTracker>,
+    pub(super) timing: Option<Arc<ToolDispatchTiming>>,
 }

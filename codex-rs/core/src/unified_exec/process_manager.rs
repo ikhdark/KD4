@@ -1,27 +1,22 @@
+//! Running one exec_command call from launch to its first response.
+
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
-use std::sync::atomic::Ordering;
 use tokio::time::Duration;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
-use uuid::Uuid;
 
 use crate::session::session::Session;
-use crate::session::turn_context::TurnContext;
 use crate::tools::context::ExecCommandToolOutput;
-use crate::tools::context::SharedTurnDiffTracker;
 use crate::tools::context::ToolCallSource;
 use crate::tools::events::ToolEmitter;
 use crate::tools::events::ToolEventCtx;
 
-use crate::tools::tool_dispatch_trace::ToolDispatchTiming;
 use crate::tools::tool_dispatch_trace::active_tool_dispatch_timing;
 use crate::tools::tool_dispatch_trace::mark_exec_process_exited;
 use crate::unified_exec::ExecCommandRequest;
-use crate::unified_exec::PendingSpawnRegistration;
 use crate::unified_exec::ProcessEntry;
 use crate::unified_exec::ProcessIdReservation;
-use crate::unified_exec::ProcessStore;
 use crate::unified_exec::UnifiedExecContext;
 use crate::unified_exec::UnifiedExecError;
 use crate::unified_exec::UnifiedExecProcessManager;
@@ -33,7 +28,6 @@ use crate::unified_exec::process::OutputHandles;
 use crate::unified_exec::process::UnifiedExecProcess;
 pub(crate) use codex_code_mode::command_outcome::NESTED_POLL_MARGIN;
 use codex_code_mode::command_outcome::OUTPUT_FINALIZATION_RESERVE;
-use codex_protocol::protocol::EventMsg;
 use codex_protocol::protocol::ExecCommandSource;
 use codex_protocol::protocol::ToolLifecycleWakeReason;
 
@@ -42,210 +36,45 @@ use codex_utils_path_uri::PathUri;
 
 mod cleanup;
 mod completion;
-mod interaction;
+mod deadlines;
+mod environment;
+mod failure;
+pub(crate) mod interaction;
 mod launch;
 mod observation;
 mod registration;
+mod startup_cleanup;
 mod startup_delivery;
+mod terminal_append;
 
 use startup_delivery::start_direct_completion;
 use startup_delivery::wait_for_direct_completion;
 
-use cleanup::cleanup_pending_process_registration;
-use cleanup::enqueue_pending_process_cleanup;
-use cleanup::run_pending_process_cleanup;
+use crate::unified_exec::process_manager::startup_cleanup::cleanup_pending_process_registration;
+use crate::unified_exec::process_manager::startup_cleanup::enqueue_pending_process_cleanup;
+use crate::unified_exec::process_manager::startup_cleanup::run_pending_process_cleanup;
 use completion::finish_exited_process_result;
+pub(crate) use deadlines::nested_poll_bound;
+pub(super) use cleanup::PendingProcessCleanupOwners;
+pub(super) use cleanup::PendingProcessOwner;
+pub(super) use registration::PendingProcessRegistration;
+pub(super) use startup_cleanup::PendingProcessCleanup;
+pub(super) use terminal_append::AppendFailureKind;
+pub(super) use terminal_append::BackgroundAppendPending;
+pub(super) use terminal_append::BackgroundTerminalAppend;
+pub(super) use terminal_append::TerminalAppendOwner;
+use completion::ProcessStatus;
+use deadlines::failure_handback_bound;
+use deadlines::output_observation_bound;
+use failure::FailureOutputContext;
+use registration::InitialExecCommandGuard;
+use startup_cleanup::PendingProcessToTerminate;
+use startup_delivery::PendingStartupCompletion;
+use startup_delivery::StartupBegin;
 
 const INITIAL_OUTPUT_QUIET_PERIOD: Duration = Duration::from_millis(250);
-// Failure confirmation can take longer than a foreground tool can wait. The
-// session terminal tracker keeps that work owned after a structured handback.
-const FAILURE_HANDBACK_GRACE: Duration = Duration::from_secs(2);
-
-/// Latest instant this call may still be observing output, given the runtime
-/// wrapper's hard deadline. `None` when no wrapper bounds the call.
-///
-/// Never earlier than `now`: an already-exhausted budget yields immediately
-/// rather than producing a deadline in the past that reads as an error.
-pub(crate) fn nested_poll_bound(nested_deadline: Option<std::time::Instant>) -> Option<Instant> {
-    let nested_deadline = Instant::from_std(nested_deadline?);
-    let now = Instant::now();
-    Some(
-        nested_deadline
-            .checked_sub(NESTED_POLL_MARGIN)
-            .unwrap_or(now)
-            .max(now),
-    )
-}
-
-fn output_observation_bound(finalization_bound: Option<Instant>) -> Option<Instant> {
-    finalization_bound.map(|bound| {
-        let now = Instant::now();
-        bound.checked_sub(OUTPUT_FINALIZATION_RESERVE).unwrap_or(now).max(now)
-    })
-}
-
-struct CollectedOutput {
-    bytes: Vec<u8>,
-    collector_complete: Option<bool>,
-    stream_ranges: Option<[std::ops::Range<u64>; 2]>,
-    ranges: Option<crate::unified_exec::head_tail_buffer::OutputChunkRanges>,
-    wake_reason: ToolLifecycleWakeReason,
-    finalization_deadline: Instant,
-    observed: bool,
-}
-
-struct FailureOutputContext {
-    call_id: String,
-    hook_command: String,
-    hook_cwd: Option<PathUri>,
-    tty: bool,
-    truncation_policy: codex_utils_output_truncation::TruncationPolicy,
-    max_output_tokens: Option<usize>,
-    executor_cancelled: bool,
-}
-
-impl FailureOutputContext {
-    fn for_exec(context: &UnifiedExecContext, request: &ExecCommandRequest) -> Self {
-        Self {
-            call_id: context.call_id.clone(),
-            hook_command: request.hook_command.clone(),
-            hook_cwd: Some(request.cwd.clone()),
-            tty: request.tty,
-            truncation_policy: context.turn.model_info.truncation_policy.into(),
-            max_output_tokens: request.max_output_tokens,
-            executor_cancelled: false,
-        }
-    }
-}
-
-struct InitialExecCommandGuard {
-    active: Arc<AtomicBool>,
-}
-
-impl Drop for InitialExecCommandGuard {
-    fn drop(&mut self) {
-        self.active.store(false, Ordering::Release);
-    }
-}
-
-pub(super) struct PendingProcessRegistration {
-    process_store: Arc<tokio::sync::Mutex<ProcessStore>>,
-    session: Arc<crate::session::session::Session>,
-    attempt_key: crate::tools::command_execution::CommandAttemptKey,
-    process_id: u32,
-    pending_spawns: PendingSpawnRegistration,
-    cleanup_owners: Arc<PendingProcessCleanupOwners>,
-    primary_process: Option<Arc<UnifiedExecProcess>>,
-    initial_exec_command_active: Option<Arc<AtomicBool>>,
-    pending_startup_completion: Option<PendingStartupCompletion>,
-    runtime: tokio::runtime::Handle,
-    observation_deadline: Option<Instant>,
-    committed: bool,
-}
-
-type StartupDispatch =
-    std::pin::Pin<Box<dyn std::future::Future<Output = std::thread::Result<()>> + Send>>;
-
-enum StartupBegin {
-    LiveOnly,
-    Appending(tokio::task::JoinHandle<std::io::Result<()>>),
-    Persisted,
-    Dispatching {
-        dispatch: StartupDispatch,
-        accepted: Arc<AtomicBool>,
-    },
-    Accepted,
-    Unconfirmed { kind: AppendFailureKind, message: String },
-}
-
-struct PendingStartupCompletion {
-    begin: StartupBegin,
-    event: Option<EventMsg>,
-    turn: Arc<TurnContext>,
-    call_id: String,
-    command: Vec<String>,
-    cwd: PathUri,
-    started_at: Instant,
-    tty: bool,
-    source: ToolCallSource,
-    tracker: Option<SharedTurnDiffTracker>,
-    timing: Option<Arc<ToolDispatchTiming>>,
-}
-
-pub(super) type PendingProcessCleanupOwners = std::sync::Mutex<Vec<PendingProcessOwner>>;
-
-pub(super) enum PendingProcessOwner {
-    Startup(Arc<PendingProcessCleanup>),
-    BackgroundAppend(BackgroundAppendPending),
-    BackgroundAppendFailure {
-        owner: TerminalAppendOwner,
-        kind: AppendFailureKind,
-        message: String,
-    },
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum AppendFailureKind {
-    Failed,
-    Unknown,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum TerminalAppendOwner {
-    ExitWatcher,
-    AbandonedStartup,
-    ShutdownCorrection,
-}
-
-pub(super) struct BackgroundAppendPending {
-    process_id: u32,
-    incarnation: Uuid,
-    owner: TerminalAppendOwner,
-    native_termination_confirmed: Option<tokio::sync::oneshot::Sender<()>>,
-    settled: CancellationToken,
-}
-
-/// Owns the exact watched terminal even after its poll/termination entry is removed.
-pub(super) struct BackgroundTerminalAppend {
-    owners: std::sync::Weak<PendingProcessCleanupOwners>,
-    process_id: u32,
-    incarnation: Uuid,
-    owner: TerminalAppendOwner,
-    native_termination: tokio::sync::oneshot::Receiver<()>,
-    settled: CancellationToken,
-}
-
-#[derive(Clone)]
-pub(super) struct PendingProcessCleanup {
-    process_store: std::sync::Weak<tokio::sync::Mutex<ProcessStore>>,
-    session: std::sync::Weak<crate::session::session::Session>,
-    cleanup_owners: std::sync::Weak<PendingProcessCleanupOwners>,
-    reconciliation_started: Arc<AtomicBool>,
-    attempt_key: crate::tools::command_execution::CommandAttemptKey,
-    process_id: u32,
-    processes: Vec<PendingProcessToTerminate>,
-    primary_process: Option<Arc<UnifiedExecProcess>>,
-}
-
-#[derive(Clone)]
-struct PendingProcessToTerminate {
-    process: Arc<UnifiedExecProcess>,
-    requires_confirmed_termination: bool,
-}
-
-fn failure_handback_bound(nested_deadline: Option<std::time::Instant>) -> Instant {
-    let local = Instant::now() + FAILURE_HANDBACK_GRACE;
-    nested_poll_bound(nested_deadline).map_or(local, |bound| bound.min(local))
-}
 
 impl UnifiedExecProcessManager {
-    /// A passive wait must not re-enter during the finalization reserve:
-    /// the next observation would already be out of time.
-    pub(crate) fn nested_output_wait_exhausted(deadline: Option<std::time::Instant>) -> bool {
-        output_observation_bound(nested_poll_bound(deadline))
-            .is_some_and(|bound| Instant::now() >= bound)
-    }
-
     pub(crate) async fn exec_command(
         &self,
         mut request: ExecCommandRequest,
@@ -749,23 +578,3 @@ impl UnifiedExecProcessManager {
     }
 
 }
-
-enum ProcessStatus {
-    Running(Option<i32>),
-    OutputPending(Option<i32>),
-    Exited(Option<i32>),
-    Unknown,
-}
-
-impl ProcessStatus {
-    /// Output pending and fully drained both prove exit. Neither releases
-    /// the registered handle; acknowledgement owns that transition.
-    fn observed_exit(self) -> Option<(Option<i32>, bool)> {
-        match self {
-            Self::Running(code) => Some((code, false)),
-            Self::OutputPending(code) | Self::Exited(code) => Some((code, true)),
-            Self::Unknown => None,
-        }
-    }
-}
-

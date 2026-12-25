@@ -248,3 +248,7 @@ pub(crate) fn invalid_selector_result(
     result.message = Some(message.into());
     result
 }
+
+pub(crate) fn retained_byte_range_message(retained_bytes: u64) -> String {
+    format!("byte range must be within retained bytes 0..{retained_bytes}")
+}

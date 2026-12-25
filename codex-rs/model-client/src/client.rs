@@ -17,10 +17,12 @@
 
 mod attempt;
 mod auth_recovery;
+mod cache_receipts;
 mod dispatch;
 mod history;
 mod logical_context_hash;
 mod preconnect;
+mod reasoning_effort;
 mod request;
 mod request_measurements;
 mod retained_capture;
@@ -63,14 +65,11 @@ use codex_protocol::error::CodexErr;
 use codex_protocol::error::Result;
 use codex_protocol::models::ResponseItem;
 use codex_protocol::openai_models::ModelInfo;
-use codex_protocol::openai_models::ReasoningEffort as ReasoningEffortConfig;
 use codex_protocol::protocol::SessionSource;
 use codex_turn_timing::TurnTimingState;
 use http::HeaderMap as ApiHeaderMap;
 use http::HeaderValue;
 use request_measurements::LogicalInputMeasurementCache;
-use request_measurements::ModelRequestMeasurements;
-use request_measurements::PromptContextBaseline;
 use retained_capture::RetainedRequestCaptureSink;
 use tokio::sync::oneshot;
 use tracing::warn;
@@ -89,6 +88,14 @@ use telemetry::PreconnectedWebsocketTiming;
 
 pub const OPENAI_BETA_HEADER: &str = "OpenAI-Beta";
 pub use codex_api::X_CODEX_INSTALLATION_ID_HEADER;
+pub use reasoning_effort::request_effort_for_model;
+pub use reasoning_effort::validate_reasoning_effort;
+pub use reasoning_effort::validate_request_effort_for_model;
+use cache_receipts::CacheComparisonCompletion;
+use cache_receipts::CacheForecast;
+use cache_receipts::CacheReceipt;
+use cache_receipts::PromptContextMeasurementDispatch;
+use cache_receipts::PromptContextMeasurements;
 pub const X_CODEX_TURN_METADATA_HEADER: &str = "x-codex-turn-metadata";
 pub const X_CODEX_PARENT_THREAD_ID_HEADER: &str = "x-codex-parent-thread-id";
 pub const X_CODEX_WINDOW_ID_HEADER: &str = "x-codex-window-id";
@@ -111,101 +118,6 @@ fn new_attempt_identity(sampling_request_id: &str) -> ResponseAttemptIdentity {
         sampling_request_id: sampling_request_id.to_owned(),
         physical_attempt_id: new_attempt_id(),
     }
-}
-
-pub fn request_effort_for_model(
-    model_info: &ModelInfo,
-    effort: Option<ReasoningEffortConfig>,
-) -> Option<ReasoningEffortConfig> {
-    effort
-        .or_else(|| model_info.default_reasoning_level.clone())
-        .map(|effort| {
-            if !matches!(
-                effort,
-                ReasoningEffortConfig::Ultra | ReasoningEffortConfig::Max
-            ) {
-                return effort;
-            }
-            let supported = &model_info.supported_reasoning_levels;
-            if effort == ReasoningEffortConfig::Ultra
-                && let Some(preferred) = &model_info.multi_agent_reasoning_effort
-                && *preferred != ReasoningEffortConfig::Ultra
-                && supported.iter().any(|level| level.effort == ReasoningEffortConfig::Ultra)
-                && supported.iter().any(|level| &level.effort == preferred)
-            {
-                return preferred.clone();
-            }
-            // Ultra otherwise falls back to Max. Older catalogs stop at xhigh;
-            // do not send an unsupported Max merely because a preset requested it.
-            if supported.is_empty()
-                || supported.iter().any(|level| {
-                    matches!(
-                        level.effort,
-                        ReasoningEffortConfig::Ultra | ReasoningEffortConfig::Max
-                    )
-                })
-            {
-                return ReasoningEffortConfig::Max;
-            }
-            [
-                ReasoningEffortConfig::XHigh,
-                ReasoningEffortConfig::High,
-                ReasoningEffortConfig::Medium,
-                ReasoningEffortConfig::Low,
-                ReasoningEffortConfig::Minimal,
-                ReasoningEffortConfig::None,
-            ]
-            .into_iter()
-            .find(|candidate| supported.iter().any(|level| &level.effort == candidate))
-            .or_else(|| model_info.default_reasoning_level.clone())
-            // A custom-only catalog without a default has no known fallback.
-            // Keep the selection so validation rejects it rather than sending None.
-            .unwrap_or(effort)
-        })
-}
-
-/// Validate the requested wire effort against the selected provider record.
-pub fn validate_request_effort_for_model(
-    model: &ModelInfo,
-    effort: Option<&ReasoningEffortConfig>,
-) -> std::result::Result<(), String> {
-    let Some(effort) = effort else {
-        return Ok(());
-    };
-    // An empty list may still advertise a specific default. Inheritance
-    // and an implicit selection both send that same normalized wire value.
-    if model.supported_reasoning_levels.is_empty()
-        && request_effort_for_model(model, None).as_ref() == Some(effort)
-    {
-        return Ok(());
-    }
-    validate_reasoning_effort(&model.slug, &model.supported_reasoning_levels, effort)
-}
-
-pub fn validate_reasoning_effort(
-    model: &str,
-    supported: &[codex_protocol::openai_models::ReasoningEffortPreset],
-    effort: &ReasoningEffortConfig,
-) -> std::result::Result<(), String> {
-    if supported.iter().any(|level| {
-        &level.effort == effort
-            || (*effort == ReasoningEffortConfig::Max
-                && level.effort == ReasoningEffortConfig::Ultra)
-    }) {
-        return Ok(());
-    }
-    let choices = if supported.is_empty() {
-        "none advertised; leave effort unset".to_string()
-    } else {
-        supported
-            .iter()
-            .map(|level| level.effort.to_string())
-            .collect::<Vec<_>>()
-            .join(", ")
-    };
-    Err(format!(
-        "Reasoning effort `{effort}` is not supported for model `{model}`. Supported reasoning efforts: {choices}. Update model_reasoning_effort or the turn reasoning setting."
-    ))
 }
 
 /// Session-scoped state shared by all [`ModelClient`] clones.
@@ -234,117 +146,6 @@ struct ModelClientState {
     prompt_context_measurements: Arc<StdMutex<PromptContextMeasurements>>,
     startup_timing: Option<Arc<codex_turn_timing::startup_timing::StartupTimingState>>,
     retained_capture: StdMutex<RetainedRequestCaptureSink>,
-}
-
-#[derive(Debug, Default)]
-struct PromptContextMeasurements {
-    baseline: Option<PromptContextBaseline>,
-    /// Last admitted comparison-eligible completion and its request-time authority.
-    latest_cache_comparison: Option<([u8; 32], String)>,
-    last_cache_receipt: Option<CacheReceipt>,
-    latest_attempt: Option<String>,
-    predecessor: Option<oneshot::Receiver<Option<PromptContextBaseline>>>,
-}
-
-#[derive(Debug)]
-struct CacheReceipt {
-    completed: Instant,
-    connection: String,
-    responses: u64,
-    input: Option<i64>,
-    cached: Option<i64>,
-    incremental: bool,
-}
-
-#[derive(Clone, Copy)]
-enum CacheForecast {
-    Cold,
-    Replay,
-    Warm,
-    Unknown,
-}
-
-impl CacheForecast {
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::Cold => "cold",
-            Self::Replay => "replay",
-            Self::Warm => "warm",
-            Self::Unknown => "unknown",
-        }
-    }
-}
-
-impl CacheReceipt {
-    // Observational bands, not a provider TTL or proof of a hit.
-    fn forecast(&self, incremental: bool) -> CacheForecast {
-        let idle = self.completed.elapsed().as_secs();
-        if idle > 65 * 60 {
-            CacheForecast::Cold
-        } else if !incremental {
-            CacheForecast::Replay
-        } else if idle < 30 * 60 && self.input.is_some_and(|n| n > 0) {
-            CacheForecast::Warm
-        } else {
-            CacheForecast::Unknown
-        }
-    }
-}
-
-struct CacheComparisonCompletion {
-    scope: [u8; 32],
-    owner: Arc<StdMutex<PromptContextMeasurements>>,
-    connection: String,
-    incremental: bool,
-}
-
-impl PromptContextMeasurements {
-    fn begin(&mut self, physical_attempt_id: String) -> PromptContextMeasurementDispatch {
-        let (sender, receiver) = oneshot::channel();
-        let predecessor = self.predecessor.replace(receiver);
-        self.latest_attempt = Some(physical_attempt_id.clone());
-        PromptContextMeasurementDispatch {
-            physical_attempt_id,
-            predecessor,
-            initial_baseline: self.baseline.clone(),
-            sender,
-        }
-    }
-}
-
-struct PromptContextMeasurementDispatch {
-    physical_attempt_id: String,
-    predecessor: Option<oneshot::Receiver<Option<PromptContextBaseline>>>,
-    initial_baseline: Option<PromptContextBaseline>,
-    sender: oneshot::Sender<Option<PromptContextBaseline>>,
-}
-
-impl PromptContextMeasurementDispatch {
-    async fn compare_and_publish(
-        self,
-        owner: &StdMutex<PromptContextMeasurements>,
-        measurements: &mut ModelRequestMeasurements,
-        prompt_cache_key: Option<&str>,
-    ) {
-        let baseline = measurements
-            .compare_after_predecessor(
-                self.predecessor,
-                self.initial_baseline,
-                prompt_cache_key,
-            )
-            .await;
-        {
-            let mut owner = owner
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if owner.latest_attempt.as_deref() == Some(self.physical_attempt_id.as_str()) {
-                owner.baseline = baseline.clone();
-            }
-        }
-        // Cancellation or skipped diagnostics drop this sender, making the next
-        // comparison unavailable rather than reusing an unrelated older baseline.
-        let _ = self.sender.send(baseline);
-    }
 }
 
 /// Resolved API client setup for a single request attempt.

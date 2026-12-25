@@ -13,12 +13,12 @@ use serde_json::Value;
 use serde_json::json;
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
-use std::collections::VecDeque;
 use std::io;
-use std::sync::Arc;
 
+mod call_arguments;
 mod process_records;
 mod shutdown_corrections;
+mod work_graph;
 
 use process_records::DurableOrigin;
 use process_records::OperationOutcome;
@@ -26,6 +26,11 @@ use process_records::observe_command_record;
 use process_records::reconcile;
 
 pub(crate) use codex_conversation::RESUME_STATE_LOCATOR as LOCATOR;
+pub(super) use process_records::DurableProcessCache;
+use call_arguments::RecordedArgument;
+use call_arguments::recorded_call_arguments;
+use process_records::ProcessHandles;
+use work_graph::WorkGraph;
 
 pub(crate) fn inspection(filter: Value) -> Value {
     json!({"tool": "read_file", "arguments": {"path": LOCATOR, "resume_filter": filter}})
@@ -149,230 +154,6 @@ impl ResumeInventoryFilter {
             && (!self.unresolved_only || (!record["terminal_receipt"].is_object()
                 && record["current_status"] != ObservationStatus::Exited.as_str()
                 && record["status"] != ObservationStatus::Exited.as_str()))
-    }
-}
-
-type ProcessHandles = std::collections::HashSet<(u32, uuid::Uuid)>;
-
-struct RecordedArgument {
-    index: usize,
-    turn_id: Option<String>,
-    kind: &'static str,
-    name: String,
-    text: String,
-}
-
-impl RecordedArgument {
-    fn for_item(index: usize, item: &ResponseItem, call_id: &str, context: Option<&str>) -> Option<Self> {
-        let (kind, name, text) = match item {
-            ResponseItem::FunctionCall { call_id: id, name, arguments, .. } if id == call_id =>
-                ("function_call", name, arguments),
-            ResponseItem::CustomToolCall { call_id: id, name, input, .. } if id == call_id =>
-                ("custom_tool_call", name, input),
-            _ => return None,
-        };
-        Some(Self {
-            index,
-            turn_id: item.turn_id().or(context).map(str::to_owned),
-            kind,
-            name: name.clone(),
-            text: text.clone(),
-        })
-    }
-}
-
-/// Exact recorded arguments of the named call (function or custom tool). Read-only; no control grant.
-fn recorded_call_arguments(
-    mut found: Vec<RecordedArgument>,
-    operation_turns: &BTreeMap<usize, String>,
-    filter: &ResumeInventoryFilter,
-    operations: &BTreeMap<String, Value>,
-    unresolved_invocations: &[Value],
-    budget: &mut InventoryWriter<io::Sink>,
-) -> Result<Vec<Value>, String> {
-    use sha2::Digest;
-    let Some(call_id) = filter.call_id.as_deref() else {
-        return Ok(Vec::new());
-    };
-
-    // A bare call ID is the exact recovery path even without an inventory row.
-    // Additional selectors require a surviving operation or invocation to bind
-    // each argument occurrence, rather than revealing every reuse of the ID.
-    if filter.parent_cell_id.is_some() || filter.artifact_id.is_some()
-        || filter.session_id.is_some() || filter.unresolved_only
-    {
-        let rollout_index = |record: &Value| {
-            usize::try_from(record["rollout_item_index"].as_u64()?).ok()
-        };
-        let mut selected = unresolved_invocations
-            .iter()
-            .filter_map(rollout_index)
-            .collect::<BTreeSet<_>>();
-        for record in operations.values() {
-            let Some(index) = rollout_index(record) else { continue };
-            // Process checkpoints lack an authoritative originating turn.
-            let operation_turn = operation_turns.get(&index).map(String::as_str);
-            let mut candidates = found.iter().filter(|call| {
-                call.index < index && operation_turn.is_none_or(|turn| call.turn_id.as_deref() == Some(turn))
-            });
-            if let Some(call) = candidates.next()
-                && candidates.next().is_none()
-            {
-                selected.insert(call.index);
-            }
-        }
-        found.retain(|call| selected.contains(&call.index));
-    }
-
-    #[derive(serde::Serialize)]
-    struct RecordedCallArguments<'a> {
-        kind: &'a str,
-        rollout_item_index: usize,
-        call_id: &'a str,
-        name: &'a str,
-        bytes: usize,
-        sha256: String,
-        arguments: &'a str,
-    }
-
-    found.into_iter().map(|RecordedArgument { index, kind, name, text, .. }| {
-        let record = RecordedCallArguments {
-            kind, rollout_item_index: index, call_id, name: &name, bytes: text.len(),
-            sha256: hex::encode(sha2::Sha256::digest(text.as_bytes())),
-            arguments: &text,
-        };
-        budget.write_json(&record)?;
-        serde_json::to_value(record).map_err(|error| error.to_string())
-    }).collect()
-}
-
-pub(super) struct DurableProcessCache {
-    source: codex_rollout::RolloutHistoryVersion,
-    dependencies: Arc<[codex_rollout::PayloadDependencyVersion]>,
-    handles: ProcessHandles,
-    records: Arc<DurableProcessRecords>,
-}
-
-pub(crate) struct DurableProcessRecords {
-    terminal_records: BTreeMap<(u32, uuid::Uuid), Value>,
-    incomplete_history: Option<String>,
-}
-
-// Reconstruct from native effects, never proposed edits or model summaries.
-// Keep only recent endpoints, not a second copy of the rollout's source bodies.
-#[derive(Default)]
-struct WorkGraph {
-    patches: VecDeque<Value>,
-    omitted: usize,
-    uncertain: usize,
-}
-
-impl WorkGraph {
-    fn observe_patch(&mut self, index: usize, item: &RolloutItem) {
-        let RolloutItem::EventMsg(EventMsg::ItemCompleted(event)) = item else { return };
-        let TurnItem::FileChange(file) = &event.item else { return };
-        let Some(effects) = &file.effects else {
-            self.uncertain += 1;
-            return;
-        };
-        if !effects.exact {
-            self.uncertain += 1;
-        }
-        let digest = |text: &String| {
-            use sha2::Digest;
-            hex::encode(sha2::Sha256::digest(text.as_bytes()))
-        };
-        for (ordinal, edit) in effects.changes.iter().enumerate() {
-            if self.patches.len() == 64 {
-                self.patches.pop_front();
-                self.omitted += 1;
-            }
-            self.patches.push_back(json!({
-                "rollout_item_index": index, "endpoint_index": ordinal,
-                "turn_id": event.turn_id, "thread_id": event.thread_id,
-                "call_id": file.id, "environment": file.environment,
-                "exact_effect_inventory": effects.exact, "path": edit.path,
-                "before_sha256": edit.before.as_ref().map(digest),
-                "after_sha256": edit.after.as_ref().map(digest),
-            }));
-        }
-    }
-
-    async fn project(
-        mut self,
-        session: &Session,
-        turn: &super::turn_context::TurnContext,
-    ) -> (Value, Value) {
-        let mut gaps = Vec::new();
-        for index in 0..self.patches.len() {
-            let current = &self.patches[index];
-            let environment = &current["environment"];
-            if environment.is_null() {
-                continue;
-            }
-            // A local approval owner is process-scoped. Compare recorded bytes
-            // across restarts of this thread without transferring ownership.
-            // Other environments still require the exact original registration.
-            let local = environment["environmentId"] == codex_exec_server::LOCAL_ENVIRONMENT_ID;
-            let previous = (0..index).rev().find(|&i| {
-                let prior = &self.patches[i];
-                prior["thread_id"] == current["thread_id"]
-                    && prior["path"] == current["path"]
-                    && (prior["environment"] == *environment
-                        || (local && prior["environment"]["environmentId"] == environment["environmentId"]))
-            });
-            if let Some(previous) = previous {
-                let matches = self.patches[previous]["after_sha256"] == current["before_sha256"];
-                if !matches {
-                    gaps.push(index);
-                }
-                self.patches[index]["previous_endpoint"] = json!(previous);
-                self.patches[index]["recorded_preimage_matches"] = json!(matches);
-            }
-        }
-        let mut summary = json!({
-            "pointer": "/work_graph", "recent_endpoints": self.patches.len(),
-            "omitted_endpoints": self.omitted, "uncertain_publications": self.uncertain,
-            "preimage_gaps": gaps, "plan": null,
-            "scope": "Historical endpoint indices only, including superseded work. Check live state; no authorization, attribution across gaps or semantic approval."
-        });
-        let mut graph = json!({
-            "endpoints": self.patches, "preimage_gaps": gaps, "plan": null,
-            "scope": "Recent recorded effects in rollout order, not execution order or current source. Null digest means absent. Equal hashes do not establish continuous ownership. Only explicit requirement/validation edges are linked."
-        });
-        if let Some(mut plan) = session.services.plan_store.execution_snapshot().await {
-            super::turn_execution::observe_plan_validation(session, turn, &mut plan).await;
-            let open = &plan.obligations.unresolved;
-            let validations = plan.validation_receipts.iter().take(64).map(|receipt| {
-                let id = &receipt.obligation_id;
-                json!({
-                    "obligation_id": id, "artifact_id": receipt.artifact_id(),
-                    "worker_proof": receipt.worker_target(),
-                    "evidence_scope": match (receipt.artifact_id(),receipt.worker_target()) {
-                        (Some(_), None)=>Some(codex_verification::assurance::EvidenceScope::CheckOnly),
-                        (None, Some(_))=>Some(codex_verification::assurance::EvidenceScope::SourceAcquisition),
-                        _=>None,
-                    },
-                    "stale": plan.stale_validation_ids.contains(id),
-                    "reason": plan.stale_validation_reasons.get(id),
-                })
-            }).collect::<Vec<_>>();
-            graph["plan"] = json!({
-                "revision": plan.revision, "validation_count": plan.validation_receipts.len(),
-                "validations": validations,
-                "open": open.iter().take(64).map(|id| json!({
-                    "id": id, "input": plan.original_input_sources.get(id),
-                    "changed_dependency": plan.changed_validation_dependencies.contains(id),
-                })).collect::<Vec<_>>(),
-            });
-            summary["plan"] = json!({
-                "revision": plan.revision, "unresolved": open.len(),
-                "open_ids": open.iter().take(8).collect::<Vec<_>>(),
-                "stale": plan.stale_validation_ids.len(),
-                "changed_dependencies": plan.changed_validation_dependencies.iter().take(8).collect::<Vec<_>>(),
-            });
-        }
-        (graph, summary)
     }
 }
 

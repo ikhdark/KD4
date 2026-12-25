@@ -2,6 +2,9 @@
 //!
 //! `send_message` queues information; `followup_task` can wake one exact durable attempt.
 
+mod ancestor_policy;
+mod batch_outcome;
+
 use super::*;
 use crate::agent::task_coordinator::TypedFollowupAttempt;
 use crate::agent_communication::AgentCommunicationContext;
@@ -19,13 +22,15 @@ use codex_protocol::tool_failure::ToolFailure;
 use codex_protocol::tool_failure::ToolFailureCode;
 use codex_tools::ToolSpec;
 use std::sync::Arc;
+pub(crate) use ancestor_policy::ancestor_refusal;
+use ancestor_policy::ancestor_message_refusal;
+use batch_outcome::batch_message_output;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum MessageDeliveryMode {
     QueueOnly,
     Followup(TypedFollowupAttempt),
 }
-
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -223,41 +228,6 @@ fn message_content(message: String) -> Result<String, FunctionCallError> {
     Ok(message)
 }
 
-/// Recipient-like keys of misaddressed sub-agent progress reports.
-const RECIPIENT_KEYS: [&str; 8] = [
-    "recipient", "to", "target", "targets", "task_name", "agent", "agent_path", "parent",
-];
-
-/// The ancestor policy, in place of the schema or lookup error, for a
-/// sub-agent message whose every named recipient is an ancestor. Recorded
-/// children retried `recipient`, then `target: "parent"`, before reaching the
-/// policy at `/root` (audit 2026-10-28 #5).
-pub(crate) fn ancestor_refusal(
-    turn: &crate::session::turn_context::TurnContext,
-    arguments: &serde_json::Value,
-) -> Option<String> {
-    let author = turn.session_source.get_agent_path().filter(|path| !path.is_root())?;
-    let references = RECIPIENT_KEYS
-        .iter()
-        .filter_map(|key| arguments.get(key))
-        .flat_map(|value| match value {
-            serde_json::Value::Array(items) => items.iter().collect::<Vec<_>>(),
-            value => vec![value],
-        })
-        .collect::<Vec<_>>();
-    (!references.is_empty()
-        && references.iter().all(|reference| {
-            reference
-                .as_str()
-                .is_some_and(|reference| crate::agent::control::is_ancestor_reference(&author, reference))
-        }))
-    .then(|| crate::agent::control::ANCESTOR_PROGRESS_REFUSAL.to_string())
-}
-
-fn ancestor_message_refusal(message: String) -> FunctionCallError {
-    message_refusal(ToolFailureCode::PermissionDenied, message)
-}
-
 fn message_refusal(code: ToolFailureCode, message: impl Into<String>) -> FunctionCallError {
     FunctionCallError::structured(ToolFailure::handler_refusal(code, message, "agent_message"))
 }
@@ -267,21 +237,6 @@ fn message_refusal(code: ToolFailureCode, message: impl Into<String>) -> Functio
 enum FailedAdmission {
     NotAdmitted,
     Uncertain,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "snake_case")]
-enum RecipientStatus {
-    Queued,
-    Failed,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "snake_case")]
-enum BatchStatus {
-    Success,
-    PartialSuccess,
-    Failed,
 }
 
 // A routing/rehydration failure can leave runtime effects unknown without
@@ -302,73 +257,6 @@ impl From<FunctionCallError> for MessageDeliveryFailure {
 
 fn single_message_output(value: JsonValue) -> Box<dyn ToolOutput> {
     boxed_tool_output(FunctionToolOutput::from_text(value.to_string(), Some(true)))
-}
-
-fn batch_message_output(
-    deliveries: Vec<(String, Result<JsonValue, MessageDeliveryFailure>)>,
-) -> Box<dyn ToolOutput> {
-    let mut accepted = Vec::new();
-    let mut failed = Vec::new();
-    let mut uncertain = Vec::new();
-    let mut effects_unknown = false;
-    let mut outcomes = Vec::with_capacity(deliveries.len());
-    for (target, delivery) in deliveries {
-        match delivery {
-            Ok(acknowledgment) => {
-                outcomes.push(serde_json::json!({
-                    "target": target, "status": RecipientStatus::Queued, "acknowledgment": acknowledgment,
-                }));
-                accepted.push(target);
-            }
-            Err(MessageDeliveryFailure { error, admission }) => {
-                let failure = error.failure();
-                effects_unknown |= failure.effects != ToolEffectsState::None;
-                if admission == FailedAdmission::Uncertain {
-                    uncertain.push(target.clone());
-                }
-                outcomes.push(serde_json::json!({
-                    "target": target, "status": RecipientStatus::Failed, "error": error.to_string(),
-                    "admission": admission, "tool_failure": failure,
-                }));
-                failed.push(target);
-            }
-        }
-    }
-    let status = if failed.is_empty() {
-        BatchStatus::Success
-    } else if accepted.is_empty() {
-        BatchStatus::Failed
-    } else {
-        BatchStatus::PartialSuccess
-    };
-    let mut value = serde_json::json!({
-        "status": status,
-        "accepted_targets": accepted, "failed_targets": failed,
-        "uncertain_targets": uncertain, "recipients": outcomes,
-        "retry": "Do not resend accepted recipients. Recover uncertain admissions through their original owner; retry only otherwise authorized, confirmed no-effect refusals.",
-    });
-    let success = matches!(status, BatchStatus::Success);
-    if !success {
-        let mut failure = ToolFailure::new(
-            ToolFailureCode::Failed,
-            "One or more recipients were not acknowledged; inspect per-recipient admissions.",
-        ).with_completed_execution();
-        failure.effects = if effects_unknown {
-            ToolEffectsState::Unknown
-        } else if !accepted.is_empty() {
-            ToolEffectsState::Reported
-        } else {
-            ToolEffectsState::None
-        };
-        failure.details = Some(serde_json::json!({
-            "accepted_targets": accepted, "failed_targets": failed,
-            "uncertain_targets": uncertain, "per_recipient_outcomes": "/recipients",
-        }));
-        value["tool_failure"] = serde_json::json!(failure);
-    }
-    boxed_tool_output(codex_tools::JsonToolOutput::with_success(
-        value, Some(success),
-    ).with_code_mode_failure_as_data())
 }
 
 /// Handles the shared MultiAgentV2 message flow for both `send_message` and `followup_task`.

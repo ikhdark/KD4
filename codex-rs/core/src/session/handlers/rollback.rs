@@ -1,0 +1,83 @@
+//! Owns rolling a thread back by whole turns.
+
+use std::sync::Arc;
+
+use codex_protocol::protocol::CodexErrorInfo;
+use codex_protocol::protocol::ErrorEvent;
+use codex_protocol::protocol::Event;
+use codex_protocol::protocol::EventMsg;
+use codex_protocol::protocol::ThreadRolledBackEvent;
+
+use crate::session::session::Session;
+use super::default_turn_or_report;
+
+pub async fn thread_rollback(
+    sess: &Arc<Session>,
+    sub_id: String,
+    num_turns: u32,
+    expected_turn_id: Option<&str>,
+) {
+    if num_turns == 0 {
+        sess.send_event_raw(Event {
+            id: sub_id,
+            msg: EventMsg::Error(ErrorEvent {
+                message: "num_turns must be >= 1".to_string(),
+                codex_error_info: Some(CodexErrorInfo::ThreadRollbackFailed),
+            }),
+        })
+        .await;
+        return;
+    }
+
+    // Automatic idle work can start outside the submission loop. Keep admission
+    // through snapshot loading and transfer it to the cancellation-shielded commit.
+    let Ok(task_start_permit) = Arc::clone(&sess.task_start_gate).acquire_owned().await else {
+        unreachable!("session-owned task-start semaphore is never closed");
+    };
+    let has_active_turn = { sess.active_turn.lock().await.is_some() };
+    if has_active_turn {
+        drop(task_start_permit);
+        sess.send_event_raw(Event {
+            id: sub_id,
+            msg: EventMsg::Error(ErrorEvent {
+                message: "Cannot rollback while a turn is in progress.".to_string(),
+                codex_error_info: Some(CodexErrorInfo::ThreadRollbackFailed),
+            }),
+        })
+        .await;
+        return;
+    }
+
+    let Some(turn_context) =
+        default_turn_or_report(sess, sub_id, CodexErrorInfo::ThreadRollbackFailed).await
+    else {
+        return;
+    };
+    let rollback_event = ThreadRolledBackEvent { num_turns };
+    if let Err(err) = sess
+        .commit_rollback_history(
+            &turn_context,
+            rollback_event.clone(),
+            expected_turn_id,
+            task_start_permit,
+        )
+        .await
+    {
+        sess.send_event_raw(Event {
+            id: turn_context.sub_id.clone(),
+            msg: EventMsg::Error(ErrorEvent {
+                message: format!(
+                    "failed to commit rollback marker; no rollback success was published: {err}"
+                ),
+                codex_error_info: Some(CodexErrorInfo::ThreadRollbackFailed),
+            }),
+        })
+        .await;
+        return;
+    }
+    sess.deliver_event_raw(Event {
+        id: turn_context.sub_id.clone(),
+        msg: EventMsg::ThreadRolledBack(rollback_event),
+    })
+    .await;
+}

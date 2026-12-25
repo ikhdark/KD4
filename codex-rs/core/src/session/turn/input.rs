@@ -3,16 +3,10 @@
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use codex_analytics::TurnResolvedConfigFact;
-use codex_analytics::TurnSubmissionType;
 use codex_async_utils::OrCancelExt;
-use codex_protocol::config_types::ServiceTier;
 use codex_protocol::error::CodexErr;
 use codex_protocol::error::Result as CodexResult;
-use codex_protocol::models::ContentItem;
-use codex_protocol::models::ResponseItem;
 use codex_protocol::protocol::EventMsg;
-use codex_protocol::user_input::UserInput;
 use tokio_util::sync::CancellationToken;
 
 use crate::hook_runtime::emit_hook_stop_reason;
@@ -21,8 +15,6 @@ use crate::hook_runtime::prepare_additional_context_items;
 use crate::session::TurnInput;
 use crate::session::session::Session;
 use crate::session::turn_context::TurnContext;
-use crate::stream_events_utils::TurnItemContributorPolicy;
-use crate::stream_events_utils::handle_non_tool_response_item;
 use crate::tasks::TurnTaskResult;
 
 pub(super) async fn finish_stopped_session_start(
@@ -57,40 +49,6 @@ pub(super) async fn finish_stopped_session_start(
         defer_pending_input: true,
         ..TurnTaskResult::default()
     }
-}
-
-pub(super) async fn finish_opened_remote_project(
-    sess: &Arc<Session>,
-    turn_context: &Arc<TurnContext>,
-    input: &[TurnInput],
-) -> CodexResult<TurnTaskResult> {
-    record_inspected_inputs(sess, turn_context, input).await?;
-    let text = format!(
-        "Opened {}. Continue here. The phone's Projects list groups recent chats by folder, so older folders can drop off. To reopen one, send /project followed by its path in a new chat.",
-        turn_context.cwd().display()
-    );
-    let message = ResponseItem::Message {
-        id: None,
-        role: "assistant".into(),
-        content: vec![ContentItem::OutputText { text: text.clone() }],
-        phase: Some(codex_protocol::models::MessagePhase::FinalAnswer),
-        internal_chat_message_metadata_passthrough: None,
-    };
-    let item = handle_non_tool_response_item(
-        sess,
-        TurnItemContributorPolicy::Run(turn_context.extension_data.as_ref()),
-        &message,
-    )
-    .await
-    .ok_or_else(|| CodexErr::Fatal("Could not display the opened project".into()))?;
-    sess.record_conversation_items(turn_context, &[message]).await?;
-    crate::stream_events_utils::emit_synthetic_item_start(sess, turn_context, &item).await;
-    sess.emit_turn_item_completed(turn_context, item).await;
-    Ok(TurnTaskResult {
-        last_agent_message: Some(text),
-        defer_pending_input: true,
-        ..TurnTaskResult::default()
-    })
 }
 
 #[derive(Default)]
@@ -177,7 +135,6 @@ async fn inspect_and_record_owned_input(
     record_inspected_batch(owner, turn, &inspected.items, state.as_deref(), Some(cancellation)).await?;
     Ok(inspected.outcome)
 }
-
 
 fn resets_turn_execution(input: &TurnInput) -> bool {
     match input {
@@ -385,70 +342,4 @@ pub(super) async fn inspect_inputs(
             instructions_changed: renews_budget,
         },
     })
-}
-
-#[tracing::instrument(
-    target = "codex_core::session::turn",
-    level = "trace",
-    skip_all,
-    fields(input_count = input.len())
-)]
-pub(super) async fn track_turn_resolved_config_analytics(
-    sess: &Session,
-    turn_context: &TurnContext,
-    input: &[TurnInput],
-) {
-    let (thread_config, is_first_turn) = {
-        let mut state = sess.state.lock().await;
-        (
-            state.session_configuration.thread_config_snapshot(),
-            state.take_next_turn_is_first(),
-        )
-    };
-    sess.services
-        .analytics_events_client
-        .track_turn_resolved_config(TurnResolvedConfigFact {
-            turn_id: turn_context.sub_id.clone(),
-            thread_id: sess.thread_id.to_string(),
-            num_input_images: input
-                .iter()
-                .filter_map(|item| match item {
-                    TurnInput::UserInput { content, .. } => Some(content.as_slice()),
-                    TurnInput::ResponseItem(_)
-                    | TurnInput::AdditionalContext { .. }
-                    | TurnInput::InternalResponseItem(_)
-                    | TurnInput::InterAgentCommunication(_) => None,
-                })
-                .flatten()
-                .filter(|item| {
-                    matches!(item, UserInput::Image { .. } | UserInput::LocalImage { .. })
-                })
-                .count(),
-            submission_type: Some(turn_submission_type(input)),
-            session_source: thread_config.session_source,
-            model: turn_context.model_info.slug.clone(),
-            model_provider: codex_model_provider_info::OPENAI_PROVIDER_ID.to_owned(),
-            permission_profile: turn_context.permission_profile(),
-            permission_profile_cwd: turn_context.cwd().to_path_buf(),
-            reasoning_effort: turn_context.current_reasoning_effort(),
-            reasoning_summary: Some(turn_context.reasoning_summary),
-            service_tier: turn_context
-                .config
-                .service_tier
-                .as_deref()
-                .and_then(ServiceTier::from_request_value),
-            approval_policy: turn_context.approval_policy.value(),
-            sandbox_network_access: turn_context.network_sandbox_policy().is_enabled(),
-            personality: turn_context.personality,
-            workspace_kind: turn_context.turn_metadata_state.workspace_kind(),
-            is_first_turn,
-        });
-}
-
-fn turn_submission_type(input: &[TurnInput]) -> TurnSubmissionType {
-    if input.is_empty() {
-        TurnSubmissionType::Queued
-    } else {
-        TurnSubmissionType::Default
-    }
 }

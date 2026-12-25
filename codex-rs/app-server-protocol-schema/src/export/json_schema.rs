@@ -1,7 +1,9 @@
 //! JSON schema traversal, normalization, and canonical serialization.
 
 mod filtering;
+mod integer_bounds;
 mod titles;
+mod traversal;
 mod wire_constraints;
 
 pub(super) use self::filtering::filter_experimental_schema_with_metadata;
@@ -11,8 +13,6 @@ use self::filtering::strip_v1_server_notification_variants_from_json_schema;
 pub(super) use self::titles::annotate_schema;
 pub(super) use self::titles::remove_schema_titles;
 use self::wire_constraints::constrain_app_server_object;
-use super::GeneratedSchema;
-use super::JSON_V1_ALLOWLIST;
 use super::ensure_dir;
 use anyhow::Context;
 use anyhow::Result;
@@ -20,112 +20,21 @@ use codex_app_server_protocol_types as types;
 use schemars::JsonSchema;
 use schemars::schema_for;
 use serde::Serialize;
-use serde_json::Map;
 use serde_json::Value;
-use std::borrow::Cow;
 use std::fs;
 use std::path::Path;
 use std::path::PathBuf;
 use types::schema_support::RawSchemaEntry;
 use types::schema_support::rpc_envelope_exclusion;
+pub(super) use integer_bounds::constrain_fixed_width_integers;
+pub(super) use traversal::for_each_schema_child;
+pub(super) use traversal::for_each_schema_child_mut;
+pub(super) use traversal::local_definition_name;
+use crate::export::json_schema::wire_constraints::error_info::open_wire_error_info;
+use traversal::SCHEMA_MAP_KEYWORDS;
+use traversal::SCHEMA_VALUE_KEYWORDS;
 
 pub(super) const IGNORED_DEFINITIONS: &[&str] = &["Option<()>"];
-const SCHEMA_MAP_KEYWORDS: &[&str] = &[
-    "properties", "patternProperties", "dependentSchemas", "dependencies",
-];
-const SCHEMA_VALUE_KEYWORDS: &[&str] = &[
-    "items", "additionalItems", "additionalProperties", "contains", "propertyNames",
-    "not", "if", "then", "else", "unevaluatedProperties", "unevaluatedItems",
-    "contentSchema", "schema", "allOf", "anyOf", "oneOf", "prefixItems",
-];
-
-/// Visit only schema-valued keywords; annotation values are opaque instances.
-pub(super) fn for_each_schema_child(value: &Value, include_definitions: bool, visit: &mut impl FnMut(&Value)) {
-    let Some(map) = value.as_object() else { return; };
-    for key in SCHEMA_MAP_KEYWORDS {
-        if let Some(children) = map.get(*key).and_then(Value::as_object) {
-            for child in children.values() { visit(child); }
-        }
-    }
-    for key in SCHEMA_VALUE_KEYWORDS {
-        if let Some(child) = map.get(*key) {
-            if let Some(children) = child.as_array() {
-                for child in children { visit(child); }
-            } else { visit(child); }
-        }
-    }
-    if include_definitions {
-        for key in ["definitions", "$defs"] {
-            if let Some(children) = map.get(key).and_then(Value::as_object) {
-                for (name, child) in children {
-                    if name == "v2" {
-                        if let Some(namespace) = child.as_object() {
-                            for child in namespace.values() { visit(child); }
-                        }
-                    } else { visit(child); }
-                }
-            }
-        }
-    }
-}
-
-pub(super) fn for_each_schema_child_mut(value: &mut Value, include_definitions: bool, visit: &mut impl FnMut(&mut Value)) {
-    let Some(map) = value.as_object_mut() else { return; };
-    for key in SCHEMA_MAP_KEYWORDS {
-        if let Some(children) = map.get_mut(*key).and_then(Value::as_object_mut) {
-            for child in children.values_mut() { visit(child); }
-        }
-    }
-    for key in SCHEMA_VALUE_KEYWORDS {
-        if let Some(child) = map.get_mut(*key) {
-            if let Some(children) = child.as_array_mut() {
-                for child in children { visit(child); }
-            } else { visit(child); }
-        }
-    }
-    if include_definitions {
-        for key in ["definitions", "$defs"] {
-            if let Some(children) = map.get_mut(key).and_then(Value::as_object_mut) {
-                for (name, child) in children {
-                    if name == "v2" {
-                        if let Some(namespace) = child.as_object_mut() {
-                            for child in namespace.values_mut() { visit(child); }
-                        }
-                    } else { visit(child); }
-                }
-            }
-        }
-    }
-}
-
-/// Decode the owning definition token, retaining any pointer tail for full validation.
-pub(super) fn local_definition_name<'a>(
-    reference: &'a str,
-    definitions_key: &str,
-) -> Option<Cow<'a, str>> {
-    let suffix = reference
-        .strip_prefix("#/")?
-        .strip_prefix(definitions_key)?
-        .strip_prefix('/')?;
-    let token = suffix.split('/').next()?;
-    if !token.contains('~') {
-        return Some(Cow::Borrowed(token));
-    }
-    let mut chars = token.chars();
-    let mut decoded = String::with_capacity(token.len());
-    while let Some(ch) = chars.next() {
-        if ch == '~' {
-            decoded.push(match chars.next()? {
-                '0' => '~',
-                '1' => '/',
-                _ => return None,
-            });
-        } else {
-            decoded.push(ch);
-        }
-    }
-    Some(Cow::Owned(decoded))
-}
 
 pub(super) fn normalize_raw_schemas(schemas: Vec<RawSchemaEntry>) -> Result<Vec<GeneratedSchema>> {
     schemas
@@ -214,36 +123,6 @@ pub(super) fn normalize_json_schema(name: &str, mut schema_value: Value) -> Resu
     })
 }
 
-fn open_wire_error_info(schema: &mut Value) {
-    // Internal RolloutLine schemas use core's strict snake_case enum.
-    // Only the app-server wire enum is open.
-    if let Value::Object(error_schema) = schema
-        && error_schema.get("oneOf").and_then(Value::as_array).is_some_and(|variants| {
-            variants.iter().any(|variant| {
-                variant.get("enum").and_then(Value::as_array).is_some_and(|tags| {
-                    tags.iter().any(|tag| tag.as_str() == Some("contextWindowExceeded"))
-                })
-            })
-        })
-        && let Some(Value::Array(mut variants)) = error_schema.remove("oneOf")
-    {
-        let known_tags: Vec<Value> = variants.iter().flat_map(|variant| {
-            variant.get("enum").and_then(Value::as_array).cloned()
-                .unwrap_or_else(|| variant.get("properties").and_then(Value::as_object)
-                    .map(|properties| properties.keys().cloned().map(Value::String).collect())
-                    .unwrap_or_default())
-        }).collect();
-        variants.push(serde_json::json!({
-            "type": "string", "not": { "enum": known_tags }
-        }));
-        variants.push(serde_json::json!({
-            "type": "object", "minProperties": 1, "maxProperties": 1,
-            "propertyNames": { "not": { "enum": known_tags } }
-        }));
-        error_schema.insert("anyOf".to_string(), Value::Array(variants));
-    }
-}
-
 pub(super) fn json_schema_relative_path(schema: &GeneratedSchema) -> Option<PathBuf> {
     if IGNORED_DEFINITIONS.contains(&schema.logical_name.as_str())
         || (schema.in_v1_dir && !JSON_V1_ALLOWLIST.contains(&schema.logical_name.as_str()))
@@ -279,62 +158,6 @@ pub(super) fn write_json_schema<T: JsonSchema>(out_dir: &Path, name: &str) -> Re
     Ok(())
 }
 
-/// Schemars' machine-width formats are annotations, not Draft-07 range checks.
-pub(super) fn constrain_fixed_width_integers(schema: &mut Value) {
-    if let Some(object) = schema.as_object_mut()
-        && object.get("type").is_some_and(|kind| {
-            kind.as_str() == Some("integer")
-                || kind.as_array().is_some_and(|kinds| {
-                    kinds.iter().any(|kind| kind.as_str() == Some("integer"))
-                })
-        })
-    {
-        let bounds = match object.get("format").and_then(Value::as_str) {
-            Some("int8") => Some((i64::from(i8::MIN), i8::MAX as u64)),
-            Some("int16") => Some((i64::from(i16::MIN), i16::MAX as u64)),
-            Some("int32") => Some((i64::from(i32::MIN), i32::MAX as u64)),
-            Some("int64") => Some((i64::MIN, i64::MAX as u64)),
-            Some("uint8") => Some((0, u64::from(u8::MAX))),
-            Some("uint16") => Some((0, u64::from(u16::MAX))),
-            Some("uint32") => Some((0, u64::from(u32::MAX))),
-            Some("uint64") => Some((0, u64::MAX)),
-            Some("uint") => Some((0, usize::MAX as u64)),
-            _ => None,
-        };
-        if let Some((min, max)) = bounds {
-            enforce_integer_bound(object, "minimum", Value::from(min), std::cmp::Ordering::is_gt);
-            enforce_integer_bound(object, "maximum", Value::from(max), std::cmp::Ordering::is_lt);
-        }
-    }
-    for_each_schema_child_mut(schema, true, &mut constrain_fixed_width_integers);
-}
-
-fn enforce_integer_bound(
-    object: &mut Map<String, Value>,
-    keyword: &str,
-    bound: Value,
-    is_stricter: impl FnOnce(std::cmp::Ordering) -> bool,
-) {
-    fn exact_integer(value: &Value) -> Option<i128> {
-        value
-            .as_i64()
-            .map(i128::from)
-            .or_else(|| value.as_u64().map(i128::from))
-    }
-
-    let order = object.get(keyword).and_then(|existing| {
-        match (exact_integer(existing), exact_integer(&bound)) {
-            (Some(existing), Some(bound)) => Some(existing.cmp(&bound)),
-            // Schemars' explicit range attributes may use floating-point values.
-            _ => existing.as_f64()?.partial_cmp(&bound.as_f64()?),
-        }
-    });
-    if !order.is_some_and(is_stricter) {
-        // Keep the integer representation exact, particularly at the 64-bit limits.
-        object.insert(keyword.into(), bound);
-    }
-}
-
 fn write_pretty_json(path: PathBuf, value: &impl Serialize) -> Result<()> {
     let json = pretty_json_bytes(value)
         .with_context(|| format!("Failed to serialize JSON schema to {}", path.display()))?;
@@ -367,4 +190,28 @@ fn string_literal(value: &Value) -> Option<&str> {
             .and_then(|arr| arr.first())
             .and_then(Value::as_str)
     })
+}
+
+pub(super) const JSON_V1_ALLOWLIST: &[&str] = &["InitializeParams", "InitializeResponse"];
+
+#[derive(Clone)]
+pub(crate) struct GeneratedSchema {
+    pub(super) namespace: Option<String>,
+    pub(super) logical_name: String,
+    pub(super) value: Value,
+    pub(super) in_v1_dir: bool,
+}
+
+impl GeneratedSchema {
+    pub(super) fn namespace(&self) -> Option<&str> {
+        self.namespace.as_deref()
+    }
+
+    pub(super) fn logical_name(&self) -> &str {
+        &self.logical_name
+    }
+
+    pub(super) fn value(&self) -> &Value {
+        &self.value
+    }
 }

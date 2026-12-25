@@ -43,8 +43,8 @@ use super::permissions::compile_permission_profile_selection;
 use super::permissions::validate_user_permission_profile_names;
 use super::resolve_sqlite_home_env;
 use super::resolve_tool_suggest_config;
-use super::runtime_permissions::merge_managed_permission_profiles;
-use super::runtime_permissions::resolve_default_permissions;
+use crate::config::permission_selection::merge_managed_permission_profiles;
+use crate::config::permission_selection::resolve_default_permissions;
 
 fn apply_requirement_constrained_value<T>(
     field_name: &'static str,

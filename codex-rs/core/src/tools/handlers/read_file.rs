@@ -1,3 +1,5 @@
+//! Coordinates one read_file call.
+
 use std::sync::Arc;
 
 use codex_tool_artifacts::SelectionStatus;
@@ -25,25 +27,32 @@ use crate::tools::registry::ToolExecutor;
 
 const MAX_FILE_MIB: usize = 8;
 const MAX_FILE_BYTES: usize = MAX_FILE_MIB * 1024 * 1024;
-// Path-only reads are previews, not an implicit request to fill the context.
-// Sized so typical source and docs files arrive whole: six 2026-10-28
-// sessions cut 40 previews at 2,000 tokens (29 were files under 16 KiB) and
-// each recovery read cost a model round trip. Still bounded by the cell.
-const DEFAULT_FILE_READ_TOKEN_CEILING: usize = 8_000;
-// The former fixed preview: small cell budgets never shrink a script preview.
-const MIN_FILE_READ_PREVIEW_TOKENS: usize = 2_000;
-
 
 use codex_tool_artifacts::source::encoding;
 use codex_tool_artifacts::source::structure;
 use codex_tool_artifacts::source::snapshot::{file_snapshot, file_recovery_recipe, file_selection_complete};
 use structure::FileSelector;
+use acquisition::EnvironmentFileRead;
+use budget::DEFAULT_FILE_READ_TOKEN_CEILING;
+use budget::MIN_FILE_READ_PREVIEW_TOKENS;
+use projection::file_projection_fits;
+use snapshot::create_backed_snapshot;
+use snapshot::snapshot_failure;
+use snapshot::without_snapshot;
+mod acquisition;
 mod arguments;
+mod budget;
 mod environment;
+mod external_html;
+mod failed_read;
 /// Text of an HTML document: block structure as lines, markup removed.
 mod html_text;
 mod image_assets;
 mod locators;
+mod native_read;
+mod snapshot;
+mod source_fingerprint;
+mod source_inspection;
 
 pub(super) fn is_host_locator(path: &str) -> bool {
     path.starts_with("context:")
@@ -58,77 +67,23 @@ use arguments::ReadFileArgs;
 use arguments::parse_read_file_arguments;
 pub(crate) use arguments::canonical_read_file_arguments;
 pub(crate) use arguments::validate_read_file_arguments;
-use environment::html_outside_workspace;
+use crate::tools::handlers::read_file::external_html::html_outside_workspace;
 use environment::read_environment_file;
-pub(crate) use environment::current_file_fingerprint;
-pub(crate) use environment::obligation_source_bytes;
-pub(crate) use environment::obligation_source_fingerprint;
+pub(crate) use crate::tools::handlers::read_file::source_fingerprint::current_file_fingerprint;
+pub(crate) use crate::tools::handlers::read_file::source_fingerprint::obligation_source_bytes;
+pub(crate) use crate::tools::handlers::read_file::source_fingerprint::obligation_source_fingerprint;
 use projection::compact_file_diagnostics;
-pub(super) use projection::attach_source_inspection_evidence;
-pub(super) use projection::completed_source_inspection_evidence;
-pub(super) use projection::canonical_range;
-pub(super) use projection::native_read_measurement;
-pub(super) use projection::source_inspection_selectors;
+pub(super) use crate::tools::handlers::read_file::source_inspection::attach_source_inspection_evidence;
+pub(super) use crate::tools::handlers::read_file::source_inspection::completed_source_inspection_evidence;
+pub(super) use crate::tools::handlers::read_file::native_read::canonical_range;
+pub(super) use crate::tools::handlers::read_file::native_read::native_read_measurement;
+pub(super) use crate::tools::handlers::read_file::source_inspection::source_inspection_selectors;
 pub(crate) use spec::eager_read_file_description;
 
 pub(crate) struct ReadFileHandler;
 
 fn read_cancelled() -> FunctionCallError {
     FunctionCallError::RespondToModel("read_file cancelled".into())
-}
-
-enum EnvironmentFileRead {
-    Snapshot((String, String, String, String)),
-    Ranges(JsonToolOutput),
-}
-
-// Reuse the recovery engine's lexical boundaries only when explicitly requested.
-// Ordinary source reads do not parse JSON or build a new index. Exact source bytes
-// (including whitespace and key order) remain the snapshot identity.
-fn file_projection_fits(value: &serde_json::Value, invocation: &ToolInvocation) -> bool {
-    let output = JsonToolOutput::with_success(value.clone(), None);
-    crate::tools::context::ensure_exact_model_delivery(&output, invocation).is_ok()
-}
-
-// New snapshots share backing by byte identity. An attached artifact takes
-// the separate re-registration path below, not a second creation transaction.
-async fn create_backed_snapshot(
-    invocation: &ToolInvocation,
-    canonical: &Arc<codex_tools::CanonicalToolResult>,
-) -> CanonicalOutputArtifact {
-    let backing = invocation.session
-        .source_snapshot_backing(canonical.exact_bytes, &canonical.sha256)
-        .await;
-    invocation.session
-        .create_source_snapshot_artifact(invocation.call_id.clone(), Arc::clone(canonical), backing)
-        .await
-}
-
-fn snapshot_failure(artifact: &CanonicalOutputArtifact) -> String {
-    artifact.error.clone().unwrap_or_else(|| "unable to retain the complete file snapshot".into())
-}
-
-// Both initial selection and envelope refitting can emit recovery instructions.
-// Drop unusable cursors, not independent selector errors or missing-key hints.
-fn without_snapshot(result: &mut codex_tool_artifacts::ReadToolOutputResult) {
-    use codex_tool_artifacts::ToolOutputSelectorStatus as Status;
-
-    result.retained_bytes = 0;
-    for row in &mut result.results {
-        let had_cursor = row.continuation.take().is_some();
-        row.child_selectors.clear();
-        row.subdivision_plan = None;
-        let needs_snapshot = match row.status {
-            Status::Invalid | Status::NotFound => false,
-            Status::SelectorTooLarge => !row.selector.is_paged(),
-            Status::AggregateOmitted => true,
-            Status::Ok => had_cursor || (row.selector.is_search()
-                && row.value.as_ref().is_some_and(|v| v.get("missing_context").is_some())),
-        };
-        if needs_snapshot {
-            row.message = Some("No snapshot continuation is available; use read_file with smaller selections.".into());
-        }
-    }
 }
 
 impl ToolExecutor<ToolInvocation> for ReadFileHandler {

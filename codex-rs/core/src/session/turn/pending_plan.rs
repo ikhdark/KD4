@@ -38,7 +38,6 @@ use super::context_maintenance::run_history_pre_sampling_compact;
 use super::context_maintenance::run_pending_input_pre_sampling_compact;
 use crate::tasks::TurnTaskResult;
 use super::input::record_inspected_inputs;
-use super::planning_failure_with_timing;
 use super::tool_surface::built_tools_for_pending_turn;
 
 mod context_items;
@@ -512,4 +511,16 @@ pub(super) async fn finish_pending_turn_planning_failure(
         defer_pending_input: true,
         ..TurnTaskResult::default()
     })
+}
+
+fn planning_failure(message: impl Into<String>) -> CodexErr {
+    CodexErr::Fatal(format!("pending-turn planning failure: {}", message.into()))
+}
+
+pub(super) fn planning_failure_with_timing(
+    turn_context: &TurnContext,
+    message: impl Into<String>,
+) -> CodexErr {
+    turn_context.turn_timing_state.record_planning_failure();
+    planning_failure(message)
 }

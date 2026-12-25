@@ -1,70 +1,22 @@
 //! Artifact-family discovery, protection markers and physical removal.
 use std::collections::BTreeMap;
-use std::fs::File;
-use std::io::Read;
 use std::path::Path;
 use std::path::PathBuf;
 
 use crate::{
-    ACTIVE_TOOL_HISTORY_PROTECTION_EXTENSION, ArtifactProtection,
-    DURABLE_RECEIPT_PROTECTION_EXTENSION, ToolOutputArtifactId, configure_no_follow_open,
-    logical_metadata_path, logical_transaction_path, metadata_is_reparse_point,
+    ACTIVE_TOOL_HISTORY_PROTECTION_EXTENSION,
+    DURABLE_RECEIPT_PROTECTION_EXTENSION, ToolOutputArtifactId,
+    logical_metadata_path, logical_transaction_path,
     retire_pending_artifact_sync,
 };
 use crate::retention::index::tool_output_root_for_directory;
 use crate::retention::locks::retention_shared_lock_held;
 #[cfg(windows)]
 use crate::immutable_snapshot_cache;
-
-pub(super) fn open_protection_marker(marker: &Path) -> std::io::Result<File> {
-    let mut options = std::fs::OpenOptions::new();
-    options.read(true);
-    configure_no_follow_open(&mut options);
-    options.open(marker)
-}
-
-pub(super) fn protection_marker_matches(mut file: File, expected: &[u8]) -> std::io::Result<bool> {
-    let metadata = file.metadata()?;
-    if !metadata.is_file()
-        || metadata_is_reparse_point(&metadata)
-        || metadata.len() != expected.len() as u64
-    {
-        return Ok(false);
-    }
-    // A short read ending normally is invalid content, not an I/O error.
-    let mut bytes = Vec::with_capacity(expected.len());
-    (&mut file)
-        .take(expected.len() as u64)
-        .read_to_end(&mut bytes)?;
-    if bytes != expected {
-        return Ok(false);
-    }
-    let mut trailing = [0_u8; 1];
-    match file.read(&mut trailing) {
-        Ok(0) => Ok(true),
-        Ok(_) => Ok(false),
-        Err(err) => Err(err),
-    }
-}
-
-fn retention_protection_marker_status(marker: &Path, expected: &[u8]) -> std::io::Result<bool> {
-    let matches = match open_protection_marker(marker) {
-        Ok(file) => protection_marker_matches(file, expected)?,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
-        Err(err) => return Err(err),
-    };
-    if matches {
-        return Ok(true);
-    }
-    match std::fs::symlink_metadata(marker) {
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Ok(_) => Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            format!("invalid retention protection marker `{}`", marker.display()),
-        )),
-        Err(err) => Err(err),
-    }
-}
+pub(super) use crate::protection_marker::active_tool_history_protection_path;
+pub(super) use crate::protection_marker::artifact_is_protected_blocking;
+pub(super) use crate::protection_marker::open_protection_marker;
+pub(super) use crate::protection_marker::protection_marker_matches;
 
 pub(super) fn logical_artifact_stem(name: &str) -> Option<&str> {
     if let Some(stem) = name.strip_suffix(".log") {
@@ -317,22 +269,6 @@ pub(super) fn remove_listed_logical_artifact_files(
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(err) => Err(err),
     }
-}
-
-pub(super) fn active_tool_history_protection_path(artifact_path: &Path) -> PathBuf {
-    ArtifactProtection::ToolHistory.path(artifact_path)
-}
-
-pub(super) fn artifact_is_protected_blocking(artifact_path: &Path) -> std::io::Result<bool> {
-    for protection in [ArtifactProtection::ToolHistory, ArtifactProtection::DurableReceipt] {
-        if retention_protection_marker_status(
-            &protection.path(artifact_path),
-            protection.marker_bytes(),
-        )? {
-            return Ok(true);
-        }
-    }
-    Ok(false)
 }
 
 // One directory pass accounts for every segment and sidecar. Scan-only roots

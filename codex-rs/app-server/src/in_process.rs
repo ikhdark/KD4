@@ -39,6 +39,7 @@
 //! which wraps this module behind a worker task with async request/response
 //! helpers, surface-specific startup policy, and bounded shutdown.
 
+mod delivery;
 mod runtime;
 
 use std::io::Error as IoError;
@@ -57,7 +58,6 @@ use codex_app_server_protocol_types::RequestId;
 use codex_app_server_protocol_types::Result;
 use codex_app_server_protocol_types::ServerNotification;
 use codex_app_server_protocol_types::ServerRequest;
-use codex_app_server_protocol_types::server_notification_requires_delivery;
 use codex_app_server_transport::ControlReserveSender;
 use codex_app_server_transport::MAX_CONTROL_REQUEST_BYTES;
 use codex_arg0::Arg0DispatchPaths;
@@ -74,6 +74,10 @@ use tokio::sync::mpsc;
 use tokio::sync::oneshot;
 use toml::Value as TomlValue;
 use tracing::warn;
+use delivery::NotificationDelivery;
+use delivery::ServerRequestDeliveryError;
+use delivery::forward_server_notification;
+use delivery::forward_server_request;
 
 const TRACE_TARGET: &str = module_path!();
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
@@ -83,108 +87,10 @@ pub const DEFAULT_IN_PROCESS_CHANNEL_CAPACITY: usize = CHANNEL_CAPACITY;
 
 type PendingClientRequestResponse = std::result::Result<Result, JSONRPCErrorError>;
 
-enum ServerRequestDeliveryError {
-    Full(Box<ServerRequest>),
-    Closed(Box<ServerRequest>),
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum NotificationDelivery {
-    Delivered,
-    Dropped,
-    Closed,
-}
-
 fn in_process_request_is_control(request: &ClientRequest) -> bool {
     request.is_control()
         && codex_app_server_transport::serialized_request_bytes_up_to(request, MAX_CONTROL_REQUEST_BYTES)
             <= MAX_CONTROL_REQUEST_BYTES
-}
-
-async fn forward_server_notification(
-    event_tx: &mpsc::Sender<InProcessServerEvent>,
-    skipped_events: &mut usize,
-    notification: ServerNotification,
-) -> NotificationDelivery {
-    let requires_delivery = server_notification_requires_delivery(&notification);
-    if requires_delivery {
-        if *skipped_events > 0 {
-            if event_tx
-                .send(InProcessServerEvent::Lagged { skipped: *skipped_events })
-                .await
-                .is_err()
-            {
-                return NotificationDelivery::Closed;
-            }
-            *skipped_events = 0;
-        }
-        return if event_tx
-            .send(InProcessServerEvent::ServerNotification(notification))
-            .await
-            .is_ok()
-        {
-            NotificationDelivery::Delivered
-        } else {
-            NotificationDelivery::Closed
-        };
-    }
-
-    // Reserve the actual event first. An advisory marker must not permanently
-    // consume the only slot after one transient drop.
-    let permit = match event_tx.try_reserve() {
-        Ok(permit) => permit,
-        Err(mpsc::error::TrySendError::Full(_)) => {
-            if *skipped_events == 0 {
-                warn!("dropping in-process server notifications (queue full)");
-            }
-            *skipped_events = skipped_events.saturating_add(1);
-            return NotificationDelivery::Dropped;
-        }
-        Err(mpsc::error::TrySendError::Closed(_)) => return NotificationDelivery::Closed,
-    };
-    if *skipped_events > 0 {
-        match event_tx.try_send(InProcessServerEvent::Lagged { skipped: *skipped_events }) {
-            Ok(()) => *skipped_events = 0,
-            Err(mpsc::error::TrySendError::Full(_)) => {}
-            Err(mpsc::error::TrySendError::Closed(_)) => return NotificationDelivery::Closed,
-        }
-    }
-    permit.send(InProcessServerEvent::ServerNotification(notification));
-    NotificationDelivery::Delivered
-}
-
-fn forward_server_request(
-    event_tx: &mpsc::Sender<InProcessServerEvent>,
-    skipped_events: &mut usize,
-    request: ServerRequest,
-) -> std::result::Result<(), ServerRequestDeliveryError> {
-    // Reserve the actionable request's slot before attempting advisory lag
-    // delivery. Capacity one is supported: keep the lag count for a later
-    // event rather than letting the marker manufacture a request rejection.
-    let permit = match event_tx.try_reserve() {
-        Ok(permit) => permit,
-        Err(mpsc::error::TrySendError::Full(_)) => {
-            *skipped_events = skipped_events.saturating_add(1);
-            return Err(ServerRequestDeliveryError::Full(Box::new(request)));
-        }
-        Err(mpsc::error::TrySendError::Closed(_)) => {
-            return Err(ServerRequestDeliveryError::Closed(Box::new(request)));
-        }
-    };
-    if *skipped_events > 0 {
-        match event_tx.try_send(InProcessServerEvent::Lagged {
-            skipped: *skipped_events,
-        }) {
-            Ok(()) => *skipped_events = 0,
-            Err(mpsc::error::TrySendError::Full(_)) => {}
-            Err(mpsc::error::TrySendError::Closed(_)) => {
-                return Err(ServerRequestDeliveryError::Closed(Box::new(request)));
-            }
-        }
-    }
-
-    permit.send(InProcessServerEvent::ServerRequest(request));
-    Ok(())
 }
 
 /// Input needed to start an in-process app-server runtime.
@@ -520,4 +426,3 @@ async fn finish_in_process_task<T>(
     };
     joined.map_err(|error| IoError::other(format!("in-process {name} task failed: {error}")))
 }
-

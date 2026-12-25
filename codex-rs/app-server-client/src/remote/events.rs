@@ -11,8 +11,6 @@ use crate::AppServerEvent;
 use crate::event_delivery::Delivery;
 use crate::event_delivery::DeliveryPolicy;
 use crate::event_delivery::try_deliver;
-use codex_app_server_protocol_types::JSONRPCNotification;
-use codex_app_server_protocol_types::ServerNotification;
 use codex_app_server_protocol_types::ServerRequest;
 use tokio::sync::OwnedSemaphorePermit;
 use tokio::sync::Semaphore;
@@ -102,23 +100,6 @@ impl PendingRemoteEvents {
 fn remote_event_wire_charge(bytes: usize) -> IoResult<u32> {
     let charge = bytes.saturating_mul(8).saturating_add(std::mem::size_of::<AppServerEvent>());
     u32::try_from(charge).map_err(IoError::other)
-}
-
-pub(super) fn app_server_event_from_notification(
-    notification: JSONRPCNotification,
-) -> IoResult<Option<AppServerEvent>> {
-    if !ServerNotification::is_known_method(&notification.method) {
-        return Ok(None);
-    }
-    let method = notification.method.clone();
-    ServerNotification::try_from(notification)
-        .map(|notification| Some(AppServerEvent::ServerNotification(notification)))
-        .map_err(|_| {
-            IoError::new(
-                ErrorKind::InvalidData,
-                format!("invalid payload for known app-server notification `{method}`"),
-            )
-        })
 }
 
 pub(super) fn forward_remote_event(

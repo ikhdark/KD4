@@ -1,4 +1,3 @@
-use super::file_modified_time_utc;
 use crate::model::datetime_to_epoch_millis;
 use crate::model::datetime_to_epoch_seconds;
 use crate::runtime::StateRuntime;
@@ -288,4 +287,10 @@ WHERE parent_thread_id IN (SELECT value FROM json_each(?))
 
         Ok(rows_affected)
     }
+}
+
+pub(super) async fn file_modified_time_utc(path: &Path) -> Option<DateTime<Utc>> {
+    let modified = tokio::fs::metadata(path).await.ok()?.modified().ok()?;
+    let updated_at: DateTime<Utc> = modified.into();
+    Some(updated_at)
 }

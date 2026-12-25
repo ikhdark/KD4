@@ -1,40 +1,17 @@
+//! The relay wire types.
+
+mod advertised_version;
+mod endpoints;
+
 use crate::outgoing_message::OutgoingMessage;
 use codex_app_server_protocol_types::JSONRPCMessage;
 use serde::Deserialize;
 use serde::Serialize;
-use std::io;
-use std::io::ErrorKind;
-use url::Host;
-use url::Url;
-
-// Desktop rejects the workspace's 0.0.0 development marker for remote control.
-// Remote clients also gate project discovery on 0.148.0-alpha.21. The project
-// APIs are implemented here; advertising the older v3 floor hides them. Keep
-// this below the paginated-history floor and do not relabel local/model traffic.
-const DEVELOPMENT_COMPATIBILITY_VERSION: &str = "0.148.0-alpha.21+kd4.remote-control-v3";
-
-pub(super) fn remote_control_app_server_version() -> &'static str {
-    match codex_utils_build_info::CODEX_VERSION {
-        "0.0.0" => DEVELOPMENT_COMPATIBILITY_VERSION,
-        version => version,
-    }
-}
-
-/// Keep enrollment, relay headers, and remote initialize replies on one version.
-pub fn remote_control_user_agent() -> String {
-    codex_login::default_client::get_codex_user_agent_with_version(
-        remote_control_app_server_version(),
-    )
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct RemoteControlTarget {
-    pub(super) websocket_url: String,
-    pub(super) enroll_url: String,
-    pub(super) refresh_url: String,
-    pub(super) pair_url: String,
-    pub(super) pair_status_url: String,
-}
+pub use advertised_version::remote_control_user_agent;
+pub(super) use advertised_version::remote_control_app_server_version;
+pub(super) use endpoints::RemoteControlTarget;
+pub(super) use endpoints::normalize_remote_control_base_url;
+pub(super) use endpoints::normalize_remote_control_url;
 
 #[derive(Debug, Serialize)]
 pub(super) struct EnrollRemoteServerRequest {
@@ -228,101 +205,3 @@ pub(crate) struct ServerEnvelope {
     #[serde(rename = "seq_id")]
     pub(crate) seq_id: u64,
 }
-
-fn is_allowed_remote_control_chatgpt_host(host: &Option<Host<&str>>) -> bool {
-    let Some(Host::Domain(host)) = *host else {
-        return false;
-    };
-    host == "chatgpt.com"
-        || host == "chatgpt-staging.com"
-        || host.ends_with(".chatgpt.com")
-        || host.ends_with(".chatgpt-staging.com")
-}
-
-fn is_localhost(host: &Option<Host<&str>>) -> bool {
-    match host {
-        Some(Host::Domain("localhost")) => true,
-        Some(Host::Ipv4(ip)) => ip.is_loopback(),
-        Some(Host::Ipv6(ip)) => ip.is_loopback(),
-        _ => false,
-    }
-}
-
-pub(super) fn normalize_remote_control_url(
-    remote_control_url: &str,
-) -> io::Result<RemoteControlTarget> {
-    let remote_control_url = normalize_remote_control_base_url(remote_control_url)?;
-    let map_url_parse_error = |err: url::ParseError| -> io::Error {
-        io::Error::new(
-            ErrorKind::InvalidInput,
-            format!("invalid remote control URL (details withheld): {err}"),
-        )
-    };
-
-    let enroll_url = remote_control_url
-        .join("wham/remote/control/server/enroll")
-        .map_err(map_url_parse_error)?;
-    let refresh_url = remote_control_url
-        .join("wham/remote/control/server/refresh")
-        .map_err(map_url_parse_error)?;
-    let pair_url = remote_control_url
-        .join("wham/remote/control/server/pair")
-        .map_err(map_url_parse_error)?;
-    let pair_status_url = remote_control_url
-        .join("wham/remote/control/server/pair/status")
-        .map_err(map_url_parse_error)?;
-    let mut websocket_url = remote_control_url
-        .join("wham/remote/control/server")
-        .map_err(map_url_parse_error)?;
-    websocket_url
-        .set_scheme(if enroll_url.scheme() == "https" {
-            "wss"
-        } else {
-            "ws"
-        })
-        .map_err(|()| {
-            io::Error::new(
-                ErrorKind::InvalidInput,
-                "invalid remote control WebSocket scheme",
-            )
-        })?;
-
-    Ok(RemoteControlTarget {
-        websocket_url: websocket_url.to_string(),
-        enroll_url: enroll_url.to_string(),
-        refresh_url: refresh_url.to_string(),
-        pair_url: pair_url.to_string(),
-        pair_status_url: pair_status_url.to_string(),
-    })
-}
-
-pub(super) fn normalize_remote_control_base_url(remote_control_url: &str) -> io::Result<Url> {
-    let map_url_parse_error = |err: url::ParseError| -> io::Error {
-        io::Error::new(
-            ErrorKind::InvalidInput,
-            format!("invalid remote control URL (details withheld): {err}"),
-        )
-    };
-    let map_scheme_error = |_: ()| -> io::Error {
-        io::Error::new(
-            ErrorKind::InvalidInput,
-            "invalid remote control URL; expected HTTPS URL for chatgpt.com or chatgpt-staging.com, or HTTP/HTTPS URL for localhost",
-        )
-    };
-
-    let mut remote_control_url = Url::parse(remote_control_url).map_err(map_url_parse_error)?;
-    if !remote_control_url.path().ends_with('/') {
-        let normalized_path = format!("{}/", remote_control_url.path());
-        remote_control_url.set_path(&normalized_path);
-    }
-
-    let host = remote_control_url.host();
-    match remote_control_url.scheme() {
-        "https" if is_localhost(&host) || is_allowed_remote_control_chatgpt_host(&host) => {}
-        "http" if is_localhost(&host) => {}
-        _ => return Err(map_scheme_error(())),
-    }
-
-    Ok(remote_control_url)
-}
-

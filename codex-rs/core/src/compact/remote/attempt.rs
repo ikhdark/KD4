@@ -1,10 +1,11 @@
+//! One compaction attempt from source history to checkpoint.
+
 use std::sync::Arc;
 
 use super::RemoteCompactionV2Output;
-use super::history::REMOTE_COMPACTION_TRANSPORT_RESERVE_TOKENS;
-use super::history::remote_compaction_input_limit;
-use super::history::trim_function_call_history_to_fit_context_window_for_prompt;
-use super::prepare_v2_retained_input_source;
+use crate::compact::remote::fit::REMOTE_COMPACTION_TRANSPORT_RESERVE_TOKENS;
+use crate::compact::remote::fit::remote_compaction_input_limit;
+use crate::compact::remote::fit::trim_function_call_history_to_fit_context_window_for_prompt;
 use super::request_checkpoint_beside_turn;
 use super::run_remote_compaction_request_v2;
 use crate::Prompt;
@@ -29,6 +30,7 @@ use codex_protocol::models::ResponseItem;
 use codex_protocol::protocol::TokenUsage;
 use tokio_util::sync::CancellationToken;
 use tracing::info;
+use crate::compact::remote::fit::largest_compaction_request_input;
 
 /// How the provider request relates to the turn.
 pub(in crate::compact) enum RequestLane<'a> {
@@ -386,23 +388,6 @@ pub(in crate::compact) async fn run_remote_compact_v2_attempt(
     })
 }
 
-fn largest_compaction_request_input(prompt: &Prompt) -> Arc<[ResponseItem]> {
-    // WebSocket reseeding and history repair need a complete representation.
-    // Estimate shared sources once, but keep aliases in the last-wins tie order.
-    prompt
-        .map_input_sources(|input| {
-            let tokens = input
-                .iter()
-                .map(|item| prompt.estimate_history_item_tokens(item))
-                .fold(0_i64, i64::saturating_add);
-            (input, tokens)
-        })
-        .into_iter()
-        .max_by_key(|(_, tokens)| *tokens)
-        .map(|(input, _)| Arc::clone(input))
-        .unwrap_or_else(|| Arc::clone(&prompt.input))
-}
-
 /// Appends the trigger, preceded by the selected effort's update when sampling
 /// has not recorded it yet, so the compaction runs at the turn's effort.
 fn append_compaction_trigger(prompt: &mut Prompt, effort_update: Option<ResponseItem>) {
@@ -418,4 +403,12 @@ fn append_compaction_trigger(prompt: &mut Prompt, effort_update: Option<Response
         items.extend(suffix.iter().cloned());
         *input = items.into();
     });
+}
+
+pub(super) async fn prepare_v2_retained_input_source(
+    sess: &Session,
+    prompt_input: &[ResponseItem],
+    untrimmed_items: &[ResponseItem],
+) -> CodexResult<super::super::history::TaskInputCheckpoint> {
+    super::super::recovery::prepare_remote_task_input_checkpoint(sess, prompt_input, untrimmed_items).await
 }

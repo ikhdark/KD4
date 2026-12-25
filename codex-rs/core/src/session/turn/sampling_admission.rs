@@ -25,8 +25,7 @@ use crate::state::TurnTerminalCoordinator;
 use crate::turn_timing::TurnLocalPhase;
 use crate::turn_timing::TurnTimingState;
 
-use super::ordered_tool_delivery::record_sampling_timer_reconciliation;
-use super::persist_sampling_prefix_before_dispatch;
+use crate::session::turn::sample_readiness::record_sampling_timer_reconciliation;
 
 struct SamplingGateWaiterGuard {
     turn_timing_state: Arc<TurnTimingState>,
@@ -294,4 +293,38 @@ pub(super) async fn prepare_callback(
         })
     });
     (attempt_prepared, bound_context_attempts)
+}
+
+pub(in crate::session) async fn persist_sampling_prefix_before_dispatch(
+    sess: &Session,
+    manifest: Option<codex_protocol::protocol::ToolManifestItem>,
+    boundary: codex_protocol::protocol::SamplingBoundaryItem,
+) -> CodexResult<()> {
+    let manifest_hash = manifest.as_ref().map(|manifest| manifest.hash.clone());
+    let has_manifest = manifest.is_some();
+    let mut prefix = Vec::with_capacity(if has_manifest { 2 } else { 1 });
+    if let Some(manifest) = manifest {
+        prefix.push(codex_protocol::protocol::RolloutItem::ToolManifest(
+            manifest,
+        ));
+    }
+    prefix.push(codex_protocol::protocol::RolloutItem::SamplingBoundary(
+        boundary,
+    ));
+    sess.persist_rollout_items_ordered(prefix.as_slice())
+        .await
+        .map_err(|err| {
+            CodexErr::Fatal(if has_manifest {
+                format!("failed to order tool manifest before provider dispatch: {err}")
+            } else {
+                format!("failed to order sampling boundary before provider dispatch: {err}")
+            })
+        })?;
+    if let Some(manifest_hash) = manifest_hash {
+        *sess
+            .queued_tool_manifest_hash
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(manifest_hash);
+    }
+    Ok(())
 }

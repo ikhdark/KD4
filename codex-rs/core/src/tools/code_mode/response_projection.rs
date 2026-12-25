@@ -12,7 +12,7 @@ use serde_json::Value as JsonValue;
 
 use crate::session::turn_execution::SamplingToolOutcomeKind;
 use crate::tools::context::FunctionToolOutput;
-use crate::tools::context::RequiredToolTerminalCause;
+use crate::tools::parallel::required_terminal::RequiredToolTerminalCause;
 
 use super::CodeModeNestedResultEvidence;
 use super::CodeModeNestedTerminal;
@@ -25,17 +25,15 @@ use super::response_adapter::into_function_call_output_content_items;
 use crate::turn_timing::BudgetDecision;
 
 mod budget;
-
-#[derive(serde::Serialize)]
-#[serde(rename_all = "snake_case")]
-enum NestedEffects {
-    None,
-    Possible,
-}
+mod failure_guidance;
+mod helper_failure;
 
 use budget::fit_code_mode_controls;
 use budget::omitted_line_selector;
 use budget::truncate_code_mode_result_at_lines;
+pub(super) use helper_failure::helper_failure_receipt;
+use failure_guidance::NestedEffects;
+use helper_failure::append_helper_summary;
 
 pub(super) fn merge_code_mode_signal(mut output: FunctionToolOutput, signal: JsonValue) -> FunctionToolOutput {
     if let (Some(existing), Some(additional)) = (
@@ -84,17 +82,6 @@ fn fold_nested_required_terminal(
             "nested_terminal_reason": reason,
         }),
     )
-}
-
-pub(super) fn helper_failure_receipt(error: &str) -> Option<JsonValue> {
-    serde_json::from_str::<JsonValue>(error).ok()
-        .filter(|receipt| receipt["kind"] == "code_mode_helper_failure" && receipt["version"] == 1)
-}
-
-fn append_helper_summary(item: &mut FunctionCallOutputContentItem, receipt: &JsonValue) {
-    if let FunctionCallOutputContentItem::InputText { text } = item {
-        text.push_str(&format!("\nHelper summary:\n{receipt}"));
-    }
 }
 
 #[expect(

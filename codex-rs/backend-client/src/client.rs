@@ -1,3 +1,5 @@
+//! Sending an authenticated backend request.
+
 use anyhow::Result;
 use codex_api::SharedAuthProvider;
 use codex_http_client::ClientRouteClass;
@@ -7,7 +9,6 @@ use codex_http_client::RouteAwareRequestBuilder;
 use codex_login::CodexAuth;
 use codex_login::default_client::get_codex_user_agent;
 use http::Method;
-use http::StatusCode;
 use http::header::CONTENT_TYPE;
 use http::header::HeaderMap;
 use http::header::HeaderValue;
@@ -22,6 +23,8 @@ pub(crate) mod plan_history;
 pub(crate) mod profile;
 mod rate_limit_resets;
 mod rate_limits;
+mod request_error;
+mod routes;
 mod settings;
 pub(crate) mod task_usage;
 mod thread_usage;
@@ -37,217 +40,12 @@ pub use thread_usage::ThreadUsageBreakdownGroup;
 pub use workspace_messages::CodexWorkspaceMessage;
 pub use workspace_messages::CodexWorkspaceMessageType;
 pub use workspace_messages::CodexWorkspaceMessagesResponse;
-
-pub enum RequestError {
-    LocalAuth(anyhow::Error),
-    InvalidResponse(anyhow::Error),
-    /// Headers arrived, but the response did not complete. The request may have taken effect.
-    IncompleteResponse {
-        method: String,
-        status: StatusCode,
-        source: codex_http_client::HttpError,
-    },
-    UnexpectedStatus {
-        method: String,
-        /// Diagnostic URL with userinfo, query and fragment removed for client-produced errors.
-        url: String,
-        status: StatusCode,
-        content_type: String,
-        /// Bounded response body for callers that explicitly inspect it. Do not log it.
-        body: String,
-        retry_after: Option<codex_http_client::RetryAfter>,
-    },
-    Other(anyhow::Error),
-}
-
-impl RequestError {
-    pub fn status(&self) -> Option<StatusCode> {
-        match self {
-            Self::UnexpectedStatus { status, .. } | Self::IncompleteResponse { status, .. } => {
-                Some(*status)
-            }
-            Self::Other(_) | Self::LocalAuth(_) | Self::InvalidResponse(_) => None,
-        }
-    }
-
-    pub fn is_unauthorized(&self) -> bool {
-        self.status() == Some(StatusCode::UNAUTHORIZED)
-    }
-
-    pub fn retry_after(&self) -> Option<codex_http_client::RetryAfter> {
-        match self {
-            Self::UnexpectedStatus { retry_after, .. } => *retry_after,
-            _ => None,
-        }
-    }
-}
-
-impl fmt::Debug for RequestError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::LocalAuth(err) => f.debug_tuple("LocalAuth").field(err).finish(),
-            Self::InvalidResponse(err) => f.debug_tuple("InvalidResponse").field(err).finish(),
-            Self::Other(err) => f.debug_tuple("Other").field(err).finish(),
-            Self::IncompleteResponse {
-                method,
-                status,
-                source,
-            } => f
-                .debug_struct("IncompleteResponse")
-                .field("method", method)
-                .field("status", status)
-                .field("source", source)
-                .finish(),
-            Self::UnexpectedStatus {
-                method,
-                url,
-                status,
-                content_type,
-                body,
-                retry_after,
-            } => f
-                .debug_struct("UnexpectedStatus")
-                .field("method", method)
-                .field("url", &diagnostic_url(url))
-                .field("status", status)
-                .field("content_type", content_type)
-                .field("body_bytes", &body.len())
-                .field("retry_after", retry_after)
-                .finish(),
-        }
-    }
-}
-
-impl fmt::Display for RequestError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::IncompleteResponse { method, status, .. } => write!(
-                f,
-                "{method} request dispatched; response incomplete after HTTP {status}"
-            ),
-            Self::UnexpectedStatus {
-                method,
-                url,
-                status,
-                content_type,
-                body,
-                ..
-            } => write!(
-                f,
-                "{method} {} failed: {status}; content-type={content_type}; diagnostic_body_bytes={}",
-                diagnostic_url(url),
-                body.len()
-            ),
-            Self::Other(err) | Self::LocalAuth(err) | Self::InvalidResponse(err) => {
-                write!(f, "{err}")
-            }
-        }
-    }
-}
-
-impl std::error::Error for RequestError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::IncompleteResponse { source, .. } => Some(source),
-            Self::UnexpectedStatus { .. } => None,
-            Self::Other(err) | Self::LocalAuth(err) | Self::InvalidResponse(err) => {
-                Some(err.as_ref())
-            }
-        }
-    }
-}
-
-impl From<anyhow::Error> for RequestError {
-    fn from(err: anyhow::Error) -> Self {
-        Self::Other(err)
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum PathStyle {
-    /// /api/codex/…
-    CodexApi,
-    /// /wham/…
-    ChatGptApi,
-}
-
-impl PathStyle {
-    fn from_url(url: &url::Url) -> Self {
-        if has_backend_api_path(url) {
-            Self::ChatGptApi
-        } else {
-            Self::CodexApi
-        }
-    }
-
-    fn segments(self) -> &'static [&'static str] {
-        match self {
-            Self::CodexApi => &["api", "codex"],
-            Self::ChatGptApi => &["wham"],
-        }
-    }
-}
-
-fn has_backend_api_path(url: &url::Url) -> bool {
-    url.path_segments()
-        .is_some_and(|mut segments| segments.any(|segment| segment == "backend-api"))
-}
-
-/// Retain only the HTTP(S) origin and path. Never format the input on a parse failure.
-fn diagnostic_url(input: &str) -> String {
-    match url::Url::parse(input) {
-        Ok(url) if matches!(url.scheme(), "http" | "https") && url.host_str().is_some() => {
-            format!("{}{}", url.origin().ascii_serialization(), url.path())
-        }
-        _ => "<invalid HTTP URL>".to_owned(),
-    }
-}
-
-fn backend_request_base(base_url: &str) -> std::result::Result<url::Url, &'static str> {
-    let mut url =
-        url::Url::parse(base_url.trim_end_matches('/')).map_err(|_| "Invalid backend base URL")?;
-    if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
-        return Err("Backend base URL must have an HTTP(S) origin");
-    }
-    if url.query().is_some() || url.fragment().is_some() {
-        return Err("Backend base URL must not contain a query or fragment");
-    }
-    if url.scheme() == "https"
-        && matches!(url.host_str(), Some("chatgpt.com" | "chat.openai.com"))
-        && url.username().is_empty()
-        && url.password().is_none()
-        && !has_backend_api_path(&url)
-    {
-        let path = format!("{}/backend-api", url.path().trim_end_matches('/'));
-        url.set_path(&path);
-    }
-    Ok(url)
-}
-
-/// Resolve an existing backend-relative route against the shared base URL.
-pub fn backend_request_url(base_url: &str, path: &str) -> Result<String> {
-    let base_url = backend_request_base(base_url).map_err(|message| anyhow::anyhow!(message))?;
-    // The existing route can contain pre-encoded segments and a query.
-    Ok(format!(
-        "{}/{}",
-        base_url.as_str().trim_end_matches('/'),
-        path.trim_start_matches('/')
-    ))
-}
-
-fn backend_route_url<'route>(
-    base_url: &url::Url,
-    style: PathStyle,
-    route: impl IntoIterator<Item = &'route str>,
-) -> Result<url::Url> {
-    let mut url = base_url.clone();
-    url.path_segments_mut()
-        .map_err(|_| anyhow::anyhow!("Invalid backend base URL"))?
-        .pop_if_empty()
-        .extend(style.segments().iter().copied())
-        .extend(route);
-    Ok(url)
-}
+pub use request_error::RequestError;
+pub use routes::backend_request_url;
+use request_error::diagnostic_url;
+use routes::PathStyle;
+use routes::backend_request_base;
+use routes::backend_route_url;
 
 #[derive(Clone)]
 pub struct Client {
@@ -446,5 +244,3 @@ impl Client {
         }
     }
 }
-
-

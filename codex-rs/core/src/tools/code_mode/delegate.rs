@@ -23,6 +23,8 @@ use crate::session::step_context::StepContext;
 use crate::session::turn_execution::PendingOwnerDrainedContinuation;
 use crate::turn_timing::TurnTimingState;
 
+mod nested_call;
+mod turn_host;
 mod worker;
 
 pub(crate) use worker::CodeModeDispatchWorker;

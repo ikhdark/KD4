@@ -2,38 +2,23 @@
 //! Retention stays ordered even when the packet observer leaves.
 
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 
 use codex_code_mode::CellId;
 use codex_protocol::models::FunctionCallOutputContentItem;
-use futures::FutureExt;
 use serde_json::Value as JsonValue;
 
-use crate::session::session::Session;
-use crate::tools::context::RequiredToolTerminalCause;
+use crate::tools::parallel::required_terminal::RequiredToolTerminalCause;
 
 use super::BoundedJsonWriter;
 use super::CodeModeNestedResultEvidence;
 use super::CodeModeNestedTerminal;
 use super::CodeModePacketMetrics;
 use super::CodeModeService;
-use super::PacketRetentionTail;
 use super::PendingNestedCall;
-use super::command_control::command_state_session;
+use crate::tools::code_mode::command_state::command_state_session;
 use super::delegate;
 use super::delivery::DeliveryObservation;
 use super::operation_evidence;
-
-struct PacketArchiveReservation {
-    pending: Arc<std::sync::atomic::AtomicUsize>,
-    _cell_permit: Option<Arc<tokio::sync::OwnedSemaphorePermit>>,
-}
-
-impl Drop for PacketArchiveReservation {
-    fn drop(&mut self) {
-        self.pending.fetch_sub(1, Ordering::Relaxed);
-    }
-}
 
 const MAX_RETAINED_NESTED_RESULTS: usize = 2;
 
@@ -265,53 +250,6 @@ impl CodeModeService {
         metrics.inline_recovery_bytes += bytes;
         metrics.nested_recovery.insert(ordinal, recovery);
         true
-    }
-
-    pub(super) fn queue_packet_retention(
-        &self,
-        session: &Session,
-        cell_id: &CellId,
-        passive: bool,
-        retention: impl std::future::Future<Output = ()> + Send + 'static,
-    ) -> (Option<PacketRetentionTail>, PacketRetentionTail) {
-        let (done, receiver) = tokio::sync::oneshot::channel();
-        let tail = async move {
-            let _ = receiver.await;
-        }
-        .boxed()
-        .shared();
-        let mut admission = self.lock_packets();
-        let mut reservation = None;
-        let mut saturated = false;
-        let previous = admission.metrics_mut(cell_id.as_str()).and_then(|metrics| {
-            if passive {
-                let pending = Arc::clone(metrics.archive_pending.get_or_insert_with(Default::default));
-                // Bound accepted work per cell; excess is bounded by the
-                // runtime's outstanding callbacks. The permit also bounds
-                // outstanding archives from cells that have already ended.
-                saturated = pending.fetch_add(1, Ordering::Relaxed) >= 4;
-                reservation = Some(PacketArchiveReservation {
-                    pending,
-                    _cell_permit: metrics.receipt_permit.clone(),
-                });
-                metrics.archive_tail.replace(tail.clone())
-            } else {
-                metrics.retention_tail.replace(tail.clone())
-            }
-        });
-        drop(admission);
-        let backpressure = if !passive || saturated { previous.clone() } else { None };
-        // Accepted work belongs to the session, not its observer. Passive
-        // archival is ordered independently of required packet durability.
-        session.terminal_tasks.spawn(async move {
-            if let Some(previous) = previous {
-                previous.await;
-            }
-            retention.await;
-            drop(reservation);
-            let _ = done.send(());
-        });
-        (backpressure, tail)
     }
 
     pub(super) fn record_packet_recovery(&self, cell_id: &CellId, ordinal: usize, recovery: JsonValue) -> bool {

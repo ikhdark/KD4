@@ -1,3 +1,6 @@
+//! The current model catalog and when it is refreshed.
+
+mod catalog_persistence;
 mod hints;
 mod refresh_failure;
 
@@ -5,7 +8,6 @@ pub use self::hints::CatalogHintTarget;
 use self::hints::HintQueue;
 use self::hints::RefreshReason;
 use self::refresh_failure::ModelsRefreshFailure;
-use super::cache::CacheWriteOutcome;
 use super::cache::ModelsCacheManager;
 use crate::ModelsManagerConfig;
 pub use crate::cache::ModelsCacheIdentity;
@@ -33,6 +35,11 @@ use tokio::sync::watch;
 use tokio::time::Instant;
 use tracing::error;
 use tracing::info;
+use catalog_persistence::CatalogPersistence;
+use catalog_persistence::PendingCatalogPersistence;
+
+// Child modules log under this module's path, so existing log filters keep matching.
+const LOG_TARGET: &str = module_path!();
 
 const MODEL_CACHE_FILE: &str = "models_cache.json";
 const DEFAULT_MODEL_CACHE_TTL: Duration = Duration::from_secs(300);
@@ -114,23 +121,6 @@ struct RefreshGate {
     // The cache write the previous refresh validated and left to its own job.
     // The next refresh settles it before reading the cache file.
     pending_persistence: Option<PendingCatalogPersistence>,
-}
-
-#[derive(Debug)]
-struct PendingCatalogPersistence {
-    scope: CatalogScope,
-    renewal: bool,
-    write: crate::cache::PendingCacheWrite,
-}
-
-enum CatalogPersistence {
-    Save {
-        models: Vec<ModelInfo>,
-        etag: Option<String>,
-    },
-    Renew {
-        etag: String,
-    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -671,101 +661,6 @@ impl OpenAiModelsManager {
             return false;
         }
         true
-    }
-
-    /// Validates the write against the observed cache revision before
-    /// returning, demoting the in-memory catalog on a conflict exactly as
-    /// before. Only the admitted write itself is left to its job.
-    async fn commit_catalog_persistence(
-        &self,
-        scope: &CatalogScope,
-        client_version: String,
-        write_basis: Option<crate::cache::CacheWriteBasis>,
-        persistence: CatalogPersistence,
-    ) -> Option<PendingCatalogPersistence> {
-        let write_basis = write_basis?;
-        let (renewal, write) = match persistence {
-            CatalogPersistence::Save { models, etag } => (
-                false,
-                self.persist_catalog(scope, &models, etag, client_version, &write_basis)
-                    .await,
-            ),
-            CatalogPersistence::Renew { etag } => (
-                true,
-                self.renew_catalog(scope, &etag, &client_version, &write_basis)
-                    .await,
-            ),
-        };
-        write.map(|write| PendingCatalogPersistence {
-            scope: scope.clone(),
-            renewal,
-            write,
-        })
-    }
-
-    /// Waits for the write the previous refresh started and applies the one
-    /// outcome that affects memory. The caller holds the refresh gate, so no
-    /// publication can have replaced the catalog this write belongs to.
-    async fn settle_catalog_persistence(&self, gate: &mut RefreshGate) {
-        let Some(pending) = gate.pending_persistence.as_mut() else {
-            return;
-        };
-        // The entry stays in the gate until the wait returns, so a cancelled
-        // refresh leaves it for the next one.
-        let written = pending.write.finish().await;
-        let Some(pending) = gate.pending_persistence.take() else {
-            return;
-        };
-        if let Err(err) = written
-            && pending.renewal
-            && err.kind() == std::io::ErrorKind::InvalidData
-        {
-            self.mark_memory_unconfirmed(&pending.scope).await;
-        }
-    }
-
-    async fn persist_catalog(
-        &self,
-        scope: &CatalogScope,
-        models: &[ModelInfo],
-        etag: Option<String>,
-        version: String,
-        write_basis: &crate::cache::CacheWriteBasis,
-    ) -> Option<crate::cache::PendingCacheWrite> {
-        match self.cache_manager
-            .persist_cache_for_identity_outcome(models, etag, version, &scope.identity, write_basis)
-            .await
-        {
-            CacheWriteOutcome::Written(write) => Some(write),
-            CacheWriteOutcome::RevisionConflict => {
-                self.mark_memory_unconfirmed(scope).await;
-                None
-            }
-            CacheWriteOutcome::IdentityChanged | CacheWriteOutcome::IoFailure => None,
-        }
-    }
-
-    async fn renew_catalog(
-        &self,
-        scope: &CatalogScope,
-        etag: &str,
-        version: &str,
-        write_basis: &crate::cache::CacheWriteBasis,
-    ) -> Option<crate::cache::PendingCacheWrite> {
-        match self
-            .cache_manager
-            .renew_cache_ttl_for_identity_if_unchanged(version, etag, &scope.identity, write_basis)
-            .await
-        {
-            Ok(write) => write,
-            Err(err) => {
-                error!("failed to renew cache TTL after conditional refresh: {err}");
-                if err.kind() == std::io::ErrorKind::InvalidData {
-                    self.mark_memory_unconfirmed(scope).await;
-                }
-                None
-            }
-        }
     }
 
     async fn current_snapshot<T>(&self, snapshot: impl Fn(&ModelState) -> T) -> T {

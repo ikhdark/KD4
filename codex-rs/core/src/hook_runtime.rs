@@ -1,7 +1,11 @@
+//! Running session-start, prompt, stop and interrupt hooks for a turn.
+
 mod context;
 mod subagent;
 pub(crate) use subagent::{lifecycle_hooks, lifecycle_owner};
 mod tool_use;
+mod compaction;
+mod events;
 
 use context::admit_stop_hook_fragments;
 use context::record_session_start_additional_contexts;
@@ -17,11 +21,7 @@ pub(crate) use tool_use::run_pre_tool_use_hooks;
 use std::collections::HashSet;
 use std::future::Future;
 use std::sync::Arc;
-use std::time::Duration;
 
-use codex_analytics::CompactionTrigger;
-use codex_analytics::HookRunFact;
-use codex_analytics::build_track_events_context;
 use codex_hooks::ContextInjectingHookOutcome;
 use codex_hooks::InterruptRequest;
 use codex_hooks::StartHookTarget;
@@ -29,8 +29,6 @@ use codex_hooks::StopHookTarget;
 use codex_hooks::StopOutcome;
 use codex_hooks::SubagentHookContext;
 use codex_hooks::UserPromptSubmitRequest;
-use codex_otel::HOOK_RUN_DURATION_METRIC;
-use codex_otel::HOOK_RUN_METRIC;
 use codex_protocol::items::UserMessageItem;
 use codex_protocol::protocol::AskForApproval;
 use codex_protocol::protocol::EventMsg;
@@ -38,7 +36,6 @@ use codex_protocol::protocol::HookCompletedEvent;
 use codex_protocol::protocol::HookEventName;
 use codex_protocol::protocol::HookRunStatus;
 use codex_protocol::protocol::HookRunSummary;
-use codex_protocol::protocol::HookStartedEvent;
 use codex_protocol::protocol::SessionSource;
 use codex_protocol::protocol::SubAgentSource;
 use codex_protocol::protocol::WarningEvent;
@@ -50,6 +47,9 @@ use crate::session::TurnInput;
 use crate::session::paired_lifecycle::StartHookInvocation;
 use crate::session::session::Session;
 use crate::session::turn_context::TurnContext;
+pub(crate) use compaction::run_post_compact_hook_gate;
+pub(crate) use compaction::run_pre_compact_hook_gate;
+use events::HookEvents;
 
 #[derive(Default)]
 pub(crate) struct HookRuntimeOutcome {
@@ -308,78 +308,6 @@ pub(crate) async fn run_turn_interrupt_hooks(sess: &Arc<Session>, turn_context: 
     events.complete(outcome.hook_events).await;
 }
 
-pub(crate) async fn run_pre_compact_hook_gate(
-    sess: &Arc<Session>,
-    turn_context: &Arc<TurnContext>,
-    trigger: CompactionTrigger,
-) -> bool {
-    let request = codex_hooks::PreCompactRequest {
-        session_id: sess.session_id().into(),
-        turn_id: turn_context.sub_id.clone(),
-        subagent: thread_spawn_subagent_hook_context(sess, turn_context),
-        cwd: turn_context.cwd().clone(),
-        transcript_path: sess.hook_transcript_path().await,
-        model: turn_context.model_info.slug.clone(),
-        trigger: compaction_trigger_label(trigger).to_string(),
-    };
-    let hooks = sess.hooks();
-    run_compact_hook_gate(
-        sess,
-        turn_context,
-        HookEventName::PreCompact,
-        hooks.preview_pre_compact(&request),
-        hooks.run_pre_compact(request),
-    )
-    .await
-}
-
-pub(crate) async fn run_post_compact_hook_gate(
-    sess: &Arc<Session>,
-    turn_context: &Arc<TurnContext>,
-    trigger: CompactionTrigger,
-) -> bool {
-    let request = codex_hooks::PostCompactRequest {
-        session_id: sess.session_id().into(),
-        turn_id: turn_context.sub_id.clone(),
-        subagent: thread_spawn_subagent_hook_context(sess, turn_context),
-        cwd: turn_context.cwd().clone(),
-        transcript_path: sess.hook_transcript_path().await,
-        model: turn_context.model_info.slug.clone(),
-        trigger: compaction_trigger_label(trigger).to_string(),
-    };
-    let hooks = sess.hooks();
-    run_compact_hook_gate(
-        sess,
-        turn_context,
-        HookEventName::PostCompact,
-        hooks.preview_post_compact(&request),
-        hooks.run_post_compact(request),
-    )
-    .await
-}
-
-async fn run_compact_hook_gate(
-    sess: &Arc<Session>,
-    turn_context: &Arc<TurnContext>,
-    event: HookEventName,
-    preview_runs: Vec<HookRunSummary>,
-    outcome_future: impl Future<Output = codex_hooks::StatelessHookOutcome>,
-) -> bool {
-    let events = HookEvents::start(sess, turn_context, preview_runs, None).await;
-    let outcome = outcome_future.await;
-    events.complete(outcome.hook_events).await;
-    if outcome.should_stop {
-        emit_hook_stop_reason(
-            sess,
-            turn_context,
-            event.as_pascal_case_label(),
-            outcome.stop_reason.as_deref(),
-        )
-        .await;
-    }
-    outcome.should_stop
-}
-
 pub(crate) async fn inspect_pending_input(
     sess: &Arc<Session>,
     turn_context: &Arc<TurnContext>,
@@ -508,126 +436,6 @@ pub(crate) async fn emit_hook_stop_reason(
     .await;
 }
 
-/// Keep paired start-hook publication on the same invocation for both events.
-/// Other hooks use the ordinary session stream, with the same telemetry.
-struct HookEvents<'a> {
-    sess: &'a Session,
-    turn_context: &'a TurnContext,
-    start_invocation: Option<StartHookInvocation>,
-}
-
-impl<'a> HookEvents<'a> {
-    async fn start(
-        sess: &'a Session,
-        turn_context: &'a TurnContext,
-        preview_runs: Vec<HookRunSummary>,
-        start_invocation: Option<StartHookInvocation>,
-    ) -> Self {
-        for run in preview_runs {
-            let event = HookStartedEvent {
-                turn_id: Some(turn_context.sub_id.clone()),
-                run,
-            };
-            if let Some(invocation) = start_invocation {
-                sess.emit_scoped_start_hook_started(turn_context, invocation, event)
-                    .await;
-            } else {
-                sess.send_event(turn_context, EventMsg::HookStarted(event)).await;
-            }
-        }
-        Self {
-            sess,
-            turn_context,
-            start_invocation,
-        }
-    }
-
-    async fn complete(self, completed_events: Vec<HookCompletedEvent>) {
-        for completed in completed_events {
-            emit_hook_completed_metrics(self.turn_context, &completed);
-            track_hook_completed_analytics(self.sess, self.turn_context, &completed);
-            if let Some(invocation) = self.start_invocation {
-                self.sess
-                    .emit_scoped_start_hook_completed(self.turn_context, invocation, completed)
-                    .await;
-            } else {
-                self.sess
-                    .send_event(self.turn_context, EventMsg::HookCompleted(completed))
-                    .await;
-            }
-        }
-    }
-}
-
-fn emit_hook_completed_metrics(turn_context: &TurnContext, completed: &HookCompletedEvent) {
-    let tags = hook_run_metric_tags(&completed.run);
-    turn_context
-        .session_telemetry
-        .counter(HOOK_RUN_METRIC, /*inc*/ 1, &tags);
-    if let Some(duration_ms) = completed.run.duration_ms
-        && let Ok(duration_ms) = u64::try_from(duration_ms)
-    {
-        turn_context.session_telemetry.record_duration(
-            HOOK_RUN_DURATION_METRIC,
-            Duration::from_millis(duration_ms),
-            &tags,
-        );
-    }
-}
-
-fn track_hook_completed_analytics(
-    sess: &Session,
-    turn_context: &TurnContext,
-    completed: &HookCompletedEvent,
-) {
-    let (tracking, hook) =
-        hook_run_analytics_payload(sess.thread_id.to_string(), turn_context, completed);
-    sess.services
-        .analytics_events_client
-        .track_hook_run(tracking, hook);
-}
-
-fn hook_run_analytics_payload(
-    thread_id: String,
-    turn_context: &TurnContext,
-    completed: &HookCompletedEvent,
-) -> (codex_analytics::TrackEventsContext, HookRunFact) {
-    (
-        build_track_events_context(
-            turn_context.model_info.slug.clone(),
-            thread_id,
-            completed
-                .turn_id
-                .clone()
-                .unwrap_or_else(|| turn_context.sub_id.clone()),
-            turn_context.originator.clone(),
-        ),
-        HookRunFact {
-            event_name: completed.run.event_name,
-            hook_source: completed.run.source,
-            status: completed.run.status,
-        },
-    )
-}
-
-fn hook_run_metric_tags(run: &HookRunSummary) -> [(&'static str, &'static str); 3] {
-    let hook_name = run.event_name.as_pascal_case_label();
-    let hook_source = run.source.as_snake_case_label();
-    let status = match run.status {
-        HookRunStatus::Running => "running",
-        HookRunStatus::Completed => "completed",
-        HookRunStatus::Failed => "failed",
-        HookRunStatus::Blocked => "blocked",
-        HookRunStatus::Stopped => "stopped",
-    };
-
-    [
-        ("hook_name", hook_name),
-        ("source", hook_source),
-        ("status", status),
-    ]
-}
-
 fn hook_permission_mode(turn_context: &TurnContext) -> String {
     match turn_context.approval_policy.value() {
         AskForApproval::Never => "bypassPermissions",
@@ -655,12 +463,5 @@ fn subagent_hook_context(sess: &Arc<Session>, agent_role: &Option<String>) -> Su
         agent_id: sess.thread_id().to_string(),
         // Preserve the hook wire value for untyped agents and historical metadata on resume.
         agent_type: agent_role.clone().unwrap_or_else(|| "default".to_string()),
-    }
-}
-
-fn compaction_trigger_label(value: CompactionTrigger) -> &'static str {
-    match value {
-        CompactionTrigger::Manual => "manual",
-        CompactionTrigger::Auto => "auto",
     }
 }

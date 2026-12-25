@@ -1,6 +1,12 @@
+//! The capped head/tail buffer, its pending report and its loss seams.
+
+mod retained_stream;
+
 use crate::unified_exec::UNIFIED_EXEC_OUTPUT_MAX_BYTES;
 use std::borrow::Cow;
 use std::collections::VecDeque;
+pub(crate) use retained_stream::StreamLayout;
+pub(super) use retained_stream::RetainedStream;
 
 /// Absolute byte coordinates in the process-owned cumulative output artifact.
 /// Notices inserted for display are not counted as producer bytes.
@@ -15,41 +21,6 @@ pub(super) fn omitted_output_marker(omitted_bytes: usize) -> Vec<u8> {
         "\n[output truncated: {omitted_bytes} byte(s) omitted from the middle by the output retention limit]\n"
     )
     .into_bytes()
-}
-
-pub(crate) fn split_valid_utf8_prefix_with_max<'a>(
-    buffer: &mut &'a [u8],
-    max_bytes: usize,
-    flush_incomplete: bool,
-) -> Option<&'a [u8]> {
-    if buffer.is_empty() || max_bytes == 0 {
-        return None;
-    }
-
-    let max_len = buffer.len().min(max_bytes);
-    // Retain raw bytes, including invalid sequences. The only bytes to carry
-    // to another event are an incomplete scalar at this chunk boundary.
-    let split = if flush_incomplete && max_len == buffer.len() {
-        max_len
-    } else {
-        let mut remainder = &buffer[..max_len];
-        loop {
-            match std::str::from_utf8(remainder) {
-                Ok(_) => break max_len,
-                Err(error) => match error.error_len() {
-                    Some(invalid) => remainder = &remainder[error.valid_up_to() + invalid..],
-                    None => break max_len - remainder.len() + error.valid_up_to(),
-                },
-            }
-        }
-    };
-    if split == 0 {
-        return None;
-    }
-
-    let (prefix, remaining) = buffer.split_at(split);
-    *buffer = remaining;
-    Some(prefix)
 }
 
 /// A capped buffer that preserves a stable prefix ("head") and suffix ("tail"),
@@ -524,29 +495,6 @@ impl HeadTailBuffer {
     }
 }
 
-/// Producer coordinates of a stream snapshot taken with
-/// `to_bytes_with_loss_notice(&[])`, so a retired process rescans it exactly.
-#[derive(Debug, Clone, Default, PartialEq)]
-pub(crate) struct StreamLayout {
-    capture_incomplete: bool,
-    head: usize,
-    omitted: usize,
-    lag_seams: Vec<usize>,
-    lag_overflow: Option<(usize, usize)>,
-}
-
-impl StreamLayout {
-    pub(super) fn display_bytes<'a>(&self, snapshot: &'a [u8]) -> Cow<'a, [u8]> {
-        display_bytes(
-            snapshot,
-            self.head,
-            self.omitted,
-            &self.lag_seams,
-            self.lag_overflow,
-        )
-    }
-}
-
 /// Keep the raw snapshot and its coordinates unchanged. At a loss seam,
 /// finalize an incomplete prefix independently of any later continuation.
 fn display_bytes<'a>(
@@ -610,112 +558,3 @@ fn display_bytes<'a>(
         Cow::Owned(projected)
     }
 }
-
-/// Retained bytes of a cumulative stream in producer coordinates.
-pub(super) struct RetainedStream<'a> {
-    capture_incomplete: bool,
-    head: &'a [u8],
-    tail: [&'a [u8]; 2],
-    omitted: usize,
-    lag_seams: &'a [usize],
-    lag_overflow: Option<(usize, usize)>,
-}
-
-impl<'a> RetainedStream<'a> {
-    pub(super) fn frozen(snapshot: &'a [u8], layout: &'a StreamLayout) -> Self {
-        let snapshot = if layout.capture_incomplete {
-            &snapshot[..snapshot.len().saturating_sub(INCOMPLETE_CAPTURE_MARKER.len())]
-        } else {
-            snapshot
-        };
-        let marker = if layout.omitted > 0 {
-            omitted_output_marker(layout.omitted).len()
-        } else {
-            0
-        };
-        let head = layout.head.min(snapshot.len());
-        RetainedStream {
-            capture_incomplete: layout.capture_incomplete,
-            head: &snapshot[..head],
-            tail: [snapshot.get(head.saturating_add(marker)..).unwrap_or_default(), &[]],
-            omitted: layout.omitted,
-            lag_seams: &layout.lag_seams,
-            lag_overflow: layout.lag_overflow,
-        }
-    }
-
-    fn tail_start(&self) -> usize {
-        self.head.len().saturating_add(self.omitted)
-    }
-
-    pub(super) fn total(&self) -> usize {
-        self.tail_start()
-            .saturating_add(self.tail[0].len())
-            .saturating_add(self.tail[1].len())
-    }
-
-    /// Whether a scan from producer position `after` examines lost bytes: an
-    /// omission ending after it, or a lag seam at or after it. A seam belongs
-    /// to the scan that examines the byte following it, so a cursor chain
-    /// reports it once; at the end of closed output it stays visible, as exit
-    /// does. Overflowed seams are reported conservatively.
-    pub(super) fn lost_since(&self, after: usize, closed: bool) -> bool {
-        let total = self.total();
-        let examined = |seam: usize| seam < total || closed;
-        self.capture_incomplete || (self.omitted > 0 && self.tail_start() > after)
-            || self
-                .lag_seams
-                .get(self.lag_seams.partition_point(|&seam| seam < after))
-                .is_some_and(|&seam| examined(seam))
-            || self
-                .lag_overflow
-                .is_some_and(|(first, last)| last >= after && examined(first.max(after)))
-    }
-
-    /// Visit retained producer bytes from position `from` in contiguous pieces.
-    /// A piece is not `joined` to the bytes before it across an omission or a
-    /// lag seam; bytes between overflowed seams are skipped. The caller owns
-    /// its cursor; this never acknowledges normal polling output. Returns the
-    /// producer position after the last byte.
-    pub(super) fn visit_since(&self, from: usize, mut visit: impl FnMut(usize, &[u8], bool)) -> usize {
-        let tail_start = self.tail_start();
-        let unknown = self.lag_overflow.map_or(0..0, |(first, last)| first..last);
-        let mut seams = self.lag_seams[self.lag_seams.partition_point(|&seam| seam < from)..]
-            .iter()
-            .copied()
-            .chain(self.lag_overflow.map(|(first, _)| first))
-            .peekable();
-        let mut position = from;
-        let mut joined = true;
-        for (start, bytes) in [
-            (0, self.head),
-            (tail_start, self.tail[0]),
-            (tail_start.saturating_add(self.tail[0].len()), self.tail[1]),
-        ] {
-            let end = start.saturating_add(bytes.len());
-            if end <= position {
-                continue;
-            }
-            if start > position {
-                position = start;
-                joined = false;
-            }
-            while position < end {
-                if unknown.contains(&position) {
-                    position = unknown.end;
-                    joined = false;
-                    continue;
-                }
-                while let Some(seam) = seams.next_if(|&seam| seam <= position) {
-                    joined &= seam != position;
-                }
-                let stop = seams.peek().map_or(end, |&seam| seam.min(end));
-                visit(position, &bytes[position - start..stop - start], joined);
-                position = stop;
-                joined = true;
-            }
-        }
-        self.total()
-    }
-}
-

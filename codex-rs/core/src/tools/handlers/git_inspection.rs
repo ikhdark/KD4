@@ -1,113 +1,37 @@
-use std::path::PathBuf;
+//! The git_diff tool: which argument combinations map to which native inspection.
 
 use codex_git_utils::DiffComparison;
 use codex_git_utils::DiffInspection;
 use codex_git_utils::DiffRequest;
 use codex_git_utils::DiffSourceRequest;
-use codex_git_utils::PatchEncoding;
 use codex_git_utils::RangeTraversal;
-use codex_tools::JsonToolOutput;
 use codex_tools::ToolName;
-use codex_tools::ToolOutput;
 use codex_tools::ToolSpec;
 use serde::Deserialize;
-use serde_json::json;
 
 use crate::FunctionCallError;
-use crate::session::turn_context::TurnEnvironment;
 use crate::tools::context::ToolInvocation;
 use crate::tools::context::ToolPayload;
 use crate::tools::handlers::parse_arguments;
-use crate::tools::handlers::wait_for_tool_environment;
 use crate::tools::registry::CoreToolRuntime;
 use crate::tools::registry::ToolExecutor;
+pub(super) use capture_limits::native_limit_retry;
+pub(super) use read_access::GitRead;
+pub(super) use read_access::git_observation_output;
+pub(super) use read_access::prepare_git_read;
+use capture_limits::DEFAULT_MAX_COMMITS;
+use capture_limits::add_capture_limit_guidance;
+use capture_limits::default_limits;
+use layer_encoding::LayerEncoding;
+use layer_encoding::compact_layer_payloads;
+use layer_encoding::encode_layer_payloads;
 
+mod capture_limits;
+mod layer_encoding;
+mod read_access;
 mod spec;
 
 pub(crate) struct GitInspectionHandler;
-
-pub(super) enum GitRead<'a> {
-    Diff,
-    Status,
-    Conflicts,
-    Blame,
-    Classify(&'a str),
-}
-
-/// Authorize the selected environment and resolve the repository directory
-/// before starting Git. Each operation owns its own cancellation and delivery.
-pub(super) async fn prepare_git_read(
-    invocation: &ToolInvocation,
-    operation: GitRead<'_>,
-) -> Result<(TurnEnvironment, PathBuf), FunctionCallError> {
-    const RESTRICTED: &str = "; remote/restricted reads are unsupported";
-    let (label, restriction, repository) = match operation {
-        GitRead::Diff => ("Git inspection", RESTRICTED, None),
-        GitRead::Status => ("git_status", RESTRICTED, None),
-        GitRead::Conflicts => ("git_conflicts", RESTRICTED, None),
-        GitRead::Blame => ("git_blame", "; remote/restricted Git reads are not supported", None),
-        GitRead::Classify(path) => ("classify_paths", "", Some(path)),
-    };
-    let environment = wait_for_tool_environment(
-        &invocation.step_context.environments,
-        &invocation.cancellation_token,
-    )
-    .await?
-    .ok_or_else(|| {
-        FunctionCallError::RespondToModel(format!(
-            "{label} requires a selected local environment"
-        ))
-    })?;
-    if !invocation
-        .step_context
-        .turn
-        .file_system_sandbox_policy()
-        .has_full_disk_read_access()
-    {
-        return Err(FunctionCallError::RespondToModel(format!(
-            "{label} requires a local environment with full disk read access{restriction}"
-        )));
-    }
-    tokio::select! {
-        biased;
-        () = invocation.cancellation_token.cancelled() => {
-            return Err(FunctionCallError::RespondToModel(format!(
-                "{label} cancelled while waiting for the workspace baseline; no repository writes were requested"
-            )));
-        }
-        () = crate::tools::parallel::wait_for_workspace_baseline() => {}
-    }
-    let cwd = match repository {
-        Some(path) => environment
-            .cwd()
-            .join(path)
-            .map_err(|error| FunctionCallError::RespondToModel(error.to_string()))?
-            .to_abs_path(),
-        None => environment.cwd().to_abs_path(),
-    }
-    .map_err(|error| FunctionCallError::RespondToModel(error.to_string()))?;
-    Ok((environment, cwd.to_path_buf()))
-}
-
-pub(super) async fn git_observation_output(
-    mut value: serde_json::Value,
-    environment_id: &str,
-    invocation: &ToolInvocation,
-) -> Result<Box<dyn ToolOutput>, FunctionCallError> {
-    value["environment_id"] = json!(environment_id);
-    crate::tools::context::deliver_exact_or_retain(JsonToolOutput::new(value), invocation).await
-}
-
-/// Omitted (max_patch_bytes, max_files) keep a complete direct response within
-/// the default ~10k-token (~40 KB JSON) delivery budget; Code Mode may ask more.
-fn default_limits(range: bool) -> (usize, usize) {
-    if range {
-        (8 * 1024, 30)
-    } else {
-        (16 * 1024, 50)
-    }
-}
-const DEFAULT_MAX_COMMITS: usize = 50;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -135,14 +59,6 @@ struct Arguments {
     source_ranges: Option<DiffSourceRequest>,
     traversal: Option<RangeTraversal>,
     max_commits: Option<usize>,
-}
-
-#[derive(Clone, Copy, Default, Deserialize, serde::Serialize)]
-#[serde(rename_all = "snake_case")]
-enum LayerEncoding {
-    #[default]
-    Utf8OrHex,
-    Hex,
 }
 
 impl ToolExecutor<ToolInvocation> for GitInspectionHandler {
@@ -310,104 +226,4 @@ impl CoreToolRuntime for GitInspectionHandler {
     fn cancellation_cleanup_policy(&self) -> crate::tools::registry::ToolCleanupPolicy {
         crate::tools::registry::ToolCleanupPolicy::InterruptibleRead
     }
-}
-
-/// Suggest a larger capture only when the effective native limit permits one.
-pub(super) fn native_limit_retry(argument: &str, requested: usize, ceiling: usize) -> String {
-    if requested < ceiling {
-        format!(" Increase {argument} above {requested} (up to {ceiling}) on a fresh native observation first.")
-    } else {
-        String::new()
-    }
-}
-
-fn add_capture_limit_guidance(
-    value: &mut serde_json::Value,
-    range: bool,
-    literal_history: bool,
-    max_patch_bytes: usize,
-    max_files: usize,
-    max_commits: usize,
-) {
-    let endpoint = if range { &value["endpoint_diff"] } else { &*value };
-    let mut guidance = Vec::new();
-    if endpoint["files_truncated"] == true {
-        let retry = native_limit_retry("max_files", max_files, 1000);
-        guidance.push(format!("File records cap at 1000.{retry} If the native limit is insufficient, partition a fresh observation by nonoverlapping literal paths; for unknown paths beyond a wide prefix, stream the Git raw file inventory in an authorized read-only Git workflow."));
-    }
-    if max_patch_bytes > 0 && endpoint["patch_truncated"] == true {
-        let retry = native_limit_retry("max_patch_bytes", max_patch_bytes, 131_072);
-        guidance.push(format!("Patch text caps at 131072 bytes (65536 raw bytes for hex).{retry} If the native limit is insufficient, use narrower literal paths where possible. For a single oversized file, stream the patch in an authorized read-only Git workflow using the reported git_args/captured revisions and equivalent safety setup; mutable endpoints may change, and post-rename filtered results also need path projection."));
-    }
-    if value["commits_truncated"] == true {
-        let ceiling = if literal_history { 100 } else { 1000 };
-        let retry = native_limit_retry("max_commits", max_commits, ceiling);
-        guidance.push(if literal_history {
-            format!("Literal history caps at 100 commits.{retry} If the native limit is insufficient, use an authorized read-only Git log at the returned head on the same literal paths, counting matching added/deleted lines without merging or following renames; Git's count alone does not limit matching commits.")
-        } else {
-            format!("Commit records cap at 1000.{retry} If the native limit is insufficient, stream a read-only Git log of the captured base..head commit IDs with --topo-order and the same first-parent selection, without filtering by paths.")
-        });
-    }
-    if !guidance.is_empty() {
-        value["capture_limit_guidance"] = json!(guidance);
-    }
-}
-
-const PATH_LAYERS: [&str; 3] = ["committed", "index", "worktree"];
-
-fn encode_layer_payloads(value: &mut serde_json::Value, encoding: LayerEncoding) {
-    for layer in PATH_LAYERS {
-        if let Some(content) = value[layer].as_object_mut() {
-            encode_layer_body(content, encoding);
-        }
-    }
-}
-
-fn encode_layer_body(
-    content: &mut serde_json::Map<String, serde_json::Value>,
-    encoding: LayerEncoding,
-) {
-    let utf8 = if matches!(encoding, LayerEncoding::Utf8OrHex) {
-        content.get("data_hex")
-            .and_then(serde_json::Value::as_str)
-            .and_then(|data| hex::decode(data).ok())
-            .and_then(|bytes| String::from_utf8(bytes).ok())
-    } else {
-        None
-    };
-    if let Some(text) = utf8 {
-        content.remove("data_hex");
-        content.insert("data_encoding".into(), json!(PatchEncoding::Utf8));
-        content.insert("data_utf8".into(), json!(text));
-    } else {
-        content.insert("data_encoding".into(), json!(PatchEncoding::Hex));
-    }
-}
-
-/// Move exact duplicate bodies to an observation-local table. Each layer
-/// keeps its own mode/OID, byte count and raw SHA-256.
-fn compact_layer_payloads(value: &mut serde_json::Value, encoding: LayerEncoding) {
-    let mut bodies: Vec<serde_json::Value> = Vec::new();
-    for layer in PATH_LAYERS {
-        let Some(content) = value[layer].as_object_mut() else {
-            continue;
-        };
-        let mut payload = serde_json::Map::new();
-        if let Some(hex) = content.remove("data_hex") {
-            payload.insert("data_hex".into(), hex);
-        }
-        let payload = serde_json::Value::Object(payload);
-        let index = bodies.iter().position(|body| body == &payload).unwrap_or_else(|| {
-            let index = bodies.len();
-            bodies.push(payload);
-            index
-        });
-        content.insert("content_index".into(), json!(index));
-    }
-    for body in &mut bodies {
-        if let Some(payload) = body.as_object_mut() {
-            encode_layer_body(payload, encoding);
-        }
-    }
-    value["layer_contents"] = serde_json::Value::Array(bodies);
 }

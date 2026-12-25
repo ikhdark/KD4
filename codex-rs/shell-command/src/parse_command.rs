@@ -7,9 +7,13 @@ use shlex::split as shlex_split;
 use shlex::try_join as shlex_try_join;
 use std::path::Path;
 use std::path::PathBuf;
-use utilities::drop_small_formatting_commands;
+use crate::parse_command::formatting_stages::drop_small_formatting_commands;
 use utilities::summarize_main_tokens;
 
+mod formatting_stages;
+mod operand_scan;
+mod read_operands;
+mod search_operands;
 mod utilities;
 
 pub fn shlex_join(tokens: &[String]) -> String {

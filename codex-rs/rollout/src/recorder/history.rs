@@ -1,19 +1,20 @@
+//! Loads or streams a rollout's history through the canonical reader.
+
+mod record_decoder;
+
 use std::io::Error as IoError;
 use std::io::ErrorKind;
 use std::path::Path;
 use std::time::Duration;
 
 use codex_protocol::ThreadId;
-use codex_protocol::protocol::CURRENT_ROLLOUT_FORMAT_VERSION;
 use codex_protocol::protocol::DiagnosticOrigin;
 use codex_protocol::protocol::DiagnosticOrigins;
 use codex_protocol::protocol::RolloutItem;
-use codex_protocol::protocol::RolloutLine;
 use serde_json::Value;
 use sha2::Digest;
 use sha2::Sha256;
 use tracing::trace;
-use tracing::warn;
 
 use crate::compression;
 use crate::payload_artifact::time_append_stage;
@@ -21,6 +22,8 @@ use crate::payload_artifact::time_append_stage;
 use super::AppendWriterTiming;
 use super::RECONSTRUCTION_NOTICE_ID_BASE;
 use super::RolloutRecorder;
+pub(crate) use record_decoder::RolloutRecordDecoder;
+use record_decoder::discard_verified_replay_capture;
 
 impl RolloutRecorder {
     /// Load valid records plus a bounded, synthetic reconstruction notice when
@@ -480,187 +483,5 @@ impl RolloutRecorder {
             reader.unresolved_payloads(),
             reader.take_payload_versions(),
         ))
-    }
-}
-
-/// Decode current rollout JSONL records with a stable record ordinal and thread identity.
-#[derive(Default)]
-pub(crate) struct RolloutRecordDecoder {
-    thread_id: Option<ThreadId>,
-    parse_errors: usize,
-    last_record_partial: bool,
-    saw_non_empty_line: bool,
-    record_number: usize,
-    capture_origins: bool,
-    diagnostic_origin: Option<DiagnosticOrigin>,
-}
-
-fn discard_verified_replay_capture(value: &mut Value) {
-    if value["format_version"].as_u64()
-        != Some(u64::from(CURRENT_ROLLOUT_FORMAT_VERSION))
-        || value["type"].as_str() != Some("context_replay")
-    {
-        return;
-    }
-    let Some(payload) = value["payload"].as_object_mut() else {
-        return;
-    };
-    if payload.len() != 5
-        || !["version", "turn_id", "sampling_request_id", "physical_attempt_id"]
-            .iter()
-            .all(|key| payload.contains_key(*key))
-    {
-        return;
-    }
-    let Some(capture) = payload.get_mut("capture") else {
-        return;
-    };
-    // The artifact reader has verified length/hash/type and fully parsed the
-    // capture as Value, the exact unconstrained type of this field. Avoid
-    // rematerializing that discarded tree through RolloutLine and the tagged
-    // enum. The canonical decoder still validates the whole current envelope.
-    // Reserved serde_json map keys can change meaning during re-deserialization;
-    // leave those and unusual numeric representations on the original path.
-    if is_plain_replay_json(capture) {
-        *capture = Value::Null;
-    }
-}
-
-fn is_plain_replay_json(value: &Value) -> bool {
-    match value {
-        Value::Object(fields) => fields.iter().all(|(key, child)| {
-            !key.starts_with("$serde_json::private::") && is_plain_replay_json(child)
-        }),
-        Value::Array(items) => items.iter().all(is_plain_replay_json),
-        Value::Number(number) => number.is_i64() || number.is_u64() || number.as_f64().is_some(),
-        _ => true,
-    }
-}
-
-impl RolloutRecordDecoder {
-    fn begin_record(&mut self) {
-        self.saw_non_empty_line = true;
-        self.last_record_partial = false;
-        self.record_number = self.record_number.saturating_add(1);
-    }
-
-    /// A record the caller classified as irrelevant still occupies its record slot.
-    pub(crate) fn note_undecoded_record(&mut self) {
-        self.begin_record();
-    }
-
-    /// A referenced body the caller could not read counts as a malformed record.
-    pub(crate) fn note_unreadable_record(&mut self) {
-        self.begin_record();
-        self.parse_errors = self.parse_errors.saturating_add(1);
-    }
-
-    pub(crate) fn parse_errors(&self) -> usize {
-        self.parse_errors
-    }
-
-    pub(crate) fn decode(
-        &mut self,
-        line: &str,
-        terminated: bool,
-    ) -> std::io::Result<Option<RolloutItem>> {
-        self.begin_record();
-        let v: Value = match serde_json::from_str(line) {
-            Ok(v) => v,
-            Err(e) => {
-                warn!(target: super::LOG_TARGET,
-                    record = self.record_number,
-                    bytes = line.len(),
-                    "failed to parse rollout record as JSON: {e}"
-                );
-                self.parse_errors = self.parse_errors.saturating_add(1);
-                self.last_record_partial = !terminated && e.is_eof();
-                return Ok(None);
-            }
-        };
-        self.decode_value(v)
-    }
-
-    fn decode_value(&mut self, mut v: Value) -> std::io::Result<Option<RolloutItem>> {
-        let record_number = self.record_number;
-        if let Some(fields) = v.as_object() {
-            crate::wire::validate_rollout_version(fields.get("format_version"), record_number)?;
-        }
-        // Secondary session metadata is provenance for a fork source, not
-        // the canonical thread's schema/operational history. Preserve the
-        // existing recoverable-gap treatment for that optional provenance.
-        let secondary_metadata =
-            self.thread_id.is_some() && v.get("type").and_then(Value::as_str) == Some("session_meta");
-        // Malformed optional provenance isn't a history gap.
-        let origin = if self.capture_origins {
-            v.as_object_mut().and_then(|fields| fields.remove("diagnostic_origin"))
-        } else {
-            None
-        };
-        let record_type = v.get("type").and_then(Value::as_str);
-        let compacted = record_type == Some("compacted");
-        // Skipping incompatible settings can replay historical developer context
-        // under different semantics. Preserve the file, but refuse the resume.
-        let settings_record = record_type == Some("turn_context")
-            || (record_type == Some("event_msg")
-                && v.pointer("/payload/type").and_then(Value::as_str)
-                    == Some("thread_settings_applied"));
-        match RolloutLine::from_json_value(v) {
-            Ok(rollout_line) => {
-                let item = rollout_line.item;
-                // Use the FIRST SessionMeta encountered in the file as the canonical
-                // thread id and main session information. Keep all items intact.
-                if self.thread_id.is_none()
-                    && let RolloutItem::SessionMeta(session_meta_line) = &item
-                {
-                    self.thread_id = Some(session_meta_line.meta.id);
-                }
-                if item.is_origin_diagnostic() {
-                    self.diagnostic_origin = origin
-                        .and_then(|value| serde_json::from_value::<DiagnosticOrigin>(value).ok())
-                        .filter(|origin| !origin.id.is_nil());
-                }
-                Ok(Some(item))
-            }
-            Err(e) => {
-                // A checkpoint replaces the entire model history. Skipping a malformed or
-                // unsupported checkpoint would reconstruct a different conversation.
-                if compacted {
-                    return Err(IoError::new(
-                        ErrorKind::InvalidData,
-                        format!("invalid compaction checkpoint at rollout record {record_number}: {e}"),
-                    ));
-                }
-                if settings_record {
-                    return Err(IoError::new(
-                        ErrorKind::InvalidData,
-                        format!("invalid settings at rollout record {record_number}: {e}"),
-                    ));
-                }
-                // Match the Serde diagnostic itself, not quoted record data inside it.
-                if !secondary_metadata && e.to_string().starts_with("unknown variant `") {
-                    return Err(IoError::new(
-                        ErrorKind::Unsupported,
-                        format!("unsupported rollout representation at record {record_number}: {e}"),
-                    ));
-                }
-                trace!(target: super::LOG_TARGET, "failed to parse rollout line: {e}");
-                self.parse_errors = self.parse_errors.saturating_add(1);
-                Ok(None)
-            }
-        }
-    }
-
-    pub(crate) fn finish(&self, path: &Path) -> std::io::Result<Option<ThreadId>> {
-        if !self.saw_non_empty_line {
-            return Err(IoError::new(ErrorKind::InvalidData, "empty session file"));
-        }
-
-        // A damaged metadata payload must not hide an otherwise usable rollout.
-        Ok(self.thread_id.or_else(|| {
-            let (_, id) =
-                crate::list::parse_timestamp_uuid_from_filename(path.file_name()?.to_str()?)?;
-            ThreadId::from_string(&id.to_string()).ok()
-        }))
     }
 }

@@ -8,7 +8,7 @@ use crate::engine::ClaudeHooksEngine;
 use crate::engine::CommandShell;
 use crate::engine::HookListEntry;
 use crate::engine::HookShell;
-use crate::events::common::ContextInjectingHookOutcome;
+use crate::events::added_context::ContextInjectingHookOutcome;
 use crate::events::common::StatelessHookOutcome;
 use crate::events::compact::PostCompactRequest;
 use crate::events::compact::PreCompactRequest;

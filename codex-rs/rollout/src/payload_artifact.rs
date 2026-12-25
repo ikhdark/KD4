@@ -1,5 +1,4 @@
 //! Private on-disk indirection; public rollout readers still return full records.
-use codex_protocol::items::TurnItem;
 use codex_protocol::protocol::EventMsg;
 use codex_protocol::protocol::RolloutItem;
 use sha2::Digest;
@@ -13,15 +12,20 @@ use std::path::PathBuf;
 mod collection;
 mod dependencies;
 mod durability;
+mod history_version;
 mod hydration;
+mod item_routing;
 mod plain_replay;
+mod reference_record;
 mod replay_chunks;
 mod replay_wire_splice;
+mod retention_lock;
+mod stage_files;
 mod verification;
 
 pub use collection::{collect_home_payloads, home_retention_enabled};
 pub use dependencies::PayloadDependencyVersion;
-pub use dependencies::RolloutHistoryVersion;
+pub use crate::payload_artifact::history_version::RolloutHistoryVersion;
 pub(crate) use dependencies::named_payload_version;
 pub(crate) use dependencies::named_payload_versions_for_backfill;
 pub use dependencies::payload_dependencies_unchanged;
@@ -37,62 +41,28 @@ pub(crate) use hydration::hydrate_line;
 pub(crate) use hydration::hydrate_record;
 pub(crate) use hydration::time_append_stage;
 pub use verification::hydrate_verification_line;
+pub use stage_files::reclaim_payload_artifacts;
+pub(crate) use item_routing::is_artifact_candidate;
+pub(crate) use item_routing::is_file_change_record;
+pub(crate) use item_routing::is_large_turn_diff;
+pub(crate) use item_routing::is_large_validation_context;
+pub(crate) use item_routing::is_spooled_before_admission;
+pub(crate) use reference_record::INLINE_BYTES;
+pub(crate) use reference_record::KIND;
+pub(crate) use reference_record::KIND_BYTES;
+pub(crate) use reference_record::is_context_replay_reference;
+pub(crate) use reference_record::may_be_reference;
+pub(crate) use retention_lock::lock_publication;
+pub(crate) use retention_lock::request_collection_yield;
+pub(crate) use retention_lock::try_lock_compression;
+use item_routing::is_spooled_event;
+use reference_record::payload_reference;
+use retention_lock::YIELD_SIGNAL;
+use stage_files::payload_stage;
 
 const MAX_PAYLOAD_BYTES: u64 = 256 * 1024 * 1024;
-pub(crate) const INLINE_BYTES: usize = 8 * 1024;
-pub(crate) const KIND: &str = "rollout_payload_artifact";
-pub(crate) const KIND_BYTES: &[u8] = KIND.as_bytes();
 /// Directory beside the session collections that holds referenced bodies.
 pub(crate) const PAYLOAD_DIRECTORY: &str = "rollout-payloads";
-
-/// A reference is the small fixed-shape record `store_value` writes, always far
-/// below the inline threshold. A longer line that only mentions the kind (tool
-/// output quoting this source, for example) is ordinary history: classify it
-/// without a JSON parse or a blocking-pool hop.
-pub(crate) fn may_be_reference(line: &str) -> bool {
-    line.len() < INLINE_BYTES && line.contains(KIND)
-}
-
-/// Operational history does not consume diagnostic request/context snapshots.
-/// Recognize only a well-formed current reference; unknown formats and damaged
-/// references still go through the canonical reader and its error handling.
-/// Full diagnostic/export readers never use this exclusion.
-pub(crate) fn is_context_replay_reference(line: &str) -> bool {
-    if !may_be_reference(line) || !line.contains("context_replay") {
-        return false;
-    }
-    #[derive(serde::Deserialize)]
-    struct Reference<'a> {
-        timestamp: &'a str,
-        format_version: u32,
-        #[serde(rename = "type")]
-        kind: &'a str,
-        #[serde(borrow)]
-        payload: Payload<'a>,
-    }
-    #[derive(serde::Deserialize)]
-    struct Payload<'a> {
-        sha256: &'a str,
-        bytes: u64,
-        item_type: &'a str,
-    }
-    if line.contains(replay_chunks::KEY)
-        && !serde_json::from_str::<serde_json::Value>(line)
-            .is_ok_and(|r| replay_chunks::manifest(&r["payload"]).is_ok())
-    {
-        return false;
-    }
-    let Ok(reference) = serde_json::from_str::<Reference<'_>>(line) else {
-        return false;
-    };
-    reference.kind == KIND
-        && reference.format_version == codex_protocol::protocol::CURRENT_ROLLOUT_FORMAT_VERSION
-        && !reference.timestamp.is_empty()
-        && reference.payload.item_type == "context_replay"
-        && reference.payload.bytes > 0
-        && reference.payload.sha256.len() == 64
-        && reference.payload.sha256.bytes().all(|byte| byte.is_ascii_hexdigit())
-}
 
 // A manifest does not override an existing legacy JSON object. Only confirmed
 // absence selects the blocks, both at publication and at subsequent reads.
@@ -150,198 +120,8 @@ pub(crate) fn root(path: &Path) -> PathBuf {
         .join(PAYLOAD_DIRECTORY)
 }
 
-const YIELD_SIGNAL: &str = ".retention-yield";
-
-pub(crate) fn request_collection_yield(directory: &Path) {
-    let _ = std::fs::File::create_new(directory.join(YIELD_SIGNAL));
-}
-
-fn publication_file(directory: &Path) -> io::Result<std::fs::File> {
-    std::fs::create_dir_all(directory)?;
-    std::fs::File::options()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(directory.join(".retention.lock"))
-}
-
-// Maintenance cannot rely on an earlier policy probe: retention can become
-// active during compression. Skip rather than preempt a running inventory.
-pub(crate) fn try_lock_compression(path: &Path) -> io::Result<Option<std::fs::File>> {
-    let file = publication_file(&root(path))?;
-    match file.try_lock_shared() {
-        Ok(()) => Ok(Some(file)),
-        Err(std::fs::TryLockError::WouldBlock) => Ok(None),
-        Err(err) => Err(err.into()),
-    }
-}
-
-/// Held from opening an append owner through its last reference publication.
-/// Ordering: retention, physical append/compression lock, append transaction.
-pub(crate) fn lock_publication(path: &Path) -> io::Result<std::fs::File> {
-    let directory = root(path);
-    let file = publication_file(&directory)?;
-    match file.try_lock_shared() {
-        Ok(()) => (),
-        Err(std::fs::TryLockError::WouldBlock) => {
-            // Do not leave a foreground writer behind a multi-GiB inventory.
-            request_collection_yield(&directory);
-            file.lock_shared()?;
-        }
-        Err(err) => return Err(err.into()),
-    }
-    Ok(file)
-}
-
-/// Collection is deferred until every authoritative rollout root and publisher
-/// participates in retention ownership. Explicit resume paths can live outside
-/// the session directories, and older writers do not take the retention lock.
-/// Neither a bounded directory scan nor an age cutoff proves a blob is unused.
-/// Without explicit home-authoritative cutover, blobs are retained by design. Only
-/// abandoned private stage files are reclaimed; returns how many were removed.
-pub async fn reclaim_payload_artifacts(home: &Path) -> io::Result<usize> {
-    let directory = home.join("rollout-payloads");
-    tokio::task::spawn_blocking(move || {
-        reclaim_abandoned_payload_stages(&directory, std::time::SystemTime::now())
-    })
-    .await
-    .map_err(io::Error::other)?
-}
-
-const PAYLOAD_STAGE_PREFIX: &str = "payload-stage-v1-";
-const PAYLOAD_STAGE_GRACE: std::time::Duration = std::time::Duration::from_secs(6 * 60 * 60);
-
-fn payload_stage(directory: &Path) -> io::Result<tempfile::NamedTempFile> {
-    let file = tempfile::Builder::new()
-        .prefix(PAYLOAD_STAGE_PREFIX)
-        .suffix(".pending")
-        .tempfile_in(directory)?;
-    // Admission precedes the first retained byte. Normal Drop still owns error
-    // cleanup; after process death this recognizable, unlocked stage is collectible.
-    file.as_file().try_lock().map_err(io::Error::from)?;
-    Ok(file)
-}
-
-fn reclaim_abandoned_payload_stages(
-    directory: &Path,
-    now: std::time::SystemTime,
-) -> io::Result<usize> {
-    let entries = match std::fs::read_dir(directory) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(0),
-        Err(error) => return Err(error),
-    };
-    let mut removed = 0;
-    for entry in entries {
-        let entry = entry?;
-        let name = entry.file_name();
-        let Some(tag) = name
-            .to_str()
-            .and_then(|name| name.strip_prefix(PAYLOAD_STAGE_PREFIX))
-            .and_then(|name| name.strip_suffix(".pending"))
-        else {
-            continue;
-        };
-        if tag.is_empty() || !tag.bytes().all(|byte| byte.is_ascii_alphanumeric()) {
-            continue;
-        }
-        match reclaim_payload_stage(&entry.path(), now) {
-            Ok(true) => removed += 1,
-            Ok(false) => {}
-            // The publisher or another sweeper can settle this name after
-            // enumeration, including before either metadata read or the open.
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error),
-        }
-    }
-    Ok(removed)
-}
-
-fn reclaim_payload_stage(path: &Path, now: std::time::SystemTime) -> io::Result<bool> {
-    let old_enough = |modified| {
-        now.duration_since(modified)
-            .is_ok_and(|age| age >= PAYLOAD_STAGE_GRACE)
-    };
-    let metadata = std::fs::symlink_metadata(path)?;
-    if !metadata.is_file() || !old_enough(metadata.modified()?) {
-        return Ok(false);
-    }
-    let owner = std::fs::File::options().read(true).write(true).open(path)?;
-    match owner.try_lock() {
-        Ok(()) => {}
-        Err(std::fs::TryLockError::WouldBlock) => return Ok(false),
-        Err(error) => return Err(error.into()),
-    }
-    // Recheck after admission; never remove a fresh/replaced pathname based
-    // on the inventory's age. Final CAS objects and legacy anonymous names
-    // are deliberately outside this private staging contract.
-    let current = std::fs::symlink_metadata(path)?;
-    let held = owner.metadata()?;
-    if !current.is_file()
-        || current.len() != held.len()
-        || current.modified()? != held.modified()?
-        || current.created().ok() != held.created().ok()
-        || !old_enough(current.modified()?)
-    {
-        return Ok(false);
-    }
-    std::fs::remove_file(path)?;
-    Ok(true)
-}
-
 fn digest(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))
-}
-
-/// Decide from the canonical item before serializing or scheduling filesystem work.
-pub(crate) fn is_artifact_candidate(item: &RolloutItem) -> bool {
-    match item {
-        RolloutItem::SessionMeta(_) | RolloutItem::ToolManifest(_) | RolloutItem::SessionDiagnostics(_) => true,
-        RolloutItem::SamplingBoundary(boundary) => boundary.timing_checkpoint.is_some(),
-        RolloutItem::ContextReplay { .. } => true,
-        RolloutItem::TurnContext(_) => is_large_validation_context(item),
-        RolloutItem::EventMsg(event) => {
-            is_file_change_record(item)
-                || is_large_turn_diff(item)
-                || matches!(event, EventMsg::TurnComplete(_) | EventMsg::TurnAborted(_))
-        }
-        _ => false,
-    }
-}
-
-
-/// A file-change lifecycle record can carry a large change set either before
-/// execution or after settling its effects.
-pub(crate) fn is_file_change_record(item: &RolloutItem) -> bool {
-    match item {
-        RolloutItem::EventMsg(EventMsg::ItemStarted(event)) => {
-            matches!(&event.item, TurnItem::FileChange(_))
-        }
-        RolloutItem::EventMsg(EventMsg::ItemCompleted(event)) => {
-            matches!(&event.item, TurnItem::FileChange(_))
-        }
-        _ => false,
-    }
-}
-
-/// Keep ordinary diffs inline. Only large bodies warrant an independent durable
-/// object so history metadata scans can skip the bytes. JSON cannot shrink the
-/// UTF-8 string, so this decision needs no serialization pass.
-pub(crate) fn is_large_turn_diff(item: &RolloutItem) -> bool {
-    const MIN_DIFF_BYTES: usize = 256 * 1024;
-    matches!(item, RolloutItem::EventMsg(EventMsg::TurnDiff(event))
-        if event.unified_diff.len() >= MIN_DIFF_BYTES)
-}
-
-/// Only validation-input snapshots make these records large enough for chunking
-/// to pay off. Use their unescaped size as a cheap lower bound.
-pub(crate) fn is_large_validation_context(item: &RolloutItem) -> bool {
-    const MIN_CHECKPOINT_BYTES: usize = 128 * 1024;
-    matches!(item, RolloutItem::TurnContext(context)
-        if context.validation_attempts.iter().fold(0usize, |sum, (selection, revision)| {
-            sum.saturating_add(selection.len()).saturating_add(revision.len())
-        }) >= MIN_CHECKPOINT_BYTES)
 }
 
 /// Artifacts are content-addressed and atomically published before the referencing line.
@@ -480,27 +260,6 @@ pub(crate) fn enroll_replay_reference(path: &Path, line: &str) -> io::Result<()>
     Ok(())
 }
 
-/// A terminal profile is bounded by rows, not bytes. An aggregate diff can
-/// span multiple patch calls. Both can outgrow queue admission while still
-/// fitting in the payload store.
-fn is_spooled_event(event: &EventMsg) -> bool {
-    matches!(
-        event,
-        EventMsg::TurnComplete(_)
-            | EventMsg::TurnAborted(_)
-            | EventMsg::TurnDiff(_)
-    )
-}
-
-/// Records whose complete body may exceed the pending queue's byte budget.
-pub(crate) fn is_spooled_before_admission(item: &RolloutItem) -> bool {
-    matches!(item, RolloutItem::ContextReplay { .. } | RolloutItem::TurnContext(_))
-        || matches!(item, RolloutItem::SessionDiagnostics(_))
-        || matches!(item, RolloutItem::SamplingBoundary(boundary) if boundary.timing_checkpoint.is_some())
-        || is_file_change_record(item)
-        || matches!(item, RolloutItem::EventMsg(event) if is_spooled_event(event))
-}
-
 struct PayloadWriter<W> {
     writer: W,
     bytes: u64,
@@ -628,43 +387,6 @@ fn publish_object(
     // the full barrier path.
     enroll_payload_for_sync(path, destination, pre_synced);
     Ok(())
-}
-
-fn payload_reference(
-    sha256: String,
-    bytes: u64,
-    item_type: serde_json::Value,
-    timestamp: Option<serde_json::Value>,
-    format_version: Option<serde_json::Value>,
-    review: Option<&serde_json::Value>,
-) -> io::Result<Vec<u8>> {
-    let mut reference = serde_json::json!({
-        "timestamp": timestamp, "format_version": format_version,
-        "type": KIND, "payload": {"sha256": sha256, "bytes": bytes}
-    });
-    reference["payload"]["item_type"] = item_type;
-    // A raw JSONL reader can triage a turn without decoding every artifact.
-    // This index is advisory; hydration always verifies the original body.
-    if reference["payload"]["item_type"] == "event_msg"
-        && let Some(review) = review.filter(|value| value["schemaVersion"] == 1)
-    {
-        reference["payload"]["turnReview"] = review.clone();
-        reference["payload"]["reviewSource"] = serde_json::json!(
-            "rollout-payloads/<sha256>.json beside sessions; verify bytes and SHA-256; /payload/timing/measurementEvidence/turnReview"
-        );
-        let mut indexed = serde_json::to_vec(&reference)?;
-        indexed.push(b'\n');
-        if indexed.len() < INLINE_BYTES {
-            return Ok(indexed);
-        }
-        // Never make a reference undiscoverable by bounded readers.
-        if let Some(payload) = reference["payload"].as_object_mut() {
-            payload.remove("turnReview");
-        }
-    }
-    let mut serialized = serde_json::to_vec(&reference)?;
-    serialized.push(b'\n');
-    Ok(serialized)
 }
 
 fn verify_object(path: &Path, bytes: u64, expected: &str) -> io::Result<()> {

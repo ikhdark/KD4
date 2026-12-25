@@ -1,13 +1,13 @@
+//! Reading and strictly validating one config layer file.
+
 use super::resolve_relative_paths_in_config_toml;
 use super::system_paths::managed_config_default_path;
 use crate::ConfigLayerSource;
 use crate::ProfileV2Name;
-use crate::RequirementsLayerEntry;
-use crate::config_requirements::RequirementSource;
 use crate::diagnostics::config_error_from_toml;
 use crate::diagnostics::io_error_from_config_error;
 use crate::state::ConfigLayerEntry;
-use crate::state::LoaderOverrides;
+use crate::loader::options::LoaderOverrides;
 use crate::strict_config::config_error_from_ignored_config_layer_toml_value_fields;
 use codex_file_system::ExecutorFileSystem;
 use codex_utils_absolute_path::AbsolutePathBuf;
@@ -232,52 +232,4 @@ pub(super) async fn load_config_toml_for_required_layer(
         Some((contents, base_dir)) => entry.with_raw_toml(contents, base_dir),
         None => entry,
     })
-}
-
-/// If available, load requirements from the Windows system `requirements.toml`
-/// location as a requirements layer.
-pub async fn load_requirements_toml(
-    fs: &dyn ExecutorFileSystem,
-    requirements_toml_file: &AbsolutePathBuf,
-) -> io::Result<Option<RequirementsLayerEntry>> {
-    let requirements_toml_file_uri = PathUri::from_abs_path(requirements_toml_file);
-    match fs
-        .read_file_text(&requirements_toml_file_uri, /*sandbox*/ None)
-        .await
-    {
-        Ok(contents) => {
-            let requirements_parent = requirements_toml_file.parent().ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!(
-                        "Requirements file {} has no parent directory",
-                        requirements_toml_file.as_ref().display()
-                    ),
-                )
-            })?;
-            let base_dir = AbsolutePathBuf::from_absolute_path(requirements_parent)?;
-            Ok(Some(
-                RequirementsLayerEntry::from_toml(
-                    RequirementSource::SystemRequirementsToml {
-                        file: requirements_toml_file.clone(),
-                    },
-                    contents,
-                )
-                .with_base_dir(base_dir),
-            ))
-        }
-        Err(e) => {
-            if e.kind() != io::ErrorKind::NotFound {
-                Err(io::Error::new(
-                    e.kind(),
-                    format!(
-                        "Failed to read requirements file {}: {e}",
-                        requirements_toml_file.as_path().display(),
-                    ),
-                ))
-            } else {
-                Ok(None)
-            }
-        }
-    }
 }

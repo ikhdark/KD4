@@ -11,10 +11,7 @@ use crate::tools::context::ToolCallSource;
 use crate::tools::context::ToolInvocation;
 use crate::tools::context::ToolPayload;
 use crate::tools::context::boxed_tool_output;
-use crate::tools::handlers::parse_arguments;
-use spec::ITEM_LANGUAGES;
 use spec::READ_TOOL_OUTPUT_MAX_BYTES;
-use spec::READ_TOOL_OUTPUT_MAX_SELECTORS;
 use spec::READ_TOOL_OUTPUT_SCRIPT_MAX_BYTES;
 use spec::READ_TOOL_OUTPUT_TOOL_NAME;
 use spec::create_read_tool_output_tool;
@@ -28,19 +25,20 @@ use codex_tool_artifacts::ToolOutputSelectorStatus;
 use codex_tools::JsonToolOutput;
 use codex_tools::ToolName;
 use codex_tools::ToolSpec;
-use serde::Deserialize;
-use serde_json::Value;
 use sha2::Digest;
 use sha2::Sha256;
 
+mod arguments;
+mod attempt;
 mod delivery;
 mod ownership;
+mod recovery_result;
 pub(crate) mod spec;
 
-use delivery::ReadToolOutputToolOutput;
+use crate::tools::handlers::read_tool_output::recovery_result::ReadToolOutputToolOutput;
 use delivery::drain_recovery_snapshot_for_delivery;
-use delivery::exact_code_mode_recovery_receipt;
-use delivery::recovery_tool_output;
+use crate::tools::handlers::read_tool_output::recovery_result::exact_code_mode_recovery_receipt;
+use crate::tools::handlers::read_tool_output::recovery_result::recovery_tool_output;
 use delivery::snapshot_envelope;
 
 use ownership::audit_evidence_handle;
@@ -48,7 +46,6 @@ use ownership::missing_artifact_error;
 pub(crate) use ownership::route_audit_to_readable_owner;
 pub(super) use ownership::thread_confined_artifact_error;
 
-const DEFAULT_LINE_COUNT: usize = 200;
 // A nested result is serialized into a code-mode cell and then into the outer
 // exec result. Reserve enough space for that outer envelope so a fitting exact
 // recovery cannot be recursively truncated into another artifact.
@@ -59,21 +56,20 @@ const CODE_MODE_RECOVERY_TOKEN_CEILING: usize =
 
 pub(crate) use codex_tool_artifacts::recovery::DrainedRecoveryTransaction;
 use codex_tool_artifacts::recovery::recovery_call_succeeded;
+pub(crate) use arguments::file_only_selector_hint;
+pub(super) use crate::tools::handlers::refusals::settled_recovery_failure;
+use arguments::ReadToolOutputArgs;
+use arguments::parse_read_tool_output_args;
+use arguments::resolved_max_bytes;
+use arguments::resolved_selectors;
+use attempt::ObservedSelection;
+use attempt::RecoveryAttemptObservation;
+use attempt::RecoveryPhase;
+use attempt::RecoverySettlement;
+use attempt::record_recovery_metrics;
 
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ReadToolOutputArgs {
-    artifact_id: String,
-    source_thread_id: Option<codex_protocol::ThreadId>,
-    #[serde(default)]
-    audit_only: bool,
-    #[serde(default)]
-    selectors: Option<Vec<ToolOutputSelector>>,
-    #[serde(default)]
-    max_bytes: Option<usize>,
-    #[serde(default)]
-    cell_recovery: bool,
-}
+// Child modules log under this module's path, so existing log filters keep matching.
+const LOG_TARGET: &str = module_path!();
 
 pub struct ReadToolOutputHandler;
 
@@ -104,127 +100,6 @@ impl CoreToolRuntime for ReadToolOutputHandler {
 
     fn terminal_failure_reuse(&self) -> crate::tools::registry::TerminalFailureReuse {
         crate::tools::registry::TerminalFailureReuse::RequestRevisionAndJsonSyntax
-    }
-}
-
-enum RecoveryPhase {
-    Arguments,
-    Authorization,
-    MetadataAudit,
-    Selectors,
-    CommandSelection,
-    CommandDelivery,
-    SnapshotLoad,
-    Selection,
-    Delivery,
-}
-
-enum RecoverySettlement {
-    Abandoned,
-    Returned,
-    Failed,
-}
-
-#[derive(Clone, Copy, Default)]
-struct ObservedSelection {
-    successful: bool,
-    complete: bool,
-    retained_artifact_complete: bool,
-}
-
-struct RecoveryAttemptObservation<'a> {
-    timing: &'a codex_turn_timing::turn_timing::TurnTimingState,
-    thread_id: &'a codex_protocol::ThreadId,
-    turn_id: &'a str,
-    call_id: &'a str,
-    source_thread_id: codex_protocol::ThreadId,
-    artifact_id: String,
-    started: std::time::Instant,
-    phase: RecoveryPhase,
-    settlement: RecoverySettlement,
-    audit_only: bool,
-    source: &'a ToolCallSource,
-    selection: Option<ObservedSelection>,
-    requested_selectors: serde_json::Value,
-    prior_evidence: serde_json::Value,
-    selected_identity: serde_json::Value,
-    native_response_bytes: Option<u64>,
-}
-
-impl Drop for RecoveryAttemptObservation<'_> {
-    fn drop(&mut self) {
-        let ended = std::time::Instant::now();
-        let phase = match self.phase {
-            RecoveryPhase::Arguments => "arguments",
-            RecoveryPhase::Authorization => "authorization",
-            RecoveryPhase::MetadataAudit => "metadata_audit",
-            RecoveryPhase::Selectors => "selectors",
-            RecoveryPhase::CommandSelection => "command_selection",
-            RecoveryPhase::CommandDelivery => "command_delivery",
-            RecoveryPhase::SnapshotLoad => "snapshot_load",
-            RecoveryPhase::Selection => "selection",
-            RecoveryPhase::Delivery => "delivery",
-        };
-        // Completion describes returning an output, not selection success.
-        let (settlement, completed) = match self.settlement {
-            RecoverySettlement::Abandoned => ("abandoned", false),
-            RecoverySettlement::Returned => ("returned", true),
-            RecoverySettlement::Failed => ("failed", false),
-        };
-        let delivery_scope = match self.source {
-            ToolCallSource::Direct => "direct",
-            ToolCallSource::CodeMode { .. } => "code_mode",
-        };
-        let selection = self.selection.unwrap_or_default();
-        if !self.audit_only {
-            self.timing.record_artifact_recovery(self.call_id, self.started, ended, serde_json::json!({
-                "artifact_id":self.artifact_id, "source_thread_id":self.source_thread_id,
-                "phase":phase, "completed":completed, "settlement":settlement,
-                "selection_observed":self.selection.is_some(),
-                "selection_successful":selection.successful,
-                "selection_complete":selection.complete,
-                "retained_artifact_complete":selection.retained_artifact_complete,
-                "delivery_scope":delivery_scope, "model_delivery_verified":false,
-                "requested_selectors":self.requested_selectors,
-                "prior_evidence":self.prior_evidence,
-                "selected_identity":self.selected_identity,
-                "native_response_bytes":self.native_response_bytes,
-                "response_scope":"final native selection JSON including inspection metadata, before model projection; not model-visible tokens",
-            }));
-        }
-        tracing::info!(event.name = "codex.tool_output_recovery.attempt_finished",
-            thread_id = %self.thread_id, turn_id = self.turn_id, call_id = self.call_id,
-            source_thread_id = %self.source_thread_id, artifact_id = self.artifact_id.as_str(),
-            phase = phase, completed = completed, settlement = settlement,
-            delivery_scope = delivery_scope,
-            selection_observed = self.selection.is_some(),
-            selection_successful = selection.successful,
-            selection_complete = selection.complete,
-            retained_artifact_complete = selection.retained_artifact_complete,
-            model_delivery_verified = false,
-            requested_selectors_json = %self.requested_selectors,
-            prior_evidence_json = %self.prior_evidence,
-            native_response_bytes = self.native_response_bytes,
-            elapsed_us = u64::try_from(self.started.elapsed().as_micros()).unwrap_or(u64::MAX),
-            elapsed_ms = u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX),
-            "output recovery attempt settled (including failed and abandoned attempts)");
-        if let Some(metrics) = codex_otel::global() {
-            let _ = metrics.counter("codex.tool_output_recovery.attempt", 1,
-                &[("phase", phase), ("completed", if completed { "true" } else { "false" })]);
-        }
-    }
-}
-
-// This handler only observes retained bytes. Settled legacy read failures do
-// not leave user mutations to reconcile; preserve any explicit owner contract.
-pub(super) fn settled_recovery_failure(error: FunctionCallError) -> FunctionCallError {
-    match error {
-        FunctionCallError::RespondToModel(message) => FunctionCallError::structured(
-            codex_protocol::tool_failure::ToolFailure::no_effects(
-                codex_protocol::tool_failure::ToolFailureCode::Failed, message,
-            ).with_completed_execution(),
-        ),
-        other => other,
     }
 }
 
@@ -667,100 +542,3 @@ fn allow_cell_recovery(invocation: &ToolInvocation, args: &ReadToolOutputArgs, o
         invocation.session.services.code_mode_service.raise_output_budget(cell_id, tokens);
     }
 }
-
-fn record_recovery_metrics(invocation: &ToolInvocation) {
-    let in_cell = matches!(&invocation.source, ToolCallSource::CodeMode { .. });
-    invocation
-        .step_context
-        .turn
-        .turn_timing_state
-        .record_tool_output_recovery(in_cell, /*retruncation_count*/ 0);
-    if let ToolCallSource::CodeMode { cell_id, .. } = &invocation.source {
-        invocation
-            .session
-            .services
-            .code_mode_service
-            .record_packet_tool_output_recovery(cell_id);
-    }
-}
-
-fn parse_read_tool_output_args(arguments: &str) -> Result<ReadToolOutputArgs, FunctionCallError> {
-    parse_arguments(arguments).map_err(|err| match err {
-        FunctionCallError::Structured(mut failure) => {
-            let detail = failure
-                .message
-                .strip_prefix("failed to parse function arguments: ")
-                .unwrap_or(&failure.message);
-            let detail = file_only_selector_hint(arguments).unwrap_or_else(|| detail.to_string());
-            failure.message = format!(
-                "failed to parse read_tool_output arguments: {detail}. Consult the advertised read_tool_output schema."
-            );
-            FunctionCallError::Structured(failure)
-        }
-        err => err,
-    })
-}
-
-/// Shared by the handler and code-mode argument preflight, which otherwise
-/// reports only the schema's accepted selector kinds.
-pub(crate) fn file_only_selector_hint(arguments: &str) -> Option<String> {
-    file_only_selector_kind(arguments).map(|kind| format!(
-        concat!(
-            "`{kind}` selectors are read_file-only; ",
-            "snapshots take bytes, lines, tail, section, json_pointer, structured or search selectors. ",
-            "On a {ITEM_LANGUAGES}, Markdown or TOML snapshot saved with structure, select {{\"kind\":\"section\",\"id\":\"outline\"}} for item IDs, then {{\"kind\":\"section\",\"id\":\"<item id>\"}}; ",
-            "otherwise search or select lines here, or use read_file on the current file",
-        ),
-        kind = kind,
-        ITEM_LANGUAGES = ITEM_LANGUAGES,
-    ))
-}
-
-/// read_file resolves names and lines through its outline parser, which needs
-/// the file path; a snapshot retains only that parser's section IDs. Name the
-/// equivalent section selector instead of an unknown-variant error.
-fn file_only_selector_kind(arguments: &str) -> Option<&'static str> {
-    let arguments: Value = serde_json::from_str(arguments).ok()?;
-    arguments["selectors"]
-        .as_array()?
-        .iter()
-        .find_map(|selector| match selector["kind"].as_str()? {
-            "symbol" => Some("symbol"),
-            "enclosing" => Some("enclosing"),
-            _ => None,
-        })
-}
-
-fn resolved_selectors(
-    args: &ReadToolOutputArgs,
-) -> Result<Vec<ToolOutputSelector>, FunctionCallError> {
-    if let Some(selectors) = &args.selectors {
-        if selectors.is_empty() {
-            return Err(FunctionCallError::RespondToModel(
-                "selectors must contain at least one selector".to_string(),
-            ));
-        }
-        if selectors.len() > READ_TOOL_OUTPUT_MAX_SELECTORS {
-            return Err(FunctionCallError::RespondToModel(format!(
-                "selectors may contain at most {READ_TOOL_OUTPUT_MAX_SELECTORS} entries"
-            )));
-        }
-        return Ok(selectors.clone());
-    }
-    Ok(vec![ToolOutputSelector::Lines {
-        start: 1,
-        end: DEFAULT_LINE_COUNT,
-    }])
-}
-
-fn resolved_max_bytes(max_bytes: Option<usize>, code_mode: bool) -> Result<usize, FunctionCallError> {
-    let limit = if code_mode { READ_TOOL_OUTPUT_SCRIPT_MAX_BYTES } else { READ_TOOL_OUTPUT_MAX_BYTES };
-    match max_bytes {
-        Some(0) => Err(FunctionCallError::RespondToModel(format!(
-            "max_bytes must be between 1 and {READ_TOOL_OUTPUT_MAX_BYTES}"
-        ))),
-        Some(bytes) => Ok(bytes.min(limit)),
-        None => Ok(limit),
-    }
-}
-

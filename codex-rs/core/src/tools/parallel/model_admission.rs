@@ -6,17 +6,17 @@ use crate::agent::task_capabilities::TypedToolClass;
 use crate::scoped_workspace_gate::WORKSPACE_GATE_CALL;
 use crate::session::turn_execution::AuthoritativeWaitDisposition;
 use crate::scoped_workspace_gate::WorkspaceGateCall;
-use crate::tools::context::RequiredToolTerminal;
+use crate::tools::parallel::required_terminal::RequiredToolTerminal;
 use crate::tools::router::ToolCall;
 
 use super::*;
-use super::completion::required_tool_terminal;
-use super::completion::reused_failure_diagnosis;
+use crate::tools::parallel::required_terminal::required_tool_terminal;
+use crate::tools::parallel::repeat_suppression::reused_failure_diagnosis;
 use super::completion::settles_interrupted_tool_call;
 use super::timing::ToolCallTimingGuard;
 use super::timing::tool_dispatch_outcome;
-use super::workspace_evidence::classify_workspace_call_at_admission_with_scope;
-use super::workspace_evidence::refreshes_native_command_dependencies;
+use crate::tools::parallel::workspace_classification::classify_workspace_call_at_admission_with_scope;
+use crate::tools::parallel::workspace_classification::refreshes_native_command_dependencies;
 
 impl ToolCallRuntime {
     /// Reuse must not bypass either phase of a configured tool hook.

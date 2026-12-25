@@ -4,7 +4,11 @@ use std::collections::BTreeSet;
 
 use serde_json::{Value, json};
 
-use super::{Capture, LIMIT, NANOS_PER_MILLISECOND, REQUEST_ANNOTATION_FIELDS, TurnTimingState, text};
+use super::Capture;
+use super::LIMIT;
+use super::NANOS_PER_MILLISECOND;
+use super::TurnTimingState;
+use super::text;
 use super::RecoveryOutcome;
 use crate::turn_timing::labels::{Necessity, WorkKind};
 
@@ -229,3 +233,11 @@ impl TurnTimingState {
         }
     }
 }
+
+// These are caller assertions, including the referenced duplicate-work inputs.
+// Prompt-context provenance and selector bookkeeping are not.
+pub(super) const REQUEST_ANNOTATION_FIELDS: &[&str] = &[
+    "workKind", "revision", "unnecessary", "necessityEvidenceRef", "operationId",
+    "duplicateOf", "modelTimeAttribution", "effectiveInputSha256", "workspaceStateSha256",
+    "configurationSha256", "duplicateEvidenceRef",
+];

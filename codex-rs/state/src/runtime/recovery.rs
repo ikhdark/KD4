@@ -5,120 +5,21 @@
 //! moves only that database file and its sidecars into a backup folder so the
 //! other databases keep their data.
 
-use std::borrow::Cow;
+mod initialization_lock;
+mod sqlite_errors;
+
 use std::path::Path;
 use std::path::PathBuf;
-use std::time::Duration;
+pub use sqlite_errors::is_sqlite_corruption_error;
+pub use sqlite_errors::runtime_db_path_for_corruption_error;
+pub use sqlite_errors::sqlite_error_detail_is_corruption;
+pub use sqlite_errors::sqlite_error_detail_is_lock;
+pub(crate) use sqlite_errors::RuntimeDbInitError;
+pub(super) use initialization_lock::lock_runtime_initialization;
+use initialization_lock::lock_initializer_file;
+use initialization_lock::lock_initializers;
 
 const BACKUP_DIR_NAME: &str = "db-backups";
-const INITIALIZATION_LOCK_RETRY_INTERVAL: Duration = Duration::from_millis(50);
-
-/// Initializers and quarantine operations use per-database locks in the SQLite
-/// home. Hold the former cache-scoped lock as well when available, so existing
-/// launchers with the same cache keep coordinating during upgrades.
-pub(super) async fn lock_runtime_initialization(
-    home: &Path,
-    database: Option<&Path>,
-) -> std::io::Result<Vec<std::fs::File>> {
-    // No database can be opened until the home is a directory. In particular,
-    // normal startup never moves a file obstructing the home.
-    tokio::fs::create_dir_all(home).await?;
-    lock_initializers(home, database, true).await
-}
-
-async fn lock_initializers(
-    home: &Path,
-    database: Option<&Path>,
-    shared_home: bool,
-) -> std::io::Result<Vec<std::fs::File>> {
-    let database = database.map(file_name).transpose()?.map(ToOwned::to_owned);
-    let home = home.to_path_buf();
-    let paths = tokio::task::spawn_blocking(move || {
-        let home = initialization_home_identity(&home)?;
-        let mut names = super::runtime_db_paths(&home)
-            .into_iter()
-            .map(|db| file_name(&db.path).map(ToOwned::to_owned))
-            .collect::<std::io::Result<Vec<_>>>()?;
-        if let Some(database) = database
-            && names.contains(&database)
-        {
-            names.retain(|name| *name == database);
-        }
-        names.sort();
-        for name in &mut names {
-            name.push(".initialize.lock");
-        }
-        let mut paths = Vec::new();
-        if let Some(legacy) = initialization_lock_directory(&home) {
-            std::fs::create_dir_all(&legacy)?;
-            paths.extend(names.iter().map(|name| legacy.join(name)));
-        }
-        if shared_home {
-            let shared = home.join(".sqlite-initialization-v1");
-            std::fs::create_dir_all(&shared)?;
-            paths.extend(names.iter().map(|name| shared.join(name)));
-        }
-        Ok::<_, std::io::Error>(paths)
-    })
-    .await
-    .map_err(std::io::Error::other)??;
-
-    let mut owners = Vec::with_capacity(paths.len());
-    for path in paths {
-        owners.push(lock_initializer_file(path).await?);
-    }
-    Ok(owners)
-}
-
-async fn lock_initializer_file(path: PathBuf) -> std::io::Result<std::fs::File> {
-    let file = tokio::task::spawn_blocking(move || {
-        std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(path)
-    })
-    .await
-    .map_err(std::io::Error::other)??;
-    // Keep lock contention in the cancellable future, rather than blocking a
-    // Tokio shutdown on a native blocking lock.
-    loop {
-        match file.try_lock() {
-            Ok(()) => return Ok(file),
-            Err(std::fs::TryLockError::WouldBlock) => {
-                tokio::time::sleep(INITIALIZATION_LOCK_RETRY_INTERVAL).await;
-            }
-            Err(std::fs::TryLockError::Error(err)) => return Err(err),
-        }
-    }
-}
-
-fn initialization_home_identity(home: &Path) -> std::io::Result<PathBuf> {
-    let mut ancestor = std::path::absolute(home)?;
-    let mut missing = Vec::new();
-    loop {
-        match std::fs::canonicalize(&ancestor) {
-            Ok(mut canonical) => {
-                for component in missing.into_iter().rev() { canonical.push(component); }
-                return Ok(canonical);
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                missing.push(ancestor.file_name().ok_or_else(|| std::io::Error::other("SQLite home has no stable identity"))?.to_os_string());
-                ancestor = ancestor.parent().ok_or_else(|| std::io::Error::other("SQLite home has no existing ancestor"))?.to_path_buf();
-            }
-            Err(err) => return Err(err),
-        }
-    }
-}
-
-fn initialization_lock_directory(home: &Path) -> Option<PathBuf> {
-    use sha2::Digest;
-    let key = sha2::Sha256::digest(home.as_os_str().as_encoded_bytes()).iter()
-        .map(|byte| format!("{byte:02x}")).collect::<String>();
-    dirs::cache_dir().map(|cache| cache.join("codex").join("sqlite-initialization-v1").join(key))
-}
-
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RuntimeDbBackup {
@@ -159,53 +60,6 @@ fn partial_backup_error(source: std::io::Error, backups: Vec<RuntimeDbBackup>) -
     std::io::Error::new(source.kind(), PartialBackupError { source, backups })
 }
 
-#[derive(Debug)]
-pub(crate) struct RuntimeDbInitError {
-    label: &'static str,
-    operation: &'static str,
-    path: PathBuf,
-    source: anyhow::Error,
-}
-
-impl RuntimeDbInitError {
-    pub(crate) fn new(
-        label: &'static str,
-        operation: &'static str,
-        path: &Path,
-        source: anyhow::Error,
-    ) -> Self {
-        Self {
-            label,
-            operation,
-            path: path.to_path_buf(),
-            source,
-        }
-    }
-
-    fn path(&self) -> &Path {
-        self.path.as_path()
-    }
-}
-
-impl std::fmt::Display for RuntimeDbInitError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "failed to {} {} at {}: {}",
-            self.operation,
-            self.label,
-            self.path.display(),
-            self.source
-        )
-    }
-}
-
-impl std::error::Error for RuntimeDbInitError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        Some(self.source.as_ref())
-    }
-}
-
 /// An obstructing file can't contain the normal lock directory. Use a lock in
 /// its backup directory (which recovery already needs to create) and recheck
 /// the obstruction under that lock. No database can be open at the file.
@@ -237,56 +91,6 @@ pub(super) async fn repair_obstructed_sqlite_home(
     })
     .await
     .map_err(std::io::Error::other)?
-}
-
-pub fn runtime_db_path_for_corruption_error(err: &anyhow::Error) -> Option<PathBuf> {
-    if !is_sqlite_corruption_error(err) {
-        return None;
-    }
-    err.chain()
-        .find_map(|source| source.downcast_ref::<RuntimeDbInitError>())
-        .map(|err| err.path().to_path_buf())
-}
-
-pub fn is_sqlite_corruption_error(err: &anyhow::Error) -> bool {
-    err.chain().any(sqlite_error_source_is_corruption)
-}
-
-fn sqlite_error_source_is_corruption(source: &(dyn std::error::Error + 'static)) -> bool {
-    let Some(err) = source.downcast_ref::<sqlx::Error>() else {
-        return false;
-    };
-    let sqlx::Error::Database(database_error) = err else {
-        return false;
-    };
-    sqlite_error_detail_is_corruption(database_error.message())
-        || database_error
-            .code()
-            .is_some_and(sqlite_database_code_is_corruption)
-}
-
-fn sqlite_database_code_is_corruption(code: Cow<'_, str>) -> bool {
-    matches!(
-        code.as_ref().to_ascii_lowercase().as_str(),
-        "11" | "26" | "sqlite_corrupt" | "sqlite_notadb"
-    )
-}
-
-pub fn sqlite_error_detail_is_corruption(detail: &str) -> bool {
-    let detail = detail.to_ascii_lowercase();
-    detail.contains("database disk image is malformed")
-        || detail.contains("database schema is malformed")
-        || detail.contains("database is corrupt")
-        || detail.contains("file is not a database")
-        || detail.contains("sqlite_corrupt")
-        || detail.contains("sqlite_notadb")
-        || detail.contains("(code: 11)")
-        || detail.contains("(code: 26)")
-}
-
-pub fn sqlite_error_detail_is_lock(detail: &str) -> bool {
-    let detail = detail.to_ascii_lowercase();
-    detail.contains("database is locked") || detail.contains("database is busy")
 }
 
 pub(super) async fn backup_runtime_db_files(db_path: &Path) -> std::io::Result<Vec<RuntimeDbBackup>> {
@@ -461,4 +265,3 @@ fn file_name(path: &Path) -> std::io::Result<&std::ffi::OsStr> {
         ))
     })
 }
-

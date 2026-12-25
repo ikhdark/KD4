@@ -68,7 +68,7 @@ use std::fmt;
 
 use codex_protocol::protocol::HookEventName;
 
-use crate::events::common::trimmed_non_empty;
+use crate::events::run_entries::trimmed_non_empty;
 use crate::events::permission_request::PermissionRequestDecision;
 use crate::schema::BlockDecisionWire;
 use crate::schema::HookEventNameWire;

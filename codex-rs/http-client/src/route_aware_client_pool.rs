@@ -1,23 +1,14 @@
+//! Selecting a route per hop and sending through the pooled client.
+
 use std::fmt;
 use std::future::Future;
-use std::io;
-use std::sync::Arc;
 use std::time::Duration;
 
-use bytes::Bytes;
-use futures::TryStream;
-use http::HeaderMap;
-use http::HeaderName;
-use http::HeaderValue;
 use http::Method;
-use http::StatusCode;
-use http::header::CONTENT_TYPE;
 use http::header::PROXY_AUTHORIZATION;
 use reqwest::IntoUrl;
-use serde::Serialize;
 use tokio::time::Instant;
 
-use crate::BuildRouteAwareHttpClientError;
 use crate::ClientRouteClass;
 use crate::HttpClientBuilder;
 use crate::HttpClientFactory;
@@ -28,8 +19,14 @@ use crate::route_aware_redirect::PreparedRedirect;
 use crate::route_aware_redirect::apply_redirect_headers;
 
 mod cache;
+mod request_builder;
+mod request_error;
 
 pub(crate) use cache::RouteClientCache;
+pub use request_builder::RouteAwareRequestBuilder;
+pub use request_error::RouteAwareClientPoolError;
+pub use request_error::RouteAwareRequestError;
+use request_builder::RedirectFilter;
 
 /// Reuses transport clients by resolved route while selecting a route for every request URL.
 ///
@@ -72,319 +69,6 @@ impl fmt::Debug for RouteAwareClientPool {
             .field("http_client_factory", &self.http_client_factory)
             .field("route_class", &self.route_class)
             .finish_non_exhaustive()
-    }
-}
-
-/// Error returned when selecting a route or constructing its pooled HTTP client.
-#[derive(Debug, thiserror::Error)]
-pub enum RouteAwareClientPoolError {
-    #[error("failed to resolve the outbound proxy route: {0}")]
-    Resolve(#[source] io::Error),
-    #[error(transparent)]
-    Build(#[from] BuildRouteAwareHttpClientError),
-    #[error("route-aware HTTP client build task failed: {0}")]
-    BuildTask(#[source] tokio::task::JoinError),
-}
-
-/// Error returned while building, routing, or sending a route-aware request.
-#[derive(Debug, thiserror::Error)]
-pub enum RouteAwareRequestError {
-    #[error(transparent)]
-    Request(#[from] reqwest::Error),
-    #[error(transparent)]
-    Route(#[from] RouteAwareClientPoolError),
-    #[error("failed to build route-aware request: {0}")]
-    Build(String),
-    #[error("redirect target uses unsupported URL scheme: {0}")]
-    UnsupportedRedirectScheme(String),
-    #[error("redirect target refused by the request's redirect filter")]
-    RedirectRefused,
-    #[error("too many redirects")]
-    TooManyRedirects,
-    #[error("route-aware request timed out")]
-    Timeout,
-}
-
-impl RouteAwareRequestError {
-    pub(crate) fn from_proxy_resolution(error: io::Error) -> Self {
-        if error.kind() == io::ErrorKind::TimedOut {
-            Self::Timeout
-        } else {
-            RouteAwareClientPoolError::Resolve(error).into()
-        }
-    }
-
-    /// Bounded diagnostic category, never containing URLs, credentials, paths or resolver text.
-    pub fn safe_category(&self) -> &'static str {
-        match self {
-            Self::Route(RouteAwareClientPoolError::Resolve(_)) => "route_resolution",
-            Self::Route(RouteAwareClientPoolError::Build(
-                BuildRouteAwareHttpClientError::CustomCa(_),
-            )) => "local_ca_configuration",
-            Self::Route(RouteAwareClientPoolError::Build(
-                BuildRouteAwareHttpClientError::InvalidProxyConfig { .. },
-            )) => "local_proxy_configuration",
-            Self::Route(RouteAwareClientPoolError::BuildTask(_)) => "local_client_construction",
-            Self::Build(_) => "request_validation",
-            Self::UnsupportedRedirectScheme(_) | Self::RedirectRefused | Self::TooManyRedirects => {
-                "redirect_policy"
-            }
-            Self::Timeout => "deadline",
-            Self::Request(error) if error.is_timeout() => "deadline",
-            Self::Request(error) if error.is_connect() => "connection",
-            Self::Request(_) => "request_unknown",
-        }
-    }
-
-    pub fn status(&self) -> Option<StatusCode> {
-        match self {
-            Self::Request(error) => error.status(),
-            Self::Route(_)
-            | Self::Build(_)
-            | Self::UnsupportedRedirectScheme(_)
-            | Self::RedirectRefused
-            | Self::TooManyRedirects
-            | Self::Timeout => None,
-        }
-    }
-
-    pub fn is_builder(&self) -> bool {
-        matches!(self, Self::Build(_)) || matches!(self, Self::Request(error) if error.is_builder())
-    }
-
-    pub fn is_timeout(&self) -> bool {
-        matches!(self, Self::Timeout) || matches!(self, Self::Request(error) if error.is_timeout())
-    }
-
-    pub fn is_connect(&self) -> bool {
-        matches!(self, Self::Request(error) if error.is_connect())
-    }
-
-    pub fn is_body(&self) -> bool {
-        matches!(self, Self::Request(error) if error.is_body())
-    }
-
-    pub fn is_request(&self) -> bool {
-        matches!(self, Self::Request(error) if error.is_request())
-    }
-
-    /// Removes a request URL from the underlying transport error before it is logged or returned.
-    ///
-    /// Use this for requests whose URL can contain credentials, such as signed blob uploads.
-    pub fn without_url(self) -> Self {
-        match self {
-            Self::Request(error) => Self::Request(error.without_url()),
-            other => other,
-        }
-    }
-}
-
-#[must_use = "requests are not sent unless `send` is awaited"]
-pub struct RouteAwareRequestBuilder {
-    pool: RouteAwareClientPool,
-    request: Result<reqwest::Request, RouteAwareRequestError>,
-    redirect_filter: Option<RedirectFilter>,
-    deadline: Option<Instant>,
-}
-
-type RedirectFilter = Arc<dyn Fn(&reqwest::Url) -> bool + Send + Sync>;
-
-impl fmt::Debug for RouteAwareRequestBuilder {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let request = self.request.as_ref().ok();
-        formatter
-            .debug_struct("RouteAwareRequestBuilder")
-            .field("pool", &self.pool)
-            .field("method", &request.map(reqwest::Request::method))
-            .field("url", &request.map(|_| "<redacted>"))
-            .finish_non_exhaustive()
-    }
-}
-
-impl RouteAwareRequestBuilder {
-    fn new<U>(pool: RouteAwareClientPool, method: Method, url: U) -> Self
-    where
-        U: IntoUrl,
-    {
-        let request = url
-            .into_url()
-            .map_err(RouteAwareRequestError::Request)
-            .and_then(|url| {
-                validate_request_url(&url)?;
-                Ok(reqwest::Request::new(method, url))
-            });
-        Self {
-            pool,
-            request,
-            redirect_filter: None,
-            deadline: None,
-        }
-    }
-
-    /// Restricts the redirect targets this request may follow.
-    ///
-    /// The filter runs for every redirect hop the pool would follow, after the pool's own
-    /// `http`/`https` check and before that hop is routed or sent. A refused target fails the
-    /// request with [`RouteAwareRequestError::RedirectRefused`], so nothing (including a signed
-    /// path or query) is sent to it. Requests without a filter, and pools that do not follow
-    /// redirects, are unaffected.
-    pub fn redirect_filter<F>(mut self, allow: F) -> Self
-    where
-        F: Fn(&reqwest::Url) -> bool + Send + Sync + 'static,
-    {
-        self.redirect_filter = Some(Arc::new(allow));
-        self
-    }
-
-    pub fn headers(mut self, headers: HeaderMap) -> Self {
-        if let Ok(request) = &mut self.request {
-            request.headers_mut().extend(headers);
-        }
-        self
-    }
-
-    pub fn header<K, V>(mut self, key: K, value: V) -> Self
-    where
-        HeaderName: TryFrom<K>,
-        <HeaderName as TryFrom<K>>::Error: Into<http::Error>,
-        HeaderValue: TryFrom<V>,
-        <HeaderValue as TryFrom<V>>::Error: Into<http::Error>,
-    {
-        if let Ok(request) = &mut self.request {
-            let header = HeaderName::try_from(key)
-                .map_err(Into::into)
-                .and_then(|key| {
-                    HeaderValue::try_from(value)
-                        .map(|value| (key, value))
-                        .map_err(Into::into)
-                });
-            match header {
-                Ok((key, value)) => {
-                    request.headers_mut().append(key, value);
-                }
-                Err(error) => {
-                    self.request = Err(RouteAwareRequestError::Build(error.to_string()));
-                }
-            }
-        }
-        self
-    }
-
-    pub fn bearer_auth(mut self, token: impl std::fmt::Display) -> Self {
-        if let Ok(request) = &mut self.request {
-            match HeaderValue::from_str(&format!("Bearer {token}")) {
-                Ok(mut value) => {
-                    value.set_sensitive(true);
-                    request.headers_mut().append(http::header::AUTHORIZATION, value);
-                }
-                Err(error) => self.request = Err(RouteAwareRequestError::Build(error.to_string())),
-            }
-        }
-        self
-    }
-
-    /// Sets a timeout for the request as a whole.
-    ///
-    /// The budget starts before outbound-route resolution and covers selecting or constructing a
-    /// pooled client, establishing a connection, sending the request, and awaiting the response.
-    /// Use [`HttpClientBuilder::connect_timeout`] when only connection establishment should be
-    /// bounded.
-    pub fn timeout(mut self, timeout: Duration) -> Self {
-        if let Ok(request) = &mut self.request {
-            *request.timeout_mut() = Some(timeout);
-        }
-        self
-    }
-
-    /// Caps this send at a caller-owned absolute cutoff, including route lookup,
-    /// redirects, and transport polling. A shorter relative timeout still applies.
-    pub fn deadline(mut self, deadline: Instant) -> Self {
-        self.deadline = Some(deadline);
-        self
-    }
-
-    pub fn json<T>(mut self, value: &T) -> Self
-    where
-        T: ?Sized + Serialize,
-    {
-        if let Ok(request) = &mut self.request {
-            match serde_json::to_vec(value) {
-                Ok(body) => {
-                    if !request.headers().contains_key(CONTENT_TYPE) {
-                        request
-                            .headers_mut()
-                            .insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
-                    }
-                    *request.body_mut() = Some(body.into());
-                }
-                Err(error) => {
-                    self.request = Err(RouteAwareRequestError::Build(error.to_string()));
-                }
-            }
-        }
-        self
-    }
-
-    /// Appends URL query pairs to the request.
-    pub fn query<K, V>(mut self, query: &[(K, V)]) -> Self
-    where
-        K: AsRef<str>,
-        V: ToString,
-    {
-        if let Ok(request) = &mut self.request {
-            let mut pairs = request.url_mut().query_pairs_mut();
-            for (key, value) in query {
-                pairs.append_pair(key.as_ref(), &value.to_string());
-            }
-        }
-        self
-    }
-
-    pub fn body<B>(mut self, body: B) -> Self
-    where
-        B: Into<reqwest::Body>,
-    {
-        if let Ok(request) = &mut self.request {
-            *request.body_mut() = Some(body.into());
-        }
-        self
-    }
-
-    /// Sets a streaming request body without exposing the underlying HTTP implementation.
-    pub fn body_stream<S>(mut self, stream: S) -> Self
-    where
-        S: TryStream + Send + 'static,
-        S::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
-        Bytes: From<S::Ok>,
-    {
-        if let Ok(request) = &mut self.request {
-            *request.body_mut() = Some(reqwest::Body::wrap_stream(stream));
-        }
-        self
-    }
-
-    pub async fn send(self) -> Result<reqwest::Response, RouteAwareRequestError> {
-        let result = self.send_tracking_initial_connect(None, &mut false).await;
-        if result.is_ok() {
-            crate::transport::record_headers_received();
-        }
-        result
-    }
-
-    pub(crate) async fn send_tracking_initial_connect(
-        self,
-        header_deadline: Option<Instant>,
-        initial_request_not_sent: &mut bool,
-    ) -> Result<reqwest::Response, RouteAwareRequestError> {
-        self.pool
-            .send(
-                self.request?,
-                self.redirect_filter,
-                self.deadline,
-                header_deadline,
-                initial_request_not_sent,
-            )
-            .await
     }
 }
 

@@ -1,8 +1,14 @@
+//! The connection owner: state, the run loop, one connection's workers, retiring the transport generation.
+
 mod connect;
 mod decode;
 mod ingress;
+mod observation;
+mod preference;
 mod reader;
+mod reconnect;
 mod replay;
+mod status;
 mod writer;
 
 use self::connect::ConnectOutcome;
@@ -15,22 +21,16 @@ use super::RemoteControlLifecycle;
 use super::RemoteControlPairingPersistenceKey;
 use super::RemoteControlPolicyDecision;
 use super::desired_state::RemoteControlDesiredState;
-use super::desired_state::desired_state_from_persisted_enrollment;
 use super::diagnostic_remote_control_url;
 use super::protocol::ClientId;
 use super::protocol::RemoteControlTarget;
 use super::protocol::StreamId;
-use super::publish_status_change;
-use super::remote_control_status_with_connection_status;
 use super::segment::ClientSegmentReassembler;
 use crate::transport::ControlReserveSender;
 use crate::transport::TransportEvent;
 use crate::transport::remote_control::auth::load_remote_control_auth;
 use crate::transport::remote_control::client_tracker::ClientTracker;
 use crate::transport::remote_control::enroll::RemoteControlEnrollment;
-use codex_app_server_protocol_types::RemoteControlConnectionStatus;
-use codex_app_server_protocol_types::RemoteControlStatusChangedNotification;
-use codex_client::capped_backoff;
 use codex_http_client::RouteAwareClientPool;
 use codex_websocket_client::WebSocketConnection;
 use codex_login::AuthManager;
@@ -45,10 +45,15 @@ use tokio::sync::Semaphore;
 use tokio::sync::mpsc;
 use tokio::sync::oneshot;
 use tokio::sync::watch;
-use tokio_tungstenite::tungstenite;
 use tokio_util::sync::CancellationToken;
 use tracing::info;
 use tracing::warn;
+pub(super) use status::RemoteControlStatusPublisher;
+use observation::journal_ns;
+use observation::observe_socket;
+use observation::socket_failure_facts;
+use observation::websocket_error_class;
+use reconnect::next_reconnect_delay;
 
 const LOG_TARGET: &str = module_path!();
 
@@ -57,43 +62,8 @@ const REMOTE_CONTROL_WEBSOCKET_PING_INTERVAL: std::time::Duration =
     std::time::Duration::from_secs(10);
 const REMOTE_CONTROL_WEBSOCKET_PONG_TIMEOUT: std::time::Duration =
     std::time::Duration::from_secs(60);
-const REMOTE_CONTROL_RECONNECT_BACKOFF_CAP: std::time::Duration =
-    std::time::Duration::from_secs(30);
 const REMOTE_CONTROL_CONNECTION_SHUTDOWN_TIMEOUT: std::time::Duration =
     std::time::Duration::from_secs(5);
-
-fn journal_ns(at: std::time::Instant) -> Option<u64> {
-    u64::try_from(codex_protocol::timing::process_monotonic_ns_at(at)?).ok()
-}
-
-fn observe_socket(generation: Option<uuid::Uuid>, kind: &str, mut facts: serde_json::Value) {
-    if let Some(generation) = generation {
-        facts["socket_generation"] = generation.to_string().into();
-        let _ = codex_protocol::timing::observations::record(kind, "", "", "", facts);
-    }
-}
-
-fn socket_failure_facts(error: &std::io::Error) -> serde_json::Value {
-    let class = error.get_ref()
-        .and_then(|source| source.downcast_ref::<tungstenite::Error>())
-        .map(websocket_error_class);
-    serde_json::json!({"io_error_kind": format!("{:?}", error.kind()), "websocket_error_class": class})
-}
-
-fn websocket_error_class(error: &tungstenite::Error) -> &'static str {
-    match error {
-        tungstenite::Error::Io(_) => "io",
-        tungstenite::Error::ConnectionClosed | tungstenite::Error::AlreadyClosed => "closed",
-        tungstenite::Error::Tls(_) => "tls",
-        tungstenite::Error::Capacity(_) => "capacity",
-        tungstenite::Error::Protocol(_) => "protocol",
-        tungstenite::Error::WriteBufferFull(_) => "write_buffer_full",
-        tungstenite::Error::Utf8(_) => "utf8",
-        tungstenite::Error::Http(_) => "http",
-        tungstenite::Error::HttpFormat(_) => "http_format",
-        _ => "other",
-    }
-}
 
 struct WebsocketState {
     outbound_buffer: BoundedOutboundBuffer,
@@ -179,95 +149,6 @@ pub(super) struct RemoteControlChannels {
     pub(super) pairing_persistence_key: RemoteControlPairingPersistenceKey,
     pub(super) desired_state_persistence_lock: Arc<Semaphore>,
     pub(super) policy_rx: watch::Receiver<RemoteControlPolicyDecision>,
-}
-
-#[derive(Clone)]
-pub(super) struct RemoteControlStatusPublisher {
-    tx: watch::Sender<RemoteControlStatusChangedNotification>,
-    // A socket must not republish an old environment after a fast re-enable.
-    lifecycle: Option<Arc<RemoteControlLifecycle>>,
-}
-
-impl RemoteControlStatusPublisher {
-    pub(super) fn new(tx: watch::Sender<RemoteControlStatusChangedNotification>) -> Self {
-        Self { tx, lifecycle: None }
-    }
-
-    fn retired(&self) -> bool {
-        self.lifecycle.as_ref().is_some_and(|lifecycle| lifecycle.is_retired())
-    }
-
-    fn status(&self) -> RemoteControlStatusChangedNotification {
-        self.tx.borrow().clone()
-    }
-
-    fn publish_status(&self, connection_status: RemoteControlConnectionStatus) {
-        let status_change = publish_status_change(&self.tx, |status| {
-            (!self.retired()).then(|| remote_control_status_with_connection_status(status, connection_status))
-        });
-        if let Some((previous_status, next_status)) = status_change {
-            info!(
-                previous_status = ?previous_status.status,
-                next_status = ?next_status.status,
-                previous_environment_id = ?previous_status.environment_id,
-                next_environment_id = ?next_status.environment_id,
-                installation_id = %next_status.installation_id,
-                server_name = %next_status.server_name,
-                "remote control websocket status changed"
-            );
-        }
-    }
-
-    fn publish_connected(&self, enrollment: &RemoteControlEnrollment) {
-        self.tx.send_if_modified(|status| {
-            if self.retired() || status.status == RemoteControlConnectionStatus::Disabled {
-                return false;
-            }
-            status.status = RemoteControlConnectionStatus::Connected;
-            status.environment_id = Some(enrollment.environment_id.clone());
-            true
-        });
-    }
-
-    fn publish_connection_stopped(&self, selection_changed: bool) {
-        // Compare and update under the watch lock so a concurrent disable or
-        // policy/auth error cannot be overwritten by a late worker completion.
-        self.tx.send_if_modified(|status| {
-            if self.retired() || status.status != RemoteControlConnectionStatus::Connected {
-                return false;
-            }
-            *status = remote_control_status_with_connection_status(
-                status,
-                RemoteControlConnectionStatus::Connecting,
-            );
-            if selection_changed {
-                status.environment_id = None;
-            }
-            true
-        });
-    }
-
-    pub(super) fn publish_environment_id(&self, environment_id: Option<String>) {
-        let status_change = publish_status_change(&self.tx, |status| {
-            if self.retired() || status.status == RemoteControlConnectionStatus::Disabled {
-                return None;
-            }
-            Some(RemoteControlStatusChangedNotification {
-                environment_id,
-                ..status.clone()
-            })
-        });
-        if let Some((previous_status, next_status)) = status_change {
-            info!(
-                status = ?next_status.status,
-                previous_environment_id = ?previous_status.environment_id,
-                next_environment_id = ?next_status.environment_id,
-                installation_id = %next_status.installation_id,
-                server_name = %next_status.server_name,
-                "remote control websocket environment changed"
-            );
-        }
-    }
 }
 
 #[derive(Clone, Copy)]
@@ -477,47 +358,6 @@ impl RemoteControlWebsocket {
         );
     }
 
-    async fn wait_to_reconnect_after(
-        &mut self,
-        connection_end_reason: ConnectionEndReason,
-        socket_generation: Option<uuid::Uuid>,
-    ) -> bool {
-        let Some(reconnect_delay) = reconnect_delay_after_connection_end(
-            connection_end_reason,
-            &mut self.reconnect_attempt,
-        ) else {
-            return true;
-        };
-        observe_socket(
-            socket_generation,
-            "mobile_socket_reconnect_scheduled",
-            serde_json::json!({
-                "reason": connection_end_reason,
-                "retry_delay_ms": u64::try_from(reconnect_delay.as_millis()).ok(),
-            }),
-        );
-        warn!(
-            remote_control_url = %diagnostic_remote_control_url(&self.remote_control_url),
-            installation_id = %self.installation_id,
-            server_name = %self.server_name,
-            reconnect_delay = ?reconnect_delay,
-            "remote control websocket connection stopped; delaying reconnect"
-        );
-        tokio::select! {
-            _ = self.shutdown_token.cancelled() => false,
-            changed = self.desired_state_rx.wait_for(|state| !state.is_enabled()) => changed.is_ok(),
-            changed = self.auth_change_rx.changed() => {
-                if changed.is_err() {
-                    return false;
-                }
-                self.auth_recovery = self.auth_manager.unauthorized_recovery();
-                true
-            }
-            () = wait_for_policy_change(&mut self.policy_rx) => true,
-            _ = tokio::time::sleep(reconnect_delay) => true,
-        }
-    }
-
     async fn wait_for_app_server_client_name(
         &self,
         app_server_client_name_rx: Option<oneshot::Receiver<String>>,
@@ -533,122 +373,6 @@ impl RemoteControlWebsocket {
                 }
             }
             None => Ok(None),
-        }
-    }
-
-    pub(super) async fn resolve_unknown_desired_state(
-        &mut self,
-        app_server_client_name: Option<&str>,
-    ) -> bool {
-        let remote_control_target = match super::protocol::normalize_remote_control_url(
-            &self.remote_control_url,
-        ) {
-            Ok(remote_control_target) => remote_control_target,
-            Err(err) => {
-                warn!(
-                    "remote control preference cannot be resolved because the URL is invalid: {err}"
-                );
-                self.transition_unknown_to(RemoteControlDesiredState::Disabled);
-                return true;
-            }
-        };
-        self.remote_control_target = Some(remote_control_target.clone());
-        let Some(state_db) = self.state_db.clone() else {
-            self.transition_unknown_to(RemoteControlDesiredState::Disabled);
-            return true;
-        };
-
-        let mut retry_attempt = 0;
-        loop {
-            if !matches!(
-                *self.desired_state_rx.borrow(),
-                RemoteControlDesiredState::Unknown
-            ) {
-                return true;
-            }
-            let auth = match load_remote_control_auth(&self.auth_manager).await {
-                Ok(auth) => auth,
-                Err(err) => {
-                    info!(
-                        error = %err,
-                        "waiting to resolve remote control preference until authentication is available"
-                    );
-                    if !self
-                        .wait_for_preference_resolution_retry(&mut retry_attempt)
-                        .await
-                    {
-                        return false;
-                    }
-                    continue;
-                }
-            };
-            let mut current_enrollment = self.current_enrollment.lock().await;
-            let enrollment = match state_db
-                .get_remote_control_enrollment(
-                    &remote_control_target.websocket_url,
-                    &auth.account_id,
-                    app_server_client_name,
-                )
-                .await
-            {
-                Ok(enrollment) => enrollment,
-                Err(err) => {
-                    warn!(
-                        error = %err,
-                        "failed to resolve persisted remote control preference; retrying"
-                    );
-                    drop(current_enrollment);
-                    if !self
-                        .wait_for_preference_resolution_retry(&mut retry_attempt)
-                        .await
-                    {
-                        return false;
-                    }
-                    continue;
-                }
-            };
-            let desired_state = desired_state_from_persisted_enrollment(enrollment.as_ref());
-            if desired_state.is_enabled()
-                && matches!(
-                    *self.desired_state_rx.borrow(),
-                    RemoteControlDesiredState::Unknown
-                )
-            {
-                *current_enrollment = enrollment.map(|record| {
-                    RemoteControlEnrollment::from_persisted(&remote_control_target, record)
-                });
-            }
-            drop(current_enrollment);
-            self.transition_unknown_to(desired_state);
-            return true;
-        }
-    }
-
-    fn transition_unknown_to(&self, desired_state: RemoteControlDesiredState) {
-        self.desired_state_tx.send_if_modified(|state| {
-            if !matches!(*state, RemoteControlDesiredState::Unknown) {
-                return false;
-            }
-            *state = desired_state;
-            true
-        });
-    }
-
-    /// Auth published by this process retries at once. The capped backoff still
-    /// notices credentials written elsewhere, as the connect loop does, without
-    /// reloading auth every second for a session that never signs in.
-    async fn wait_for_preference_resolution_retry(&mut self, retry_attempt: &mut u64) -> bool {
-        // Keep the existing polling cadence for preference resolution.
-        let retry_number = (*retry_attempt).max(1);
-        let retry_delay = advance_reconnect_delay(retry_attempt, retry_number);
-        tokio::select! {
-            _ = self.shutdown_token.cancelled() => false,
-            changed = self.desired_state_rx.changed() => changed.is_ok(),
-            changed = self.auth_change_rx.changed() => {
-                *retry_attempt = 0;
-                changed.is_ok()
-            }
-            _ = tokio::time::sleep(retry_delay) => true,
         }
     }
 
@@ -868,40 +592,6 @@ impl RemoteControlWebsocket {
     async fn drain_join_set(join_set: &mut tokio::task::JoinSet<()>) {
         while join_set.join_next().await.is_some() {}
     }
-}
-
-fn next_reconnect_delay(reconnect_attempt: &mut u64) -> std::time::Duration {
-    // The stored counter is zero-based; the backoff takes the ordinal
-    // reported for this attempt, including jitter on the first retry.
-    let retry_number = reconnect_attempt.saturating_add(1);
-    advance_reconnect_delay(reconnect_attempt, retry_number)
-}
-
-fn advance_reconnect_delay(
-    reconnect_attempt: &mut u64,
-    retry_number: u64,
-) -> std::time::Duration {
-    let reconnect_delay = capped_backoff(
-        std::time::Duration::from_millis(200),
-        retry_number,
-        std::time::Duration::from_secs(30),
-    )
-    .min(REMOTE_CONTROL_RECONNECT_BACKOFF_CAP);
-    if reconnect_delay < REMOTE_CONTROL_RECONNECT_BACKOFF_CAP {
-        *reconnect_attempt = (*reconnect_attempt).saturating_add(1);
-    }
-    reconnect_delay
-}
-
-fn reconnect_delay_after_connection_end(
-    connection_end_reason: ConnectionEndReason,
-    reconnect_attempt: &mut u64,
-) -> Option<std::time::Duration> {
-    matches!(
-        connection_end_reason,
-        ConnectionEndReason::ConnectionWorkerStopped
-    )
-    .then(|| next_reconnect_delay(reconnect_attempt))
 }
 
 /// Resolves when the managed-requirements decision changes.

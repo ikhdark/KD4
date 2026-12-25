@@ -1,10 +1,8 @@
+//! The filesystem and network sandbox policy types with their whole-disk queries.
+
 use std::cell::OnceCell;
-use std::collections::HashMap;
 use std::collections::HashSet;
-use std::ffi::OsStr;
 use std::io;
-use std::io::Read;
-use std::path::Path;
 use std::path::PathBuf;
 use std::str::FromStr;
 
@@ -15,26 +13,26 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use serde::Serialize;
 use strum_macros::Display;
-use tracing::error;
 use ts_rs::TS;
 
 mod access;
 pub(crate) mod legacy;
 mod projection;
+mod protected_metadata;
+mod workspace_roots;
 
 pub use access::PreparedFileSystemAccess;
 pub use access::ReadDenyMatcher;
+pub use protected_metadata::PROTECTED_METADATA_PATH_NAMES;
+pub use workspace_roots::escape_glob_literal_path;
+pub use workspace_roots::project_roots_glob_pattern;
+pub(crate) use protected_metadata::GitdirCache;
+use protected_metadata::dedup_absolute_paths;
+use workspace_roots::ResolvedFileSystemEntry;
+use workspace_roots::resolve_file_system_special_path;
 
-const PROTECTED_METADATA_GIT_PATH_NAME: &str = ".git";
-const PROTECTED_METADATA_AGENTS_PATH_NAME: &str = ".agents";
-const PROTECTED_METADATA_CODEX_PATH_NAME: &str = ".codex";
-
-/// Top-level workspace metadata paths that stay protected under writable roots.
-pub const PROTECTED_METADATA_PATH_NAMES: &[&str] = &[
-    PROTECTED_METADATA_GIT_PATH_NAME,
-    PROTECTED_METADATA_AGENTS_PATH_NAME,
-    PROTECTED_METADATA_CODEX_PATH_NAME,
-];
+// Child modules log under this module's path, so existing log filters keep matching.
+const LOG_TARGET: &str = module_path!();
 
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Display, Default, JsonSchema, TS,
@@ -202,12 +200,6 @@ impl FromStr for FileSystemSandboxPolicy {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct ResolvedFileSystemEntry {
-    path: AbsolutePathBuf,
-    access: FileSystemAccessMode,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(tag = "type", rename_all = "snake_case")]
 #[ts(tag = "type")]
@@ -249,12 +241,6 @@ impl TryFrom<FileSystemPath<PathUri>> for FileSystemPath<AbsolutePathBuf> {
             FileSystemPath::Special { value } => FileSystemPath::Special { value },
         })
     }
-}
-
-const PROJECT_ROOTS_GLOB_PATTERN_PREFIX: &str = "codex-project-roots://";
-
-pub fn project_roots_glob_pattern(subpath: &Path) -> String {
-    format!("{PROJECT_ROOTS_GLOB_PATTERN_PREFIX}{}", subpath.display())
 }
 
 fn read_only_file_system_entries() -> Vec<FileSystemSandboxEntry> {
@@ -396,188 +382,6 @@ impl FileSystemSandboxPolicy {
         }
     }
 
-    /// Replaces symbolic `:workspace_roots` entries with concrete entries for
-    /// each workspace root.
-    pub fn materialize_project_roots_with_workspace_roots(
-        mut self,
-        workspace_roots: &[AbsolutePathBuf],
-    ) -> Self {
-        let mut entries = Vec::with_capacity(self.entries.len());
-        for entry in self.entries {
-            match entry.path {
-                FileSystemPath::Special {
-                    value: FileSystemSpecialPath::ProjectRoots { subpath },
-                } => {
-                    entries.extend(workspace_roots.iter().map(|root| FileSystemSandboxEntry {
-                        path: FileSystemPath::Path {
-                            path: match subpath.as_ref() {
-                                Some(subpath) => AbsolutePathBuf::resolve_path_against_base(
-                                    subpath,
-                                    root.as_path(),
-                                ),
-                                None => root.clone(),
-                            },
-                        },
-                        access: entry.access,
-                    }));
-                }
-                FileSystemPath::GlobPattern { pattern } => {
-                    if let Some(subpath) = parse_project_roots_glob_pattern(&pattern) {
-                        entries.extend(workspace_roots.iter().map(|root| FileSystemSandboxEntry {
-                            path: FileSystemPath::GlobPattern {
-                                pattern: resolve_project_roots_glob_pattern(subpath, root),
-                            },
-                            access: entry.access,
-                        }));
-                    } else {
-                        entries.push(FileSystemSandboxEntry {
-                            path: FileSystemPath::GlobPattern { pattern },
-                            access: entry.access,
-                        });
-                    }
-                }
-                FileSystemPath::Path { path } => {
-                    entries.push(FileSystemSandboxEntry {
-                        path: FileSystemPath::Path { path },
-                        access: entry.access,
-                    });
-                }
-                FileSystemPath::Special { value } => {
-                    entries.push(FileSystemSandboxEntry {
-                        path: FileSystemPath::Special { value },
-                        access: entry.access,
-                    });
-                }
-            }
-        }
-        self.entries = entries;
-        self
-    }
-
-    /// Preserves symbolic `:workspace_roots` entries while also adding concrete
-    /// entries for each provided workspace root.
-    pub fn with_materialized_project_roots_for_workspace_roots(
-        mut self,
-        workspace_roots: &[AbsolutePathBuf],
-    ) -> Self {
-        let materialized = self
-            .clone()
-            .materialize_project_roots_with_workspace_roots(workspace_roots);
-        for entry in materialized.entries {
-            if !self.entries.contains(&entry) {
-                self.entries.push(entry);
-            }
-        }
-        self
-    }
-
-    fn resolved_entries_with_cwd(&self, cwd: &Path) -> Vec<ResolvedFileSystemEntry> {
-        let cwd_absolute = AbsolutePathBuf::from_absolute_path(cwd).ok();
-        self.entries
-            .iter()
-            .filter_map(|entry| {
-                resolve_entry_path(&entry.path, cwd_absolute.as_ref()).map(|path| {
-                    ResolvedFileSystemEntry {
-                        path,
-                        access: entry.access,
-                    }
-                })
-            })
-            .collect()
-    }
-}
-
-fn resolve_file_system_path(
-    path: &FileSystemPath,
-    cwd: Option<&AbsolutePathBuf>,
-) -> Option<AbsolutePathBuf> {
-    match path {
-        FileSystemPath::Path { path } => Some(path.clone()),
-        FileSystemPath::GlobPattern { .. } => None,
-        FileSystemPath::Special { value } => resolve_file_system_special_path(value, cwd),
-    }
-}
-
-fn resolve_entry_path(
-    path: &FileSystemPath,
-    cwd: Option<&AbsolutePathBuf>,
-) -> Option<AbsolutePathBuf> {
-    match path {
-        FileSystemPath::Special {
-            value: FileSystemSpecialPath::Root,
-        } => cwd.map(absolute_root_path_for_cwd),
-        _ => resolve_file_system_path(path, cwd),
-    }
-}
-
-fn parse_project_roots_glob_pattern(pattern: &str) -> Option<&Path> {
-    pattern
-        .strip_prefix(PROJECT_ROOTS_GLOB_PATTERN_PREFIX)
-        .map(Path::new)
-}
-
-/// Escape only a literal path anchor, leaving caller-supplied glob syntax intact.
-pub fn escape_glob_literal_path(path: &str) -> String {
-    globset::escape(path)
-}
-
-fn resolve_project_roots_glob_pattern(subpath: &Path, root: &AbsolutePathBuf) -> String {
-    // The root is a literal directory; only the caller's subpath is glob syntax.
-    let literal_root = globset::escape(&root.to_string_lossy());
-    AbsolutePathBuf::resolve_path_against_base(subpath, literal_root)
-        .to_string_lossy()
-        .into_owned()
-}
-
-fn absolute_root_path_for_cwd(cwd: &AbsolutePathBuf) -> AbsolutePathBuf {
-    let root = cwd
-        .as_path()
-        .ancestors()
-        .last()
-        .unwrap_or_else(|| panic!("cwd must have a filesystem root"));
-    AbsolutePathBuf::from_absolute_path(root)
-        .unwrap_or_else(|err| panic!("cwd root must be an absolute path: {err}"))
-}
-
-fn resolve_file_system_special_path(
-    value: &FileSystemSpecialPath,
-    cwd: Option<&AbsolutePathBuf>,
-) -> Option<AbsolutePathBuf> {
-    match value {
-        FileSystemSpecialPath::Root
-        | FileSystemSpecialPath::Minimal
-        | FileSystemSpecialPath::Unknown { .. } => None,
-        FileSystemSpecialPath::ProjectRoots { subpath } => {
-            let cwd = cwd?;
-            match subpath.as_ref() {
-                Some(subpath) => Some(AbsolutePathBuf::resolve_path_against_base(
-                    subpath,
-                    cwd.as_path(),
-                )),
-                None => Some(cwd.clone()),
-            }
-        }
-        FileSystemSpecialPath::Tmpdir => {
-            let tmpdir = std::env::var_os("TMPDIR")?;
-            if tmpdir.is_empty() {
-                None
-            } else {
-                let tmpdir = AbsolutePathBuf::from_absolute_path(PathBuf::from(tmpdir)).ok()?;
-                Some(tmpdir)
-            }
-        }
-    }
-}
-
-fn dedup_absolute_paths(paths: Vec<AbsolutePathBuf>) -> Vec<AbsolutePathBuf> {
-    let mut deduped = Vec::with_capacity(paths.len());
-    let mut seen = HashSet::new();
-    for path in paths {
-        if seen.insert(path.to_path_buf()) {
-            deduped.push(path);
-        }
-    }
-    deduped
 }
 
 fn normalize_effective_absolute_path(path: AbsolutePathBuf) -> AbsolutePathBuf {
@@ -600,144 +404,3 @@ fn normalize_effective_absolute_path(path: AbsolutePathBuf) -> AbsolutePathBuf {
     }
     path
 }
-
-// Cache metadata only within the owning policy preparation pass. Do not reuse
-// the result across calls where the pointer or its target may have changed.
-#[derive(Default)]
-pub(crate) struct GitdirCache {
-    pointers: HashMap<AbsolutePathBuf, Option<AbsolutePathBuf>>,
-}
-
-impl GitdirCache {
-    pub(crate) fn default_read_only_subpaths(
-        &mut self,
-        writable_root: &AbsolutePathBuf,
-        protect_missing_dot_codex: bool,
-    ) -> Vec<AbsolutePathBuf> {
-        let mut subpaths: Vec<AbsolutePathBuf> = Vec::new();
-        let top_level_git = writable_root.join(PROTECTED_METADATA_GIT_PATH_NAME);
-        // This applies to typical repos (directory .git), worktrees/submodules
-        // (file .git with gitdir pointer), and bare repos when the gitdir is the
-        // writable root itself.
-        let top_level_git_is_file = top_level_git.as_path().is_file();
-        let top_level_git_is_dir = top_level_git.as_path().is_dir();
-        let should_protect_top_level = top_level_git_is_dir || top_level_git_is_file;
-        if should_protect_top_level {
-            if top_level_git_is_file
-                && let Some(gitdir) = self
-                    .pointers
-                    .entry(top_level_git.clone())
-                    .or_insert_with(|| resolve_gitdir_from_file(&top_level_git))
-            {
-                subpaths.push(gitdir.clone());
-            }
-            subpaths.push(top_level_git);
-        }
-
-        let top_level_agents = writable_root.join(PROTECTED_METADATA_AGENTS_PATH_NAME);
-        if top_level_agents.as_path().is_dir() {
-            subpaths.push(top_level_agents);
-        }
-
-        // Keep top-level project metadata under .codex read-only to the agent by
-        // default. For the workspace root itself, protect it even before the
-        // directory exists so first-time creation still goes through the
-        // protected-path approval flow.
-        let top_level_codex = writable_root.join(PROTECTED_METADATA_CODEX_PATH_NAME);
-        if protect_missing_dot_codex || top_level_codex.as_path().is_dir() {
-            subpaths.push(top_level_codex);
-        }
-
-        dedup_absolute_paths(subpaths)
-    }
-}
-
-// Git's read_gitfile_gently accepts pointers up to (and including) 1 MiB.
-const MAX_GITFILE_SIZE: u64 = 1024 * 1024;
-
-fn resolve_gitdir_from_file(dot_git: &AbsolutePathBuf) -> Option<AbsolutePathBuf> {
-    let read_pointer = || -> io::Result<_> {
-        let file = std::fs::File::open(dot_git.as_path())?;
-        let metadata = file.metadata()?;
-        if !metadata.is_file() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "not a regular file",
-            ));
-        }
-        if metadata.len() > MAX_GITFILE_SIZE {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "gitdir pointer exceeds 1 MiB",
-            ));
-        }
-        let mut contents = Vec::new();
-        // Bound the read even if the file grows after the metadata check.
-        file.take(MAX_GITFILE_SIZE + 1).read_to_end(&mut contents)?;
-        if contents.len() as u64 > MAX_GITFILE_SIZE {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "gitdir pointer exceeds 1 MiB",
-            ));
-        }
-        Ok(contents)
-    };
-    let contents = match read_pointer() {
-        Ok(contents) => contents,
-        Err(err) => {
-            error!(
-                "Failed to read {path} for gitdir pointer: {err}",
-                path = dot_git.as_path().display()
-            );
-            return None;
-        }
-    };
-
-    // Match Git's delimiter and strip only the CR/LF terminator. Spaces (and
-    // non-Unicode bytes on Unix) are part of the target path.
-    let mut path_bytes = contents.as_slice();
-    while let Some((b'\n' | b'\r', rest)) = path_bytes.split_last() {
-        path_bytes = rest;
-    }
-    let Some(path_bytes) = path_bytes.strip_prefix(b"gitdir: ") else {
-        error!(
-            "Expected {path} to contain a gitdir pointer, but it did not match `gitdir: <path>`.",
-            path = dot_git.as_path().display()
-        );
-        return None;
-    };
-    if path_bytes.is_empty() || path_bytes.contains(&0) {
-        error!(
-            "Expected {path} to contain a nonempty gitdir path without NUL bytes.",
-            path = dot_git.as_path().display()
-        );
-        return None;
-    }
-    #[cfg(unix)]
-    let gitdir_raw = {
-        use std::os::unix::ffi::OsStrExt;
-        OsStr::from_bytes(path_bytes)
-    };
-    #[cfg(not(unix))]
-    let gitdir_raw = match std::str::from_utf8(path_bytes) {
-        Ok(path) => OsStr::new(path),
-        Err(err) => {
-            error!(
-                "Invalid gitdir path encoding in {path}: {err}",
-                path = dot_git.as_path().display()
-            );
-            return None;
-        }
-    };
-    let base = dot_git.as_path().parent()?;
-    let gitdir_path = AbsolutePathBuf::resolve_literal_path_against_base(gitdir_raw, base);
-    if !gitdir_path.as_path().exists() {
-        error!(
-            "Resolved gitdir path {path} does not exist.",
-            path = gitdir_path.as_path().display()
-        );
-        return None;
-    }
-    Some(gitdir_path)
-}
-

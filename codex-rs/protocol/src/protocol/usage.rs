@@ -1,14 +1,19 @@
 //! Token usage coverage, rate limits and metering display.
 
-use std::fmt;
-use std::str::FromStr;
+mod final_output;
+mod rate_limits;
 
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde::Serialize;
 use ts_rs::TS;
 
-use crate::num_format::format_with_separators;
+pub use final_output::FinalOutput;
+pub use rate_limits::CreditsSnapshot;
+pub use rate_limits::RateLimitReachedType;
+pub use rate_limits::RateLimitSnapshot;
+pub use rate_limits::RateLimitWindow;
+pub use rate_limits::SpendControlLimitSnapshot;
 
 #[derive(Debug, Clone, Deserialize, Serialize, Default, PartialEq, Eq, JsonSchema, TS)]
 pub struct TokenUsage {
@@ -316,67 +321,6 @@ pub struct SamplingAttemptUsageReceipt {
     pub usage: TokenUsage,
 }
 
-#[derive(Debug, Clone, PartialEq, Deserialize, Serialize, JsonSchema, TS)]
-pub struct RateLimitSnapshot {
-    pub limit_id: Option<String>,
-    pub limit_name: Option<String>,
-    pub primary: Option<RateLimitWindow>,
-    pub secondary: Option<RateLimitWindow>,
-    pub credits: Option<CreditsSnapshot>,
-    pub individual_limit: Option<SpendControlLimitSnapshot>,
-    /// Backend-reported spend-control state. `None` is unavailable, not a sparse-update recovery.
-    pub spend_control_reached: Option<bool>,
-    pub plan_type: Option<crate::account::PlanType>,
-    pub rate_limit_reached_type: Option<RateLimitReachedType>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, JsonSchema, TS)]
-#[serde(rename_all = "snake_case")]
-#[ts(rename_all = "snake_case")]
-pub enum RateLimitReachedType {
-    RateLimitReached,
-    WorkspaceOwnerCreditsDepleted,
-    WorkspaceMemberCreditsDepleted,
-    WorkspaceOwnerUsageLimitReached,
-    WorkspaceMemberUsageLimitReached,
-}
-
-impl FromStr for RateLimitReachedType {
-    type Err = String;
-
-    fn from_str(value: &str) -> Result<Self, Self::Err> {
-        Self::deserialize(serde::de::value::StrDeserializer::<serde::de::value::Error>::new(value))
-            .map_err(|_| format!("unknown rate limit reached type: {value}"))
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Deserialize, Serialize, JsonSchema, TS)]
-pub struct RateLimitWindow {
-    /// Percentage (0-100) of the window that has been consumed.
-    pub used_percent: f64,
-    /// Rolling window duration, in minutes.
-    #[ts(type = "number | null")]
-    pub window_minutes: Option<i64>,
-    /// Unix timestamp (seconds since epoch) when the window resets.
-    #[ts(type = "number | null")]
-    pub resets_at: Option<i64>,
-}
-
-#[derive(Debug, Clone, PartialEq, Deserialize, Serialize, JsonSchema, TS)]
-pub struct CreditsSnapshot {
-    pub has_credits: bool,
-    pub unlimited: bool,
-    pub balance: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Deserialize, Serialize, JsonSchema, TS)]
-pub struct SpendControlLimitSnapshot {
-    pub limit: String,
-    pub used: String,
-    pub remaining_percent: i32,
-    pub resets_at: i64,
-}
-
 impl TokenUsage {
     /// Normalize malformed absolute counts before publishing a usage snapshot.
     /// Zero replaces an invalid subtotal, not a known measurement of that class.
@@ -649,54 +593,5 @@ impl TokenUsage {
             .reasoning_output_tokens
             .saturating_add(other.reasoning_output_tokens);
         self.total_tokens = self.total_tokens.saturating_add(other.total_tokens);
-    }
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
-pub struct FinalOutput {
-    pub token_usage: TokenUsage,
-}
-
-impl From<TokenUsage> for FinalOutput {
-    fn from(token_usage: TokenUsage) -> Self {
-        Self { token_usage }
-    }
-}
-
-impl fmt::Display for FinalOutput {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let token_usage = &self.token_usage;
-
-        let optional = |value: Option<i64>| {
-            value
-                .map(format_with_separators)
-                .unwrap_or_else(|| "unknown".to_string())
-        };
-        write!(
-            f,
-            "Token usage (thread, observed subtotal): total={} input={} cached={} uncached={} output={} reasoning={}",
-            format_with_separators(token_usage.total_tokens),
-            format_with_separators(token_usage.input_tokens),
-            optional(token_usage.known_cached_input()),
-            optional(token_usage.known_non_cached_input()),
-            format_with_separators(token_usage.output_tokens),
-            optional(token_usage.known_reasoning_output()),
-        )?;
-        match token_usage.coverage.as_ref() {
-            Some(coverage) if !coverage.saturated => write!(
-                f,
-                "; receipts input={}/{} cached={}/{} output={}/{} total={}/{} invalid={}",
-                coverage.input_tokens,
-                coverage.receipts,
-                coverage.cached_input_tokens,
-                coverage.receipts,
-                coverage.output_tokens,
-                coverage.receipts,
-                coverage.total_tokens,
-                coverage.receipts,
-                coverage.invalid_receipts,
-            ),
-            _ => write!(f, "; metering unknown"),
-        }
     }
 }

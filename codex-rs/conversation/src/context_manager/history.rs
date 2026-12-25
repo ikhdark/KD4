@@ -1,50 +1,45 @@
+//! The canonical transcript and its version: raw items, the tool-history ledger handle, replacement and cache invalidation.
+
 mod compaction;
+mod context_baseline;
+mod plan_receipt_projection;
 mod preparation;
 mod prepared_cache;
+mod prepared_prompt;
 mod reasoning_estimates;
 mod recording;
+mod restored_images;
 mod retirement;
+mod sampling_continuation;
 mod token_accounting;
+mod tool_call_class;
 
 pub use recording::truncate_function_output_payload;
 
-use preparation::SamplingProjectionCacheEntry;
-pub use preparation::restored_user_image_projection;
-use prepared_cache::PendingPreparedAppend;
-use prepared_cache::PreparedHistoryFingerprint;
-use prepared_cache::PreparedPromptItems;
+use crate::context_manager::history::sampling_continuation::SamplingProjectionCacheEntry;
+pub use crate::context_manager::history::restored_images::restored_user_image_projection;
 use reasoning_estimates::ReasoningEstimates;
-use recording::ToolCallClassificationIndex;
-use crate::context::ContextualUserFragment;
-use crate::context::PromptProvenanceSidecar;
-use crate::context::world_state::WorldState;
+use crate::context_manager::history::tool_call_class::ToolCallClassificationIndex;
 use crate::context::world_state::WorldStateSnapshot;
-use crate::stable_context::StableContextManifest;
-use crate::stable_context::StableContextTarget;
 use crate::tool_history::ModelGenerationId;
 use crate::tool_history::ToolHistoryState;
-use crate::tool_history::ToolHistorySubstitution;
 use codex_protocol::models::ResponseItem;
 use codex_protocol::protocol::ReasoningGenerationItem;
 use codex_protocol::protocol::TokenUsageInfo;
-use codex_protocol::protocol::TurnContextItem;
-use codex_protocol::protocol::WorldStateItem;
 use serde::Serialize;
 use std::collections::VecDeque;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
 use std::sync::Weak;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct PreparedHistoryPolicy {
-    version: u16,
-    supports_images: bool,
-    stable_context_target: StableContextTarget,
-    pressure_reasoning_retirement: bool,
-}
-
-pub type SharedPromptProjections = [Arc<[ResponseItem]>; 4];
+pub use prepared_cache::PreparedHistoryPolicy;
+pub use prepared_prompt::PreparedPromptInput;
+use context_baseline::RealizedContextBaseline;
+use prepared_cache::PreparedAppendSource;
+use prepared_cache::PreparedHistoryCacheEntry;
+use prepared_cache::PreparedHistoryProjection;
+use token_accounting::HypotheticalSamplingEstimate;
+use token_accounting::ItemTokenEstimateCacheNamespace;
 
 /// Immutable preparation inputs for offline retirement/request reconstruction.
 /// This sidecar never enters a provider prompt or mutates the live ledger.
@@ -58,148 +53,11 @@ pub struct SamplingReplaySnapshot {
     reasoning_estimates: ReasoningEstimates,
 }
 
-#[derive(Clone, Debug)]
-pub struct PreparedPromptInput {
-    projection: PreparedHistoryProjection,
-    replay_snapshot: SamplingReplaySnapshot,
-    history_extent: SamplingHistoryExtent,
-}
-
 /// Canonical history position at sampling preparation, before projection.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SamplingHistoryExtent {
     history_version: u64,
     item_count: usize,
-}
-
-// Cache the prepared projection without pinning the canonical transcript or ledger.
-#[derive(Clone, Debug)]
-struct PreparedHistoryProjection {
-    items: PreparedPromptItems,
-    fallback_items: PreparedPromptItems,
-    unreplaced_items: PreparedPromptItems,
-    unreplaced_fallback_items: PreparedPromptItems,
-    tool_history_substitutions: Arc<[ToolHistorySubstitution]>,
-    fallback_tool_history_substitutions: Arc<[ToolHistorySubstitution]>,
-    stable_context_manifest: StableContextManifest,
-    prompt_provenance: PromptProvenanceSidecar,
-    fingerprint: Option<PreparedHistoryFingerprint>,
-    omitted_restored_user_images: bool,
-    policy: PreparedHistoryPolicy,
-}
-
-impl PreparedPromptInput {
-    pub fn omitted_restored_user_images(&self) -> bool {
-        self.projection.omitted_restored_user_images
-    }
-
-    pub fn history_extent(&self) -> SamplingHistoryExtent {
-        self.history_extent
-    }
-
-    pub fn sampling_replay_snapshot(&self) -> SamplingReplaySnapshot {
-        self.replay_snapshot.clone()
-    }
-
-    pub fn items(&self) -> &[ResponseItem] {
-        self.projection.items.as_slice()
-    }
-
-    pub fn shared_items(&self) -> Arc<[ResponseItem]> {
-        self.projection.items.shared()
-    }
-
-    pub fn shared_fallback_items(&self) -> Arc<[ResponseItem]> {
-        self.projection.fallback_items.shared()
-    }
-
-
-
-    pub fn tool_history_substitutions(&self) -> Arc<[ToolHistorySubstitution]> {
-        Arc::clone(&self.projection.tool_history_substitutions)
-    }
-
-    pub fn fallback_tool_history_substitutions(&self) -> Arc<[ToolHistorySubstitution]> {
-        Arc::clone(&self.projection.fallback_tool_history_substitutions)
-    }
-
-    pub fn stable_context_manifest(&self) -> &StableContextManifest {
-        &self.projection.stable_context_manifest
-    }
-
-    pub fn prompt_provenance(&self) -> &PromptProvenanceSidecar {
-        &self.projection.prompt_provenance
-    }
-
-    pub fn fingerprint(&self) -> Option<[u8; 32]> {
-        self.projection
-            .fingerprint
-            .as_ref()
-            .map(|fingerprint| fingerprint.digest)
-    }
-
-    /// The four representations in `Prompt` input order: items, stable-context
-    /// fallback, tool-history fallback, and both fallbacks. Acknowledged
-    /// tool-search schemas keep their bytes because they are part of the cached
-    /// prefix. Projections sharing storage share one flattened copy, which is
-    /// also the one retry bookkeeping holds.
-    pub fn shared_prompt_projections(&self) -> SharedPromptProjections {
-        [
-            self.projection.items.shared(),
-            self.projection.fallback_items.shared(),
-            self.projection.unreplaced_items.shared(),
-            self.projection.unreplaced_fallback_items.shared(),
-        ]
-    }
-}
-
-#[derive(Clone, Debug)]
-struct PreparedHistoryCacheEntry {
-    source_items: Weak<Vec<ResponseItem>>,
-    projection_revision: u64,
-    prepared: PreparedHistoryProjection,
-    append_safe: bool,
-    pending_source_items: Option<Weak<Vec<ResponseItem>>>,
-    pending_append: Option<PendingPreparedAppend>,
-}
-
-#[derive(Clone, Debug)]
-struct HypotheticalSamplingEstimate {
-    source_items: Weak<Vec<ResponseItem>>,
-    projection_revision: u64,
-    policy: PreparedHistoryPolicy,
-    items: Arc<[ResponseItem]>,
-}
-
-#[derive(Clone, Copy)]
-enum PreparedAppendSource {
-    Prepared,
-    Pending,
-}
-
-#[derive(Clone, Copy)]
-enum ItemTokenEstimateProjection {
-    Raw,
-    Prepared(PreparedHistoryPolicy),
-    Hypothetical(PreparedHistoryPolicy),
-}
-
-#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
-struct ItemTokenEstimateCacheNamespace {
-    history_version: u64,
-    projection_revision: u64,
-    projection_kind: u8,
-    policy_version: u16,
-    supports_images: bool,
-    stable_context_target: u8,
-    pressure_reasoning_retirement: bool,
-}
-
-#[derive(Debug, Clone, Default)]
-enum RealizedContextBaseline {
-    Known(Arc<TurnContextItem>),
-    #[default]
-    Unknown,
 }
 
 /// Transcript of thread history
@@ -286,93 +144,6 @@ impl ContextManager {
         self.pressure_reasoning_retirement = enabled;
     }
 
-    pub fn token_info(&self) -> Option<TokenUsageInfo> {
-        let mut info = self.token_info.clone()?;
-        if let Some(floor) = self.forced_context_floor {
-            info.estimated_context_tokens = Some(info.context_tokens().max(floor));
-        }
-        Some(info)
-    }
-
-    pub fn set_token_info(&mut self, info: Option<TokenUsageInfo>) {
-        self.token_info = info;
-    }
-
-    pub fn set_reference_context_item(&mut self, item: Option<TurnContextItem>) {
-        self.realized_context_baseline = item.map_or(RealizedContextBaseline::Unknown, |item| {
-            RealizedContextBaseline::Known(Arc::new(item))
-        });
-    }
-
-    pub fn reference_context_item(&self) -> Option<TurnContextItem> {
-        match &self.realized_context_baseline {
-            RealizedContextBaseline::Known(item) => Some(item.as_ref().clone()),
-            RealizedContextBaseline::Unknown => None,
-        }
-    }
-
-    pub fn has_reference_context_item(&self) -> bool {
-        matches!(
-            self.realized_context_baseline,
-            RealizedContextBaseline::Known(_)
-        )
-    }
-
-    pub fn update_world_state(
-        &mut self,
-        world_state: &WorldState,
-    ) -> (Vec<Box<dyn ContextualUserFragment>>, Option<WorldStateItem>) {
-        let (fragments, snapshot) = world_state
-            .render_history_diff_with_snapshot(self.world_state_baseline.as_deref(), &self.items);
-        let rollout_item = self.world_state_baseline.as_ref().map_or_else(
-            || Some(WorldStateItem::full(snapshot.clone().into_value())),
-            |previous| {
-                snapshot
-                    .merge_patch_from(previous.as_ref())
-                    .map(WorldStateItem::patch)
-            },
-        );
-        self.world_state_baseline = Some(Arc::new(snapshot));
-        (fragments, rollout_item)
-    }
-
-    pub fn set_world_state_baseline(&mut self, snapshot: WorldStateSnapshot) {
-        self.world_state_baseline = Some(Arc::new(snapshot));
-    }
-
-    pub fn world_state_baseline(&self) -> Option<WorldStateSnapshot> {
-        self.world_state_baseline
-            .as_ref()
-            .map(|snapshot| snapshot.as_ref().clone())
-    }
-
-
-    pub fn mark_realized_context_unknown(&mut self) {
-        self.realized_context_baseline = RealizedContextBaseline::Unknown;
-        self.world_state_baseline = None;
-    }
-
-    pub fn set_token_usage_full(&mut self, context_window: i64) {
-        let context_window = self.forced_context_floor.unwrap_or(0).max(context_window);
-        self.forced_context_floor = Some(context_window);
-        match &mut self.token_info {
-            Some(info) => info.fill_to_context_window(context_window),
-            None => {
-                self.token_info = Some(TokenUsageInfo::full_context_window(context_window));
-            }
-        }
-    }
-
-    /// Apply a measured retirement reduction without erasing independent usage receipts.
-    pub fn discount_retired_context_tokens(&mut self, retired_tokens: i64) {
-        let Some(mut info) = self.token_info() else {
-            return;
-        };
-        let reduce = |tokens: i64| tokens.saturating_sub(retired_tokens.max(0)).max(0);
-        self.forced_context_floor = self.forced_context_floor.map(reduce);
-        info.estimated_context_tokens = Some(reduce(info.context_tokens()));
-        self.token_info = Some(info);
-    }
 
     pub fn set_tool_history_state(&mut self, state: ToolHistoryState) {
         self.tool_history = Arc::new(state);

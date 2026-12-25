@@ -2,6 +2,15 @@ use super::*;
 use crate::unified_exec::MAX_UNIFIED_EXEC_PROCESSES;
 use crate::tools::context::BoundSearch;
 use crate::unified_exec::async_watcher::spawn_exit_watcher;
+use crate::unified_exec::PendingSpawnRegistration;
+use crate::unified_exec::ProcessStore;
+use crate::unified_exec::process::UnifiedExecProcess;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
+use super::cleanup::PendingProcessCleanupOwners;
+use super::startup_delivery::PendingStartupCompletion;
+use tokio::time::Instant;
 
 impl PendingProcessRegistration {
     pub(in crate::unified_exec) fn new(
@@ -381,4 +390,29 @@ impl UnifiedExecProcessManager {
         registration.commit().await;
         Ok(())
     }
+}
+
+pub(super) struct InitialExecCommandGuard {
+    pub(super) active: Arc<AtomicBool>,
+}
+
+impl Drop for InitialExecCommandGuard {
+    fn drop(&mut self) {
+        self.active.store(false, Ordering::Release);
+    }
+}
+
+pub(in crate::unified_exec) struct PendingProcessRegistration {
+    process_store: Arc<tokio::sync::Mutex<ProcessStore>>,
+    session: Arc<crate::session::session::Session>,
+    attempt_key: crate::tools::command_execution::CommandAttemptKey,
+    process_id: u32,
+    pending_spawns: PendingSpawnRegistration,
+    pub(super) cleanup_owners: Arc<PendingProcessCleanupOwners>,
+    pub(super) primary_process: Option<Arc<UnifiedExecProcess>>,
+    initial_exec_command_active: Option<Arc<AtomicBool>>,
+    pub(super) pending_startup_completion: Option<PendingStartupCompletion>,
+    runtime: tokio::runtime::Handle,
+    pub(super) observation_deadline: Option<Instant>,
+    pub(super) committed: bool,
 }

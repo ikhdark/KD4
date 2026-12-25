@@ -1,7 +1,11 @@
+//! The completed-tool ledger state: candidates, origins and the artifact index.
+
 mod artifact_pins;
 mod checkpoint_pins;
+mod fork_remint;
 mod mutations;
 mod operation_archive;
+mod output_text;
 mod persistence;
 mod phase_checkpoint;
 mod read_evidence;
@@ -39,7 +43,7 @@ pub use read_evidence::ReadStatusQuery;
 pub use read_evidence::compact_read_evidence;
 pub use receipts::*;
 pub use retention::prepare_tool_history_state;
-pub use retention::remint_tool_history_state_for_fork;
+pub use crate::tool_history::fork_remint::remint_tool_history_state_for_fork;
 pub use sources::SourceDependencyV1;
 pub(crate) use sources::source_dependency_overlaps;
 pub(crate) use sources::source_locator_key;
@@ -52,15 +56,11 @@ pub use workspace_calls::tool_observes_workspace;
 
 use checkpoint_pins::CheckpointPins;
 
-use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::Arc;
 
-use codex_protocol::models::FunctionCallOutputBody;
-use codex_protocol::models::FunctionCallOutputContentItem;
-use codex_protocol::models::FunctionCallOutputPayload;
 use codex_protocol::models::ResponseItem;
 use serde::Deserialize;
 use serde::Serialize;
@@ -69,6 +69,14 @@ use sha2::Sha256;
 
 use crate::digest_writer::is_sha256_hex;
 use crate::workspace::WorkspaceEvidenceIdentity;
+pub use output_text::canonical_textual_output_identity;
+pub use output_text::replace_model_visible_output_text;
+use output_text::canonical_model_visible_output_text;
+use output_text::has_non_text_output;
+use output_text::response_item_output_success;
+use output_text::textual_output_body;
+use output_text::textual_output_body_mut;
+use output_text::textual_output_identity;
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct ModelGenerationId {
@@ -483,86 +491,6 @@ fn default_true() -> bool {
     true
 }
 
-pub fn canonical_textual_output_identity(
-    item: &ResponseItem,
-) -> Option<(&str, Cow<'_, str>)> {
-    let (call_id, body) = textual_output_body(item)?;
-    canonical_model_visible_output_text(body).map(|text| (call_id, text))
-}
-
-fn textual_output(item: &ResponseItem) -> Option<(&str, &FunctionCallOutputPayload)> {
-    match item {
-        ResponseItem::FunctionCallOutput {
-            call_id, output, ..
-        }
-        | ResponseItem::CustomToolCallOutput {
-            call_id, output, ..
-        } => Some((call_id, output)),
-        _ => None,
-    }
-}
-
-fn textual_output_body(item: &ResponseItem) -> Option<(&str, &FunctionCallOutputBody)> {
-    let (call_id, output) = textual_output(item)?;
-    Some((call_id, &output.body))
-}
-
-fn response_item_output_success(item: &ResponseItem) -> Option<bool> {
-    textual_output(item)?.1.success
-}
-
-fn textual_output_body_mut(item: &mut ResponseItem) -> Option<(&str, &mut FunctionCallOutputBody)> {
-    match item {
-        ResponseItem::FunctionCallOutput {
-            call_id, output, ..
-        }
-        | ResponseItem::CustomToolCallOutput {
-            call_id, output, ..
-        } => Some((call_id.as_str(), &mut output.body)),
-        _ => None,
-    }
-}
-
-fn has_non_text_output(item: &ResponseItem) -> bool {
-    let Some((_, FunctionCallOutputBody::ContentItems(items))) = textual_output_body(item) else {
-        return false;
-    };
-    items.iter().any(|item| !matches!(item, FunctionCallOutputContentItem::InputText { .. }))
-}
-
-fn canonical_model_visible_output_text(body: &FunctionCallOutputBody) -> Option<Cow<'_, str>> {
-    body.joined_text()
-}
-
-/// Replace only text, preserving images and opaque parts in their original order.
-pub fn replace_model_visible_output_text(body: &mut FunctionCallOutputBody, replacement: String) {
-    match body {
-        FunctionCallOutputBody::Text(text) => *text = replacement,
-        FunctionCallOutputBody::ContentItems(items) => {
-            let mut replacement = Some(replacement);
-            items.retain_mut(|item| match item {
-                FunctionCallOutputContentItem::InputText { text } => {
-                    let Some(replacement) = replacement.take() else {
-                        return false;
-                    };
-                    *text = replacement;
-                    true
-                }
-                FunctionCallOutputContentItem::InputImage { .. }
-                | FunctionCallOutputContentItem::EncryptedContent { .. } => true,
-            });
-        }
-    }
-}
-
-fn textual_output_identity(item: &ResponseItem) -> Option<(&str, &str)> {
-    let (call_id, body) = textual_output_body(item)?;
-    model_visible_output_text(body).map(|text| (call_id, text))
-}
-
-fn model_visible_output_text(body: &FunctionCallOutputBody) -> Option<&str> {
-    body.single_text()
-}
 pub(crate) fn item_call_id(item: &ResponseItem) -> Option<&str> {
     crate::tool_occurrence::history_identity(item).map(|(_, _, id)| id)
 }
@@ -575,4 +503,3 @@ fn output_call_id(item: &ResponseItem) -> Option<&str> {
 pub fn sha256(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))
 }
-

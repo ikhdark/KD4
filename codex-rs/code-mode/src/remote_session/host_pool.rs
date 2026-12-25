@@ -1,8 +1,7 @@
 //! Shared host selection and capacity leases for logical sessions.
 
-use std::ffi::OsString;
-use std::io;
-use std::path::Path;
+mod host_program;
+
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
@@ -18,8 +17,8 @@ use tokio::sync::Semaphore;
 use super::SessionBinding;
 use super::connection::Connection;
 use super::connection::RemoteSession;
-
-const CODE_MODE_HOST_PATH_ENV: &str = "CODEX_CODE_MODE_HOST_PATH";
+pub(super) use host_program::default_host_program;
+use host_program::locate_host_program;
 
 pub(super) struct ProcessHosts {
     // The second host starts only on session pressure. Bound the total host
@@ -248,33 +247,4 @@ impl Drop for HostSessionLease {
         };
         drop(connection);
     }
-}
-
-pub(super) fn default_host_program() -> PathBuf {
-    resolve_host_program(
-        std::env::var_os(CODE_MODE_HOST_PATH_ENV),
-        std::env::current_exe(),
-    )
-}
-
-fn resolve_host_program(
-    override_path: Option<OsString>,
-    current_exe: io::Result<PathBuf>,
-) -> PathBuf {
-    if let Some(path) = override_path {
-        return PathBuf::from(path);
-    }
-    let executable_name = format!("codex-code-mode-host{}", std::env::consts::EXE_SUFFIX);
-    if let Ok(current_exe) = current_exe
-        && let Some(parent) = current_exe.parent()
-    {
-        return parent.join(&executable_name);
-    }
-    PathBuf::from(executable_name)
-}
-
-fn locate_host_program(program: &Path) -> Result<PathBuf, String> {
-    which::which(program).map_err(|error| {
-        format!("failed to locate code-mode host {}: {error}", program.display())
-    })
 }

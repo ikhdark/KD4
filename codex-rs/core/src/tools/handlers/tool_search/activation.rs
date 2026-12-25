@@ -12,7 +12,7 @@ use super::ToolSearchResult;
 use super::index::ToolSearchDocumentId;
 use super::index::ToolSearchQueryTerms;
 use super::result_budget::ToolSearchResultBuilder;
-use super::result_budget::compact_exact_match_recovery;
+use crate::tools::handlers::tool_search::compact_definition::compact_exact_match_recovery;
 use super::result_budget::serialize_loadable_tools;
 
 impl ToolSearchHandler {

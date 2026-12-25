@@ -3,6 +3,8 @@ use codex_agent_task_store::AgentStatusClaim;
 use codex_tools::JsonSchema;
 use codex_tools::ResponsesApiTool;
 use codex_tools::ToolSpec;
+use crate::FunctionCallError;
+use crate::tools::context::ToolPayload;
 
 // The bootstrap suggests ordinary outcomes. The receipt tool also accepts
 // violated and abandoned; neither is an ordinary completion template.
@@ -36,4 +38,13 @@ pub(super) fn object_schema<const N: usize>(
         Some(required.iter().map(|name| (*name).to_string()).collect()),
         Some(false.into()),
     )
+}
+
+pub(crate) fn function_arguments(payload: ToolPayload) -> Result<String, FunctionCallError> {
+    match payload {
+        ToolPayload::Function { arguments } => Ok(arguments),
+        _ => Err(FunctionCallError::RespondToModel(
+            "collab handler received unsupported payload".to_string(),
+        )),
+    }
 }

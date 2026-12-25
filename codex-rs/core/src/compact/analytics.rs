@@ -13,6 +13,7 @@ use codex_analytics::now_unix_seconds;
 use codex_protocol::error::CodexErr;
 use codex_protocol::error::Result as CodexResult;
 use codex_protocol::protocol::TokenUsage;
+use codex_otel::SessionTelemetry;
 
 pub(crate) struct CompactionAnalyticsAttempt {
     _timing_guard: crate::turn_timing::TurnTimingGuard,
@@ -124,4 +125,21 @@ pub(crate) fn compaction_status_from_result<T>(result: &CodexResult<T>) -> Compa
         Err(CodexErr::Interrupted | CodexErr::TurnAborted) => CompactionStatus::Interrupted,
         Err(_) => CompactionStatus::Failed,
     }
+}
+
+const TASK_COMPACT_METRIC: &str = "codex.task.compact";
+
+pub(crate) fn emit_compact_metric(
+    session_telemetry: &SessionTelemetry,
+    manual: bool,
+) {
+    session_telemetry.counter(
+        TASK_COMPACT_METRIC,
+        /*inc*/ 1,
+        &[("type", "remote_v2"), ("manual", bool_tag(manual))],
+    );
+}
+
+fn bool_tag(value: bool) -> &'static str {
+    if value { "true" } else { "false" }
 }

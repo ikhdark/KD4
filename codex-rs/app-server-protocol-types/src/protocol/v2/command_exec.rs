@@ -12,10 +12,10 @@ use ts_rs::TS;
 
 use super::PtyTerminalSize;
 use super::base64_schema::ExactOutputBase64;
-use crate::protocol::serde_helpers::constant_schema;
-use crate::protocol::serde_helpers::negated_schema;
-use crate::protocol::serde_helpers::non_null_property;
-use crate::protocol::serde_helpers::required_property;
+use crate::protocol::schema_fragments::constant_schema;
+use crate::protocol::schema_fragments::negated_schema;
+use crate::protocol::schema_fragments::non_null_property;
+use crate::protocol::schema_fragments::required_property;
 
 /// PTY size in character cells for `command/exec` PTY sessions.
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, JsonSchema, TS)]

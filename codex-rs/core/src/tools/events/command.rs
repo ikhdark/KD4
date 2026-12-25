@@ -14,9 +14,11 @@ use std::time::Duration;
 
 use super::super::format_exec_output_str;
 use super::ToolEventCtx;
-use super::emit_exec_command_begin;
 use super::ToolEventFailure;
 use super::ToolEventStage;
+use codex_shell_command::parse_command::parse_command;
+use codex_shell_command::parse_command::parse_command_with_path_rebase;
+use codex_utils_path_uri::PathConvention;
 
 pub(super) fn exec_command_begin_item(
     ctx: ToolEventCtx<'_>,
@@ -93,8 +95,6 @@ struct ExecCommandResult {
     formatted_output: String,
     status: ExecCommandStatus,
 }
-
-
 
 pub(super) async fn emit_exec_stage(
     ctx: ToolEventCtx<'_>,
@@ -271,4 +271,32 @@ async fn emit_exec_end(
         ctx.session.emit_turn_item_completed(ctx.turn, item).await;
     }
     Ok(())
+}
+
+pub(crate) async fn emit_exec_command_begin(
+    ctx: ToolEventCtx<'_>,
+    command: &[String],
+    cwd: &PathUri,
+    parsed_cmd: &[ParsedCommand],
+    source: ExecCommandSource,
+    interaction_input: Option<String>,
+    process_id: Option<&str>,
+) {
+    let item = TurnItem::CommandExecution(exec_command_begin_item(
+        ctx, command, cwd, parsed_cmd, source, interaction_input, process_id,
+    ));
+    ctx.session.emit_turn_item_started(ctx.turn, &item).await;
+}
+
+pub(crate) fn parse_command_for_path_uri(command: &[String], cwd: &PathUri) -> Vec<ParsedCommand> {
+    if cwd.infer_path_convention() == Some(PathConvention::native()) {
+        return parse_command(command);
+    }
+    // `PathBuf::join` would insert host separators into the executor's path.
+    // Keep this display-only rebase in the executor's convention at each `cd`.
+    parse_command_with_path_rebase(command, &|base, operand| {
+        let base = cwd.join(base.to_str()?).ok()?;
+        let path = base.join(operand.to_str()?).ok()?;
+        Some(path.to_path_buf())
+    })
 }

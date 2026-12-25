@@ -1,0 +1,231 @@
+//! Owns finding the AGENTS.md files that apply to a directory.
+
+use std::io;
+use std::sync::Arc;
+
+use codex_config::default_project_root_markers;
+use codex_exec_server::ExecutorFileSystem;
+use codex_file_system::FindUpErrorPolicy;
+use codex_file_system::find_nearest_native_ancestor_with_markers;
+use codex_otel::MetricsClient;
+use codex_utils_absolute_path::AbsolutePathBuf;
+use codex_utils_path_uri::PathUri;
+use futures::StreamExt;
+use serde::Deserialize;
+use serde::Serialize;
+
+use crate::config::Config;
+use crate::project_discovery::DiscoveryConsumer;
+use crate::project_discovery::DiscoveryOutcome;
+use crate::environment_selection::TurnEnvironmentSnapshot;
+
+/// Default filename scanned for AGENTS.md instructions.
+pub const DEFAULT_AGENTS_MD_FILENAME: &str = "AGENTS.md";
+
+/// Preferred local override for AGENTS.md instructions.
+pub const LOCAL_AGENTS_MD_FILENAME: &str = "AGENTS.override.md";
+
+const MAX_CONCURRENT_DIRECTORY_SEARCHES: usize = 8;
+
+enum ProjectDiscoveryReuse {
+    Hit(AbsolutePathBuf),
+    Miss(DiscoveryOutcome),
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub(super) struct ProjectDocCandidate {
+    pub(super) path: PathUri,
+    pub(super) size: u64,
+}
+
+pub(crate) struct ProjectInstructionsDiscovery {
+    pub(super) workspace: Option<EnvironmentProjectInstructionsDiscovery>,
+    pub(super) complete: bool,
+}
+
+pub(super) struct EnvironmentProjectInstructionsDiscovery {
+    pub(super) environment_id: String,
+    pub(super) cwd: PathUri,
+    pub(super) filesystem: Arc<dyn ExecutorFileSystem>,
+    pub(super) result: io::Result<Vec<ProjectDocCandidate>>,
+}
+
+pub(super) async fn agents_md_paths_with_markers(
+    config: &Config,
+    cwd: &AbsolutePathBuf,
+    fs: &dyn ExecutorFileSystem,
+    project_root_markers: &[String],
+) -> io::Result<Vec<ProjectDocCandidate>> {
+    let metrics = codex_otel::global();
+    agents_md_paths_with_metrics_and_markers(
+        config,
+        cwd,
+        fs,
+        project_root_markers,
+        metrics.as_ref(),
+    )
+    .await
+}
+
+async fn agents_md_paths_with_metrics_and_markers(
+    config: &Config,
+    cwd: &AbsolutePathBuf,
+    fs: &dyn ExecutorFileSystem,
+    project_root_markers: &[String],
+    metrics: Option<&MetricsClient>,
+) -> io::Result<Vec<ProjectDocCandidate>> {
+    let reuse = match config.config_layer_stack.project_discovery() {
+        None => ProjectDiscoveryReuse::Miss(DiscoveryOutcome::ContextUnavailable),
+        Some(discovery) if !discovery.matches_cwd(cwd) => {
+            ProjectDiscoveryReuse::Miss(DiscoveryOutcome::CwdMismatch)
+        }
+        Some(discovery) if discovery.project_root_markers() != project_root_markers => {
+            ProjectDiscoveryReuse::Miss(DiscoveryOutcome::MarkersMismatch)
+        }
+        Some(discovery) => ProjectDiscoveryReuse::Hit(discovery.project_root().clone()),
+    };
+    // Configuration evidence has a different lifetime from project-file scope.
+    // Revalidate the bounded lexical ancestor chain, including nearer markers.
+    let project_root = find_nearest_native_ancestor_with_markers(
+        fs,
+        cwd,
+        project_root_markers.to_vec(),
+        FindUpErrorPolicy::Propagate,
+        /*sandbox*/ None,
+    )
+    .await?;
+    let outcome = match reuse {
+        ProjectDiscoveryReuse::Hit(root) if project_root.as_ref() == Some(&root) => DiscoveryOutcome::Matched,
+        ProjectDiscoveryReuse::Hit(_) => DiscoveryOutcome::BoundaryChanged,
+        ProjectDiscoveryReuse::Miss(reason) => reason,
+    };
+    DiscoveryConsumer::AgentsMd.record(metrics, outcome);
+    let search_dirs = if let Some(root) = project_root {
+        let mut dirs = Vec::new();
+        let mut cursor = cwd.clone();
+        loop {
+            dirs.push(cursor.clone());
+            if cursor == root {
+                break;
+            }
+            let Some(parent) = cursor.parent() else {
+                break;
+            };
+            cursor = parent;
+        }
+        dirs.reverse();
+        dirs
+    } else {
+        vec![cwd.clone()]
+    };
+    let candidate_filenames: Arc<[String]> = project_doc_candidate_filenames(config)
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    let mut directory_searches = Vec::with_capacity(search_dirs.len());
+    for directory in search_dirs {
+        let candidate_filenames = Arc::clone(&candidate_filenames);
+        directory_searches.push(async move {
+            for name in candidate_filenames.iter() {
+                if name.contains('\0') {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "AGENTS.md candidate path contains a null character",
+                    ));
+                }
+                let candidate =
+                    AbsolutePathBuf::try_resolve_literal_path_against_base(name, &directory)?;
+                let candidate = PathUri::from_abs_path(&candidate);
+                match fs.get_metadata(&candidate, /*sandbox*/ None).await {
+                    Ok(metadata) if metadata.is_file => {
+                        return Ok(Some(ProjectDocCandidate {
+                            path: candidate,
+                            size: metadata.size,
+                        }));
+                    }
+                    Ok(_) => {}
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                    Err(err) => return Err(err),
+                }
+            }
+            Ok(None)
+        });
+    }
+    // Directories can be probed independently. `buffered` keeps results in root-to-cwd order,
+    // while each directory still checks override/default/fallback filenames sequentially.
+    let mut directory_searches =
+        futures::stream::iter(directory_searches).buffered(MAX_CONCURRENT_DIRECTORY_SEARCHES);
+    let mut found = Vec::new();
+    while let Some(path) = directory_searches.next().await {
+        if let Some(path) = path? {
+            found.push(path);
+        }
+    }
+    Ok(found)
+}
+
+pub(crate) fn effective_project_root_markers(config: &Config) -> Vec<String> {
+    match config.config_layer_stack.non_project_root_markers() {
+        Ok(markers) => markers,
+        Err(err) => {
+            tracing::warn!(target: super::LOG_TARGET, "invalid project_root_markers: {err}");
+            default_project_root_markers()
+        }
+    }
+}
+
+pub fn project_doc_candidate_filenames(config: &Config) -> Vec<&str> {
+    let mut names: Vec<&str> = Vec::with_capacity(2 + config.project_doc_fallback_filenames.len());
+    names.push(LOCAL_AGENTS_MD_FILENAME);
+    names.push(DEFAULT_AGENTS_MD_FILENAME);
+    for candidate in &config.project_doc_fallback_filenames {
+        let candidate = candidate.as_str();
+        if candidate.is_empty() {
+            continue;
+        }
+        if !names.contains(&candidate) {
+            names.push(candidate);
+        }
+    }
+    names
+}
+
+pub(crate) async fn discover_project_instructions_with_markers(
+    config: Arc<Config>,
+    environments: &TurnEnvironmentSnapshot,
+    project_root_markers: &[String],
+) -> ProjectInstructionsDiscovery {
+    if config.project_doc_max_bytes == 0 {
+        return ProjectInstructionsDiscovery {
+            workspace: None,
+            complete: true,
+        };
+    }
+
+    let complete = environments.starting().is_none();
+    let workspace = if let Some(environment) = environments.primary() {
+        let filesystem = environment.environment.get_filesystem();
+        // Discover only applicable ancestors. Optional descendant inventories
+        // must not spawn a repository walk at every sampling boundary.
+        let result = agents_md_paths_with_markers(
+            config.as_ref(),
+            environment.native_cwd(),
+            filesystem.as_ref(),
+            project_root_markers,
+        )
+        .await;
+        Some(EnvironmentProjectInstructionsDiscovery {
+            environment_id: environment.environment_id.clone(),
+            cwd: environment.cwd().clone(),
+            filesystem,
+            result,
+        })
+    } else {
+        None
+    };
+
+    ProjectInstructionsDiscovery {
+        workspace,
+        complete,
+    }
+}

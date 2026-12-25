@@ -26,6 +26,7 @@ use super::nested_results::retain_bulk_settled_result;
 use super::response_projection::format_runtime_response;
 use super::response_projection::merge_code_mode_signal;
 
+mod edit_draft;
 mod lifecycle;
 mod recovery_index;
 
@@ -34,6 +35,8 @@ pub(super) use lifecycle::emit_failed_code_mode_cell_item;
 pub(super) use lifecycle::failed_code_mode_cell_item;
 pub(super) use lifecycle::observation_error_response;
 pub(super) use lifecycle::publish_code_mode_cell_item;
+use crate::tools::code_mode::nested_results::already_shown::reported_failure_ordinal;
+use edit_draft::retain_edit_draft;
 
 /// Packaged exec output, the nested call ids it delivered, and the delivery
 /// decision consumed by `attach_delivery`.
@@ -42,65 +45,6 @@ pub(super) type RuntimeResponseOutput = (
     Vec<String>,
     Result<Option<ValidatedDelivery>, JsonValue>,
 );
-
-// This is historical input, not an operation result or a proposed patch.
-// Offer a selector only after the thread's artifact owner accepts the bytes.
-async fn retain_edit_draft(
-    exec: &ExecContext,
-    cell_id: &str,
-    source: String,
-) -> Option<FunctionCallOutputContentItem> {
-    let call_id = exec
-        .session
-        .services
-        .code_mode_service
-        .cell_parent_call_id(&CellId::new(cell_id.to_owned()))?;
-    let draft = std::sync::Arc::new(codex_tools::CanonicalToolResult::text(source));
-    let artifact = exec
-        .session
-        .create_source_snapshot_artifact(call_id, std::sync::Arc::clone(&draft), None)
-        .await;
-    let id = artifact.artifact_id().filter(|_| artifact.complete)?;
-    Some(FunctionCallOutputContentItem::InputText {
-        text: serde_json::json!({"edit_draft_source": {
-            "artifact_id": id, "sha256": draft.sha256, "bytes": draft.exact_bytes,
-            "selectors": [{"kind":"bytes", "start":0, "end":draft.exact_bytes}],
-            "notice": "Historical cell input only; no nested mutation observed. Recover draft text with tools.read_tool_output({artifact_id,selectors}). Do not execute the source or replay the cell. Recheck anchors and hashes before applying."
-        }}).to_string(),
-    })
-}
-
-// A packet drains on yield, but the admitted count spans the entire cell.
-// A missing sibling (or just its bounded excerpt) cannot prove uniqueness.
-fn reported_failure_ordinal(packet: &mut super::CodeModePacketReceipt, error: &str) -> Option<usize> {
-    if !packet.owner_observed
-        || packet.omitted_nested_result_count != 0
-        || !packet.unsettled_nested_calls.is_empty()
-        || packet.nested_results.len() != packet.nested_calls_admitted
-    {
-        return None;
-    }
-    for result in &mut packet.nested_results {
-        if !result.failed || result.failure_identity.is_some() {
-            continue;
-        }
-        if result.output_truncated {
-            return None;
-        }
-        // Small failures carry the whole envelope instead of a sidecar.
-        // Compare both sizes under the same bridge projection, not substring
-        // matches against the script error or a stack frame.
-        let Ok(JsonValue::Object(mut envelope)) = serde_json::from_str(&result.output) else {
-            return None;
-        };
-        if envelope.len() != 1 || !envelope.get("tool_failure").is_some_and(JsonValue::is_object) {
-            return None;
-        }
-        codex_code_mode::omit_first_failure_history(&mut envelope);
-        result.failure_identity = Some(JsonValue::Object(envelope));
-    }
-    super::nested_results::unique_reported_native_failure(&packet.nested_results, error)
-}
 
 pub(super) async fn handle_runtime_response(
     exec: &ExecContext,

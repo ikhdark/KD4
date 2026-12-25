@@ -2,6 +2,8 @@
 
 use codex_tool_artifacts::RetentionLimitReason;
 use serde_json::Value as JsonValue;
+use codex_tools::ToolName;
+use crate::tools::context::ToolPayload;
 
 /// Process exit is not output completion: a terminal command can still own a
 /// drainable pipe and must keep its handle in rendering and history admission.
@@ -133,4 +135,56 @@ pub(crate) fn command_result_state(result: &JsonValue) -> Option<JsonValue> {
         });
     }
     Some(state)
+}
+
+pub(in crate::tools::code_mode) fn nested_command_state(
+    tool_name: Option<&ToolName>,
+    call_id: &str,
+    payload: &ToolPayload,
+    result: &JsonValue,
+) -> Option<JsonValue> {
+    let tool_name = tool_name?;
+    // A native reuse receipt is settled historical evidence, not a process
+    // lifecycle event. Keep the raw receipt and validation accounting, but
+    // don't project it as an unstarted command failure or block delivery on it.
+    if crate::validation_task::is_compilation_evidence_reuse(result) {
+        return None;
+    }
+    let mut state = command_result_state(result)?;
+    state["call_id"] = call_id.into();
+    state["tool"] = tool_name.name.clone().into();
+    if let ToolPayload::Function { arguments } = payload
+        && let Ok(arguments) = serde_json::from_str::<JsonValue>(arguments)
+    {
+        if tool_name.name == "write_stdin" {
+            state["polled_session_id"] = arguments["session_id"].clone();
+            state["incarnation"] = arguments["incarnation"].clone();
+        }
+        // Display intent is not a claim that the script consumed the result.
+        if arguments["max_output_tokens"] == 0
+            && result["streams_complete"] == true
+            && result["exit_code"] == 0
+            && result["process_exited"] == true
+            && result["session_id"].is_null()
+            && result["error"].is_null()
+        {
+            state["display_suppressed"] = true.into();
+        }
+    }
+    Some(state)
+}
+
+/// Completed successful commands already have exact packet/history custody.
+pub(in crate::tools::code_mode) fn command_state_proven_success(state: &JsonValue) -> bool {
+    codex_code_mode::command_outcome::CommandOutcome::from_receipt(state).settled_success()
+        && state["streams_complete"] == true
+        && state["unobserved_settlement_output"] != true
+        && state["output_reduced"] != true
+}
+
+pub(in crate::tools::code_mode) fn command_state_session(state: &JsonValue) -> Option<&JsonValue> {
+    state
+        .get("polled_session_id")
+        .filter(|value| !value.is_null())
+        .or_else(|| state.get("session_id").filter(|value| !value.is_null()))
 }

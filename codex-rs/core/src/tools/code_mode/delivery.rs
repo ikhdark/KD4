@@ -4,18 +4,26 @@ use std::sync::Arc;
 
 use codex_code_mode::CellId;
 use codex_code_mode::RuntimeResponse;
-use codex_tools::ToolName;
 use serde_json::Value as JsonValue;
 
 use crate::session::turn_context::TurnContext;
-use crate::tools::context::FunctionToolOutput;
-use crate::tools::context::ToolPayload;
 
 use super::CodeModeService;
 use codex_code_mode::command_outcome::CommandOutcome;
 use super::delivery_recovery::delivery_recovery_refusal;
+pub(super) use answer_text::ValidatedDelivery;
+pub(super) use attachment::attach_delivery;
+pub(super) use passive_wait::DeliveryObservation;
+pub(super) use passive_wait::cancelled_passive_delivery_wait;
+pub(super) use passive_wait::collected_delivery_streams;
+pub(super) use retained_answer::RetainedDeliveryAnswer;
+use answer_text::schema_validated_delivery;
 
+mod answer_text;
+mod attachment;
 mod evidence;
+mod passive_wait;
+mod retained_answer;
 
 #[derive(Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -47,224 +55,12 @@ pub(super) enum DeliveryRefusal {
     CandidateReviewGap,
 }
 
-pub(super) struct ValidatedDelivery {
-    pub(super) text: String,
-    pub(super) text_tokens: usize,
-    review: Option<crate::session::candidate_review::DeliveryScope>,
-}
-
-fn direct_delivery_text(
-    response: &codex_code_mode::RuntimeResponse,
-    limit: usize,
-) -> Result<ValidatedDelivery, serde_json::Value> {
-    use codex_code_mode::FunctionCallOutputContentItem;
-    let content_items = match response {
-        RuntimeResponse::Result { error_text: Some(_), .. } => {
-            return Err(serde_json::json!({"category": DeliveryRefusal::RuntimeError}));
-        }
-        RuntimeResponse::Result { output_loss: Some(_), .. } => {
-            return Err(serde_json::json!({"category": DeliveryRefusal::OutputLoss}));
-        }
-        RuntimeResponse::Result { content_items, .. } => content_items,
-        RuntimeResponse::Terminated { .. } => {
-            return Err(serde_json::json!({"category": DeliveryRefusal::Terminated}));
-        }
-        RuntimeResponse::Yielded { .. } | RuntimeResponse::ExplicitYield { .. } => {
-            return Err(serde_json::json!({"category": DeliveryRefusal::CellRunning}));
-        }
-    };
-    // The runtime's own note precedes every item the cell printed. It is for
-    // the author of the cell, not part of the answer.
-    let content_items = match content_items.split_first() {
-        Some((FunctionCallOutputContentItem::InputText { text }, answer))
-            if text.starts_with(codex_code_mode::REGEX_ESCAPES_CORRECTED_NOTICE) => answer,
-        _ => content_items.as_slice(),
-    };
-    let mut parts = Vec::with_capacity(content_items.len());
-    let mut text_parts = Vec::new();
-    for item in content_items {
-        match item {
-            FunctionCallOutputContentItem::InputText { text }
-            | FunctionCallOutputContentItem::AttributedText { text, .. } => {
-                text_parts.push(text.as_str());
-                parts.push(text.clone());
-            }
-            FunctionCallOutputContentItem::InputImage { image_url, .. } => {
-                // Use the already-produced media; never fetch or re-encode it.
-                // Reject Markdown delimiters/control characters rather than
-                // allowing a media URL to introduce additional response text.
-                let supported = image_url.split_once(':').is_some_and(|(scheme, rest)| {
-                    ((scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("http"))
-                        && rest.starts_with("//"))
-                        || (scheme.eq_ignore_ascii_case("data")
-                            && rest
-                                .get(..6)
-                                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("image/")))
-                }) || std::path::Path::new(image_url).is_absolute();
-                if image_url
-                    .chars()
-                    .any(|ch| ch.is_control() || matches!(ch, '<' | '>'))
-                    || !supported
-                {
-                    return Err(serde_json::json!({"category":DeliveryRefusal::UnsupportedMedia}));
-                }
-                parts.push(format!("![image](<{image_url}>)"));
-            }
-        }
-    }
-    let message = parts.join("\n");
-    if message.trim().is_empty() {
-        return Err(serde_json::json!({"category":DeliveryRefusal::EmptyOutput}));
-    }
-    // Native media already crossed runtime byte admission. Charge only its
-    // accompanying text, never base64 image bytes as model text tokens.
-    let text_tokens = codex_utils_output_truncation::model_token_count(&text_parts.join("\n"));
-    if text_tokens > limit {
-        return Err(serde_json::json!({"category":DeliveryRefusal::OutputBudget, "limit":limit}));
-    }
-    Ok(ValidatedDelivery {
-        text: message,
-        text_tokens,
-        review: None,
-    })
-}
-
-fn schema_validated_delivery(
-    response: &codex_code_mode::RuntimeResponse,
-    limit: usize,
-    schema: Option<&crate::session::turn_context::PreparedOutputSchema>,
-) -> Result<ValidatedDelivery, serde_json::Value> {
-    let delivery = direct_delivery_text(response, limit)?;
-    if let Some(schema) = schema {
-        schema.validate_text(Some(&delivery.text))?;
-    }
-    Ok(delivery)
-}
-
-pub(super) fn attach_delivery(
-    exec: &super::ExecContext,
-    call_id: &str,
-    cell_id: &CellId,
-    output: &mut FunctionToolOutput,
-    decision: Result<Option<ValidatedDelivery>, JsonValue>,
-) {
-    attach_delivery_decision(exec, call_id, cell_id, output, decision);
-    attach_sealed_receipt_handoff(output, &exec.turn);
-}
-
-fn attach_delivery_decision(
-    exec: &super::ExecContext,
-    call_id: &str,
-    cell_id: &CellId,
-    output: &mut FunctionToolOutput,
-    decision: Result<Option<ValidatedDelivery>, serde_json::Value>,
-) {
-    let refusal = match decision {
-        Ok(None) => return,
-        Err(refusal) => refusal,
-        Ok(Some(delivery)) => {
-            if output.success != Some(true) {
-                serde_json::json!({"category":DeliveryRefusal::FailedOutput})
-            } else if output
-                .essential_inline
-                .contains_key(super::VISIBLE_OUTPUT_TRUNCATED_KEY)
-            {
-                serde_json::json!({"category":DeliveryRefusal::OutputTruncated})
-            } else if let Some(signal) = output
-                .sampling_request_signal
-                .as_mut()
-                .and_then(serde_json::Value::as_object_mut)
-            {
-                // Unlike a sealed-receipt handoff, this answer passed the cell owner's
-                // command and artifact settlement checks.
-                if let Some(scope) = delivery.review {
-                    scope.admit(&exec.turn, call_id);
-                }
-                signal.insert("explicit_completion_delivery_verified".into(), true.into());
-                signal.insert("explicit_completion_message".into(), delivery.text.into());
-                signal.insert("explicit_completion_text_tokens".into(), delivery.text_tokens.into());
-                return;
-            } else {
-                serde_json::json!({"category":DeliveryRefusal::CompletionSignalUnavailable})
-            }
-        }
-    };
-    // A pending yield is not a failure. Terminal script errors and
-    // termination already have their own failed lifecycle item.
-    if !matches!(super::receipt_status(&refusal["category"]),
-        Some(DeliveryRefusal::CellRunning | DeliveryRefusal::RuntimeError | DeliveryRefusal::Terminated))
-    {
-        let category = refusal["category"].as_str().unwrap_or("delivery refused");
-        let reason = refusal["reason"].as_str().or_else(|| refusal["message"].as_str());
-        let detail = reason.map_or_else(|| category.to_owned(), |reason| format!("{category}: {reason}"));
-        exec.report_failure("answer delivery", call_id, cell_id.as_str(), &detail);
-    }
-    output
-        .essential_inline
-        .insert("delivery_refused".into(), refusal.clone());
-    let item = codex_protocol::models::FunctionCallOutputContentItem::InputText {
-        text: serde_json::json!({"delivery_refused":refusal}).to_string(),
-    };
-    output.body.push(item.clone());
-    if let Some(canonical) = &mut output.canonical_body {
-        canonical.push(item);
-    }
-}
-
-/// A cell that sealed the worker's typed receipt has produced the hand-off.
-/// Offer it as that turn's result so the settled cell ends the turn; the same
-/// completion proof as an explicit delivery still decides whether it is used,
-/// and a refused offer leaves the ordinary tool-free final generation.
-fn attach_sealed_receipt_handoff(
-    output: &mut FunctionToolOutput,
-    turn: &crate::session::turn_context::TurnContext,
-) {
-    if output.success != Some(true) {
-        return;
-    }
-    let Some(sealed) = turn
-        .extension_data
-        .get::<crate::agent::task_coordinator::AuthoredReceiptSealed>()
-    else {
-        return;
-    };
-    let Some(signal) = output
-        .sampling_request_signal
-        .as_mut()
-        .and_then(serde_json::Value::as_object_mut)
-    else {
-        return;
-    };
-    if signal.contains_key("explicit_completion_message") {
-        return;
-    }
-    let text_tokens = codex_utils_output_truncation::model_token_count(&sealed.handoff);
-    signal.insert("explicit_completion_message".into(), sealed.handoff.clone().into());
-    signal.insert("explicit_completion_text_tokens".into(), text_tokens.into());
-}
-
-/// A finished answer whose delivery waited only on evidence recovery. Once the
-/// evidence is recovered, a deliver cell that prints nothing delivers it
-/// unchanged, so the model does not compose the same answer twice.
-pub(super) struct RetainedDeliveryAnswer {
-    delivery: ValidatedDelivery,
-    schema: Option<Arc<crate::session::turn_context::PreparedOutputSchema>>,
-    input_activity: tokio::sync::watch::Receiver<crate::session::InputQueueActivity>,
-}
-
 pub(super) struct CodeModeDeliveryIntent {
     turn_id: String,
     input_activity: tokio::sync::watch::Receiver<crate::session::InputQueueActivity>,
     schema: Option<Arc<crate::session::turn_context::PreparedOutputSchema>>,
     limit: usize,
     tracker: crate::tools::context::SharedTurnDiffTracker,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum DeliveryObservation {
-    CancelledPassiveWait((u32, uuid::Uuid)),
-    CollectedTerminalStreams((u32, uuid::Uuid)),
-    ScopedArtifactRecovery,
 }
 
 impl super::CodeModePacketAdmission {
@@ -597,70 +393,4 @@ impl CodeModeService {
         }
         Ok(retained_answers.remove(&turn.sub_id).map(|retained| retained.delivery))
     }
-}
-
-// These checks apply only to native write_stdin, never to a script-provided
-// status object, another tool's success, or a replay of stdin.
-fn passive_delivery_args(
-    tool: &ToolName,
-    payload: &ToolPayload,
-) -> Option<(JsonValue, codex_code_mode::interaction::InteractionIntent)> {
-    if tool != &ToolName::plain("write_stdin") {
-        return None;
-    }
-    let ToolPayload::Function { arguments } = payload else { return None };
-    let args: JsonValue = serde_json::from_str(arguments).ok()?;
-    let intent = codex_code_mode::interaction::ordinary_interaction(&args)?;
-    intent.passive.then_some((args, intent))
-}
-
-pub(super) fn cancelled_passive_delivery_wait(
-    tool: &ToolName,
-    payload: &ToolPayload,
-    failure: &codex_protocol::tool_failure::ToolFailure,
-) -> Option<DeliveryObservation> {
-    use codex_protocol::tool_failure::{ToolEffectsState, ToolFailureCode};
-    let (args, intent) = passive_delivery_args(tool, payload)?;
-    if failure.code != ToolFailureCode::Cancelled
-        || failure.effects == ToolEffectsState::Reported
-        || !intent.waits_for_output()
-    {
-        return None;
-    }
-    let [operation] = failure.live_operations.as_slice() else { return None };
-    let interaction = operation.process_interaction_arguments()?;
-    if interaction["chars"] != "" {
-        return None;
-    }
-    let handle = crate::tools::operation_history::process_handle(&args)?;
-    (crate::tools::operation_history::process_handle(interaction) == Some(handle))
-        .then_some(DeliveryObservation::CancelledPassiveWait(handle))
-}
-
-pub(super) fn collected_delivery_streams(
-    tool: &ToolName,
-    payload: &ToolPayload,
-    result: &JsonValue,
-) -> Option<DeliveryObservation> {
-    let (args, _) = passive_delivery_args(tool, payload)?;
-    let handle = crate::tools::operation_history::process_handle(&args)?;
-    // A retired owner always omits the combined display. Only the native
-    // ledger can instead supply exact cumulative streams for this incarnation.
-    let ledger_streams = result["completion_recovered"] == true
-        && result["completion_provenance"]["source"] == "command_execution_ledger"
-        && result["polled_session_id"] == handle.0
-        && result["incarnation"].as_str().and_then(|id| uuid::Uuid::parse_str(id).ok()) == Some(handle.1)
-        && result["output_drained"] == true
-        && result["stream_chunks_complete"] == true;
-    if args["recover_streams"] != true
-        || !CommandOutcome::from_receipt(result).settled_success()
-        || result["exit_code"] != 0
-        || (result["output_reduced"] == true && !ledger_streams)
-        || result["streams_complete"] != true
-        || !result["stdout"].is_string()
-        || !result["stderr"].is_string()
-    {
-        return None;
-    }
-    Some(DeliveryObservation::CollectedTerminalStreams(handle))
 }

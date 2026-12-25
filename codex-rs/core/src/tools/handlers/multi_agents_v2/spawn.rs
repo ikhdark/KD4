@@ -6,14 +6,8 @@ use crate::agent::control::completion::Acceptance;
 use crate::agent::next_thread_spawn_depth;
 use codex_tools::builtin_specs::SpawnAgentToolOptions;
 use codex_tools::builtin_specs::create_spawn_agent_tool_v2;
-use codex_agent_task_store::AcceptanceCriterion;
 use codex_agent_task_store::AgentTaskBindingDraft;
-use codex_agent_task_store::AssignmentDraft;
-use codex_agent_task_store::AssignmentId;
 use codex_agent_task_store::AssignmentKind;
-use codex_agent_task_store::IntegrationPlan;
-use codex_agent_task_store::RelevantHandle;
-use codex_agent_task_store::RepoScope;
 use codex_agent_task_store::StoreError;
 use codex_agent_task_store::TaskActor;
 use codex_agent_task_store::repository_lineage_id;
@@ -26,31 +20,47 @@ use codex_protocol::tool_failure::ToolFailure;
 use codex_protocol::tool_failure::ToolFailureCode;
 use codex_tools::ToolSpec;
 use codex_utils_absolute_path::AbsolutePathBuf;
-use std::path::Path;
 use std::sync::Arc;
 
+mod admission_metrics;
+mod arguments;
 mod batch;
 mod capsule;
+mod dependency_wait;
 mod launch;
+mod refusals;
+mod result;
+mod rollback;
+pub(in crate::tools::handlers) mod service_tier;
+pub(in crate::tools::handlers) mod session_source;
+pub(in crate::tools::handlers) mod startup_preflight;
+mod worker_instructions;
 
 const SPAWN_TRACE_TARGET: &str = module_path!();
 
-use launch::AdmittedLaunchGuard;
-use launch::ReservationOutcome;
-use launch::SpawnLifecycle;
-use launch::SpawnReservationObservation;
-use launch::TypedSpawnReservationMetric;
+use crate::tools::handlers::multi_agents_v2::spawn::rollback::AdmittedLaunchGuard;
+use crate::tools::handlers::multi_agents_v2::spawn::admission_metrics::ReservationOutcome;
+use crate::tools::handlers::multi_agents_v2::spawn::admission_metrics::SpawnLifecycle;
+use crate::tools::handlers::multi_agents_v2::spawn::admission_metrics::SpawnReservationObservation;
+use crate::tools::handlers::multi_agents_v2::spawn::admission_metrics::TypedSpawnReservationMetric;
 use launch::await_spawn_or_cancel;
 use launch::await_spawn_read_only;
-use launch::emit_admission_overlap_metrics;
-use launch::emit_admission_rejection_metric;
+use crate::tools::handlers::multi_agents_v2::spawn::admission_metrics::emit_admission_overlap_metrics;
+use crate::tools::handlers::multi_agents_v2::spawn::admission_metrics::emit_admission_rejection_metric;
 use launch::spawn_cancelled;
-use launch::wait_for_live_spawn_dependency;
+use crate::tools::handlers::multi_agents_v2::spawn::dependency_wait::wait_for_live_spawn_dependency;
 
-use capsule::append_worker_instructions;
+use crate::tools::handlers::multi_agents_v2::spawn::worker_instructions::append_worker_instructions;
 use capsule::capsule_with_launch_pins;
 use capsule::construct_and_attach_task_capsule;
 use capsule::model_capsule_payload;
+pub(crate) use result::SpawnAgentResult;
+use arguments::SpawnAgentArgs;
+use refusals::CapsuleCleanup;
+use refusals::pre_effect_capability_refusal;
+use refusals::pre_effect_settings_refusal;
+use refusals::prelaunch_capsule_failure;
+use refusals::typed_task_store_error;
 
 #[derive(Default)]
 pub(crate) struct Handler {
@@ -704,214 +714,5 @@ impl CoreToolRuntime for Handler {
 
     fn matches_kind(&self, payload: &ToolPayload) -> bool {
         matches!(payload, ToolPayload::Function { .. })
-    }
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct SpawnAgentArgs {
-    assignment: TypedAssignmentArgs,
-    task_name: String,
-    cwd: Option<String>,
-    service_tier: Option<String>,
-}
-
-impl SpawnAgentArgs {
-    fn validate_generic(&self) -> Result<(), FunctionCallError> {
-        if self.cwd.as_deref().is_some_and(|cwd| !Path::new(cwd).is_absolute()) {
-            return Err(pre_effect_refusal("spawn_agent_cwd", "agent_control/spawn: cwd must be an absolute local directory; assignment scopes remain repository-relative"));
-        }
-        Ok(())
-    }
-
-}
-
-#[derive(Clone, Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct TypedAssignmentArgs {
-    objective: String,
-    acceptance_criteria: Vec<AcceptanceCriterion>,
-    read_scope: Vec<RepoScope>,
-    write_scope: Vec<RepoScope>,
-    stop_condition: String,
-    #[serde(default)]
-    dependencies: Vec<AssignmentId>,
-    #[serde(default)]
-    risk_hints: Vec<String>,
-    required_evidence: Vec<String>,
-    // Absent means no extra prohibition, the same contract as an explicit [].
-    #[serde(default)]
-    prohibited_changes: Vec<codex_agent_task_store::WriteProhibition>,
-    #[serde(default)]
-    contract_claims: Vec<String>,
-    #[serde(default)]
-    relevant_handles: Vec<RelevantHandle>,
-}
-
-impl TypedAssignmentArgs {
-    fn kind(&self) -> AssignmentKind {
-        if self.write_scope.is_empty() {
-            AssignmentKind::ReadOnly
-        } else {
-            AssignmentKind::ScopedWrite
-        }
-    }
-
-    fn into_draft(
-        self,
-        root_session_id: String,
-        assignment_kind: AssignmentKind,
-    ) -> AssignmentDraft {
-        AssignmentDraft {
-            root_session_id,
-            assignment_kind,
-            capability_profile: assignment_kind.capability_profile(),
-            objective: self.objective,
-            acceptance_criteria: self.acceptance_criteria,
-            read_scope: self.read_scope,
-            write_scope: self.write_scope,
-            stop_condition: self.stop_condition,
-            dependencies: self.dependencies,
-            risk_hints: self.risk_hints,
-            required_evidence: self.required_evidence,
-            prohibited_changes: self.prohibited_changes,
-            contract_claims: self.contract_claims,
-        }
-    }
-}
-
-/// A session or environment capability refusal raised before the first
-/// spawn effect. Different arguments cannot make the spawn available.
-fn pre_effect_capability_refusal(message: impl Into<String>) -> FunctionCallError {
-    FunctionCallError::structured(codex_protocol::tool_failure::ToolFailure::no_effects(
-        codex_protocol::tool_failure::ToolFailureCode::PermissionDenied,
-        message,
-    ))
-}
-
-/// Only the tier is caller-selectable. Inherited settings and preflight
-/// failures are not argument errors. Nothing has been admitted yet.
-fn pre_effect_settings_refusal(error: FunctionCallError) -> FunctionCallError {
-    let FunctionCallError::RespondToModel(message) = error else {
-        return error;
-    };
-    if message.starts_with("Service tier `") {
-        return pre_effect_refusal("spawn_agent_settings", message);
-    }
-    FunctionCallError::structured(codex_protocol::tool_failure::ToolFailure::no_effects(
-        codex_protocol::tool_failure::ToolFailureCode::Failed,
-        message,
-    ))
-}
-
-#[derive(Clone, Copy)]
-enum CapsuleCleanup {
-    AbandonmentUnconfirmed,
-    BindingUnconfirmed,
-    Removed,
-    AlreadyAbsent,
-}
-
-fn prelaunch_capsule_failure(
-    error: StoreError,
-    assignment_id: AssignmentId,
-    attempt_id: codex_agent_task_store::AttemptId,
-    cleanup: CapsuleCleanup,
-) -> FunctionCallError {
-    use codex_protocol::tool_failure::{ToolFailure, ToolFailureCode};
-
-    let binding_cleanup = match cleanup {
-        CapsuleCleanup::AbandonmentUnconfirmed | CapsuleCleanup::BindingUnconfirmed => "unconfirmed",
-        CapsuleCleanup::Removed => "removed",
-        CapsuleCleanup::AlreadyAbsent => "already_absent",
-    };
-    let (assignment_cleanup, cleanup_message) = match cleanup {
-        CapsuleCleanup::AbandonmentUnconfirmed =>
-            ("unconfirmed", "Assignment abandonment could not be confirmed."),
-        CapsuleCleanup::BindingUnconfirmed | CapsuleCleanup::Removed | CapsuleCleanup::AlreadyAbsent =>
-            ("abandoned", "Assignment abandonment committed."),
-    };
-    let detail = typed_task_store_error_message(error);
-    let mut failure = ToolFailure::new(
-        ToolFailureCode::Failed,
-        format!(
-            "{detail}\nNo worker launched. The spawn reservation was released. {cleanup_message} Binding cleanup: {binding_cleanup}."
-        ),
-    )
-    .with_completed_execution();
-    // Admission and residency housekeeping have already run. Do not claim
-    // no effects or mark the durable assignment as not admitted.
-    failure.details = Some(serde_json::json!({
-        "stage": "task_capsule",
-        "worker_launched": false,
-        "reservation_cleanup": "released",
-        "assignment_id": assignment_id,
-        "attempt_id": attempt_id,
-        "assignment_cleanup": assignment_cleanup,
-        "binding_cleanup": binding_cleanup,
-    }));
-    FunctionCallError::structured(failure)
-}
-
-fn typed_task_store_error(error: StoreError) -> FunctionCallError {
-    FunctionCallError::RespondToModel(typed_task_store_error_message(error))
-}
-
-fn typed_task_store_error_message(error: StoreError) -> String {
-    if let Some(detail) = task_store_failure_detail("spawn_agent", &error) {
-        // Name the next action once: a vague failure cost a generation per
-        // retry and per re-planned batch of spawns in the audited sessions.
-        format!(
-            "agent_control/spawn: no new agent was returned: {detail}. Report that delegation was unavailable. Continue locally only if the user's requirements permit solo work; required delegation remains an unmet obligation. Do not claim subagents were used or automatically replay the spawn."
-        )
-    } else {
-        format!("agent_control/spawn: {error}")
-    }
-}
-
-#[derive(Debug, Serialize)]
-pub(crate) struct SpawnAgentResult {
-    effective_capabilities: JsonValue,
-    task_name: String,
-    // Hidden metadata omits the key. A visible but unknown nickname is JSON null.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    nickname: Option<Option<String>>,
-    assignment_id: String,
-    attempt_id: String,
-    integration_plan: IntegrationPlan,
-    overlap_warnings: Vec<codex_agent_task_store::TaskOverlapWarning>,
-    coverage_id: String,
-}
-
-impl SpawnAgentResult {
-    fn display_value(&self) -> JsonValue {
-        display::spawn(tool_output_code_mode_result(self, "spawn_agent"))
-    }
-}
-
-impl ToolOutput for SpawnAgentResult {
-    fn log_preview(&self) -> String {
-        tool_output_json_text(self, "spawn_agent")
-    }
-
-    fn success_for_logging(&self) -> bool {
-        true
-    }
-
-    fn projection_metadata(&self) -> Option<codex_tools::ToolOutputProjectionMetadata> {
-        Some(codex_tools::ToolOutputProjectionMetadata::from_json(&self.display_value(), true, None))
-    }
-
-    fn canonical_result(&self, _payload: &ToolPayload) -> Option<codex_tools::CanonicalToolResult> {
-        // The default uses spillable display text; retain the full original snapshot instead.
-        Some(codex_tools::CanonicalToolResult::text(tool_output_json_text(self, "spawn_agent")))
-    }
-
-    fn to_response_item(&self, call_id: &str, payload: &ToolPayload) -> ResponseInputItem {
-        tool_output_response_item(call_id, payload, &self.display_value(), Some(true), "spawn_agent")
-    }
-
-    fn code_mode_result(&self, _payload: &ToolPayload) -> JsonValue {
-        tool_output_code_mode_result(self, "spawn_agent")
     }
 }

@@ -1,7 +1,10 @@
+//! The workspace lease protocol: plan, guards, read cohort, holders, acquisition order, timeout report. Kept together because the cohort lock and the Tokio queue order depend on each other.
+
+mod wait_budget;
+
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::Weak;
-use std::time::Duration;
 use tokio::sync::OwnedRwLockReadGuard;
 use tokio::sync::OwnedRwLockWriteGuard;
 use tokio::sync::RwLock;
@@ -19,6 +22,7 @@ use futures::FutureExt;
 
 use super::timing::LifecycleCounter;
 use super::timing::LifecycleCounterGuard;
+pub(super) use wait_budget::GateBudget;
 
 fn workspace_tool_may_use_parallel_gate(supports_parallel: bool, workspace_capable: bool) -> bool {
     supports_parallel && !workspace_capable
@@ -350,46 +354,6 @@ impl WorkspaceGateTimeout {
     }
 }
 
-// Admission is not execution. Leave half the remaining budget for the handler
-// within these bounds; do not hide minutes of waiting behind a long poll.
-const NESTED_WORKSPACE_GATE_MIN_GRACE: Duration = Duration::from_secs(1);
-const NESTED_WORKSPACE_GATE_MAX_GRACE: Duration = Duration::from_secs(30);
-
-#[derive(Clone, Copy)]
-pub(super) enum GateBudget {
-    Launch { started: TokioInstant },
-    Read(Duration),
-    Ordinary,
-}
-
-impl GateBudget {
-    pub(super) fn for_native(name: Option<&str>) -> Self {
-        if name.is_some_and(codex_code_mode::is_command_launch_name) {
-            // An interrupted acquisition must not renew the launch's handoff
-            // allowance when it retries under the conservative global gate.
-            Self::Launch { started: TokioInstant::now() }
-        } else if let Some(ms) = name.and_then(codex_code_mode::workspace_read_admission_ms) {
-            Self::Read(Duration::from_millis(ms))
-        } else {
-            Self::Ordinary
-        }
-    }
-
-    fn grace(self, remaining: Duration) -> Duration {
-        let half = remaining / 2;
-        let ordinary = half.clamp(NESTED_WORKSPACE_GATE_MIN_GRACE, NESTED_WORKSPACE_GATE_MAX_GRACE);
-        match self {
-            Self::Launch { .. } => half.min(Duration::from_millis(codex_code_mode::WORKSPACE_HANDOFF_MS)),
-            Self::Read(admission) => {
-                // Leave a dispatch window for the read without shrinking ordinary admission.
-                let window = Duration::from_millis(codex_code_mode::NESTED_TOOL_TIMEOUT_GRACE_MS);
-                remaining.saturating_sub(window).clamp(ordinary, admission.max(ordinary))
-            }
-            Self::Ordinary => ordinary,
-        }
-    }
-}
-
 pub(super) async fn acquire_non_cohort_workspace_gate<T>(
     acquire: impl std::future::Future<Output = T>,
     turn_timing_state: &Arc<TurnTimingState>,
@@ -432,7 +396,6 @@ async fn observe_global_workspace_wait<T>(
         }),
     ).await
 }
-
 
 pub(super) async fn acquire_workspace_gate_for_call(
     parallel_execution: Arc<RwLock<()>>,
@@ -675,4 +638,19 @@ async fn acquire_workspace_gate_with_additions(
         _global: global,
     }
     .attributed(global_holders, true)
+}
+
+/// Shared by every direct and nested runtime in a turn.
+#[derive(Debug, Default)]
+pub(crate) struct WorkspaceExecutionCoordinator {
+    pub(super) parallel_execution: Arc<RwLock<()>>,
+    pub(super) global_gate_holders: WorkspaceGlobalHolders,
+    pub(super) workspace_execution: Arc<
+        Mutex<
+            std::collections::HashMap<
+                std::path::PathBuf,
+                Weak<crate::scoped_workspace_gate::ScopedWorkspaceGate>,
+            >,
+        >,
+    >,
 }

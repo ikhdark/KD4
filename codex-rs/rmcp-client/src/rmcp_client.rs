@@ -1,6 +1,7 @@
+//! The MCP client's connection state and initialization.
+
 use std::collections::HashMap;
 use std::future::Future;
-use std::io;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -11,12 +12,8 @@ use anyhow::Result;
 use anyhow::anyhow;
 use codex_config::types::McpServerEnvVar;
 use codex_exec_server::Environment;
-use codex_exec_server::ExecServerError;
 use codex_utils_path_uri::LegacyAppPathString;
 use futures::future::BoxFuture;
-use rmcp::model::ElicitRequestParams;
-use rmcp::model::ElicitResult;
-use rmcp::model::ElicitationAction;
 use rmcp::model::InitializeRequestParams;
 use rmcp::model::InitializeResult;
 use rmcp::model::ProgressNotificationParam;
@@ -25,8 +22,6 @@ use rmcp::service::ClientCacheConfig;
 use rmcp::service::RoleClient;
 use rmcp::service::RunningService;
 use rmcp::service;
-use serde::Deserialize;
-use serde::Serialize;
 use tokio::sync::Mutex;
 use tokio::time;
 use tokio::time::Instant;
@@ -39,9 +34,17 @@ use crate::executor_process_transport::ExecutorProcessTransport;
 use crate::executor_process_transport::StdioServerProcessHandle;
 use crate::stdio_server_launcher::ExecutorStdioServerLauncher;
 
+mod elicitation_types;
+mod operation_error;
 mod operations;
 
 pub(crate) use operations::SessionLiveness;
+pub use elicitation_types::Elicitation;
+pub use elicitation_types::ElicitationResponse;
+pub use operation_error::is_timeout_error;
+pub use operation_error::is_transport_failure;
+use operation_error::ClientOperationError;
+use operation_error::operation_service_error;
 
 enum ClientState {
     Connecting { transport: Box<ExecutorProcessTransport> },
@@ -58,35 +61,6 @@ impl Drop for InitializationAttempt {
     fn drop(&mut self) {
         self.0.store(false, Ordering::Release);
     }
-}
-
-#[derive(Debug, thiserror::Error)]
-enum ClientOperationError {
-    #[error(transparent)]
-    Service(#[from] rmcp::service::ServiceError),
-    #[error(
-        "MCP tools/call response unavailable; completion unknown; execution may have completed; check its state before retrying: {source}"
-    )]
-    CompletionUnknown {
-        #[source]
-        source: anyhow::Error,
-    },
-    #[error("timed out awaiting {label} after {duration:.0?}{}", if *completion_unknown {
-        "; execution may have completed; check its state before retrying"
-    } else {
-        ""
-    })]
-    Timeout {
-        label: String,
-        duration: Duration,
-        completion_unknown: bool,
-    },
-    #[error(
-        "MCP server did not answer a liveness ping within {probe:.0?} after an earlier request to it timed out; this tools/call was not sent"
-    )]
-    Unresponsive { probe: Duration },
-    #[error("MCP liveness ping failed; this tools/call was not sent")]
-    LivenessProbeFailed,
 }
 
 /// Optional observations owned by the tool-call caller.
@@ -146,92 +120,7 @@ impl InitializeBudget {
     }
 }
 
-fn operation_service_error(error: &anyhow::Error) -> Option<&rmcp::service::ServiceError> {
-    // The transparent wrapper exposes its inner error's source, not the
-    // ServiceError itself, so inspect the wrapper as well as direct errors.
-    error.chain().find_map(|source| {
-        if let Some(ClientOperationError::Service(error)) =
-            source.downcast_ref::<ClientOperationError>()
-        {
-            Some(error)
-        } else {
-            source.downcast_ref::<rmcp::service::ServiceError>()
-        }
-    })
-}
-
-/// Whether an operation failed to use its negotiated transport, as opposed to
-/// receiving a protocol error or hitting an operation deadline.
-pub fn is_transport_failure(error: &anyhow::Error) -> bool {
-    matches!(
-        operation_service_error(error),
-        Some(rmcp::service::ServiceError::TransportClosed | rmcp::service::ServiceError::TransportSend(_))
-    )
-}
-
-pub fn is_timeout_error(error: &anyhow::Error) -> bool {
-    matches!(
-        operation_service_error(error),
-        Some(rmcp::service::ServiceError::Timeout { .. })
-    ) || error.chain().any(|source| {
-        source
-            .downcast_ref::<ClientOperationError>()
-            .is_some_and(|error| matches!(error, ClientOperationError::Timeout { .. }))
-            || source.downcast_ref::<InitializeTimeoutError>().is_some()
-            || source.downcast_ref::<io::Error>().is_some_and(|error| {
-                error.kind() == io::ErrorKind::TimedOut
-            })
-            || matches!(
-                source.downcast_ref::<ExecServerError>(),
-                Some(ExecServerError::ProcessStartTimedOut)
-            )
-    })
-}
-
 type RunningClientService = RunningService<RoleClient, ElicitationClientService>;
-
-#[derive(Debug, Clone, PartialEq)]
-pub enum Elicitation {
-    Mcp(ElicitRequestParams),
-    OpenAiForm {
-        meta: Option<serde_json::Value>,
-        message: String,
-        requested_schema: serde_json::Value,
-    },
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ElicitationResponse {
-    pub action: ElicitationAction,
-    pub content: Option<serde_json::Value>,
-    #[serde(rename = "_meta")]
-    pub meta: Option<serde_json::Value>,
-}
-
-impl From<ElicitResult> for ElicitationResponse {
-    fn from(value: ElicitResult) -> Self {
-        Self {
-            action: value.action,
-            content: value.content,
-            meta: value.meta.map(|meta| serde_json::Value::Object(meta.0)),
-        }
-    }
-}
-
-impl From<ElicitationResponse> for ElicitResult {
-    /// Preserves object metadata supported by RMCP. Non-object metadata is omitted;
-    /// the runtime's custom response serializer supports arbitrary JSON metadata.
-    fn from(value: ElicitationResponse) -> Self {
-        let mut result = Self::new(value.action);
-        result.content = value.content;
-        result.meta = value.meta.and_then(|meta| match meta {
-            serde_json::Value::Object(meta) => Some(rmcp::model::MetaObject(meta)),
-            _ => None,
-        });
-        result
-    }
-}
 
 /// Interface for sending elicitation requests to the UI and awaiting a response.
 pub type SendElicitation = Box<

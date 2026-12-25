@@ -1,17 +1,7 @@
-use super::APPROVED_PLAN_ID_PREFIX;
-use super::DELEGATION_ID_PREFIX;
-use super::INVENTORY_ID_PREFIX;
-use super::mapped_requirement_ids;
-use super::PLAN_LINEAGE_GAP_ID;
-use super::PLAN_LINEAGE_GAP_TEXT;
-use super::plan_step_id;
+//! The obligation ledger: step identity, revision of the step-to-requirement mapping, status aggregation and the pinned or remaining views.
+
 use super::PlanInputReference;
-use super::PlanLineage;
-use super::PlanObligationSummary;
-use super::PlanRequirement;
 use super::PlanStepArg;
-use super::SCOPE_REDUCTION_QUESTION_PREFIX;
-use super::ScopeReductionReceipt;
 use codex_protocol::plan_tool::StepStatus;
 use codex_protocol::plan_tool::UpdatePlanArgs;
 use serde::Deserialize;
@@ -21,6 +11,9 @@ use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::collections::HashSet;
+use serde::Serialize;
+use std::sync::Arc;
+use super::inventory::InventoryItem;
 
 #[derive(serde::Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -31,16 +24,6 @@ pub(super) enum RequirementState {
 }
 
 impl PlanLineage {
-    pub(super) fn authorized_supersession(&self, id: &str) -> Option<&serde_json::Value> {
-        let value = self.accepted_supersessions.get(id)?;
-        // Legacy free-text input references never proved a structured decision.
-        let receipt = ScopeReductionReceipt::deserialize(value).ok()?;
-        (receipt.source.input_id.starts_with("msg_user_decision_")
-            && receipt.question_id.strip_prefix(SCOPE_REDUCTION_QUESTION_PREFIX)
-                .is_some_and(crate::digest_writer::is_sha256_hex))
-            .then_some(value)
-    }
-
     fn requirement_superseded(&self, id: &str, requirement: &PlanRequirement) -> bool {
         requirement.superseded_reason.is_some() && self.authorized_supersession(id).is_some()
     }
@@ -51,89 +34,6 @@ impl PlanLineage {
             && requirement.inventory.as_ref().is_none_or(|item| {
                 item.disposition.as_ref().is_some_and(|disposition| disposition.status.closes())
             })
-    }
-
-    pub(super) fn reduction_targets(
-        &self,
-        selectors: &BTreeSet<String>,
-    ) -> Result<BTreeMap<String, String>, String> {
-        if selectors.is_empty() || selectors.len() > 32 {
-            return Err("scope reduction requires 1–32 distinct current step or obligation IDs".into());
-        }
-        let mapped = mapped_requirement_ids(&self.step_requirements);
-        let mut targets = BTreeMap::new();
-        for selector in selectors {
-            if !self.step_requirements.contains_key(selector) && mapped.contains(selector.as_str()) {
-                return Err(format!("scope reduction ID {selector:?} is mapped; cite its current checklist step ID"));
-            }
-            let mut active = false;
-            for id in self.step_requirements.get(selector)
-                .map(Vec::as_slice).unwrap_or_else(|| std::slice::from_ref(selector))
-            {
-                let Some(requirement) = self.requirements.get(id) else { continue };
-                if Self::requirement_completed(requirement) || self.authorized_supersession(id).is_some() {
-                    continue;
-                }
-                if id.strip_prefix(INVENTORY_ID_PREFIX).is_some_and(|id| id.starts_with(DELEGATION_ID_PREFIX)) {
-                    return Err(format!("host delegation obligation {id:?} must be reconciled by its owner"));
-                }
-                active = true;
-                targets.insert(id.clone(), requirement.text.clone());
-            }
-            if !active {
-                return Err(format!("scope reduction ID {selector:?} has no active original obligations"));
-            }
-        }
-        Ok(targets)
-    }
-
-    /// Checklist progress and explanations do not change the review target.
-    /// New requirements, changed bindings and authorized retirements do.
-    pub fn same_review_scope(&self, prior: &Self) -> bool {
-        if std::ptr::eq(self, prior) {
-            return true;
-        }
-        self.lineage_gap == prior.lineage_gap
-            && self.accepted_supersessions == prior.accepted_supersessions
-            && self.requirements.len() == prior.requirements.len()
-            && self.requirements.iter().zip(&prior.requirements).all(|((id, row), (old_id, old))| {
-                id == old_id && row.text == old.text && row.source == old.source
-                    && match (&row.inventory, &old.inventory) {
-                        (Some(a), Some(b)) => a.validation_argv == b.validation_argv
-                            && a.worker_evidence == b.worker_evidence
-                            && a.spawn == b.spawn && a.native_followup == b.native_followup
-                            && a.unlaunched == b.unlaunched,
-                        (None, None) => true,
-                        _ => false,
-                    }
-            })
-    }
-
-    /// These populations describe requirements, not acceptance of the code.
-    pub fn review_counts(&self, inherited: &BTreeSet<String>) -> serde_json::Value {
-        let mut prior = 0;
-        let mut dispatch = 0;
-        let mut checks = 0;
-        let mut inspections = 0;
-        for (id, row) in &self.requirements {
-            if inherited.contains(id) {
-                prior += 1;
-            } else if id.strip_prefix(INVENTORY_ID_PREFIX).is_some_and(|name| name.starts_with(DELEGATION_ID_PREFIX)) {
-                dispatch += 1;
-            } else if let Some(entry) = &row.inventory {
-                if entry.validation_argv.is_some() {
-                    checks += 1;
-                } else if entry.worker_evidence.is_some() {
-                    inspections += 1;
-                }
-            }
-        }
-        let bound = checks + inspections;
-        serde_json::json!({
-            "inherited":prior, "current_dispatch":dispatch, "current_evidence_bound":bound,
-            "current_evidence_scope":{"check_only":checks, "source_acquisition":inspections},
-            "current_declared":self.requirements.len() - prior - dispatch - bound,
-        })
     }
 
     pub fn obligation_summary(&self, plan: &UpdatePlanArgs) -> PlanObligationSummary {
@@ -463,4 +363,88 @@ impl PlanLineage {
         self.update_statuses(plan);
         self
     }
+}
+
+/// Original obligations survive checklist replacements and renamed steps.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PlanLineage {
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(super) requirements: BTreeMap<String, PlanRequirement>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(super) step_requirements: BTreeMap<String, Vec<String>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(super) step_identities: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub(super) resolved_requirements: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(super) step_revisions: BTreeMap<String, u64>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(super) accepted_supersessions: BTreeMap<String, serde_json::Value>,
+    /// A missing part of the original ledger is not a completed obligation.
+    /// Its only durable encoding is the v2 record's explicit completeness bit.
+    #[serde(skip)]
+    pub(super) lineage_gap: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct PlanRequirement {
+    pub(super) text: String,
+    pub(super) status: StepStatus,
+    /// Authentic accepted input that introduced a pinned requirement. Absent
+    /// on historical checklist-only obligations; never inferred from summaries.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) source: Option<PlanInputReference>,
+    /// Model-proposed retirement, not accepted user authorization. Kept under
+    /// the historical field name for replay compatibility.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) superseded_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) inventory: Option<InventoryItem>,
+}
+
+pub(super) const PLAN_LINEAGE_GAP_ID: &str = "plan-lineage-unverified";
+
+pub(super) const PLAN_LINEAGE_GAP_TEXT: &str =
+    "Original plan lineage is incomplete; recover the missing durable history before relying on checklist completion.";
+
+pub(super) const APPROVED_PLAN_ID_PREFIX: &str = "approved-plan:";
+
+/// Derived checklist state, never a validation or publication receipt. Keeping
+/// the unresolved IDs separate avoids reconstructing obligations from prose.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlanObligationSummary {
+    pub completed: usize,
+    pub superseded: usize,
+    pub unresolved: Vec<String>,
+}
+
+pub(super) fn mapped_requirement_ids(step_requirements: &BTreeMap<String, Vec<String>>) -> HashSet<&str> {
+    step_requirements.values().flatten().map(String::as_str).collect()
+}
+
+/// Canonical lineage already prepared for the matching restored checklist.
+#[derive(Debug)]
+pub struct RestoredPlanLineage {
+    pub(super) lineage: Arc<PlanLineage>,
+    pub(super) history_head: Option<String>,
+}
+
+impl RestoredPlanLineage {
+    pub fn is_complete(&self) -> bool {
+        !self.lineage.lineage_gap
+    }
+
+    pub fn with_gap(plan: Option<&UpdatePlanArgs>, prior: Option<Self>) -> Self {
+        let mut lineage = prior.map_or_else(
+            || Arc::new(PlanLineage::default().reconcile_restored(plan)),
+            |prior| prior.lineage,
+        );
+        Arc::make_mut(&mut lineage).lineage_gap = true;
+        Self { lineage, history_head: None }
+    }
+}
+
+pub(super) fn plan_step_id(step: &str) -> String {
+    hex::encode(Sha256::digest(step.as_bytes()))[..16].to_string()
 }

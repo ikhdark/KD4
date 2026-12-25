@@ -1,4 +1,3 @@
-use super::ThreadSettingsBuildParams;
 use super::TurnRequestProcessor;
 use codex_protocol::protocol::Submission;
 use crate::request_processors::AbsolutePathBuf;
@@ -18,6 +17,9 @@ use crate::request_processors::resolve_request_cwd;
 use crate::request_processors::resolve_runtime_workspace_roots;
 use crate::request_processors::thread_access::load_thread;
 use crate::request_processors::thread_access::submit_core_op;
+use super::super::Personality;
+use super::super::ReasoningEffort;
+use super::super::ReasoningSummary;
 
 // The phone groups recent threads by cwd. Resolve a new chat's folder before
 // settings validation, never by running a shell or sending the command to a model.
@@ -228,4 +230,16 @@ impl TurnRequestProcessor {
 
         Ok(ThreadSettingsUpdateResponse {})
     }
+}
+
+pub(super) struct ThreadSettingsBuildParams {
+    pub(super) cwd: Option<AbsolutePathBuf>,
+    pub(super) runtime_workspace_roots: Option<Vec<AbsolutePathBuf>>,
+    pub(super) approval_policy: Option<codex_app_server_protocol_types::AskForApproval>,
+    pub(super) permissions: Option<String>,
+    pub(super) model: Option<String>,
+    pub(super) service_tier: Option<Option<String>>,
+    pub(super) effort: Option<ReasoningEffort>,
+    pub(super) summary: Option<ReasoningSummary>,
+    pub(super) personality: Option<Personality>,
 }

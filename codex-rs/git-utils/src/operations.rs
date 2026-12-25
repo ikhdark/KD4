@@ -2,6 +2,7 @@
 //! The process module owns the deadline, capture limits and child cleanup.
 
 mod process;
+pub(crate) mod read;
 
 use std::ffi::OsStr;
 use std::path::Path;

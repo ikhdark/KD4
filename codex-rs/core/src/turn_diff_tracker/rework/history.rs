@@ -13,7 +13,7 @@ use super::TurnDiffTracker;
 pub(crate) struct SessionEditHistory(Arc<Mutex<HashMap<TrackedPath, Publication>>>);
 
 #[derive(Default, serde::Serialize)]
-pub(super) struct Publication {
+pub(crate) struct Publication {
     session_writes: usize,
     operation_id: Option<String>,
     sha256: Option<String>,

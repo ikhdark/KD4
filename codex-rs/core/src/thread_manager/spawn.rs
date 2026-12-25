@@ -1,9 +1,10 @@
+//! Creating or resuming a thread runtime.
+
 use super::*;
 use crate::environment_selection::TurnEnvironmentSnapshot;
 use crate::session::CodexSpawnArgs;
 use crate::session::CodexSpawnOk;
 use crate::session::INITIAL_SUBMIT_ID;
-use crate::session::session::SessionSettingsUpdate;
 use codex_protocol::protocol::Event;
 
 impl ThreadManagerState {
@@ -42,35 +43,6 @@ impl ThreadManagerState {
             /*resume_setup*/ None,
         ))
         .await
-    }
-
-    pub(super) async fn restore_reconstructed_runtime_settings(
-        &self,
-        new_thread: &NewThread,
-        settings: &PersistedThreadSettings,
-        persist_snapshot: bool,
-    ) -> CodexResult<()> {
-        if settings.windows_sandbox_level.is_some() {
-            new_thread
-                .thread
-                .codex
-                .session
-                .update_settings(SessionSettingsUpdate {
-                    windows_sandbox_level: settings.windows_sandbox_level,
-                    ..Default::default()
-                })
-                .await
-                .map_err(invalid_reconstructed_setting)?;
-        }
-        if persist_snapshot {
-            new_thread
-                .thread
-                .codex
-                .session
-                .persist_thread_settings_snapshot()
-                .await?;
-        }
-        Ok(())
     }
 
     pub(crate) async fn resume_thread_with_history_with_source(

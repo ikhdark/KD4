@@ -1,5 +1,9 @@
 use super::*;
 use codex_utils_pty::ProcessSignal as PtyProcessSignal;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use super::UnifiedExecProcess;
+use tokio::time::Duration;
 
 const CONFIRMED_TERMINATION_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -369,5 +373,27 @@ impl UnifiedExecProcess {
 
     pub(in crate::unified_exec) fn failure_message(&self) -> Option<String> {
         self.state_rx.borrow().failure_message.clone()
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum ValidationInterruption {
+    ExplicitCancellation,
+    ExecutorCancellation,
+    LocalExitObservationLost,
+}
+
+/// Dropping a confirmation future is not a successful shutdown receipt.
+pub(super) struct TerminationAttempt<'a>(&'a UnifiedExecProcess);
+
+impl Drop for TerminationAttempt<'_> {
+    fn drop(&mut self) {
+        self.0.state_tx.send_modify(|state| {
+            if state.shutdown == Some(crate::tools::context::ExecShutdownStatus::CancellationRequested) {
+                state.shutdown = Some(crate::tools::context::ExecShutdownStatus::ShutdownUncertain);
+                state.shutdown_error = Some("shutdown confirmation was interrupted; process owner and recovery handles remain retained".into());
+            }
+        });
+        self.0.publish_late_shutdown();
     }
 }

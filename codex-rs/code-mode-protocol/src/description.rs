@@ -7,9 +7,11 @@
 
 mod contract_sections;
 mod exec_prompt;
+mod identifiers;
 mod metadata;
 mod pragma;
 mod schema_ts;
+mod tool_definition;
 
 pub use contract_sections::append_to_contract_core;
 pub use contract_sections::contract_core;
@@ -22,13 +24,13 @@ pub use exec_prompt::EXEC_REFERENCE_LOCATOR;
 pub use exec_prompt::build_exec_tool_description;
 pub use exec_prompt::build_wait_tool_description;
 pub use exec_prompt::exec_helper_index;
-pub use metadata::CodeModeToolKind;
-pub use metadata::EnabledToolMetadata;
-pub use metadata::ToolDefinition;
+pub use crate::description::tool_definition::CodeModeToolKind;
+pub use crate::description::tool_definition::EnabledToolMetadata;
+pub use crate::description::tool_definition::ToolDefinition;
 pub use metadata::augment_tool_definition;
-pub use metadata::canonical_code_mode_identifier;
-pub use metadata::is_code_mode_nested_tool;
-pub use metadata::normalize_code_mode_identifier;
+pub use crate::description::identifiers::canonical_code_mode_identifier;
+pub use crate::description::tool_definition::is_code_mode_nested_tool;
+pub use crate::description::identifiers::normalize_code_mode_identifier;
 pub use metadata::render_code_mode_tool_bundle;
 pub use pragma::CODE_MODE_PRAGMA_PREFIX;
 pub use pragma::parse_exec_source;

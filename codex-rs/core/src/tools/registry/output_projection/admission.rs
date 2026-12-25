@@ -16,57 +16,25 @@ use crate::tools::context::ToolCallSource;
 use crate::tools::context::ToolInvocation;
 use crate::tools::flat_tool_name;
 use crate::tools::handlers::ParsedFunctionArguments;
-use crate::turn_timing::TurnTimingState;
 
 use super::consolidated_history_output_text;
 use super::fragments::canonical_projection_sections;
 use super::fragments::distinct_fragment_bytes_exceed;
 use super::fragments::full_typed_fragment_facts;
 use super::fragments::select_typed_projection_fragments;
-use super::generic_projection_is_exempt;
 use super::history_output_text;
 use super::ModelProjectionInput;
-use super::projection_packet_token_limit;
 use super::ProjectionMaterialization;
 use super::ProjectionSelectionFacts;
-use super::rendering::non_text_projection_byte_cost;
-use super::rendering::non_text_projection_token_cost;
-use super::rendering::preserved_non_text_content;
-use super::rendering::projected_response_item;
+use crate::tools::registry::output_projection::response_text::non_text_projection_byte_cost;
+use crate::tools::registry::output_projection::response_text::non_text_projection_token_cost;
+use crate::tools::registry::output_projection::response_text::preserved_non_text_content;
+use crate::tools::registry::output_projection::response_text::projected_response_item;
 use super::super::AnyToolResult;
 use super::super::authorized_tool_invocation_sha256;
 use super::super::UnavailableModelProjectionOutput;
-
-tokio::task_local! {
-    static PRECOMPUTED_PROJECTION_SOURCE_DEPENDENCIES:
-        std::collections::BTreeSet<crate::tool_history::SourceDependencyV1>;
-}
-
-pub(crate) async fn with_precomputed_projection_source_dependencies<F>(
-    source_dependencies: Option<
-        std::collections::BTreeSet<crate::tool_history::SourceDependencyV1>,
-    >,
-    future: F,
-) -> F::Output
-where
-    F: std::future::Future,
-{
-    match source_dependencies {
-        Some(source_dependencies) => {
-            PRECOMPUTED_PROJECTION_SOURCE_DEPENDENCIES
-                .scope(source_dependencies, future)
-                .await
-        }
-        None => future.await,
-    }
-}
-
-pub(crate) fn precomputed_projection_source_dependencies()
--> Option<std::collections::BTreeSet<crate::tool_history::SourceDependencyV1>> {
-    PRECOMPUTED_PROJECTION_SOURCE_DEPENDENCIES
-        .try_with(Clone::clone)
-        .ok()
-}
+use crate::tools::registry::output_projection::source_dependencies::precomputed_projection_source_dependencies;
+use crate::tools::registry::output_projection::source_dependencies::resolve_projection_source_dependencies;
 
 pub(in crate::tools::registry) fn projection_is_provider_visible(source: &ToolCallSource) -> bool {
     matches!(source, ToolCallSource::Direct)
@@ -93,42 +61,6 @@ const LAZY_CANONICAL_ARTIFACT_MIN_BYTES: u64 = 4 * 1024;
 
 pub(super) fn admission_only_artifact_is_profitable(canonical: &CanonicalToolResult) -> bool {
     !canonical.complete || canonical.exact_bytes >= LAZY_CANONICAL_ARTIFACT_MIN_BYTES
-}
-
-async fn resolve_projection_source_dependencies<F>(
-    turn_timing_state: &Arc<TurnTimingState>,
-    authoritative_override: Option<
-        std::collections::BTreeSet<crate::tool_history::SourceDependencyV1>,
-    >,
-    precomputed: Option<std::collections::BTreeSet<crate::tool_history::SourceDependencyV1>>,
-    fallback: F,
-) -> std::collections::BTreeSet<crate::tool_history::SourceDependencyV1>
-where
-    F: FnOnce() -> std::collections::BTreeSet<crate::tool_history::SourceDependencyV1>,
-{
-    if let Some(source_dependencies) = authoritative_override {
-        // A PreToolUse rewrite invalidates analysis of the original payload.
-        // Count the final-payload analysis as fallback work even though it was
-        // performed immediately after rebuilding the invocation.
-        turn_timing_state
-            .record_projection_source_dependencies_fallback_async()
-            .await;
-        return source_dependencies;
-    }
-    match precomputed {
-        Some(source_dependencies) => {
-            turn_timing_state
-                .record_projection_source_dependencies_reuse_async()
-                .await;
-            source_dependencies
-        }
-        None => {
-            turn_timing_state
-                .record_projection_source_dependencies_fallback_async()
-                .await;
-            fallback()
-        }
-    }
 }
 
 pub(in crate::tools::registry) async fn prepare_model_projection(
@@ -557,4 +489,29 @@ fn normalize_admission_response(
     let normalized =
         projected_response_item(original, text, /*preserve_non_text_content*/ true);
     history_output_text(&normalized).map(|normalized_text| (normalized, normalized_text))
+}
+
+pub(in crate::tools::registry) fn generic_projection_is_exempt(tool_name: &ToolName, force_inline_carrier: bool) -> bool {
+    (tool_name.namespace.is_none() && tool_name.name == "read_tool_output")
+        // MCP handlers already own provider-safe truncation and typed content
+        // shaping. Re-projecting their results can replace image content with
+        // a text artifact and can supersede distinct parallel call/output
+        // pairs when their arguments and results happen to be identical.
+        || tool_name
+            .namespace
+            .as_deref()
+            .is_some_and(|namespace| namespace.starts_with("mcp__"))
+        || (crate::tools::code_mode::is_orchestration_tool_name(tool_name) && !force_inline_carrier)
+}
+
+pub(super) fn projection_packet_token_limit(
+    has_owner_drained_continuations: bool,
+    ordinary_limit: usize,
+    hard_limit: usize,
+) -> usize {
+    if has_owner_drained_continuations {
+        hard_limit
+    } else {
+        ordinary_limit
+    }
 }

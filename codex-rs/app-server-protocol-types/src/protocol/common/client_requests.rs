@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+//! The client method registry (client_request_definitions!) with its decode error.
 
 use super::FuzzyFileSearchParams;
 use super::FuzzyFileSearchResponse;
@@ -19,52 +19,15 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use serde::Serialize;
 use ts_rs::TS;
+pub use request_lanes::ClientRequestSerializationScope;
+pub use request_lanes::client_request_is_control;
+use desktop_compat::normalize_desktop_params;
 
+mod desktop_compat;
+mod experimental_output;
 #[macro_use]
 mod macros;
-
-/// Resource admission is independent of semantic serialization: process cleanup
-/// still follows process registration, but must not need an ordinary work slot.
-pub fn client_request_is_control(method: &str) -> bool {
-    matches!(
-        method,
-        "turn/interrupt" | "turn/start/cancel" | "command/exec/terminate" | "process/kill"
-            | "thread/backgroundTerminals/clean" | "thread/backgroundTerminals/terminate"
-            | "thread/incrementElicitation" | "thread/decrementElicitation"
-    )
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ClientRequestSerializationScope {
-    Global(&'static str),
-    GlobalSharedRead(&'static str),
-    Thread {
-        thread_id: String,
-    },
-    /// Out-of-band control traffic for a thread, such as `turn/interrupt`.
-    ///
-    /// Shares the thread's queue key so control work is still serialized against that
-    /// thread, but runs in a reserved lane ahead of queued mutations. Control requests
-    /// cannot reorder two mutations relative to each other.
-    ThreadControl {
-        thread_id: String,
-    },
-    ThreadPath {
-        path: PathBuf,
-    },
-    CommandExecProcess {
-        process_id: String,
-    },
-    Process {
-        process_handle: String,
-    },
-    FuzzyFileSearchSession {
-        session_id: String,
-    },
-    FsWatch {
-        watch_id: String,
-    },
-}
+mod request_lanes;
 
 /// Decode failures after the wire envelope has already been validated.
 #[derive(Debug, thiserror::Error)]
@@ -76,82 +39,6 @@ pub enum ClientRequestDecodeError {
         method: &'static str,
         source: serde_json::Error,
     },
-}
-
-// Match the desktop's KD4 wire contract even for requests that don't pass
-// through Electron. Serde otherwise ignores these fields on start/steer,
-// potentially persisting a temporary thread or silently discarding input.
-fn normalize_desktop_params(
-    method: &str,
-    params: &mut Option<serde_json::Value>,
-) -> serde_json::Result<()> {
-    use serde::de::Error as _;
-    use serde_json::Value;
-
-    let Some(Value::Object(fields)) = params else {
-        return Ok(());
-    };
-    if matches!(
-        method,
-        "thread/start" | "thread/resume" | "thread/fork" | "thread/settings/update" | "turn/start"
-    ) {
-        // KD4 has no sandbox, so legacy sandbox values are meaningless here.
-        // Discard them. Do not turn them into a named profile override: that
-        // can change project trust or replace a managed selection.
-        fields.remove("sandbox");
-        fields.remove("sandboxPolicy");
-        if fields.remove("approvalsReviewer").is_some_and(|reviewer| {
-            !reviewer.is_null() && reviewer != serde_json::json!(v2::ApprovalsReviewer::User)
-        }) {
-            return Err(serde_json::Error::custom("KD4 supports user approval review only"));
-        }
-    }
-    if matches!(method, "thread/start" | "thread/settings/update" | "turn/start")
-        && let Some(value) = fields.remove("disabledPluginIds")
-        && !value.is_null() && !value.as_array().is_some_and(Vec::is_empty)
-    {
-        return Err(serde_json::Error::custom("KD4 cannot enforce per-thread plugin exclusions"));
-    }
-    if method == "mcpServer/resource/read"
-        && ["originCallId", "target", "connectorId"].iter()
-            .any(|key| fields.get(*key).is_some_and(|value| !value.is_null()))
-    {
-        return Err(serde_json::Error::custom("KD4 cannot authenticate scoped MCP resource references"));
-    }
-    if method == "thread/metadata/update" && fields.get("daybreakEnabled").is_some_and(|value| !value.is_null()) {
-        return Err(serde_json::Error::custom("KD4 does not support daybreak metadata"));
-    }
-    if matches!(method, "turn/start" | "thread/settings/update")
-        && let Some(mode) = fields.remove("collaborationMode").filter(|value| !value.is_null())
-    {
-        if mode["mode"] != serde_json::json!(v2::ModeKind::Default) || !mode["settings"].is_object() {
-            return Err(serde_json::Error::custom("KD4 requires default collaboration mode with settings"));
-        }
-        let settings = &mode["settings"];
-        for (flat, nested) in [("model", "model"), ("effort", "reasoning_effort")] {
-            if fields.get(flat).is_none_or(Value::is_null) && !settings[nested].is_null() {
-                fields.insert(flat.to_owned(), settings[nested].clone());
-            }
-        }
-    }
-    match method {
-        "thread/start" | "thread/fork" => match fields.remove("ephemeral") {
-            None | Some(Value::Null | Value::Bool(false)) => {}
-            Some(Value::Bool(true)) => {
-                return Err(serde_json::Error::custom(
-                    "KD4 cannot create a temporary thread; no persisted thread was created",
-                ));
-            }
-            Some(_) => return Err(serde_json::Error::custom("ephemeral must be a boolean")),
-        },
-        "turn/start" | "turn/steer" if fields.get("toolOutput").is_some_and(|v| !v.is_null()) => {
-            return Err(serde_json::Error::custom(
-                "KD4 requires tool output to be sent as text input",
-            ));
-        }
-        _ => {}
-    }
-    Ok(())
 }
 
 client_request_definitions! {
@@ -821,56 +708,4 @@ client_request_definitions! {
         serialization: fuzzy_session_id(params.session_id),
         response: FuzzyFileSearchSessionStopResponse,
     },
-}
-
-impl ClientResponsePayload {
-    fn strip_experimental_output_fields(&self, result: &mut serde_json::Value) {
-        fn remove(value: &mut serde_json::Value, fields: &[&str]) {
-            if let Some(object) = value.as_object_mut() {
-                for field in fields {
-                    object.remove(*field);
-                }
-            }
-        }
-
-        fn strip_thread(container: &mut serde_json::Value) {
-            if let Some(thread) = container.get_mut("thread") {
-                remove(thread, &["extra"]);
-            }
-        }
-
-        match self {
-            Self::ThreadStart(_) | Self::ThreadResume(_) | Self::ThreadFork(_) => {
-                remove(result, &["runtimeWorkspaceRoots"]);
-                strip_thread(result);
-            }
-            Self::ThreadMetadataUpdate(_) | Self::ThreadRead(_) | Self::ThreadRollback(_)
-            | Self::ThreadUnarchive(_) => strip_thread(result),
-            Self::ThreadList(_) => {
-                if let Some(entries) = result.get_mut("data").and_then(serde_json::Value::as_array_mut) {
-                    for thread in entries {
-                        remove(thread, &["extra"]);
-                    }
-                }
-            }
-            Self::ThreadSearch(_) => {
-                if let Some(entries) = result.get_mut("data").and_then(serde_json::Value::as_array_mut) {
-                    for entry in entries {
-                        strip_thread(entry);
-                    }
-                }
-            }
-            Self::ConfigRead(_) => {
-                if let Some(config) = result.get_mut("config") {
-                    remove(config, &["apps"]);
-                }
-            }
-            Self::ConfigRequirementsRead(_) => {
-                if let Some(requirements) = result.get_mut("requirements") {
-                    remove(requirements, &["hooks", "network"]);
-                }
-            }
-            _ => {}
-        }
-    }
 }

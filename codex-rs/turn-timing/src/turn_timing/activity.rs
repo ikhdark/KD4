@@ -1,4 +1,7 @@
-use super::{ActiveSet, ExclusiveTiming, TurnTimingState, TurnTimingStateInner, add_saturating};
+use super::ExclusiveTiming;
+use super::TurnTimingState;
+use super::TurnTimingStateInner;
+use super::add_saturating;
 use codex_protocol::timing::TurnTimingTimeline;
 
 impl ExclusiveTiming {
@@ -427,4 +430,33 @@ impl TurnTimingStateInner {
             self.invalid_transition();
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct ActiveSet {
+    pub(super) observed_processes: u32,
+    pub(super) model: u32,
+    pub(super) model_request_wait: u32,
+    /// Mirrors active_provider_attempt across the request-to-stream handoff.
+    pub(super) provider_request_dispatched: bool,
+    pub(super) model_stream_wait: u32,
+    pub(super) model_stream_processing: u32,
+    pub(super) tool: u32,
+    pub(super) interactive: u32,
+    pub(super) retry: u32,
+    pub(super) standalone: u32,
+    pub(super) preparation: u32,
+    pub(super) planning: u32,
+    pub(super) history_snapshot: u32,
+    pub(super) normalization: u32,
+    pub(super) prompt_construction: u32,
+    pub(super) request_transformation: u32,
+    pub(super) compaction: u32,
+    pub(super) persistence: u32,
+    pub(super) serialization: u32,
+    pub(super) router_build: u32,
+    pub(super) startup_prewarm_wait: u32,
+    pub(super) executor_readiness_wait: u32,
+    pub(super) transport_readiness: u32,
+    pub(super) finalizing: bool,
 }

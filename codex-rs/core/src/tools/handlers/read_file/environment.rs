@@ -1,3 +1,5 @@
+//! Reads one path through the selected environment's filesystem.
+
 use codex_file_system::WalkStopReason;
 use codex_tool_artifacts::SelectionStatus;
 use codex_tool_artifacts::ToolOutputSelectorStatus;
@@ -8,7 +10,6 @@ use serde_json::json;
 use crate::FunctionCallError;
 use crate::tools::context::ToolCallSource;
 use crate::tools::context::ToolInvocation;
-use crate::tools::handlers::parse_arguments;
 use crate::tools::handlers::wait_for_tool_environment;
 use codex_tool_artifacts::source::encoding;
 
@@ -19,131 +20,7 @@ use super::ReadFileArgs;
 use super::ranges;
 use super::unsupported::WithheldSearch;
 use super::unsupported::unsupported_text_output;
-
-/// A fresh observation of the exact URI in the current primary environment.
-pub(crate) async fn obligation_source_fingerprint(
-    environment: Option<&crate::session::turn_context::TurnEnvironment>,
-    requested: &str,
-    expected_environment: &str,
-    expected_uri: &str,
-) -> std::io::Result<Option<String>> {
-    let observation = obligation_source_bytes(
-        environment, requested, expected_environment, expected_uri, false, MAX_FILE_BYTES,
-    ).await?;
-    if let Some((bytes, _)) = observation {
-        return tokio::task::spawn_blocking(move || Some(crate::tool_history::sha256(&bytes)))
-            .await.map_err(std::io::Error::other);
-    }
-    Ok(None)
-}
-
-/// Recheck the same environment and URI before reading. An absent opened
-/// identity cannot certify the underlying object for disclosure.
-pub(crate) async fn obligation_source_bytes(
-    environment: Option<&crate::session::turn_context::TurnEnvironment>,
-    requested: &str,
-    expected_environment: &str,
-    expected_uri: &str,
-    bind_opened: bool,
-    max_bytes: usize,
-) -> std::io::Result<Option<(Vec<u8>, Option<std::path::PathBuf>)>> {
-    if codex_sandboxing::retrieval_fixture().is_some() {
-        return Ok(None);
-    }
-    let environment = environment.filter(|env| env.environment_id == expected_environment)
-        .ok_or_else(|| std::io::Error::other("source environment changed or is unavailable"))?;
-    let path = environment.cwd().join(requested).map_err(std::io::Error::other)?;
-    if path.to_string() != expected_uri {
-        return Err(std::io::Error::other("source path changed"));
-    }
-    let sandbox = codex_file_system::FileSystemSandboxContext::default();
-    let fs = environment.environment.get_filesystem();
-    let limit = max_bytes.min(MAX_FILE_BYTES);
-    if bind_opened {
-        fs.read_file_bounded_with_source(&path, limit, Some(&sandbox)).await
-    } else {
-        Ok(fs.read_file_bounded(&path, limit, Some(&sandbox)).await?
-            .map(|bytes| (bytes, None)))
-    }
-}
-
-/// Reacquire a bounded named identity through the same authorized file owner.
-pub(crate) async fn current_file_fingerprint(
-    step: &crate::session::step_context::StepContext,
-    arguments: &str,
-    expected_source: Option<&std::path::Path>,
-) -> Option<(String, u64)> {
-    if codex_sandboxing::retrieval_fixture().is_some() {
-        return None;
-    }
-    let Ok(args) = parse_arguments::<ReadFileArgs>(arguments) else {
-        return None;
-    };
-    if super::is_host_locator(&args.path) || args.encoding.is_some() {
-        return None;
-    }
-    let environment = step.environments.primary()?;
-    let Ok(path) = environment.cwd().join(&args.path) else {
-        return None;
-    };
-    let sandbox = codex_file_system::FileSystemSandboxContext::default();
-    let fs = environment.environment.get_filesystem();
-    let bytes = if let Some(expected) = expected_source {
-        let (bytes, source) = fs.read_file_bounded_with_source(&path, MAX_FILE_BYTES, Some(&sandbox))
-            .await.ok()??;
-        if source.as_deref() != Some(expected) { return None; }
-        bytes
-    } else {
-        fs.read_file_bounded(&path, MAX_FILE_BYTES, Some(&sandbox)).await.ok()??
-    };
-    tokio::task::spawn_blocking(move || (crate::tool_history::sha256(&bytes), bytes.len() as u64))
-        .await.ok()
-}
-
-/// HTML documents outside the selected environment's working directory and the
-/// workspace roots, such as attached reports.
-pub(super) fn html_outside_workspace(invocation: &ToolInvocation, environment_id: &str, path: &str) -> bool {
-    let path = std::path::Path::new(path);
-    let within = |root: &std::path::Path| {
-        let mut components = path.components();
-        root.components().all(|root| {
-            components.next().is_some_and(|component| {
-                // Windows names one file in any ASCII case.
-                component == root
-                    || cfg!(windows) && component.as_os_str().eq_ignore_ascii_case(root.as_os_str())
-            })
-        })
-    };
-    let Some(cwd) = invocation
-        .step_context
-        .environments
-        .primary()
-        .filter(|environment| environment.environment_id == environment_id)
-        .map(crate::session::turn_context::TurnEnvironment::native_cwd)
-    else {
-        return false;
-    };
-    path.extension()
-        .and_then(std::ffi::OsStr::to_str)
-        .is_some_and(|extension| {
-            extension.eq_ignore_ascii_case("html") || extension.eq_ignore_ascii_case("htm")
-        })
-        && !within(cwd.as_path())
-        && !invocation
-            .step_context
-            .turn
-            .effective_workspace_roots()
-            .iter()
-            .any(|root| within(root.as_path()))
-}
-
-/// Conventional project-doc names get a nonthrowing discovery receipt on
-/// absence. The name chooses the response format, not prerequisite optionality.
-fn uses_project_doc_discovery_receipt(path: &str) -> bool {
-    let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
-    let stem = name.split('.').next().unwrap_or(name);
-    stem.eq_ignore_ascii_case("README") || stem.eq_ignore_ascii_case("AGENTS")
-}
+use crate::tools::handlers::read_file::failed_read::uses_project_doc_discovery_receipt;
 
 /// Reads an ordinary path through the selected environment's filesystem.
 pub(super) async fn read_environment_file(

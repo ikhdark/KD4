@@ -1,12 +1,14 @@
+//! Custody of a root process and its descendants through a Windows Job.
+
 use std::future::Future;
 use std::io;
 use std::sync::Arc;
-use std::sync::OnceLock;
-use std::sync::atomic::Ordering;
 use std::time::Duration;
 use tokio::time::Instant;
 
 mod admission;
+mod native_operation;
+mod resume;
 
 use admission::AdmissionReservation;
 pub use admission::ManagedRootAdmissionReclaimerGuard;
@@ -14,13 +16,20 @@ pub use admission::ManagedRootReclaimFuture;
 pub use admission::ManagedRootReclaimHook;
 use admission::RootCustody;
 pub use admission::install_managed_root_admission_reclaimer;
+#[cfg(windows)]
+pub use native_operation::WINDOWS_PROCESS_OPERATION_TIMEOUT;
+#[cfg(windows)]
+pub use native_operation::run_windows_process_operation;
+#[cfg(windows)]
+pub(crate) use native_operation::WindowsOperation;
+#[cfg(windows)]
+pub(crate) use native_operation::run_windows_process_operation_before;
+#[cfg(windows)]
+use resume::nt_resume_process;
+#[cfg(windows)]
+use resume::resume_process;
 
 const MANAGED_PROCESS_LOG_TARGET: &str = module_path!();
-
-/// Upper bound for synchronous Windows process operations moved off Tokio's
-/// async worker threads.
-#[cfg(windows)]
-pub const WINDOWS_PROCESS_OPERATION_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Creation flag used when Job membership must be established before any
 /// child code is allowed to run.
@@ -404,201 +413,3 @@ impl crate::process::ChildTerminator for ManagedRootProcess {
         ManagedRootProcess::tree_is_empty(self)
     }
 }
-
-/// A blocking native operation checks this immediately before each commit point.
-/// Once a native call has started, its worker still owns the result and cleanup.
-#[cfg(windows)]
-pub(crate) struct WindowsOperation {
-    deadline: Instant,
-    cancelled: Arc<std::sync::atomic::AtomicBool>,
-}
-
-#[cfg(windows)]
-impl WindowsOperation {
-    pub(crate) fn check(&self) -> io::Result<()> {
-        if self.cancelled.load(Ordering::Acquire) {
-            return Err(io::Error::new(
-                io::ErrorKind::Interrupted,
-                "Windows process operation cancelled",
-            ));
-        }
-        if Instant::now() >= self.deadline {
-            return Err(windows_operation_timeout());
-        }
-        Ok(())
-    }
-}
-
-#[cfg(windows)]
-fn windows_operation_timeout() -> io::Error {
-    io::Error::new(
-        io::ErrorKind::TimedOut,
-        "Windows process operation deadline expired",
-    )
-}
-
-/// Run a synchronous Windows process operation on Tokio's blocking pool with
-/// a bounded wait so a stuck loader cannot stall an async worker thread.
-#[cfg(windows)]
-pub async fn run_windows_process_operation<T, F>(timeout: Duration, operation: F) -> io::Result<T>
-where
-    T: Send + 'static,
-    F: FnOnce() -> io::Result<T> + Send + 'static,
-{
-    run_windows_process_operation_before(Instant::now() + timeout, move |_| operation()).await
-}
-
-#[cfg(windows)]
-pub(crate) async fn run_windows_process_operation_before<T, E, F>(
-    deadline: Instant,
-    operation: F,
-) -> Result<T, E>
-where
-    T: Send + 'static,
-    E: From<io::Error> + Send + 'static,
-    F: FnOnce(&WindowsOperation) -> Result<T, E> + Send + 'static,
-{
-    struct CancelOnDrop {
-        cancelled: Arc<std::sync::atomic::AtomicBool>,
-        abort: tokio::task::AbortHandle,
-    }
-
-    impl Drop for CancelOnDrop {
-        fn drop(&mut self) {
-            self.cancelled.store(true, Ordering::Release);
-            self.abort.abort();
-        }
-    }
-
-    let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let control = WindowsOperation {
-        deadline,
-        cancelled: Arc::clone(&cancelled),
-    };
-    control.check()?;
-    let observation = crate::process_observation::ProcessObservationContext::current();
-    let task = tokio::task::spawn_blocking(move || {
-        crate::process_observation::ProcessObservationContext::scope_sync(observation, || {
-            control.check()?;
-            operation(&control)
-        })
-    });
-    let _cancel = CancelOnDrop {
-        cancelled,
-        abort: task.abort_handle(),
-    };
-    tokio::time::timeout_at(deadline, task)
-        .await
-        .map_err(|_| windows_operation_timeout())?
-        .map_err(|error| io::Error::other(format!("Windows process task failed: {error}")))?
-}
-
-#[cfg(windows)]
-type NtResumeProcess =
-    unsafe extern "system" fn(winapi::um::winnt::HANDLE) -> winapi::shared::ntdef::NTSTATUS;
-
-#[cfg(windows)]
-fn nt_resume_process() -> Option<NtResumeProcess> {
-    use winapi::shared::minwindef::FARPROC;
-
-    static RESUME: OnceLock<Option<NtResumeProcess>> = OnceLock::new();
-    *RESUME.get_or_init(|| {
-        let address = crate::win::system_export("ntdll.dll", c"NtResumeProcess")?;
-        // SAFETY: NtResumeProcess takes a process HANDLE and returns NTSTATUS using
-        // the Windows system ABI. ntdll remains loaded for the cached pointer's lifetime.
-        Some(unsafe { std::mem::transmute::<FARPROC, NtResumeProcess>(address) })
-    })
-}
-
-#[cfg(windows)]
-fn resume_process(
-    process: std::os::windows::io::BorrowedHandle<'_>,
-    pid: u32,
-    native_resume: Option<NtResumeProcess>,
-    before_resume: impl Fn() -> io::Result<()>,
-) -> io::Result<()> {
-    use std::os::windows::io::AsRawHandle;
-
-    if let Some(native_resume) = native_resume {
-        before_resume()?;
-        // SAFETY: The borrowed process handle remains live for this call. Windows
-        // checks its access rights; NTSTATUS is successful when nonnegative.
-        if unsafe { native_resume(process.as_raw_handle().cast()) } >= 0 {
-            return Ok(());
-        }
-    }
-    // NtResumeProcess is undocumented: preserve the supported thread APIs as a
-    // compatibility path rather than making successful process creation depend on it.
-    resume_process_threads(pid, before_resume)
-}
-
-#[cfg(windows)]
-fn resume_process_threads(pid: u32, before_resume: impl Fn() -> io::Result<()>) -> io::Result<()> {
-    use std::mem::size_of;
-    use std::os::windows::io::AsRawHandle;
-    use std::os::windows::io::FromRawHandle;
-    use std::os::windows::io::OwnedHandle;
-    use winapi::shared::minwindef::FALSE;
-    use winapi::um::handleapi::INVALID_HANDLE_VALUE;
-    use winapi::um::processthreadsapi::OpenThread;
-    use winapi::um::processthreadsapi::ResumeThread;
-    use winapi::um::tlhelp32::CreateToolhelp32Snapshot;
-    use winapi::um::tlhelp32::TH32CS_SNAPTHREAD;
-    use winapi::um::tlhelp32::THREADENTRY32;
-    use winapi::um::tlhelp32::Thread32First;
-    use winapi::um::tlhelp32::Thread32Next;
-    use winapi::um::winnt::THREAD_SUSPEND_RESUME;
-
-    // SAFETY: The snapshot flags and PID are scalar values; failure is checked before the
-    // returned handle is used.
-    let raw_snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
-    if raw_snapshot == INVALID_HANDLE_VALUE {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: CreateToolhelp32Snapshot succeeded and transfers one handle, which this
-    // OwnedHandle closes exactly once.
-    let snapshot = unsafe { OwnedHandle::from_raw_handle(raw_snapshot.cast()) };
-    // SAFETY: THREADENTRY32 contains only integer fields; zero is a valid value for every field
-    // before dwSize is set.
-    let mut entry: THREADENTRY32 = unsafe { std::mem::zeroed() };
-    entry.dwSize = size_of::<THREADENTRY32>() as u32;
-    // SAFETY: snapshot owns a live snapshot handle; entry is writable and its dwSize describes
-    // the complete THREADENTRY32.
-    let mut has_entry = unsafe { Thread32First(snapshot.as_raw_handle().cast(), &mut entry) } != 0;
-    let mut resumed = 0usize;
-
-    while has_entry {
-        if entry.th32OwnerProcessID == pid {
-            let raw_thread =
-                // SAFETY: The requested access and thread ID are scalar arguments; the returned
-                // handle is checked for failure.
-                unsafe { OpenThread(THREAD_SUSPEND_RESUME, FALSE, entry.th32ThreadID) };
-            if raw_thread.is_null() {
-                return Err(io::Error::last_os_error());
-            }
-            // SAFETY: OpenThread returned a non-null owned handle that has no other owning
-            // wrapper.
-            let thread = unsafe { OwnedHandle::from_raw_handle(raw_thread.cast()) };
-            before_resume()?;
-            // SAFETY: thread owns the live handle opened with THREAD_SUSPEND_RESUME access for
-            // this call.
-            if unsafe { ResumeThread(thread.as_raw_handle().cast()) } == u32::MAX {
-                return Err(io::Error::last_os_error());
-            }
-            resumed += 1;
-        }
-        // SAFETY: snapshot and the writable, size-initialized entry remain alive throughout
-        // enumeration.
-        has_entry = unsafe { Thread32Next(snapshot.as_raw_handle().cast(), &mut entry) } != 0;
-    }
-
-    if resumed == 0 {
-        return Err(io::Error::new(
-            io::ErrorKind::NotFound,
-            format!("no thread found for suspended process {pid}"),
-        ));
-    }
-    Ok(())
-}
-
-

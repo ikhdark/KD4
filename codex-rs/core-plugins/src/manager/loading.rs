@@ -1,5 +1,3 @@
-use super::LoadedPluginsCacheEntry;
-use super::PluginLoadCacheKey;
 use super::PluginsConfigInput;
 use super::PluginsManager;
 use crate::LoadedPlugin;
@@ -15,6 +13,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use tracing::instrument;
 use tracing::warn;
+use codex_config::ConfigLayerStack;
 
 fn plugin_publication(
     entry: &LoadedPluginsCacheEntry,
@@ -288,5 +287,60 @@ impl PluginsManager {
                 retry_after,
             });
         }
+    }
+}
+
+pub(super) struct LoadedPluginsCacheEntry {
+    key: PluginLoadCacheKey,
+    plugins: Vec<LoadedPlugin>,
+    remote_ids: HashMap<String, String>,
+    resolved_auth_mode: Option<AuthMode>,
+    resolved_outcome: PluginLoadOutcome,
+    retry_after: Option<std::time::Instant>,
+}
+
+#[derive(Default)]
+pub(super) struct LoadedPluginsCache {
+    generation: u64,
+    entries: Vec<LoadedPluginsCacheEntry>,
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct ConfigLayerStackIdentity(pub(super) Arc<ConfigLayerStack>);
+
+impl PartialEq for ConfigLayerStackIdentity {
+    fn eq(&self, other: &Self) -> bool {
+        // Independent config loads can describe the exact same layers.
+        // Keep origins, requirements, and discovery context in the comparison.
+        Arc::ptr_eq(&self.0, &other.0) || self.0.as_ref() == other.0.as_ref()
+    }
+}
+
+impl Eq for ConfigLayerStackIdentity {}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct PluginLoadCacheKey {
+    config_layer_stack: ConfigLayerStackIdentity,
+    remote_global_catalog_active: bool,
+}
+
+impl PluginLoadCacheKey {
+    pub(super) fn from_config(config: &PluginsConfigInput, remote_global_catalog_active: bool) -> Self {
+        Self {
+            config_layer_stack: ConfigLayerStackIdentity(Arc::clone(&config.config_layer_stack)),
+            remote_global_catalog_active,
+        }
+    }
+}
+
+impl PluginsManager {
+    pub(super) fn clear_loaded_plugins_cache(&self) {
+        self.tool_suggest_metadata_cache.clear();
+        let mut cache = match self.loaded_plugins_cache.write() {
+            Ok(cache) => cache,
+            Err(err) => err.into_inner(),
+        };
+        cache.generation = cache.generation.wrapping_add(1);
+        cache.entries.clear();
     }
 }

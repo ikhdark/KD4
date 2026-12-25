@@ -4,11 +4,11 @@
 mod completion;
 mod workspace_hooks;
 
-pub(crate) use completion::required_tool_error_terminal_cause;
-pub(crate) use completion::required_tool_terminal_cause;
+pub(crate) use crate::tools::parallel::required_terminal::required_tool_error_terminal_cause;
+pub(crate) use crate::tools::parallel::required_terminal::required_tool_terminal_cause;
 pub(crate) use completion::ToolCallCompletion;
-use workspace_hooks::admit_code_mode_user_intent;
-pub(in crate::tools) use workspace_hooks::input_change_refusal;
+use crate::tools::parallel::input_fence::admit_code_mode_user_intent;
+pub(in crate::tools) use crate::tools::parallel::input_fence::input_change_refusal;
 pub(crate) use workspace_hooks::run_workspace_hook_with_receipt;
 pub(crate) use workspace_hooks::run_workspace_hook;
 use workspace_hooks::TOOL_HOOK_CLOSED;
@@ -23,6 +23,15 @@ mod nested_admission;
 mod timing;
 mod workspace_evidence;
 mod workspace_gate;
+mod workspace_baseline;
+pub(crate) mod required_terminal;
+mod repeat_suppression;
+mod failure_response;
+mod cancelled_outcome;
+mod rejection;
+mod nested_signals;
+mod workspace_classification;
+mod input_fence;
 
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -30,7 +39,6 @@ use std::sync::OnceLock;
 use std::sync::Weak;
 use std::time::Duration;
 use std::time::Instant;
-use tokio::sync::OwnedRwLockWriteGuard;
 use tokio::sync::RwLock;
 use tokio::time::Instant as TokioInstant;
 use tokio_util::either::Either;
@@ -65,14 +73,14 @@ use cancellation::supervise_cancelled_dispatch_cleanup;
 use timing::LifecycleCounter;
 use timing::LifecycleCounterGuard;
 use timing::ModelToolGateTimingGuard;
-use workspace_evidence::classify_workspace_call_at_admission;
-use workspace_evidence::executed_workspace_classification;
-use workspace_evidence::is_passive_workspace_poll;
-use workspace_evidence::native_file_classification;
-use workspace_evidence::native_footprint_custody;
-pub(crate) use workspace_evidence::native_workspace_analysis_cwd;
+use crate::tools::parallel::workspace_classification::classify_workspace_call_at_admission;
+use crate::tools::parallel::workspace_classification::executed_workspace_classification;
+use crate::tools::parallel::workspace_classification::is_passive_workspace_poll;
+use crate::tools::parallel::workspace_classification::native_file_classification;
+use crate::tools::parallel::workspace_classification::native_footprint_custody;
+pub(crate) use crate::tools::parallel::workspace_classification::native_workspace_analysis_cwd;
 use workspace_evidence::workspace_evidence_baseline_is_compatible;
-pub(crate) use workspace_evidence::WorkspaceAdmission;
+pub(crate) use crate::tools::parallel::workspace_classification::WorkspaceAdmission;
 use workspace_evidence::WorkspaceEvidenceAfterCall;
 pub(crate) use workspace_evidence::WorkspaceEvidenceBaseline;
 pub(crate) use workspace_evidence::WorkspaceEvidenceBaselineSlot;
@@ -84,23 +92,20 @@ pub(in crate::tools) use workspace_gate::WORKSPACE_GATE_TIMEOUT_KIND;
 use workspace_gate::WorkspaceAdmissionPlan;
 use workspace_gate::WorkspaceGateGuard;
 use workspace_gate::WorkspaceGlobalHolders;
+pub(crate) use workspace_baseline::wait_for_workspace_baseline;
+pub(crate) use workspace_gate::WorkspaceExecutionCoordinator;
+use workspace_baseline::WORKSPACE_BASELINE_READY;
+use workspace_evidence::ToolCallWorkspaceEvidenceContext;
+use workspace_hooks::HOOK_USER_INTENT;
+use workspace_hooks::HOOK_WORKSPACE_LEASE;
+use workspace_hooks::PRE_HOOK_DISPATCH;
+use workspace_hooks::TOOL_HOOK_EFFECTS;
 
 pub(crate) const TOOL_RUNTIME_CLEANUP_DEADLINE: Duration = Duration::from_secs(30);
 
 pub(crate) fn workspace_admission_error(error: tokio::task::JoinError) -> String {
     format!("workspace admission analysis failed: {error}")
 }
-
-tokio::task_local! {
-    static WORKSPACE_BASELINE_READY: CancellationToken;
-}
-
-pub(crate) async fn wait_for_workspace_baseline() {
-    if let Ok(ready) = WORKSPACE_BASELINE_READY.try_with(Clone::clone) {
-        ready.cancelled().await;
-    }
-}
-
 
 pub(super) fn is_ordinary_turn_interruption(cause: Option<CancellationCause>) -> bool {
     matches!(
@@ -137,48 +142,6 @@ pub(crate) struct ToolCallRuntime {
     sampling_request_signals: Option<SamplingRequestSignalCollector>,
     terminal_completion_only: bool,
     code_mode_user_intent: Option<(String, u64)>,
-}
-
-tokio::task_local! {
-    static HOOK_USER_INTENT: Option<(String, u64)>;
-}
-
-/// Shared by every direct and nested runtime in a turn.
-#[derive(Debug, Default)]
-pub(crate) struct WorkspaceExecutionCoordinator {
-    parallel_execution: Arc<RwLock<()>>,
-    global_gate_holders: WorkspaceGlobalHolders,
-    workspace_execution: Arc<
-        Mutex<
-            std::collections::HashMap<
-                std::path::PathBuf,
-                Weak<crate::scoped_workspace_gate::ScopedWorkspaceGate>,
-            >,
-        >,
-    >,
-}
-
-
-
-tokio::task_local! {
-    static HOOK_WORKSPACE_LEASE: Option<Arc<OwnedRwLockWriteGuard<()>>>;
-    static TOOL_HOOK_EFFECTS: Arc<std::sync::atomic::AtomicU8>;
-    static PRE_HOOK_DISPATCH: ();
-}
-
-type DirectWorkspaceClassifications = Arc<Mutex<Option<(
-    crate::tool_history::WorkspaceCallClassification,
-    Option<crate::tool_history::WorkspaceCallClassification>,
-)>>>;
-
-#[derive(Default)]
-struct ToolCallWorkspaceEvidenceContext {
-    workspace_admission_hint: Option<WorkspaceAdmission>,
-    direct_workspace_classifications: Option<DirectWorkspaceClassifications>,
-    baseline_slot: Option<WorkspaceEvidenceBaselineSlot>,
-    history_gate_slot: Option<Arc<Mutex<Option<WorkspaceGateGuard>>>>,
-    admitted_revision: Option<Arc<Mutex<Option<u64>>>>,
-    dispatch_state: Option<Arc<ToolDispatchState>>,
 }
 
 impl ToolCallRuntime {
@@ -1012,4 +975,3 @@ impl ToolCallRuntime {
         })
     }
 }
-

@@ -1,3 +1,6 @@
+//! Polling or writing to one retained process.
+
+mod background_completions;
 mod polling;
 
 use codex_protocol::protocol::ToolLifecycleTimerWait;
@@ -11,8 +14,6 @@ use crate::unified_exec::MAX_YIELD_TIME_MS;
 use crate::unified_exec::MIN_YIELD_TIME_MS;
 use crate::unified_exec::UnifiedExecError;
 use crate::unified_exec::UnifiedExecProcessManager;
-use crate::unified_exec::WriteStdinObservation;
-use crate::unified_exec::WriteStdinRequest;
 use crate::unified_exec::generate_chunk_id;
 use crate::unified_exec::head_tail_buffer::HeadTailBuffer;
 use crate::unified_exec::process::OutputBuffer;
@@ -32,6 +33,7 @@ use tokio::sync::watch;
 use tokio::time::Duration;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
+use codex_utils_output_truncation::TruncationPolicy;
 
 const INTERRUPT: &str = "\u{3}";
 
@@ -86,7 +88,7 @@ impl Drop for WriteStdinWait {
 }
 
 /// Borrowed process state prepared for a `write_stdin` or poll operation.
-struct PreparedProcessHandles {
+pub(super) struct PreparedProcessHandles {
     search_scope: Option<Arc<BoundSearch>>,
     process: Arc<UnifiedExecProcess>,
     output_buffer: OutputBuffer,
@@ -95,28 +97,14 @@ struct PreparedProcessHandles {
     output_closed_notify: Arc<Notify>,
     cancellation_token: CancellationToken,
     pause_state: Option<watch::Receiver<bool>>,
-    call_id: String,
-    hook_command: String,
-    hook_cwd: Option<PathUri>,
+    pub(super) call_id: String,
+    pub(super) hook_command: String,
+    pub(super) hook_cwd: Option<PathUri>,
     process_id: u32,
     search_exit_one_is_no_match: bool,
-    tty: bool,
+    pub(super) tty: bool,
     validation_launch: bool,
     terminal_tasks: Option<tokio_util::task::TaskTracker>,
-}
-
-impl FailureOutputContext {
-    fn for_stdin(handles: &PreparedProcessHandles, request: &WriteStdinRequest<'_>) -> Self {
-        Self {
-            call_id: handles.call_id.clone(),
-            hook_command: handles.hook_command.clone(),
-            hook_cwd: handles.hook_cwd.clone(),
-            tty: handles.tty,
-            truncation_policy: request.truncation_policy,
-            max_output_tokens: request.max_output_tokens,
-            executor_cancelled: false,
-        }
-    }
 }
 
 impl UnifiedExecProcessManager {
@@ -641,4 +629,37 @@ impl UnifiedExecProcessManager {
         Ok(response)
     }
 
+}
+
+#[derive(Debug)]
+pub(crate) struct WriteStdinRequest<'a> {
+    pub process_id: u32,
+    pub input: &'a str,
+    pub close_stdin: bool,
+    pub acknowledge_only: bool,
+    pub yield_time_ms: u64,
+    pub max_output_tokens: Option<usize>,
+    pub truncation_policy: TruncationPolicy,
+    /// Instant a code-mode wrapper timeout fires for the enclosing nested call.
+    ///
+    /// Lock queueing and output observation are both charged against it, so the
+    /// poll can return a yielded process handle before the wrapper drops the
+    /// call. `None` for a direct model call, which the wrapper does not bound.
+    pub nested_deadline: Option<std::time::Instant>,
+    /// Only nested observers belong to a cell that may outlive this turn.
+    pub turn_handoff: Option<&'a CancellationToken>,
+}
+
+pub(in crate::unified_exec) async fn wait_for_turn_handoff(handoff: Option<&CancellationToken>) {
+    match handoff {
+        Some(token) => token.cancelled().await,
+        None => std::future::pending().await,
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(in crate::unified_exec) enum WriteStdinObservation {
+    Poll,
+    UntilOutput,
+    BackgroundCompletion,
 }

@@ -8,13 +8,13 @@ use sha2::Sha256;
 
 use super::DiffInspection;
 use super::repository_root;
-use crate::historical::read_git;
-use crate::historical::read_git_command;
-use crate::historical::relative_git_path;
-use crate::historical::resolve_read_revision;
-use crate::historical::spawn_git_read;
-use crate::historical::strip_git_line_ending;
-use crate::historical::valid_oid;
+use crate::operations::read::read_git;
+use crate::operations::read::read_git_command;
+use crate::git_path::relative_git_path;
+use crate::revision::resolve_read_revision;
+use crate::operations::read::spawn_git_read;
+use crate::operations::read::strip_git_line_ending;
+use crate::revision::valid_oid;
 use crate::operations::GitCommandControl;
 
 const LAYER_BYTES: usize = 4096;

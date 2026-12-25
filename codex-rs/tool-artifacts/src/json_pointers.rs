@@ -8,7 +8,10 @@ use codex_tools::CanonicalJsonPointer;
 use serde::Deserialize;
 use tokio_util::sync::CancellationToken;
 
-use crate::{LogicalArtifactMetadata, RawJsonPointerIndex, ToolOutputSelector, ToolOutputSelectorResult, selective_json};
+use crate::LogicalArtifactMetadata;
+use crate::ToolOutputSelector;
+use crate::ToolOutputSelectorResult;
+use crate::selective_json;
 use crate::selector::ranges::invalid_selector_result;
 use crate::snapshot::authentication::validated_snapshot_range;
 
@@ -305,4 +308,24 @@ fn json_child_directory_matches(bytes: &[u8], pointer: &str, children: &[String]
     selective_json::for_each_child(bytes, max_name_bytes, None, |key| {
         expected.remove(selective_json::child_pointer(pointer, key).as_str())
     }).is_ok_and(|complete| complete && expected.is_empty())
+}
+
+/// Borrowed lexical JSON addresses, with duplicate decoded names kept explicit.
+pub(super) struct RawJsonPointerIndex {
+    pub(crate) pointers: BTreeMap<String, CanonicalJsonPointer>,
+    pub(crate) ambiguous: BTreeSet<String>,
+}
+
+impl RawJsonPointerIndex {
+    pub(super) fn ambiguous(&self, pointer: &str) -> bool {
+        self.ambiguous.iter().any(|path| {
+            path == pointer
+                || path
+                    .strip_prefix(pointer)
+                    .is_some_and(|tail| tail.starts_with('/'))
+                || pointer
+                    .strip_prefix(path)
+                    .is_some_and(|tail| tail.starts_with('/'))
+        })
+    }
 }

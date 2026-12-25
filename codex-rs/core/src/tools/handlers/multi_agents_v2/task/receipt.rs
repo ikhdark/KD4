@@ -1,7 +1,7 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use crate::agent::control::completion::receipt_handoff;
+use crate::agent::receipt_text::receipt_handoff;
 use codex_agent_task_store::AgentStatusClaim;
 use codex_agent_task_store::AgentTask;
 use codex_agent_task_store::CriterionEvidenceKind;
@@ -17,7 +17,6 @@ use serde::Deserialize;
 
 use super::FunctionCallError;
 use super::SUBMIT_AGENT_RECEIPT_TOOL;
-use super::SubmitAgentReceiptResult;
 use super::ToolInvocation;
 use super::ToolOutput;
 use super::boxed_tool_output;
@@ -25,6 +24,12 @@ use super::function_arguments;
 use super::parse_arguments;
 use super::require_typed_store;
 use super::task_store_error;
+use codex_agent_task_store::AgentReceipt;
+use super::projection::bounded_receipt_projection;
+use super::projection::bounded_task_projection_metadata;
+use super::projection::canonical_task_json;
+use super::projection::receipt_projection_json_pointers;
+use super::super::*;
 
 pub(super) async fn handle_submit_agent_receipt(
     invocation: ToolInvocation,
@@ -416,5 +421,39 @@ impl DeclaredChangeArgs {
             path: self.path,
             summary: self.summary,
         }
+    }
+}
+
+#[derive(Debug)]
+pub(super) struct SubmitAgentReceiptResult {
+    receipt: AgentReceipt,
+}
+
+impl Serialize for SubmitAgentReceiptResult {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let mut value = serializer.serialize_struct("SubmitAgentReceiptResult", 2)?;
+        value.serialize_field("receipt", &self.receipt)?;
+        value.serialize_field(
+            "completion_evidence",
+            &bounded_receipt_projection(&self.receipt),
+        )?;
+        value.end()
+    }
+}
+
+impl ToolOutput for SubmitAgentReceiptResult {
+    json_output_methods!(SUBMIT_AGENT_RECEIPT_TOOL, Some(true));
+
+    fn projection_metadata(&self) -> Option<codex_tools::ToolOutputProjectionMetadata> {
+        bounded_task_projection_metadata(
+            self,
+            bounded_receipt_projection(&self.receipt),
+            receipt_projection_json_pointers(&self.receipt),
+        )
+    }
+
+    fn canonical_result(&self, _payload: &ToolPayload) -> Option<codex_tools::CanonicalToolResult> {
+        canonical_task_json(self)
     }
 }

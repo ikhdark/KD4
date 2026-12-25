@@ -44,12 +44,10 @@ use tracing::warn;
 
 use super::collaboration::add_collaboration_tools;
 use super::CoreToolPlanContext;
-use super::IMAGE_GEN_NAMESPACE;
-use super::IMAGEGEN_TOOL_NAME;
 use super::PlannedTools;
 use super::restrict_worker_tool_exposure;
 use super::search_tool_enabled;
-use super::standalone_image_generation_model_visible;
+use codex_login::AuthManager;
 
 #[instrument(target = "codex_core::tools::spec_plan", level = "trace", skip_all)]
 pub(super) fn add_tool_sources(context: &CoreToolPlanContext<'_>, planned_tools: &mut PlannedTools) -> Result<(), String> {
@@ -512,4 +510,19 @@ fn append_extension_tool_executors(
             TypedToolClass::DynamicExternal,
         );
     }
+}
+
+pub(super) const IMAGE_GEN_NAMESPACE: &str = "image_gen";
+
+pub(super) const IMAGEGEN_TOOL_NAME: &str = "imagegen";
+
+pub(super) fn standalone_image_generation_model_visible(turn_context: &TurnContext) -> bool {
+    turn_context
+        .auth_manager
+        .as_deref()
+        .is_some_and(AuthManager::has_auth)
+        && turn_context
+            .model_info
+            .input_modalities
+            .contains(&InputModality::Image)
 }

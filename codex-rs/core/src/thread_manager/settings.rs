@@ -1,70 +1,11 @@
+//! Applying a thread's saved settings to a new runtime.
+
 use super::*;
 use crate::session::session::SessionConfiguration;
 use codex_config::types::WindowsSandboxModeToml;
-use codex_extension_api::LoadedUserInstructions;
-use codex_login::default_client::CODEX_INTERNAL_ORIGINATOR_OVERRIDE_ENV_VAR;
-use codex_login::default_client::originator;
 use codex_protocol::config_types::WindowsSandboxLevel;
 use codex_protocol::persisted_thread_settings::reduce_persisted_thread_settings;
-use codex_utils_absolute_path::AbsolutePathBuf;
-
-#[derive(serde::Serialize, serde::Deserialize)]
-struct InheritedInstructionSnapshot {
-    version: u8,
-    source_parent_thread_id: ThreadId,
-    instructions: Option<InheritedInstructionBody>,
-}
-
-#[derive(serde::Serialize, serde::Deserialize)]
-struct InheritedInstructionBody {
-    source: AbsolutePathBuf,
-    text: String,
-    sha256: String,
-}
-
-pub(crate) fn capture_inherited_user_instructions(
-    parent: ThreadId,
-    instructions: Option<codex_extension_api::UserInstructions>,
-) -> CodexResult<String> {
-    let snapshot = InheritedInstructionSnapshot {
-        version: 1,
-        source_parent_thread_id: parent,
-        instructions: instructions.map(|instructions| {
-            let digest = <sha2::Sha256 as sha2::Digest>::digest(instructions.text.as_bytes());
-            InheritedInstructionBody {
-                source: instructions.source,
-                text: instructions.text,
-                sha256: hex::encode(digest),
-            }
-        }),
-    };
-    serde_json::to_string(&snapshot).map_err(|error| CodexErr::Fatal(format!(
-        "failed to retain inherited instruction snapshot: {error}"
-    )))
-}
-
-fn restore_inherited_user_instructions(
-    snapshot: &str,
-) -> CodexResult<Option<codex_extension_api::UserInstructions>> {
-    let snapshot: InheritedInstructionSnapshot = serde_json::from_str(snapshot)
-        .map_err(|error| CodexErr::InvalidRequest(format!(
-            "child instruction recovery is blocked: invalid inherited snapshot ({error})"
-        )))?;
-    if snapshot.version != 1 {
-        return Err(CodexErr::InvalidRequest(
-            "child instruction recovery is blocked: unsupported inherited snapshot version".to_string(),
-        ));
-    }
-    snapshot.instructions.map(|body| {
-        let digest = <sha2::Sha256 as sha2::Digest>::digest(body.text.as_bytes());
-        if body.sha256 != hex::encode(digest) {
-            return Err(CodexErr::InvalidRequest(
-                "child instruction recovery is blocked: inherited snapshot digest mismatch".to_string(),
-            ));
-        }
-        Ok(codex_extension_api::UserInstructions { text: body.text, source: body.source })
-    }).transpose()
-}
+use crate::session::session::SessionSettingsUpdate;
 
 impl ThreadSettingsReconstruction {
     /// Apply the selected prefix once, retaining the same masked settings for
@@ -122,30 +63,6 @@ impl ThreadSettingsReconstruction {
             CodexErr::Fatal(format!("thread settings projection worker failed: {error}"))
         })?
     }
-}
-
-fn originator_from_service_name(service_name: Option<&str>) -> Option<String> {
-    let service_name = service_name?.trim();
-    for originator in ["codex_work_desktop", "codex_work_web", "codex_work_mobile"] {
-        if service_name.eq_ignore_ascii_case(originator) {
-            return Some(originator.to_string());
-        }
-    }
-    None
-}
-
-fn effective_originator_value(
-    metrics_service_name: Option<&str>,
-    env_originator: Option<String>,
-    persisted_originator: Option<String>,
-    inherited_originator: Option<String>,
-    default_originator: String,
-) -> String {
-    originator_from_service_name(metrics_service_name)
-        .or(persisted_originator)
-        .or(inherited_originator)
-        .or(env_originator)
-        .unwrap_or(default_originator)
 }
 
 pub(super) fn invalid_reconstructed_setting(error: impl std::fmt::Display) -> CodexErr {
@@ -237,139 +154,32 @@ fn apply_reconstructed_settings_to_config(
 }
 
 impl ThreadManagerState {
-    /// Resolves the provider snapshot for a newly spawned runtime.
-    ///
-    /// Loads a fresh provider snapshot for:
-    /// - fresh root threads;
-    /// - cold resumes;
-    /// - root forks.
-    ///
-    /// Uses an existing snapshot for:
-    /// - subagents, which inherit from their parent without invoking the
-    ///   provider;
-    /// - running resumes and compaction paths, which retain the live session.
-    ///
-    /// Provider warnings only apply to fresh loads. A child cannot silently
-    /// replace an unavailable inherited snapshot with an empty instruction set.
-    pub(super) async fn user_instructions_for_spawn(
+    pub(in crate::thread_manager) async fn restore_reconstructed_runtime_settings(
         &self,
-        initial_history: &InitialHistory,
-        session_source: &SessionSource,
-        parent_thread_id: Option<ThreadId>,
-        forked_from_thread_id: Option<ThreadId>,
-    ) -> CodexResult<LoadedUserInstructions> {
-        let is_root_agent = !session_source.is_non_root_agent();
-        if is_root_agent {
-            return Ok(self
-                .user_instructions_provider
-                .load_user_instructions()
-                .await);
-        }
-
-        if let InitialHistory::Resumed(resumed) = initial_history
-            && let Some(graph) = self.agent_graph_store()
-            && let Some(snapshot) = graph.thread_spawn_instruction_snapshot(resumed.conversation_id)
-                .await.map_err(|error| CodexErr::InvalidRequest(format!(
-                    "child instruction recovery is blocked: failed to read inherited snapshot ({error})"
-                )))?
-        {
-            return Ok(LoadedUserInstructions {
-                instructions: restore_inherited_user_instructions(&snapshot)?,
-                warnings: Vec::new(),
-            });
-        }
-
-        // On legacy resumes without a durable snapshot, prefer the creation
-        // owner from rollout history. The current routing parent may have
-        // changed since the child first inherited its instructions.
-        let inherited_thread_id = initial_history
-            .get_resumed_session_sources()
-            .and_then(|(source, _)| source.parent_thread_id())
-            .or_else(|| initial_history.get_resumed_parent_thread_id())
-            .or_else(|| {
-                session_source
-                    .parent_thread_id()
-                    .or(parent_thread_id)
-                    .or(forked_from_thread_id)
-            });
-        let instructions = match inherited_thread_id {
-            // The spawn path retains only thread IDs, so look up the live
-            // runtime again here to inherit its user instructions.
-            Some(thread_id) => self.get_thread(thread_id).await.map_err(|error| {
-                if matches!(initial_history, InitialHistory::Resumed(_))
-                    && matches!(error, CodexErr::ThreadNotFound(_))
-                {
-                    return CodexErr::ResumeParentNotLoaded(thread_id);
-                }
-                CodexErr::InvalidRequest(format!(
-                    "child instruction recovery is blocked: parent {thread_id} must be loaded before resuming its child ({error})"
-                ))
-            })?.codex.session.user_instructions().await,
-            None => return Err(CodexErr::InvalidRequest(
-                "child instruction recovery is blocked: inherited instruction owner is unknown".to_string(),
-            )),
-        };
-        Ok(LoadedUserInstructions {
-            instructions,
-            warnings: Vec::new(),
-        })
-    }
-
-    async fn inherited_originator_for_parent_thread(
-        &self,
-        session_source: &SessionSource,
-        parent_thread_id: Option<ThreadId>,
-        forked_from_thread_id: Option<ThreadId>,
-    ) -> Option<String> {
-        let inherited_thread_id = match session_source {
-            SessionSource::SubAgent(SubAgentSource::ThreadSpawn {
-                parent_thread_id, ..
-            }) => Some(*parent_thread_id),
-            _ => parent_thread_id.or(forked_from_thread_id),
-        };
-        let thread = self.get_thread(inherited_thread_id?).await.ok()?;
-        let originator = thread.config_snapshot().await.originator;
-        (!originator.is_empty()).then_some(originator)
-    }
-
-    pub(super) async fn effective_originator(
-        &self,
-        initial_history: &InitialHistory,
-        metrics_service_name: Option<&str>,
-        session_source: &SessionSource,
-        parent_thread_id: Option<ThreadId>,
-        forked_from_thread_id: Option<ThreadId>,
-    ) -> String {
-        let persisted_originator = initial_history.get_session_originator();
-        let inherited_originator = match initial_history {
-            InitialHistory::New | InitialHistory::Cleared => {
-                self.inherited_originator_for_parent_thread(
-                    session_source,
-                    parent_thread_id,
-                    forked_from_thread_id,
-                )
+        new_thread: &NewThread,
+        settings: &PersistedThreadSettings,
+        persist_snapshot: bool,
+    ) -> CodexResult<()> {
+        if settings.windows_sandbox_level.is_some() {
+            new_thread
+                .thread
+                .codex
+                .session
+                .update_settings(SessionSettingsUpdate {
+                    windows_sandbox_level: settings.windows_sandbox_level,
+                    ..Default::default()
+                })
                 .await
-            }
-            InitialHistory::Forked(_) if persisted_originator.is_none() => {
-                self.inherited_originator_for_parent_thread(
-                    session_source,
-                    parent_thread_id,
-                    forked_from_thread_id,
-                )
-                .await
-            }
-            InitialHistory::Resumed(_) | InitialHistory::Forked(_) => None,
-        };
-
-        let env_originator = std::env::var(CODEX_INTERNAL_ORIGINATOR_OVERRIDE_ENV_VAR)
-            .is_ok()
-            .then(|| originator().value);
-        effective_originator_value(
-            metrics_service_name,
-            env_originator,
-            persisted_originator,
-            inherited_originator,
-            originator().value,
-        )
+                .map_err(invalid_reconstructed_setting)?;
+        }
+        if persist_snapshot {
+            new_thread
+                .thread
+                .codex
+                .session
+                .persist_thread_settings_snapshot()
+                .await?;
+        }
+        Ok(())
     }
 }

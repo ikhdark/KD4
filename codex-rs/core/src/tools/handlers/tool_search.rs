@@ -1,10 +1,11 @@
+//! Runs one search over the deferred catalog: handler, ranking, result object.
+
 use crate::FunctionCallError;
 use crate::tools::context::ToolInvocation;
 use crate::tools::context::ToolPayload;
 use crate::tools::context::ToolSearchOutput;
 use crate::tools::context::boxed_tool_output;
 use crate::tools::exact_reuse::ExactResultCache;
-use crate::tools::exact_reuse::ExactReuseKey;
 use spec::create_tool_search_tool;
 use crate::tools::registry::CoreToolRuntime;
 use crate::tools::registry::ToolExecutor;
@@ -22,9 +23,13 @@ use std::sync::Arc;
 use tokio_util::task::AbortOnDropHandle;
 
 mod activation;
+mod compact_definition;
+mod explicit_names;
 mod handler_cache;
 mod index;
+mod query;
 mod result_budget;
+mod result_cache;
 pub(crate) mod spec;
 
 pub(crate) use handler_cache::ToolSearchHandlerCache;
@@ -37,15 +42,19 @@ use index::loadable_tool_spec_diversity_count;
 use index::matches_source;
 use index::promote_exact_name_matches;
 use index::tool_search_info_diversity_count;
-use result_budget::tool_search_cache_entry_fits_budget;
+use query::MAX_TOOL_SEARCH_LIMIT;
+use query::ToolSearchQueryKey;
+use query::normalize_tool_search_query;
+use result_cache::MAX_TOOL_SEARCH_CACHE_ENTRY_BYTES;
+use result_cache::MAX_TOOL_SEARCH_RESULT_CACHE;
+use result_cache::ToolSearchReuseKey;
 
-const MAX_TOOL_SEARCH_RESULT_CACHE: usize = 32;
-const MAX_TOOL_SEARCH_CACHE_ENTRY_BYTES: usize = 256 * 1024;
+// Child modules log under this module's path, so existing log filters keep matching.
+const LOG_TARGET: &str = module_path!();
+
 // Tool-search outputs stay in model-visible history. Keep ordinary serialized
 // results near a 1,536-token projection (using the core's 4 bytes/token estimate).
 const MAX_TOOL_SEARCH_RESULT_BYTES: usize = 6 * 1024;
-const MAX_TOOL_SEARCH_QUERY_BYTES: usize = 4 * 1024;
-const MAX_TOOL_SEARCH_LIMIT: usize = 64;
 const TOOL_SEARCH_CANDIDATE_MULTIPLIER: usize = 3;
 // BM25 ranks results but has no corpus-independent absolute cutoff. Require
 // at least half of the indexed capability terms before exposing a schema. Unknown
@@ -66,17 +75,6 @@ pub struct ToolSearchHandler {
     search_index: Arc<ToolSearchIndex>,
     result_cache: Arc<ExactResultCache<ToolSearchReuseKey, ToolSearchResult>>,
 }
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct ToolSearchQueryKey {
-    query: String,
-    limit: usize,
-    source: Option<String>,
-}
-
-// Inventory and access configuration are revalidated by get_or_build before
-// this immutable handler can be used by the current router.
-type ToolSearchReuseKey = ExactReuseKey<ToolSearchQueryKey, [u8; 32], &'static str, [u8; 32]>;
 
 #[derive(Clone, Debug, PartialEq)]
 struct ToolSearchResult {
@@ -292,109 +290,6 @@ impl CoreToolRuntime for ToolSearchHandler {
 }
 
 impl ToolSearchHandler {
-    fn scoped_exact_documents<'a>(
-        &'a self,
-        term: &'a str,
-        source: Option<&'a str>,
-    ) -> impl Iterator<Item = ToolSearchDocumentId> + 'a {
-        self.exact_name_index
-            .get(term)
-            .into_iter()
-            .flatten()
-            .copied()
-            .filter(move |id| matches_source(id.info(&self.search_infos), source))
-    }
-
-    // Both default limit selection and ambiguity reporting need the actual
-    // matching callables, not the number of matching namespace documents.
-    fn scoped_exact_names<'a>(
-        &'a self,
-        term: &'a str,
-        source: Option<&'a str>,
-    ) -> impl Iterator<Item = ToolName> + 'a {
-        self.scoped_exact_documents(term, source).flat_map(move |id| {
-            let selected = id.name_index(&self.name_indexes).output_names_for(term);
-            id.info(&self.search_infos)
-                .entry
-                .output
-                .callable_tool_names()
-                .into_iter()
-                .filter(move |name| selected.is_some_and(|names| names.contains(&name.name)))
-        })
-    }
-
-    fn identity_query_key(
-        &self,
-        query: &str,
-        limit: usize,
-    ) -> Result<ToolSearchQueryKey, FunctionCallError> {
-        let mut key = validate_tool_search_query(query, limit)?;
-        if !self.exact_name_index.contains_key(&key.query) {
-            let folded = key.query.to_lowercase();
-            let alternatives = self.folded_name_index.get(&folded).into_iter().flatten()
-                .filter(|name| self.scoped_exact_documents(name, key.source.as_deref()).next().is_some())
-                .map(String::as_str).collect::<Vec<_>>();
-            match alternatives.as_slice() {
-                [name] => key.query = (*name).to_owned(),
-                // Preserve exact identities within batches and mixed queries;
-                // lowercasing them can select a different callable.
-                [] if key
-                    .query
-                    .split_whitespace()
-                    .any(|term| self.exact_name_index.contains_key(term)) => {}
-                [] => key.query = folded,
-                _ => {
-                    return Err(FunctionCallError::RespondToModel(format!(
-                        "Ambiguous case-folded tool identity; use exact casing: {}",
-                        alternatives.join(", ")
-                    )));
-                }
-            }
-        }
-        Ok(key)
-    }
-
-    fn identity_query_terms(&self, query: &str) -> Vec<String> {
-        query
-            .split_whitespace()
-            .filter(|term| !term.starts_with('+'))
-            .flat_map(|term| {
-                if self.exact_name_index.contains_key(term) {
-                    vec![term.to_string()]
-                } else {
-                    ToolSearchTokenizer.tokenize(term)
-                }
-            })
-            .collect()
-    }
-
-    fn resolved_query_key(
-        &self,
-        query: &str,
-        requested: Option<usize>,
-    ) -> Result<ToolSearchQueryKey, FunctionCallError> {
-        let mut key =
-            self.identity_query_key(query, requested.unwrap_or(TOOL_SEARCH_DEFAULT_LIMIT))?;
-        if requested.is_some() {
-            return Ok(key);
-        }
-        let names = self
-            .scoped_exact_names(&key.query, key.source.as_deref())
-            .collect::<HashSet<_>>();
-        if names.len() == 1 {
-            key.limit = 1;
-        }
-        Ok(key)
-    }
-
-    fn is_identity_list(&self, query: &str, terms: &ToolSearchQueryTerms) -> bool {
-        terms.source_qualifiers.is_empty()
-            && query.split_whitespace().all(|term| {
-                self.exact_name_index.contains_key(term)
-                    || (term.contains('_') && !term.starts_with('+'))
-            })
-    }
-
     fn search_resolved(
         &self,
         key: ToolSearchQueryKey,
@@ -656,111 +551,6 @@ impl ToolSearchHandler {
         result
     }
 
-    fn cached_search_result(&self, key: &ToolSearchQueryKey) -> Option<Arc<ToolSearchResult>> {
-        self.result_cache.get(&self.reuse_key(key.clone()))
-    }
-
-    fn cache_search_result(&self, key: ToolSearchQueryKey, result: &Arc<ToolSearchResult>) {
-        if !self.search_complete(result) {
-            return;
-        }
-        if !tool_search_cache_entry_fits_budget(&key, result) {
-            tracing::trace!(
-                normalized_query_bytes = key.query.len(),
-                output_tool_count = result.tools.len(),
-                cache_entry_byte_limit = MAX_TOOL_SEARCH_CACHE_ENTRY_BYTES,
-                "skipped oversized tool search cache entry"
-            );
-            return;
-        }
-
-        self.result_cache.insert(self.reuse_key(key), Arc::clone(result), MAX_TOOL_SEARCH_CACHE_ENTRY_BYTES);
-    }
-
-    pub(crate) fn matches_cache_context(&self, context: &serde_json::Value) -> bool {
-        &self.cache_context == context
-    }
-
-    fn search_complete(&self, result: &ToolSearchResult) -> bool {
-        self.cache_context["enumeration_complete"] == true
-            && result.enumeration_complete
-            && result.omitted_result_count == 0
-            && result.supplemental_tools.is_empty()
-            && result.unmatched_identifiers.is_empty()
-            && result.unactivated_matches.is_empty()
-            && result.exact_name_ambiguity.is_none()
-    }
-
-    fn reuse_key(&self, inputs: ToolSearchQueryKey) -> ToolSearchReuseKey {
-        // The cache is confined to this exact inventory/backend/configuration
-        // instance, never shared with a merely similar catalog or permission set.
-        ExactReuseKey { operation: "tool_search.v1", inputs,
-            source_revision: self.inventory_revision, backend: "current_router_catalog",
-            configuration: self.inventory_revision }
-    }
-
-}
-
-fn normalize_tool_search_query(query: &str) -> String {
-    query.split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
-fn validate_tool_search_query(
-    query: &str,
-    limit: usize,
-) -> Result<ToolSearchQueryKey, FunctionCallError> {
-    if query.len() > MAX_TOOL_SEARCH_QUERY_BYTES {
-        return Err(FunctionCallError::RespondToModel(format!(
-            "query must not exceed {MAX_TOOL_SEARCH_QUERY_BYTES} bytes"
-        )));
-    }
-    if limit == 0 {
-        return Err(FunctionCallError::RespondToModel(
-            "limit must be greater than zero".to_string(),
-        ));
-    }
-    if limit > MAX_TOOL_SEARCH_LIMIT {
-        return Err(FunctionCallError::RespondToModel(format!(
-            "limit must not exceed {MAX_TOOL_SEARCH_LIMIT}"
-        )));
-    }
-
-    let mut source = None;
-    let mut terms = Vec::new();
-    for term in query.split_whitespace() {
-        // A source scope already requires exact membership. Accept the
-        // redundant required-term prefix without searching for `source` in
-        // provider metadata or silently dropping the requested boundary.
-        if let Some(identity) = term
-            .strip_prefix("source:")
-            .or_else(|| term.strip_prefix("+source:"))
-        {
-            if identity.is_empty() || source.is_some() {
-                return Err(FunctionCallError::RespondToModel(
-                    "Use at most one nonempty source:<canonical namespace> scope.".to_string(),
-                ));
-            }
-            source = Some(identity.to_string());
-        } else {
-            terms.push(term);
-        }
-    }
-    let query = normalize_tool_search_query(&terms.join(" "));
-    if query.is_empty() {
-        return Err(FunctionCallError::RespondToModel(
-            if source.is_some() {
-                "A source scope needs a capability term or exact tool name, using `capability source:<advertised-source>` from the current deferred catalog. In Code Mode, filter ALL_TOOL_NAMES locally to inspect names without a search. No search ran."
-            } else {
-                "query must not be empty"
-            }.to_string(),
-        ));
-    }
-
-    Ok(ToolSearchQueryKey {
-        query,
-        limit,
-        source,
-    })
 }
 
 fn tool_search_candidate_limit(effective_limit: usize, inventory_size: usize) -> usize {
@@ -768,4 +558,3 @@ fn tool_search_candidate_limit(effective_limit: usize, inventory_size: usize) ->
         .saturating_mul(TOOL_SEARCH_CANDIDATE_MULTIPLIER)
         .min(inventory_size)
 }
-

@@ -2,8 +2,11 @@
 
 mod commit_range;
 mod diff_output;
+mod endpoints;
 mod literal_history;
 mod path_layers;
+mod private_index;
+mod windows_argv;
 
 use std::path::Path;
 use std::path::PathBuf;
@@ -16,15 +19,13 @@ use sha2::Sha256;
 use crate::diff_source::DiffSourceRanges;
 use crate::diff_source::DiffSourceRequest;
 
-use crate::historical::disabled_filter_config;
-use crate::historical::read_git;
-use crate::historical::read_git_command;
-use crate::historical::read_git_command_with;
-use crate::historical::relative_git_paths;
-use crate::historical::resolve_read_revision;
-use crate::historical::spawn_git_read;
-use crate::historical::strip_git_line_ending;
-use crate::historical::valid_oid;
+use crate::filter_config::disabled_filter_config;
+use crate::operations::read::read_git;
+use crate::operations::read::read_git_command;
+use crate::operations::read::read_git_command_with;
+use crate::git_path::relative_git_paths;
+use crate::operations::read::spawn_git_read;
+use crate::operations::read::strip_git_line_ending;
 use crate::operations::GitCommandControl;
 
 pub use commit_range::CommitRangeSummary;
@@ -36,6 +37,14 @@ use diff_output::parse_diff;
 use diff_output::project_after_renames;
 use diff_output::unmatched_paths;
 pub use literal_history::LiteralDirection;
+pub(crate) use private_index::private_index_copy;
+#[cfg(windows)]
+pub(crate) use windows_argv::check_inspection_argv;
+#[cfg(windows)]
+pub(crate) use windows_argv::windows_argument_units;
+use endpoints::endpoint;
+use endpoints::live_endpoint;
+use endpoints::sole_merge_base;
 
 const CAPTURE_LIMIT: usize = 8 * 1024 * 1024;
 const MAX_WARNING_BYTES: usize = 2 * 1024;
@@ -185,80 +194,6 @@ pub async fn inspect_diff(cwd: PathBuf, request: DiffRequest) -> Result<DiffInsp
 pub(crate) fn repository_root(cwd: &Path, control: &GitCommandControl) -> Result<PathBuf, String> {
     let root = read_git(cwd, &["rev-parse", "--show-toplevel"], 32 * 1024, control)?;
     Ok(PathBuf::from(strip_git_line_ending(&root)))
-}
-
-fn endpoint(
-    root: &Path,
-    revision: String,
-    control: &GitCommandControl,
-) -> Result<DiffEndpoint, String> {
-    let commit_oid = resolve_read_revision(root, &revision, control)?;
-    let tree_oid = read_git(
-        root,
-        &["rev-parse", "--verify", &format!("{commit_oid}^{{tree}}")],
-        1024,
-        control,
-    )?
-    .trim()
-    .to_string();
-    if !valid_oid(&tree_oid) {
-        return Err("Git did not return one tree identity".into());
-    }
-    Ok(DiffEndpoint {
-        kind: DiffEndpointKind::CommitTree,
-        revision: Some(revision),
-        commit_oid: Some(commit_oid),
-        tree_oid: Some(tree_oid),
-    })
-}
-
-fn sole_merge_base(
-    root: &Path,
-    base: &DiffEndpoint,
-    head: &DiffEndpoint,
-    control: &GitCommandControl,
-) -> Result<DiffEndpoint, String> {
-    if read_git(root, &["rev-parse", "--is-shallow-repository"], 1024, control)?.trim()
-        != "false"
-    {
-        return Err("merge-base comparison requires non-shallow local history".into());
-    }
-    let base = base.commit_oid.as_deref().ok_or("missing base commit")?;
-    let head = head.commit_oid.as_deref().ok_or("missing head commit")?;
-    let output = read_git_command(
-        root,
-        &["merge-base", "--all", base, head],
-        128 * 1024,
-        control,
-    )?;
-    if !output.status.success() {
-        if output.status.code() == Some(1) && output.stdout.is_empty() && output.stderr.is_empty() {
-            return Err("merge-base comparison found no common ancestor".into());
-        }
-        return Err(format!(
-            "merge-base ancestry unavailable: {}",
-            crate::historical::git_diagnostic(&output.stderr)
-        ));
-    }
-    let ids = String::from_utf8(output.stdout).map_err(|_| "invalid merge-base identities")?;
-    let bases: Vec<&str> = ids.split_whitespace().collect();
-    match bases.as_slice() {
-        [oid] if valid_oid(oid) => endpoint(root, (*oid).to_string(), control),
-        [_] => Err("invalid merge-base identity".into()),
-        _ => Err(format!(
-            "merge-base comparison requires exactly one common ancestor; found {}",
-            bases.len()
-        )),
-    }
-}
-
-fn live_endpoint(kind: DiffEndpointKind) -> DiffEndpoint {
-    DiffEndpoint {
-        kind,
-        revision: None,
-        commit_oid: None,
-        tree_oid: None,
-    }
 }
 
 fn capture_diff(
@@ -593,79 +528,4 @@ pub(crate) fn bounded_warnings(stderr: &[u8]) -> String {
         &text[..head],
         &text[tail..]
     )
-}
-
-/// A private copy of the live index (absent before the first add); Git may
-/// rewrite the copy, never the live index or its lock.
-pub(crate) fn private_index_copy(
-    root: &Path,
-    control: &GitCommandControl,
-) -> Result<(tempfile::TempDir, PathBuf), String> {
-    let live = read_git(
-        root,
-        &["rev-parse", "--git-path", "index"],
-        32 * 1024,
-        control,
-    )?;
-    let live = root.join(strip_git_line_ending(&live));
-    let directory = tempfile::tempdir().map_err(|error| error.to_string())?;
-    let copy = directory.path().join("index");
-    // std opens files share-delete, so Git's lock-and-rename updates proceed.
-    match std::fs::File::open(live) {
-        Ok(mut source) => {
-            let modified = source
-                .metadata()
-                .and_then(|metadata| metadata.modified())
-                .map_err(|error| error.to_string())?;
-            let mut target = std::fs::File::create(&copy).map_err(|error| error.to_string())?;
-            std::io::copy(&mut source, &mut target).map_err(|error| error.to_string())?;
-            // Git uses the index timestamp to detect racily-clean entries.
-            // A fresh timestamp can hide same-size worktree edits whose stat
-            // data matches the cache. Preserve it on the private copy only.
-            target
-                .set_times(std::fs::FileTimes::new().set_modified(modified))
-                .map_err(|error| error.to_string())?;
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(format!("cannot copy the Git index: {error}")),
-    }
-    Ok((directory, copy))
-}
-
-#[cfg(windows)]
-pub(crate) fn windows_argument_units(arg: &str) -> usize {
-    // std::process protects literal quotes and quotes empty/space/tab args.
-    let quoted = arg.is_empty() || arg.contains([' ', '\t']);
-    let mut units = 1 + 2 * usize::from(quoted); // separator and surrounding quotes
-    let mut backslashes = 0;
-    for unit in arg.encode_utf16() {
-        units += 1;
-        match unit {
-            92 => backslashes += 1, // '\\'
-            34 => {
-                units += backslashes + 1;
-                backslashes = 0;
-            }
-            _ => backslashes = 0,
-        }
-    }
-    units + usize::from(quoted) * backslashes
-}
-
-#[cfg(windows)]
-pub(crate) fn check_inspection_argv(args: &[&str]) -> Result<(), String> {
-    use std::os::windows::ffi::OsStrExt;
-
-    let launcher_units = crate::git_executable().as_os_str().encode_wide().count() + 3;
-    // Include the hardened read owner's fixed config flags. The working
-    // directory and private-index/config values are not in the command line.
-    let hooks = format!("core.hooksPath={}", crate::DISABLED_HOOKS_PATH);
-    let fixed = ["-c", "core.fsmonitor=false", "-c", hooks.as_str()];
-    let units = fixed.iter().chain(args).fold(launcher_units, |total, arg| {
-        total.saturating_add(windows_argument_units(arg))
-    });
-    if units > 32_767 {
-        return Err("Git paths exceed Windows' command-line limit; request a smaller literal path set (splitting can change rename or history selection)".into());
-    }
-    Ok(())
 }

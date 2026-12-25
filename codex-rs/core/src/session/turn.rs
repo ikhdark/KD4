@@ -3,22 +3,32 @@
 
 mod answer_delivery;
 mod assistant_stream;
+mod background_completions;
 mod completion;
-mod context_maintenance;
+mod completion_repair;
+pub(super) mod context_maintenance;
 mod continuation;
 mod generation_budget;
+mod held_delivery;
 mod input;
+mod opened_project;
 mod ordered_tool_delivery;
 mod pending_plan;
 mod plan_blocker;
 mod prepared_prompt;
 mod request_context;
+mod request_policy;
 mod request_scaffold;
+mod request_settlement;
+mod resolved_config_analytics;
+mod sample_readiness;
 mod sampling_admission;
 mod sampling_attempt;
+mod sampling_request;
 mod sampling_retry;
 pub(crate) mod terminal_read_delivery;
 mod tool_surface;
+mod turn_diff;
 
 use completion::assess_completion_state;
 use completion::completion_stop_hook_event;
@@ -31,16 +41,16 @@ use continuation::record_convergence_decision;
 use continuation::settle_continuation;
 use input::RecordedInputOutcome;
 use input::drain_and_record_pending_inputs;
-use input::finish_opened_remote_project;
+use crate::session::turn::opened_project::finish_opened_remote_project;
 use input::finish_stopped_session_start;
 use input::inspect_inputs;
 use input::record_inspected_inputs;
-use input::track_turn_resolved_config_analytics;
-use request_context::no_prose_authorized;
+use crate::session::turn::resolved_config_analytics::track_turn_resolved_config_analytics;
+use crate::session::turn::request_policy::no_prose_authorized;
 use request_context::record_developer_steering;
 use request_context::record_sampling_notices;
-use request_context::request_policy;
-pub(crate) use request_context::validation_mode_base_instructions;
+use crate::session::turn::request_policy::request_policy;
+pub(crate) use crate::session::turn::request_policy::validation_mode_base_instructions;
 
 pub(super) use answer_delivery::NoProseAuthorization;
 use answer_delivery::MISSING_ANSWER_REPAIR_DIRECTIVE;
@@ -62,8 +72,8 @@ pub(super) use tool_surface::SessionPreparedRouterCache;
 pub(super) use tool_surface::agent_surface_stage;
 pub(crate) use tool_surface::built_tools;
 
-pub(crate) use ordered_tool_delivery::reconcile_turn_progress_event;
-pub(crate) use ordered_tool_delivery::reconcile_turn_progress_event_async;
+pub(crate) use crate::session::turn::sample_readiness::reconcile_turn_progress_event;
+pub(crate) use crate::session::turn::sample_readiness::reconcile_turn_progress_event_async;
 pub(crate) use prepared_prompt::ProviderReadOffers;
 pub(crate) use prepared_prompt::prompt_token_estimates;
 
@@ -71,13 +81,11 @@ pub(crate) use context_maintenance::CONTEXT_PRESSURE_KEPT_GENERATIONS;
 use context_maintenance::ConsumedOutputRetirement;
 use context_maintenance::ContextPressureRelief;
 use context_maintenance::EarlyCheckpoint;
-use context_maintenance::ProjectedPromptPressure;
 use context_maintenance::can_defer_compaction_once;
 use context_maintenance::retire_consumed_tool_outputs_before_limit;
 use context_maintenance::run_auto_compact;
 use context_maintenance::summary_is_coming;
-use ordered_tool_delivery::BackgroundCommandCompletion;
-use ordered_tool_delivery::collect_ready_commands_before_history;
+use crate::session::turn::background_completions::collect_ready_commands_before_history;
 use pending_plan::PendingTurnPlan;
 use pending_plan::commit_pending_turn_plan_effects;
 use pending_plan::finish_pending_turn_planning_failure;
@@ -88,14 +96,11 @@ use prepared_prompt::FinishReadOfferMeasurements;
 use sampling_retry::StreamInterruptionRecovery;
 use sampling_retry::run_sampling_request;
 
-use std::future::Future;
-use std::path::PathBuf;
 use std::sync::Arc;
 
 use codex_analytics::CompactionPhase;
 use codex_analytics::CompactionReason;
 use codex_async_utils::OrCancelExt;
-use codex_features::Feature;
 use codex_protocol::error::CodexErr;
 use codex_protocol::error::Result as CodexResult;
 use codex_protocol::protocol::CodexErrorInfo;
@@ -108,15 +113,12 @@ use futures::FutureExt;
 use tokio_util::sync::CancellationToken;
 use tracing::Instrument;
 use tracing::info;
-use tracing::instrument;
 use tracing::trace;
 use tracing::trace_span;
 
 use crate::client::ModelClientSession;
 use crate::client_common::Prompt;
 use crate::compact::ahead::AheadCompaction;
-use crate::context_manager::ContextManager;
-use crate::context_manager::PreparedPromptInput;
 use crate::hook_runtime::emit_hook_stop_reason;
 use crate::hook_runtime::run_pending_session_start_hooks;
 use crate::responses_metadata::CodexResponsesRequestKind;
@@ -124,34 +126,30 @@ use crate::session::PreviousTurnSettings;
 use crate::session::TurnInput;
 use crate::session::session::Session;
 use crate::session::turn_context::TurnContext;
-use crate::session::turn_execution::AuthoritativeWaitOwnerResult;
 use crate::session::turn_execution::AuthoritativeWaitResolution;
 use crate::session::turn_execution::ContinuationDisposition;
 use crate::session::turn_execution::GenerationRequestDisposition;
 use crate::session::turn_execution::SamplingConvergenceDecision;
-use crate::session::turn_execution::SamplingRequestBaselines;
-use crate::session::turn_execution::SamplingRequestSettledState;
 use crate::session::turn_execution::TurnExecutionControl;
 use crate::session::turn_execution::WaitOwnerAdapter;
-use crate::stream_events_utils::FinalizedAssistantOutput;
 use crate::tasks::TurnTaskResult;
 use crate::tool_history::ModelGenerationId;
-use crate::tools::context::RequiredToolTerminal;
-use crate::tools::context::RequiredToolTerminalCause;
+use crate::tools::parallel::required_terminal::RequiredToolTerminalCause;
 use crate::turn_diff_tracker::TurnDiffTracker;
 use crate::turn_timing::ContinuationCause;
 use crate::turn_timing::TurnLocalPhase;
-
-const POST_SAMPLING_TOKEN_ESTIMATE_TARGET: &str = "codex_core::post_sampling_token_estimate";
-
-pub(crate) fn prepare_sampling_prompt_for_client(
-    history: ContextManager,
-    turn_context: &TurnContext,
-) -> PreparedPromptInput {
-    history.prepare_for_sampling_prompt(&turn_context.model_info.input_modalities)
-}
-
-pub(super) struct OpenedRemoteProject;
+pub(crate) use crate::session::service_tier::service_tier_for_sampling;
+use crate::session::turn_failure::emit_status_affecting_turn_error;
+pub(crate) use sampling_request::prepare_sampling_prompt_for_client;
+pub(super) use opened_project::OpenedRemoteProject;
+use completion_repair::rejected_completion_result;
+use crate::session::turn::context_maintenance::post_sampling_relief::POST_SAMPLING_TOKEN_ESTIMATE_TARGET;
+use held_delivery::BlockedNativeDelivery;
+use pending_plan::planning_failure_with_timing;
+use prepared_prompt::AdmissionRefusedProjection;
+use request_settlement::collect_post_sampling_state;
+use sampling_attempt::SamplingRequestResult;
+use turn_diff::turn_diff_display_roots;
 
 /// Takes initial turn input and runs a loop where, at each sampling request,
 /// the model replies with either:
@@ -2077,163 +2075,4 @@ pub(crate) fn run_turn<'a>(
                 || turn_context.post_tool_stop_reason.get().is_some(),
         })
     })
-}
-
-fn rejected_completion_result(defer_pending_input: bool) -> TurnTaskResult {
-    TurnTaskResult {
-        stop_cause: None,
-        last_agent_message: None,
-        accepted_final_message: None,
-        // Rejected output remains in tool/history evidence, not accepted output.
-        surfaced_result: None,
-        reconciled_final_epoch: None,
-        completion_assessment: None,
-        required_tool_terminal: None,
-        defer_pending_input,
-    }
-}
-
-fn planning_failure(message: impl Into<String>) -> CodexErr {
-    CodexErr::Fatal(format!("pending-turn planning failure: {}", message.into()))
-}
-
-fn planning_failure_with_timing(
-    turn_context: &TurnContext,
-    message: impl Into<String>,
-) -> CodexErr {
-    turn_context.turn_timing_state.record_planning_failure();
-    planning_failure(message)
-}
-
-async fn collect_post_sampling_state<A, B>(
-    pending_input: impl Future<Output = A> + Send,
-    token_status: impl Future<Output = B> + Send,
-) -> (A, B) {
-    tokio::join!(pending_input, token_status)
-}
-
-/// Tool-owned final text held for one ordinary plan-only reconciliation.
-struct BlockedNativeDelivery {
-    result: AuthoritativeWaitOwnerResult,
-    review: super::candidate_review::DeliveryScope,
-    user_intent_epoch: u64,
-    scope: SamplingRequestBaselines,
-    plan_revision: String,
-    superseded: usize,
-}
-
-pub(crate) async fn emit_status_affecting_turn_error(
-    sess: &Session,
-    turn_context: &TurnContext,
-    kind: &'static str,
-    message: impl Into<String>,
-) {
-    let error = CodexErrorInfo::Other;
-    sess.emit_turn_error_lifecycle(turn_context, error.clone())
-        .await;
-    sess.send_event(
-        turn_context,
-        EventMsg::Error(ErrorEvent {
-            message: message.into(),
-            codex_error_info: Some(error),
-        }),
-    )
-    .await;
-    sess.note_steering(turn_context, "error", kind).await;
-}
-
-#[instrument(level = "trace", skip_all)]
-async fn turn_diff_display_roots(
-    sess: &Session,
-    turn_context: &TurnContext,
-) -> Vec<(String, PathBuf)> {
-    let mut roots = sess
-        .services
-        .git_workspace
-        .snapshot(&turn_context.environments)
-        .await
-        .display_roots();
-    if roots.is_empty()
-        && let Some(cwd) = turn_context.environments.cwd()
-    {
-        roots.push((
-            codex_exec_server::LOCAL_ENVIRONMENT_ID.to_owned(),
-            cwd.to_path_buf(),
-        ));
-    }
-    roots
-}
-
-pub(super) async fn persist_sampling_prefix_before_dispatch(
-    sess: &Session,
-    manifest: Option<codex_protocol::protocol::ToolManifestItem>,
-    boundary: codex_protocol::protocol::SamplingBoundaryItem,
-) -> CodexResult<()> {
-    let manifest_hash = manifest.as_ref().map(|manifest| manifest.hash.clone());
-    let has_manifest = manifest.is_some();
-    let mut prefix = Vec::with_capacity(if has_manifest { 2 } else { 1 });
-    if let Some(manifest) = manifest {
-        prefix.push(codex_protocol::protocol::RolloutItem::ToolManifest(
-            manifest,
-        ));
-    }
-    prefix.push(codex_protocol::protocol::RolloutItem::SamplingBoundary(
-        boundary,
-    ));
-    sess.persist_rollout_items_ordered(prefix.as_slice())
-        .await
-        .map_err(|err| {
-            CodexErr::Fatal(if has_manifest {
-                format!("failed to order tool manifest before provider dispatch: {err}")
-            } else {
-                format!("failed to order sampling boundary before provider dispatch: {err}")
-            })
-        })?;
-    if let Some(manifest_hash) = manifest_hash {
-        *sess
-            .queued_tool_manifest_hash
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(manifest_hash);
-    }
-    Ok(())
-}
-
-#[derive(Debug)]
-struct SamplingRequestResult {
-    needs_follow_up: bool,
-    generation_cache_warm: bool,
-    last_agent_message: Option<String>,
-    assistant_output: Option<FinalizedAssistantOutput>,
-    final_message_candidate: Option<codex_protocol::protocol::AcceptedFinalMessage>,
-    settled_state: SamplingRequestSettledState,
-    tool_result_continuation: bool,
-    server_end_turn_false: bool,
-    required_tool_terminal: Option<RequiredToolTerminal>,
-    background_completions: Vec<BackgroundCommandCompletion>,
-}
-
-pub(crate) async fn service_tier_for_sampling(
-    sess: &Session,
-    turn: &TurnContext,
-) -> Option<String> {
-    // Settings bursts may settle while planning or tools are running. Collapse
-    // them at the request boundary instead of pinning every request to the
-    // transient value captured when the turn was constructed.
-    let configured_service_tier = sess.configured_service_tier().await;
-    sess.maybe_emit_service_tier_warning(turn, configured_service_tier.as_deref())
-        .await;
-    super::get_service_tier(
-        configured_service_tier,
-        turn.config.features.enabled(Feature::FastMode),
-        &turn.model_info,
-    )
-}
-
-/// A prompt that sampling admission refused before dispatch, so the provider
-/// never measured it. Relief must cover both the triggering demand and the
-/// local estimate used if rewriting the prefix invalidates calibration.
-#[derive(Clone, Copy, Debug)]
-struct AdmissionRefusedProjection {
-    pressure: ProjectedPromptPressure,
-    requires_compaction: bool,
 }

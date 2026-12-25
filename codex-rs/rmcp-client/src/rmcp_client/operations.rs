@@ -1,35 +1,33 @@
+//! Running one service operation with its reconnect rule.
+
 use std::sync::Arc;
-use std::sync::Mutex as StdMutex;
 use std::sync::atomic::AtomicBool;
-use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use anyhow::Result;
-use rmcp::model::CancelledNotification;
-use rmcp::model::CancelledNotificationParam;
-use rmcp::model::ClientNotification;
 use rmcp::model::ClientRequest;
 use rmcp::model::InputRequiredResult;
 use rmcp::model::InputResponses;
 use rmcp::model::PingRequest;
-use rmcp::model::RequestId;
 use rmcp::model::RequestMetaObject;
 use rmcp::model::ServerResult;
 use rmcp::service;
 use tokio::sync::watch;
 use tokio::time;
-use tokio::time::Instant;
-use tracing::warn;
 
 use super::ClientOperationError;
 use super::RmcpClient;
 use super::RunningClientService;
-use crate::elicitation_timing::ElicitationOperationRegistration;
-use crate::elicitation_timing::ElicitationPauseRegistry;
-use crate::elicitation_timing::ElicitationPauseState;
 use crate::elicitation_timing::active_time_timeout;
+pub(crate) use liveness::SessionLiveness;
+use cancellation::OperationCancellationGuard;
+use cancellation::OperationRequestTracker;
+use liveness::LIVENESS_PROBE_MAX;
+use liveness::LivenessProbeOutcome;
 
+mod cancellation;
+mod liveness;
 mod requests;
 
 #[derive(Clone, Copy)]
@@ -51,217 +49,6 @@ impl ServiceOperation {
             duration,
             completion_unknown,
         }
-    }
-}
-
-/// Upper bound for the liveness ping that gates a call after a timeout.
-const LIVENESS_PROBE_MAX: Duration = Duration::from_secs(10);
-
-/// Upper bound for handing one request cancellation to the transport: control
-/// capacity, queue admission and the local frame write. A draining stdio
-/// transport takes this small control frame at once, so the ceiling matches the
-/// liveness ping. Expiry is neither an acknowledgement nor proof of no delivery.
-const CANCELLATION_DELIVERY_MAX: Duration = LIVENESS_PROBE_MAX;
-
-/// Cancellation deliveries still waiting on any MCP transport in this process.
-static PENDING_CANCELLATION_DELIVERIES: AtomicUsize = AtomicUsize::new(0);
-
-struct PendingCancellationDelivery;
-
-impl PendingCancellationDelivery {
-    fn begin() -> (Self, usize) {
-        let outstanding = PENDING_CANCELLATION_DELIVERIES.fetch_add(1, Ordering::Relaxed) + 1;
-        (Self, outstanding)
-    }
-}
-
-impl Drop for PendingCancellationDelivery {
-    fn drop(&mut self) {
-        PENDING_CANCELLATION_DELIVERIES.fetch_sub(1, Ordering::Relaxed);
-    }
-}
-
-#[derive(Clone, Copy)]
-enum LivenessProbeOutcome {
-    Responsive,
-    TimedOut,
-    Failed,
-}
-
-type LivenessObservation = watch::Receiver<Option<LivenessProbeOutcome>>;
-
-// This state belongs to one physical session, not to its replaceable client.
-// Keep old completions and timeout observations from touching a new session.
-#[derive(Default)]
-pub(crate) struct SessionLiveness {
-    epoch: u64,
-    suspect: bool,
-    probe: Option<LivenessObservation>,
-}
-
-impl SessionLiveness {
-    fn mark_timeout(&mut self) {
-        self.epoch = self.epoch.wrapping_add(1);
-        self.suspect = true;
-        self.probe = None;
-    }
-}
-
-#[derive(Clone)]
-struct TrackedRequest {
-    service: Arc<RunningClientService>,
-    id: RequestId,
-}
-
-#[derive(Clone)]
-struct OperationRequestTracker {
-    current: Arc<StdMutex<Option<TrackedRequest>>>,
-    dispatch_started: Arc<AtomicBool>,
-    pause_state: ElicitationPauseState,
-    pause_registry: Option<ElicitationPauseRegistry>,
-}
-
-impl OperationRequestTracker {
-    fn new(pause_registry: Option<ElicitationPauseRegistry>) -> Self {
-        Self {
-            current: Arc::default(),
-            dispatch_started: Arc::default(),
-            pause_state: ElicitationPauseState::new(),
-            pause_registry,
-        }
-    }
-
-    fn register_pause(&self) -> Option<ElicitationOperationRegistration> {
-        self.pause_registry
-            .as_ref()
-            .map(|registry| registry.register(self.pause_state.clone()))
-    }
-
-    fn register(&self, service: Arc<RunningClientService>, id: RequestId) {
-        *self
-            .current
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) =
-            Some(TrackedRequest { service, id });
-    }
-
-    fn clear(&self, id: &RequestId) {
-        let mut current = self
-            .current
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if current.as_ref().is_some_and(|request| &request.id == id) {
-            *current = None;
-        }
-    }
-
-    fn mark_pending_timeout(&self) -> bool {
-        let current = self
-            .current
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Some(request) = current.as_ref() else {
-            return false;
-        };
-        request.service.service().liveness().lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .mark_timeout();
-        true
-    }
-
-    async fn cancel_current(&self, reason: &str) {
-        let request = self
-            .current
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take();
-        let Some(TrackedRequest { service, id }) = request else {
-            return;
-        };
-        let notification = ClientNotification::CancelledNotification(CancelledNotification::new(
-            CancelledNotificationParam::new(Some(id.clone()), Some(reason.to_string())),
-        ));
-        // Requested, written to the transport and expired are separate
-        // observations. None is a remote acknowledgement or replay permission;
-        // the caller's completion-unknown result stands in every case.
-        let (_pending, outstanding) = PendingCancellationDelivery::begin();
-        let requested = Instant::now();
-        tracing::debug!(
-            target: "codex_rmcp_client::rmcp_client",
-            %id, reason, outstanding, "MCP request cancellation requested"
-        );
-        match time::timeout(CANCELLATION_DELIVERY_MAX, service.send_notification(notification)).await {
-            Ok(Ok(())) => tracing::debug!(
-                target: "codex_rmcp_client::rmcp_client",
-                %id,
-                reason,
-                elapsed = ?requested.elapsed(),
-                "MCP request cancellation written to transport; remote outcome unknown"
-            ),
-            Ok(Err(error)) => warn!(
-                target: "codex_rmcp_client::rmcp_client",
-                "failed to send MCP request cancellation: {error}"
-            ),
-            Err(_) => {
-                // A frame already queued may still be written later. Closing the
-                // transport would fail unrelated in-flight calls on this service,
-                // so only gate the next tools/call on the existing liveness ping.
-                if self.pause_registry.is_some() {
-                    let mut liveness = service
-                        .service()
-                        .liveness()
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    if !liveness.suspect {
-                        liveness.mark_timeout();
-                    }
-                }
-                warn!(
-                    target: "codex_rmcp_client::rmcp_client",
-                    %id,
-                    reason,
-                    outstanding,
-                    bound = ?CANCELLATION_DELIVERY_MAX,
-                    "MCP request cancellation not written to transport within its bound; remote outcome unknown"
-                );
-            }
-        }
-    }
-}
-
-struct OperationCancellationGuard {
-    tracker: Option<OperationRequestTracker>,
-    runtime: Option<tokio::runtime::Handle>,
-}
-
-impl OperationCancellationGuard {
-    fn new(tracker: OperationRequestTracker) -> Self {
-        Self {
-            tracker: Some(tracker),
-            runtime: tokio::runtime::Handle::try_current().ok(),
-        }
-    }
-
-    fn disarm(&mut self) {
-        self.tracker = None;
-    }
-}
-
-impl Drop for OperationCancellationGuard {
-    fn drop(&mut self) {
-        let Some(tracker) = self.tracker.take() else {
-            return;
-        };
-        let Some(runtime) = self
-            .runtime
-            .take()
-            .or_else(|| tokio::runtime::Handle::try_current().ok())
-        else {
-            return;
-        };
-        runtime.spawn(async move {
-            tracker.cancel_current("request cancelled").await;
-        });
     }
 }
 

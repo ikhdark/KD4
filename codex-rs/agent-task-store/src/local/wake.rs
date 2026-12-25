@@ -23,7 +23,7 @@ macro_rules! wake_query {
     };
 }
 
-mod automatic;
+pub(super) mod automatic;
 pub(super) mod poller;
 pub(super) mod subscriptions;
 

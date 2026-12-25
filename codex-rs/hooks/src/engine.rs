@@ -13,7 +13,7 @@ pub(crate) use scoped_runs::ScopedRunGate;
 pub(crate) use scoped_runs::ScopedRuns;
 pub use scoped_runs::observe_command_effects;
 
-use crate::events::common::ContextInjectingHookOutcome;
+use crate::events::added_context::ContextInjectingHookOutcome;
 use crate::events::common::StatelessHookOutcome;
 use crate::events::compact::CompactRequest;
 use crate::events::compact::PostCompactRequest;

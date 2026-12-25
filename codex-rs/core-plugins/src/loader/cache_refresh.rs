@@ -1,5 +1,5 @@
-use super::NonCuratedCacheRefreshError;
-use super::NonCuratedCacheRefreshOutcome;
+//! Refreshing installed plugins from non-curated marketplaces.
+
 use super::materialize::materialize_marketplace_plugin_source;
 use super::materialize::observe_refresh_plugin_source_revision;
 use super::materialize::refresh_git_observation_key;
@@ -7,166 +7,23 @@ use crate::is_openai_curated_marketplace_name;
 use crate::marketplace::MarketplaceListOutcome;
 use crate::marketplace::MarketplacePluginSource;
 use crate::marketplace::list_marketplaces_with_home;
-use crate::marketplace::load_marketplace_with_declared_names;
 use crate::store::PluginStore;
 use crate::store::plugin_version_for_source;
 use crate::store::plugin_version_for_source_with_fallback_manifest;
-use codex_config::types::PluginConfig;
 use codex_plugin::PluginId;
 use codex_plugin::PluginIdError;
-use codex_plugin::find_plugin_manifest_path;
 use codex_utils_absolute_path::AbsolutePathBuf;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::fs;
-use std::io::Read;
-use std::io;
 use std::path::Path;
 use tracing::warn;
-
-const CONFIG_TOML_FILE: &str = "config.toml";
+use crate::loader::tree_comparison::installed_tree_matches;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum NonCuratedCacheRefreshMode {
     IfVersionChanged,
     IfContentsChanged,
-}
-
-pub fn refresh_curated_plugin_cache(
-    codex_home: &Path,
-    _plugin_version: &str,
-    configured_curated_plugin_ids: &[PluginId],
-) -> Result<bool, String> {
-    // A different sync may have published since the caller's sync returned.
-    // Re-read the version under the same authority as manifests and source copy.
-    let _snapshot = crate::startup_sync::lock_curated_plugins_startup_sync(codex_home)?;
-    let plugin_version = crate::startup_sync::read_curated_plugins_sha(codex_home)
-        .ok_or_else(|| "local curated marketplace sha is not available".to_string())?;
-    let cache_plugin_version = curated_plugin_cache_version(&plugin_version);
-    let store = PluginStore::try_new(codex_home.to_path_buf()).map_err(|err| err.to_string())?;
-    let curated_marketplace_paths = curated_marketplace_paths_for_cache_refresh(codex_home)?;
-    let mut loaded_marketplace_names = HashSet::<String>::new();
-    let mut marketplace_plugin_keys = HashSet::<String>::new();
-    let mut plugin_sources = HashMap::<String, AbsolutePathBuf>::new();
-
-    for curated_marketplace_path in curated_marketplace_paths {
-        let (curated_marketplace, declared_names) =
-            load_marketplace_with_declared_names(&curated_marketplace_path).map_err(|err| {
-                format!("failed to load curated marketplace for cache refresh: {err}")
-            })?;
-        let marketplace_name = curated_marketplace.name;
-        loaded_marketplace_names.insert(marketplace_name.clone());
-        marketplace_plugin_keys.extend(
-            declared_names
-                .into_iter()
-                .map(|name| format!("{name}@{marketplace_name}")),
-        );
-
-        for plugin in curated_marketplace.plugins {
-            let plugin_id =
-                PluginId::new(plugin.name.clone(), marketplace_name.clone()).map_err(|err| {
-                    match err {
-                        PluginIdError::Invalid(message) => {
-                            format!("failed to prepare curated plugin cache refresh: {message}")
-                        }
-                    }
-                })?;
-            let plugin_key = plugin_id.as_key();
-            if plugin_sources.contains_key(&plugin_key) {
-                warn!(
-                    target: "codex_core_plugins::loader",
-                    plugin = %plugin.name,
-                    marketplace = %marketplace_name,
-                    "ignoring duplicate curated plugin entry during cache refresh"
-                );
-                continue;
-            }
-            if let MarketplacePluginSource::Local { path } = plugin.source {
-                plugin_sources.insert(plugin_key, path);
-            }
-        }
-    }
-
-    let mut cache_refreshed = false;
-    for plugin_id in configured_curated_plugin_ids {
-        let plugin_key = plugin_id.as_key();
-        if !marketplace_plugin_keys.contains(&plugin_key) {
-            if !loaded_marketplace_names.contains(plugin_id.marketplace_name()) {
-                continue;
-            }
-            warn!(
-                target: "codex_core_plugins::loader",
-                plugin = %plugin_id.plugin_name(),
-                marketplace = %plugin_id.marketplace_name(),
-                "configured curated plugin no longer exists in curated marketplace during cache refresh"
-            );
-            if store.plugin_base_root(plugin_id).as_path().exists() {
-                store.uninstall(plugin_id).map_err(|err| {
-                    format!(
-                        "failed to remove stale curated plugin cache for {}: {err}",
-                        plugin_id.as_key()
-                    )
-                })?;
-                cache_refreshed = true;
-            }
-            continue;
-        }
-
-        let Some(source_path) = plugin_sources.get(&plugin_key).cloned() else {
-            continue;
-        };
-
-        let installed = store.read_plugin(plugin_id).map_err(|err| err.to_string())?;
-        if let Some(root) = installed.root.as_ref()
-            && (root == &store.plugin_root(plugin_id, &cache_plugin_version)
-                || installed_tree_matches(source_path.as_path(), root.as_path(), None))
-        {
-            continue;
-        }
-        drop(installed);
-
-        store
-            .install_with_version(source_path, plugin_id.clone(), cache_plugin_version.clone())
-            .map_err(|err| {
-                format!(
-                    "failed to refresh curated plugin cache for {}: {err}",
-                    plugin_id.as_key()
-                )
-            })?;
-        cache_refreshed = true;
-    }
-
-    Ok(cache_refreshed)
-}
-
-fn curated_marketplace_paths_for_cache_refresh(
-    codex_home: &Path,
-) -> Result<Vec<AbsolutePathBuf>, String> {
-    let curated_marketplace_path = AbsolutePathBuf::try_from(
-        codex_home
-            .join(".tmp/plugins")
-            .join(".agents/plugins/marketplace.json"),
-    )
-    .map_err(|_| "local curated marketplace is not available".to_string())?;
-    let mut paths = vec![curated_marketplace_path];
-
-    let api_marketplace_path = codex_home
-        .join(".tmp/plugins")
-        .join(".agents/plugins/api_marketplace.json");
-    if api_marketplace_path.is_file() {
-        paths.push(
-            AbsolutePathBuf::try_from(api_marketplace_path)
-                .map_err(|_| "local API curated marketplace is not available".to_string())?,
-        );
-    }
-
-    Ok(paths)
-}
-
-pub fn curated_plugin_cache_version(plugin_version: &str) -> String {
-    // Existing abbreviated directories remain readable and are replaced by the normal
-    // versioned install transaction on the next refresh.
-    plugin_version.to_string()
 }
 
 pub(crate) fn refresh_non_curated_plugin_cache_if_contents_changed_detailed(
@@ -543,251 +400,14 @@ fn lease_current_marketplace_plugin(
     Ok(lease)
 }
 
-/// An unchanged checkout should keep its existing versioned root, including
-/// roots installed before refreshes used content comparison. Compare against
-/// Store's copy inputs; its generated fallback file is the one extra output.
-fn installed_tree_matches(source: &Path, installed: &Path, fallback: Option<&str>) -> bool {
-    let fallback = fallback.filter(|_| find_plugin_manifest_path(source).is_none());
-    let mut budget = PluginTreeComparisonBudget {
-        // Publication charges only source entries. The installed tree may
-        // also have one generated entry in the traversal: the entire fallback
-        // directory (verified separately below) or plugin.json inside it.
-        installed_entries: crate::store::MAX_LOCAL_PLUGIN_SOURCE_ENTRIES + usize::from(fallback.is_some()),
-        source_entries: crate::store::MAX_LOCAL_PLUGIN_SOURCE_ENTRIES,
-        bytes: crate::store::MAX_LOCAL_PLUGIN_SOURCE_BYTES,
-    };
-    match compare_plugin_tree(source, installed, fallback, 0, &mut budget) {
-        Ok(equal) => equal,
-        // If we cannot establish equality, let the normal install transaction
-        // validate the candidate. Never suppress a repair based on a partial read.
-        Err(err) => {
-            tracing::debug!(
-                target: "codex_core_plugins::loader",
-                error = %err, "failed to compare installed marketplace plugin tree"
-            );
-            false
-        }
-    }
+#[derive(Debug)]
+pub(crate) struct NonCuratedCacheRefreshOutcome {
+    pub(crate) cache_refreshed: bool,
+    pub(crate) errors: Vec<NonCuratedCacheRefreshError>,
 }
 
-struct PluginTreeComparisonBudget {
-    installed_entries: usize,
-    source_entries: usize,
-    bytes: u64,
-}
-
-fn compare_plugin_tree(
-    source: &Path,
-    installed: &Path,
-    fallback: Option<&str>,
-    depth: usize,
-    budget: &mut PluginTreeComparisonBudget,
-) -> io::Result<bool> {
-    if depth > crate::store::MAX_LOCAL_PLUGIN_SOURCE_DEPTH {
-        return Ok(false);
-    }
-    let mut remaining = HashSet::new();
-    for entry in fs::read_dir(installed)? {
-        if budget.installed_entries == 0 {
-            return Ok(false);
-        }
-        budget.installed_entries -= 1;
-        remaining.insert(entry?.file_name());
-    }
-
-    let has_fallback_dir = depth == 0 && fallback.is_some();
-    for entry in fs::read_dir(source)? {
-        if budget.source_entries == 0 {
-            return Ok(false);
-        }
-        budget.source_entries -= 1;
-        let entry = entry?;
-        let name = entry.file_name();
-        if !remaining.remove(&name) {
-            return Ok(false);
-        }
-        let installed_entry = installed.join(&name);
-        let installed_metadata = fs::symlink_metadata(&installed_entry)?;
-        let source_type = entry.file_type()?;
-        if has_fallback_dir && name == ".codex-plugin" && !source_type.is_dir() {
-            return Ok(false);
-        }
-        let matches = if source_type.is_dir() && installed_metadata.is_dir() {
-            // Only the top-level .codex-plugin directory may gain a file.
-            let nested_fallback = if has_fallback_dir && name == ".codex-plugin" {
-                fallback
-            } else {
-                None
-            };
-            compare_plugin_tree(
-                &entry.path(),
-                &installed_entry,
-                nested_fallback,
-                depth + 1,
-                budget,
-            )?
-        } else if source_type.is_file() && installed_metadata.is_file() {
-            let metadata = entry.metadata()?;
-            let file_size = metadata.len();
-            if file_size != installed_metadata.len()
-                || file_size > budget.bytes
-                || !copied_file_permissions_match(&metadata, &installed_metadata)
-            {
-                return Ok(false);
-            }
-            budget.bytes -= file_size;
-            plugin_files_match(&entry.path(), &installed_entry, file_size)?
-        } else {
-            false
-        };
-        if !matches {
-            return Ok(false);
-        }
-    }
-
-    if let Some(contents) = fallback {
-        if depth == 0 && remaining.remove(std::ffi::OsStr::new(".codex-plugin")) {
-            let dir = installed.join(".codex-plugin");
-            if !fs::symlink_metadata(&dir)?.is_dir() {
-                return Ok(false);
-            }
-            let mut entries = fs::read_dir(&dir)?;
-            if entries.next().transpose()?.is_none_or(|entry| entry.file_name() != "plugin.json")
-                || entries.next().transpose()?.is_some()
-                || !fallback_manifest_matches(&dir.join("plugin.json"), contents)?
-            {
-                return Ok(false);
-            }
-        } else if depth == 1
-            && (!remaining.remove(std::ffi::OsStr::new("plugin.json"))
-                || !fallback_manifest_matches(&installed.join("plugin.json"), contents)?)
-        {
-            return Ok(false);
-        }
-    }
-    Ok(remaining.is_empty())
-}
-
-fn copied_file_permissions_match(source: &fs::Metadata, installed: &fs::Metadata) -> bool {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        (source.permissions().mode() & 0o7777) == (installed.permissions().mode() & 0o7777)
-    }
-    #[cfg(not(unix))]
-    {
-        source.permissions().readonly() == installed.permissions().readonly()
-    }
-}
-
-fn plugin_files_match(source: &Path, installed: &Path, size: u64) -> io::Result<bool> {
-    let mut left = fs::File::open(source)?;
-    let mut right = fs::File::open(installed)?;
-    let mut left_bytes = [0; 8 * 1024];
-    let mut right_bytes = [0; 8 * 1024];
-    let mut remaining = size;
-    while remaining != 0 {
-        let chunk = remaining.min(left_bytes.len() as u64) as usize;
-        left.read_exact(&mut left_bytes[..chunk])?;
-        right.read_exact(&mut right_bytes[..chunk])?;
-        if left_bytes[..chunk] != right_bytes[..chunk] {
-            return Ok(false);
-        }
-        remaining -= chunk as u64;
-    }
-    Ok(left.read(&mut left_bytes[..1])? == 0 && right.read(&mut right_bytes[..1])? == 0)
-}
-
-fn fallback_manifest_matches(installed: &Path, contents: &str) -> io::Result<bool> {
-    let metadata = fs::symlink_metadata(installed)?;
-    if !metadata.is_file() || metadata.len() != contents.len() as u64 {
-        return Ok(false);
-    }
-    let mut bytes = Vec::with_capacity(contents.len());
-    fs::File::open(installed)?
-        .take(contents.len() as u64 + 1)
-        .read_to_end(&mut bytes)?;
-    Ok(bytes == contents.as_bytes())
-}
-
-fn configured_plugins_from_codex_home(
-    codex_home: &Path,
-    read_error_message: &str,
-    parse_error_message: &str,
-) -> HashMap<String, PluginConfig> {
-    let config_path = codex_home.join(CONFIG_TOML_FILE);
-    let user_config = match fs::read_to_string(&config_path) {
-        Ok(user_config) => user_config,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return HashMap::new(),
-        Err(err) => {
-            warn!(
-                target: "codex_core_plugins::loader",
-                path = %config_path.display(),
-                error = %err,
-                "{read_error_message}"
-            );
-            return HashMap::new();
-        }
-    };
-
-    let user_config = match toml::from_str::<toml::Value>(&user_config) {
-        Ok(user_config) => user_config,
-        Err(err) => {
-            warn!(
-                target: "codex_core_plugins::loader",
-                path = %config_path.display(),
-                error = %err,
-                "{parse_error_message}"
-            );
-            return HashMap::new();
-        }
-    };
-
-    crate::marketplace_policy::decode_configured_plugins(&user_config).unwrap_or_else(|err| {
-        warn!(target: "codex_core_plugins::loader", "invalid plugins config: {err}");
-        HashMap::new()
-    })
-}
-
-fn configured_plugin_ids(
-    configured_plugins: HashMap<String, PluginConfig>,
-    invalid_plugin_key_message: &str,
-) -> Vec<PluginId> {
-    configured_plugins
-        .into_keys()
-        .filter_map(|plugin_key| match PluginId::parse(&plugin_key) {
-            Ok(plugin_id) => Some(plugin_id),
-            Err(err) => {
-                warn!(
-                    target: "codex_core_plugins::loader",
-                    plugin_key,
-                    error = %err,
-                    "{invalid_plugin_key_message}"
-                );
-                None
-            }
-        })
-        .collect()
-}
-
-fn curated_plugin_ids_from_config_keys(
-    configured_plugins: HashMap<String, PluginConfig>,
-) -> Vec<PluginId> {
-    let mut configured_curated_plugin_ids = configured_plugin_ids(
-        configured_plugins,
-        "ignoring invalid configured plugin key during curated sync setup",
-    )
-    .into_iter()
-    .filter(|plugin_id| is_openai_curated_marketplace_name(plugin_id.marketplace_name()))
-    .collect::<Vec<_>>();
-    configured_curated_plugin_ids.sort_unstable_by_key(PluginId::as_key);
-    configured_curated_plugin_ids
-}
-
-pub fn configured_curated_plugin_ids_from_codex_home(codex_home: &Path) -> Vec<PluginId> {
-    curated_plugin_ids_from_config_keys(configured_plugins_from_codex_home(
-        codex_home,
-        "failed to read user config while refreshing curated plugin cache",
-        "failed to parse user config while refreshing curated plugin cache",
-    ))
+#[derive(Debug)]
+pub(crate) struct NonCuratedCacheRefreshError {
+    pub(crate) marketplace_name: String,
+    pub(crate) message: String,
 }

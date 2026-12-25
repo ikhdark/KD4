@@ -1,10 +1,9 @@
-use chrono::DateTime;
-use chrono::Utc;
-use serde::Deserialize;
-use serde::Serialize;
+//! Changing auth.json only under the lifecycle lock with a checked predecessor.
+
+mod credential_record;
+
 use sha2::Digest;
 use sha2::Sha256;
-use std::collections::HashMap;
 use std::fs::File;
 use std::io::Read;
 use std::io::Write;
@@ -15,86 +14,10 @@ use std::sync::Mutex;
 use std::time::Duration;
 use std::time::Instant;
 
-use crate::token_data::TokenData;
-use codex_protocol::auth::AuthMode;
-
-/// Expected structure for $CODEX_HOME/auth.json.
-#[derive(Deserialize, Serialize, Clone, PartialEq)]
-pub struct AuthDotJson {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub oauth_context: Option<OAuthContext>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub auth_mode: Option<AuthMode>,
-
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tokens: Option<TokenData>,
-
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub last_refresh: Option<DateTime<Utc>>,
-}
-
-impl std::fmt::Debug for AuthDotJson {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("AuthDotJson")
-            .field("auth_mode", &self.auth_mode)
-            .field("has_oauth_context", &self.oauth_context.is_some())
-            .field("last_refresh", &self.last_refresh)
-            .field("tokens", &self.tokens)
-            .finish_non_exhaustive()
-    }
-}
-
-/// Explicit non-default OAuth provenance. Legacy records retain the default
-/// issuer/client interpretation and the existing test endpoint overrides.
-#[derive(Deserialize, Serialize, Clone, Debug, PartialEq, Eq)]
-pub struct OAuthContext {
-    pub issuer: String,
-    pub client_id: String,
-}
-
-impl OAuthContext {
-    pub fn endpoint(&self, path: &str) -> std::io::Result<String> {
-        let issuer = url::Url::parse(&self.issuer).map_err(|_| {
-            std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "invalid stored OAuth issuer",
-            )
-        })?;
-        if !matches!(issuer.scheme(), "https" | "http")
-            || issuer.host_str().is_none()
-            || !issuer.username().is_empty()
-            || issuer.password().is_some()
-            || issuer.query().is_some()
-            || issuer.fragment().is_some()
-            || self.client_id.trim().is_empty()
-        {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "invalid stored OAuth context",
-            ));
-        }
-        Ok(format!("{}{path}", self.issuer.trim_end_matches('/')))
-    }
-}
-
-fn credential_json_error(context: &str, error: &serde_json::Error) -> std::io::Error {
-    // Parser messages and their source chains can contain rejected credentials.
-    // Retain only the category and location, never the original error payload.
-    let kind = error.io_error_kind().unwrap_or(if error.is_eof() {
-        std::io::ErrorKind::UnexpectedEof
-    } else {
-        std::io::ErrorKind::InvalidData
-    });
-    std::io::Error::new(
-        kind,
-        format!(
-            "{context}: invalid credential JSON ({:?} at line {} column {})",
-            error.classify(),
-            error.line(),
-            error.column(),
-        ),
-    )
-}
+pub use credential_record::AuthDotJson;
+pub use credential_record::OAuthContext;
+use credential_record::credential_json_error;
+use credential_record::decode_auth_json;
 
 pub(super) fn get_auth_file(codex_home: &Path) -> PathBuf {
     codex_home.join("auth.json")
@@ -671,20 +594,6 @@ impl AuthStorage {
             Ok(())
         })
     }
-}
-
-fn decode_auth_json(contents: &str) -> serde_json::Result<AuthDotJson> {
-    #[derive(Deserialize)]
-    struct CredentialRecord {
-        #[serde(flatten)]
-        auth: AuthDotJson,
-        // Previous writers emitted null for absent key material. Allow null
-        // extensions, but reject unknown credential data without naming old fields.
-        #[serde(flatten)]
-        _empty_extensions: HashMap<String, ()>,
-    }
-
-    serde_json::from_str::<CredentialRecord>(contents).map(|record| record.auth)
 }
 
 fn read_auth_json(auth_file: &Path) -> std::io::Result<AuthDotJson> {

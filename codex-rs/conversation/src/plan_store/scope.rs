@@ -1,35 +1,16 @@
-use super::digest_plan_wire;
-use super::PinnedRequirementArg;
-use super::PlanInputReference;
+//! The authenticated input references of a plan update.
+
 use super::PlanLineage;
-use super::PlanScopeInputs;
-use super::PlanStore;
 use super::SCOPE_REDUCTION_QUESTION_PREFIX;
-use super::ScopeReduction;
 use super::ScopeReductionReceipt;
-use super::SupersededStep;
 use codex_protocol::models::ResponseItem;
-use codex_protocol::request_user_input::RequestUserInputQuestion;
-use codex_protocol::request_user_input::RequestUserInputQuestionOption;
 use sha2::Digest;
 use sha2::Sha256;
-use std::collections::BTreeMap;
-use std::collections::BTreeSet;
 use std::collections::HashSet;
-
-const KEEP_SCOPE_LABEL: &str = "Keep original scope";
-const APPROVE_REDUCTION_LABEL: &str = "Approve scope reduction";
-pub const APPROVE_REDUCTION_INDEX: u32 = 1;
-
-fn scope_reduction_question_id(
-    revision: &str,
-    selectors: &BTreeSet<String>,
-    targets: &BTreeMap<String, String>,
-) -> String {
-    format!("{SCOPE_REDUCTION_QUESTION_PREFIX}{}", digest_plan_wire(&(
-        "explicit_scope_reduction_v1", revision, selectors, targets,
-    )))
-}
+use serde::Deserialize;
+use serde::Serialize;
+use crate::plan_store::scope_reduction::APPROVE_REDUCTION_INDEX;
+use crate::plan_store::scope_reduction::APPROVE_REDUCTION_LABEL;
 
 impl PlanScopeInputs {
     pub fn from_history(items: &[ResponseItem]) -> Self {
@@ -254,95 +235,41 @@ impl PlanScopeInputs {
     }
 }
 
-impl PlanStore {
-    /// Have the owner render the actual original requirements to be retired.
-    /// This is a proposal only; publishing the question never changes scope.
-    pub async fn scope_reduction_question(
-        &self,
-        expected_revision: &str,
-        target_ids: Vec<String>,
-    ) -> Result<RequestUserInputQuestion, String> {
-        let current = self.current.lock().await;
-        if current.plan.is_none() || current.revision() != expected_revision {
-            return Err(format!("scope reduction requires the exact current plan revision {}; no changes were made", current.revision()));
-        }
-        let count = target_ids.len();
-        let selectors: BTreeSet<_> = target_ids.into_iter().collect();
-        if selectors.len() != count {
-            return Err("scope reduction IDs must be distinct".into());
-        }
-        let targets = current.lineage.reduction_targets(&selectors)?;
-        for step in current.plan.iter().flat_map(|plan| &plan.plan) {
-            let id = current.lineage.step_id(&step.step);
-            if selectors.contains(&id) && step.status == codex_protocol::plan_tool::StepStatus::Completed {
-                return Err(format!("completed step {id:?} cannot be retired; reconcile its original obligations first"));
-            }
-            if !selectors.contains(&id)
-                && current.lineage.step_requirements.get(&id).is_some_and(|ids|
-                    ids.iter().any(|target| targets.contains_key(target)))
-            {
-                return Err(format!("step {id:?} still carries an obligation selected for retirement; reconcile the shared scope first"));
-            }
-        }
-        let mut effect = String::from(
-            "These original obligations will be retired without being performed or verified. All other obligations remain unchanged:\n"
-        );
-        for (id, text) in &targets {
-            // Never send only a preview or secure approval for concealed scope.
-            // Quote original user/model text so it cannot imitate the two options.
-            let text = serde_json::to_string(text).map_err(|error| error.to_string())?;
-            if effect.len().saturating_add(id.len()).saturating_add(text.len()).saturating_add(6) > 12_000 {
-                return Err("scope reduction is too large to display in full; narrow the proposed reduction; all other work stays open".into());
-            }
-            effect.push_str(&format!("\n[{id}] {text}"));
-        }
-        Ok(RequestUserInputQuestion {
-            id: scope_reduction_question_id(expected_revision, &selectors, &targets),
-            header: "Change scope".into(),
-            question: format!("Should these original obligations be removed from the authorized scope?\n\n{effect}"),
-            is_other: false,
-            is_secret: false,
-            options: Some(vec![
-                RequestUserInputQuestionOption {
-                    label: KEEP_SCOPE_LABEL.into(),
-                    description: "Continue under the existing scope; none of the listed obligations are retired.".into(),
-                },
-                RequestUserInputQuestionOption {
-                    label: APPROVE_REDUCTION_LABEL.into(),
-                    description: "Retire exactly the listed obligations without counting them as completed.".into(),
-                },
-            ]),
-        })
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PlanInputReference {
+    pub(super) input_id: String,
+    pub(super) sha256: String,
+}
+
+impl PlanInputReference {
+    pub fn input_id(&self) -> &str {
+        &self.input_id
     }
 
-    pub(super) fn authorize_scope_changes(
-        lineage: &PlanLineage,
-        revision: &str,
-        superseded: &[SupersededStep],
-        instructions: &BTreeMap<String, String>,
-        references: &BTreeMap<String, PlanInputReference>,
-        inputs: Option<&PlanScopeInputs>,
-    ) -> Result<Option<ScopeReduction>, String> {
-        if superseded.is_empty() && instructions.is_empty() && references.is_empty() {
-            return Ok(None);
-        }
-        if !instructions.is_empty() {
-            return Err("free-form instructions cannot reduce scope; use explicit request_user_input scope_reduction approval; no changes were made".into());
-        }
-        let refusal = || String::from(
-            "scope retirement requires the latest explicit user choice approving the exact current revision and target IDs through request_user_input scope_reduction; no changes were made"
-        );
-        let selectors: BTreeSet<_> = superseded.iter().map(|entry| entry.step_id.clone()).collect();
-        let targets = lineage.reduction_targets(&selectors)?;
-        let Some(receipt) = inputs.and_then(|inputs| inputs.reduction.as_ref()) else {
-            return Err(refusal());
-        };
-        if receipt.question_id != scope_reduction_question_id(revision, &selectors, &targets)
-            || references.len() != selectors.len()
-            || !selectors.iter().all(|id| references.get(id) == Some(&receipt.source))
-        {
-            return Err(refusal());
-        }
-        Ok(Some((receipt.clone(), targets)))
+    pub fn sha256(&self) -> &str {
+        &self.sha256
     }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PinnedRequirementArg {
+    pub(super) text: String,
+    /// Omission binds to the latest authentic user text, not model prose.
+    pub(super) source: Option<PlanInputReference>,
+}
+
+/// Reconstructed only for pinning or a structural scope retirement. Never populated from
+/// model arguments, rendered context, tool output, or inter-agent messages.
+/// Native clarification receipts use their own host-assigned history identity.
+#[derive(Debug, Default)]
+pub struct PlanScopeInputs {
+    latest: Option<String>,
+    references: Vec<PlanInputReference>,
+    history_reference_count: usize,
+    revision: String,
+    compacted: bool,
+    pub(super) initial_pins: Vec<PinnedRequirementArg>,
+    pub(super) reduction: Option<ScopeReductionReceipt>,
 }

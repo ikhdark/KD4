@@ -1,331 +1,27 @@
-use std::fs;
-use std::fs::File;
+//! The append transaction on an open file, its rollback and its data sync frontier.
+
+mod namespace_sync;
+pub(super) mod opening;
+
 use std::io::Error as IoError;
-use std::io::ErrorKind;
-use std::io::Read;
-use std::io::Seek;
 use std::io::SeekFrom;
-use std::io::Write;
-use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Instant;
 
-use codex_protocol::SessionId;
-use codex_protocol::ThreadId;
-use codex_protocol::protocol::RolloutItem;
 use tokio::io::AsyncReadExt;
 use tokio::io::AsyncSeekExt;
 use tokio::io::AsyncWriteExt;
 
 use crate::compression;
 
-use super::AppendWriterTiming;
 use super::CapturedRolloutItem;
-use super::JsonlWriter;
-use super::RolloutAppendRecoveryError;
-use super::RolloutRecorder;
-
-pub(super) struct LockedRolloutFile {
-    path: PathBuf,
-    file: File,
-    payload_sync_owner: Arc<crate::payload_artifact::PayloadSyncOwner>,
-    append_lock: compression::RolloutAppendLock,
-    payload_retention: std::fs::File,
-}
-
-impl LockedRolloutFile {
-    pub(super) fn into_jsonl_writer(self) -> JsonlWriter {
-        JsonlWriter {
-            path: self.path,
-            file: tokio::fs::File::from_std(self.file),
-            settled_end: None,
-            synced_end: None,
-            index_checkpoint: None,
-            _payload_sync_owner: self.payload_sync_owner,
-            _append_lock: Arc::new(self.append_lock),
-            _payload_retention: Arc::new(self.payload_retention),
-        }
-    }
-}
-
-pub(super) fn open_log_file(path: &Path) -> std::io::Result<LockedRolloutFile> {
-    open_log_file_with_options(path, /*create*/ true, /*repair_tail*/ true)
-        .map(|(_, file)| file)
-}
-
-pub(super) fn open_log_file_with_options(
-    path: &Path,
-    create: bool,
-    repair_tail: bool,
-) -> std::io::Result<(PathBuf, LockedRolloutFile)> {
-    let payload_retention = crate::payload_artifact::lock_publication(path)?;
-    let (path, append_lock, _write_lock) = compression::lock_rollout_for_append_blocking(path)?;
-    let Some(parent) = path.parent() else {
-        return Err(IoError::other(format!(
-            "rollout path has no parent: {}",
-            path.display()
-        )));
-    };
-    fs::create_dir_all(parent)?;
-
-    let mut options = std::fs::OpenOptions::new();
-    options.read(true).append(true).create(create);
-
-    let mut file = options.open(&path)?;
-
-    if repair_tail {
-        let _ = ensure_rollout_is_newline_terminated(&mut file)?;
-    }
-    let locked_file = LockedRolloutFile {
-        path: path.clone(),
-        file,
-        payload_sync_owner: crate::payload_artifact::PayloadSyncOwner::new(&path),
-        append_lock,
-        payload_retention,
-    };
-    Ok((path, locked_file))
-}
-
-pub(super) async fn open_rollout_for_append(path: &Path) -> std::io::Result<(PathBuf, JsonlWriter)> {
-    let (path, writer, _) = open_rollout_for_append_with_replay(path, None, |_, _| {}).await?;
-    Ok((path, writer))
-}
-
-type AppendReplayIntegrity = (Option<ThreadId>, usize, usize, usize);
-
-pub(super) async fn open_rollout_for_append_with_replay<F>(
-    path: &Path,
-    expected_thread: Option<ThreadId>,
-    visit: F,
-) -> std::io::Result<(PathBuf, JsonlWriter, Option<AppendReplayIntegrity>)>
-where
-    F: FnMut(RolloutItem, usize),
-{
-    use codex_protocol::timing::observations;
-
-    let started = observations::prepare_runtime_async_lane().then(Instant::now);
-    let mut timing = started.map(|_| AppendWriterTiming::default());
-    let result = open_rollout_for_append_with_replay_inner(path, visit, timing.as_mut(), expected_thread, None)
-        .await
-        .map(|(path, writer, integrity, _)| (path, writer, integrity));
-    if let (Some(started), Some(timing)) = (started, timing) {
-        let total_ns = started.elapsed().as_nanos();
-        let integrity = result.as_ref().ok().and_then(|(_, _, integrity)| *integrity);
-        let thread_id = integrity.and_then(|(id, ..)| id).map(|id| id.to_string());
-        let store_id = crate::diagnostic_revision::store_id(path);
-        // This receipt is queue admission only. The journal writer owns disk I/O.
-        let _ = observations::enqueue_runtime(
-            "rollout_writer_open_summary",
-            thread_id.as_deref().unwrap_or_default(),
-            "",
-            &store_id,
-            serde_json::json!({
-                "outcome": if result.is_ok() { "ok" } else { "error" },
-                "total_ns": total_ns,
-                "parse_errors": integrity.map(|(_, errors, ..)| errors),
-                "partial_tail": integrity.map(|(_, _, partial, _)| partial),
-                "unresolved_payloads": integrity.map(|(_, _, _, unresolved)| unresolved),
-                "lock_ns": timing.lock.as_nanos(),
-                "preflight_ns": timing.preflight.as_nanos(),
-                "payload_candidates": timing.payload.candidates,
-                "payload_bytes_read": timing.payload.bytes_read,
-                "payload_read_ns": timing.payload.read.as_nanos(),
-                "payload_sha256_ns": timing.payload.sha256.as_nanos(),
-                "payload_parse_ns": timing.payload.parse.as_nanos(),
-                "plain_replay_projected": timing.payload.plain_replay_projected,
-                "replay_size_checked": timing.payload.replay_size_checked,
-                "payload_enroll_ns": timing.payload.enroll.as_nanos(),
-                "payload_envelope_ns": timing.payload.envelope.as_nanos(),
-                "canonical_decode_ns": timing.decode.as_nanos(),
-                "replay_discard_ns": timing.replay_discard.as_nanos(),
-                "writer_materialize_ns": timing.writer_materialize.as_nanos(),
-            }),
-        );
-    }
-    result
-}
-
-pub(super) async fn open_rollout_for_append_with_replay_inner<F>(
-    path: &Path,
-    mut visit: F,
-    mut timing: Option<&mut AppendWriterTiming>,
-    expected_thread: Option<ThreadId>,
-    checkpoint_recipient: Option<(ThreadId, SessionId)>,
-) -> std::io::Result<(
-    PathBuf,
-    JsonlWriter,
-    Option<AppendReplayIntegrity>,
-    Option<compression::RolloutWriteLock>,
-)>
-where
-    F: FnMut(RolloutItem, usize),
-{
-    let path = path.to_path_buf();
-    let lock_path = path.clone();
-    let lock_started = timing.as_ref().map(|_| Instant::now());
-    let locks = tokio::task::spawn_blocking(move || {
-        // Same order as ordinary publication: payload lease, representation,
-        // then byte writer. Keep all three across preflight and materialization.
-        let retention = crate::payload_artifact::lock_publication(&lock_path)?;
-        let append = compression::lock_rollout_before_append_blocking(&lock_path)?;
-        let snapshot = compression::lock_rollout_for_write_blocking(&lock_path)?;
-        if checkpoint_recipient.is_some() {
-            let plain = compression::plain_rollout_path(&lock_path);
-            if plain.try_exists()? && plain.with_extension("jsonl.zst").try_exists()? {
-                return Err(IoError::new(ErrorKind::InvalidData, "ambiguous rollout representations"));
-            }
-        }
-        Ok::<_, IoError>((retention, append, snapshot))
-    })
-    .await
-    .map_err(IoError::other);
-    if let (Some(timing), Some(started)) = (timing.as_mut(), lock_started) {
-        timing.lock = started.elapsed();
-    }
-    let (payload_retention, append_lock, snapshot) = locks??;
-    let payload_sync_owner = crate::payload_artifact::PayloadSyncOwner::new(&path);
-    // Collection and append preflight share this one verified observation,
-    // while all publication/representation/byte-write owners remain held.
-    let preflight_started = timing.as_ref().map(|_| Instant::now());
-    let mut actual_recipient = None;
-    let replay = RolloutRecorder::visit_rollout_with_origins(
-        &path,
-        true,
-        false,
-        false,
-        false,
-        timing.as_deref_mut(),
-        |item, record, _| {
-            if checkpoint_recipient.is_some()
-                && actual_recipient.is_none()
-                && let RolloutItem::SessionMeta(meta) = &item
-            {
-                actual_recipient = Some((meta.meta.id, meta.meta.session_id));
-            }
-            visit(item, record);
-        },
-    )
-    .await;
-    if let (Some(timing), Some(started)) = (timing.as_mut(), preflight_started) {
-        timing.preflight = started.elapsed();
-    }
-    let integrity = match replay {
-        // A live owner can reopen an empty file after an interrupted initial
-        // write. There is no unknown semantic record to fence in that case.
-        Err(error)
-            if error.kind() == ErrorKind::InvalidData
-                && error.to_string() == "empty session file" => None,
-        result => {
-            let (id, errors, partial, unresolved, _) = result?;
-            Some((id, errors, partial, unresolved))
-        }
-    };
-    if let Some(expected) = expected_thread {
-        let (actual, ..) = integrity
-            .ok_or_else(|| IoError::new(ErrorKind::InvalidData, "empty session file"))?;
-        if actual != Some(expected) {
-            return Err(IoError::other("resume rollout belongs to a different thread"));
-        }
-    }
-    // A checkpoint additionally requires canonical session metadata; the
-    // decoder's filename fallback is not sufficient proof of its recipient.
-    if checkpoint_recipient.is_some() && checkpoint_recipient != actual_recipient {
-        return Err(IoError::new(ErrorKind::InvalidData, "rollout recipient mismatch"));
-    }
-    let materialize_started = timing.as_ref().map(|_| Instant::now());
-    let revision = timing.as_mut().and_then(|timing| timing.source_revision.take());
-    let materialized = tokio::task::spawn_blocking(move || {
-        let path = compression::materialize_rollout_for_append_locked(&path)?;
-        let mut file = std::fs::OpenOptions::new()
-            .read(true)
-            .append(true)
-            .open(&path)?;
-        // The existing preflight read and materialization share the byte lock.
-        // A repaired final line no longer has the observed framing.
-        let index_checkpoint = if checkpoint_recipient.is_none() {
-            ensure_rollout_is_newline_terminated(&mut file)?.zip(revision)
-        } else {
-            None
-        };
-        let file = LockedRolloutFile {
-            path: path.clone(),
-            file,
-            payload_sync_owner,
-            append_lock,
-            payload_retention,
-        };
-        let write_lock = checkpoint_recipient.is_some().then_some(snapshot);
-        let mut writer = file.into_jsonl_writer();
-        writer.index_checkpoint = index_checkpoint;
-        Ok::<_, IoError>((path, writer, write_lock))
-    })
-    .await
-    .map_err(IoError::other);
-    if let (Some(timing), Some(started)) = (timing, materialize_started) {
-        timing.writer_materialize = started.elapsed();
-    }
-    let (path, writer, write_lock) = materialized??;
-    Ok((path, writer, integrity, write_lock))
-}
-
-/// Return the unmodified physical end only if the original framing survived.
-pub(super) fn ensure_rollout_is_newline_terminated(file: &mut File) -> std::io::Result<Option<u64>> {
-    let len = file.metadata()?.len();
-    if len == 0 {
-        return Ok(Some(0));
-    }
-
-    file.seek(SeekFrom::End(-1))?;
-    let mut final_byte = [0];
-    file.read_exact(&mut final_byte)?;
-    if final_byte[0] != b'\n' {
-        file.write_all(b"\n")?;
-        file.flush()?;
-        return Ok(None);
-    }
-    Ok(Some(len))
-}
-
-// A file sync alone does not persist its name or freshly created date directories.
-// Do this once per writer lifetime, never on every append or ordinary flush.
-pub(super) fn sync_rollout_namespace(path: &Path) -> std::io::Result<()> {
-    for directory in path
-        .ancestors()
-        .skip(1)
-        .filter(|path| !path.as_os_str().is_empty())
-    {
-        #[cfg(unix)]
-        let result = std::fs::File::open(directory).and_then(|file| file.sync_all());
-        #[cfg(windows)]
-        let result = {
-            use std::os::windows::fs::OpenOptionsExt;
-            // Windows directory flushing is best effort, matching artifact publication.
-            std::fs::OpenOptions::new()
-                .read(true)
-                .custom_flags(0x0200_0000)
-                .open(directory)
-                .and_then(|file| file.sync_all())
-        };
-        #[cfg(not(any(unix, windows)))]
-        let result: std::io::Result<()> = Ok(());
-        // The walk reaches ancestors this writer never created. An unreadable
-        // one (for example an execute-only `/home`) or a filesystem without
-        // directory sync cannot be fixed by retrying, so it must not fail every
-        // later durable barrier. A missing directory still fails.
-        if let Err(error) = result
-            && !matches!(
-                error.kind(),
-                std::io::ErrorKind::PermissionDenied
-                    | std::io::ErrorKind::Unsupported
-                    | std::io::ErrorKind::InvalidInput
-            )
-        {
-            return Err(error);
-        }
-    }
-    Ok(())
-}
+pub(super) use namespace_sync::sync_rollout_namespace;
+pub(super) use opening::ensure_rollout_is_newline_terminated;
+pub(super) use opening::open_log_file;
+pub(super) use opening::open_log_file_with_options;
+pub(super) use opening::open_rollout_for_append;
+pub(super) use opening::open_rollout_for_append_with_replay;
+pub(super) use opening::open_rollout_for_append_with_replay_inner;
 
 #[derive(Debug, Eq, PartialEq)]
 enum FailedAppendRecovery {
@@ -456,4 +152,50 @@ impl JsonlWriter {
             "rollout contains unexpected bytes after failed append at byte {append_start}"
         )))
     }
+}
+
+pub(super) struct JsonlWriter {
+    pub(super) path: PathBuf,
+    pub(super) file: tokio::fs::File,
+    /// End of this handle's last successful append. It was established under
+    /// the rollout write lock, so no other append was in flight and no rollback
+    /// can cut below it. Every append attempt clears it first.
+    pub(super) settled_end: Option<u64>,
+    /// `settled_end` as covered by the last successful `sync_data` on this
+    /// handle, with no append attempted through it since.
+    pub(super) synced_end: Option<u64>,
+    /// Normalized index stream observed under the append protocol, paired
+    /// with its physical frontier. Never a proof of payload or SQLite state.
+    pub(super) index_checkpoint: Option<(u64, crate::diagnostic_revision::Revision)>,
+    pub(super) _payload_sync_owner: Arc<crate::payload_artifact::PayloadSyncOwner>,
+    pub(super) _append_lock: Arc<compression::RolloutAppendLock>,
+    pub(super) _payload_retention: Arc<std::fs::File>,
+}
+
+#[derive(Debug)]
+pub(super) struct RolloutAppendRecoveryError {
+    path: PathBuf,
+    append_error: IoError,
+    recovery_error: IoError,
+}
+
+impl std::fmt::Display for RolloutAppendRecoveryError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "append to {} failed ({}) and its on-disk state could not be recovered ({}); retry is \
+             unsafe",
+            self.path.display(),
+            self.append_error,
+            self.recovery_error
+        )
+    }
+}
+
+impl std::error::Error for RolloutAppendRecoveryError {}
+
+pub(super) fn is_unrecoverable_rollout_append_error(err: &IoError) -> bool {
+    err.get_ref()
+        .and_then(|source| source.downcast_ref::<RolloutAppendRecoveryError>())
+        .is_some()
 }

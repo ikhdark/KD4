@@ -4,160 +4,38 @@
 //! `ApprovalCtx`, `Approvable`) together with the sandbox orchestration traits
 //! and helpers (`ToolRuntime`, `SandboxAttempt`, etc.).
 
+mod approval_cache;
+mod approval_requirement;
+
 use crate::sandboxing::ExecOptions;
 use crate::session::session::Session;
 use crate::session::turn_context::TurnContext;
-use crate::state::SessionServices;
 use crate::tools::hook_names::HookToolName;
-use codex_protocol::approvals::ExecPolicyAmendment;
 use codex_protocol::approvals::NetworkApprovalContext;
 use codex_protocol::error::CodexErr;
 use codex_protocol::models::PermissionProfile;
-use codex_protocol::permissions::FileSystemSandboxKind;
-use codex_protocol::permissions::FileSystemSandboxPolicy;
-use codex_protocol::protocol::AskForApproval;
-use codex_protocol::protocol::ReviewDecision;
 use codex_protocol::tool_failure::ToolFailure;
 use codex_sandboxing::SandboxCommand;
 use codex_sandboxing::SandboxExecRequest;
 use codex_tools::ToolName;
 use codex_utils_absolute_path::AbsolutePathBuf;
-use futures::Future;
 use futures::future::BoxFuture;
 use serde::Serialize;
-use std::collections::HashMap;
 use std::fmt::Debug;
 use std::hash::Hash;
 use std::sync::Arc;
+pub(crate) use approval_cache::ApprovalResolution;
+pub(crate) use approval_cache::ApprovalStore;
+pub(crate) use approval_cache::with_cached_approval;
+pub(crate) use approval_requirement::ApprovalPrompt;
+pub(crate) use approval_requirement::ExecApprovalRequirement;
+pub(crate) use approval_requirement::default_exec_approval_requirement;
+pub(crate) use approval_requirement::same_exec_authorization_envelope;
 
 /// Shared by approval, provenance rechecks and actual launch. Worker commands
 /// use the inherited turn permissions without a separate sandbox override.
 pub(crate) fn command_permission_profile(turn: &TurnContext) -> PermissionProfile {
     turn.permission_profile()
-}
-
-#[derive(Clone, Default, Debug)]
-pub(crate) struct ApprovalStore {
-    // Store serialized keys for generic caching across requests.
-    map: HashMap<String, ReviewDecision>,
-}
-
-impl ApprovalStore {
-    fn serialized_key<K>(tool_name: &str, key: &K) -> Option<String>
-    where
-        K: Serialize,
-    {
-        serde_json::to_string(&(1_u8, tool_name, std::any::type_name::<K>(), key)).ok()
-    }
-
-    pub fn get<K>(&self, tool_name: &str, key: &K) -> Option<ReviewDecision>
-    where
-        K: Serialize,
-    {
-        let s = Self::serialized_key(tool_name, key)?;
-        self.map.get(&s).cloned()
-    }
-
-    pub fn put<K>(&mut self, tool_name: &str, key: K, value: ReviewDecision)
-    where
-        K: Serialize,
-    {
-        if let Some(s) = Self::serialized_key(tool_name, &key) {
-            self.map.insert(s, value);
-        }
-    }
-}
-
-pub(crate) struct ApprovalResolution {
-    pub decision: ReviewDecision,
-    pub source: codex_otel::ToolDecisionSource,
-}
-
-impl ApprovalResolution {
-    pub(crate) fn preapproved() -> Self {
-        Self {
-            decision: ReviewDecision::Approved,
-            source: codex_otel::ToolDecisionSource::Config,
-        }
-    }
-
-    fn response(decision: ReviewDecision) -> Self {
-        // Abort can be synthesized by a lost approval receiver; it does not
-        // demonstrate a decision by the user.
-        let source = if matches!(decision, ReviewDecision::Abort) {
-            codex_otel::ToolDecisionSource::ApprovalChannel
-        } else {
-            codex_otel::ToolDecisionSource::User
-        };
-        Self { decision, source }
-    }
-}
-
-/// Takes approval keys and returns both the decision and its origin.
-/// There will be one key in most cases, but apply_patch can modify multiple files at once.
-///
-/// - If all keys are already approved for session, we skip prompting.
-/// - If the user approves for session, we store the decision for each key individually
-///   so future requests touching any subset can also skip prompting.
-pub(crate) async fn with_cached_approval<K, F, Fut>(
-    services: &SessionServices,
-    // Name of the tool, used for metrics collection.
-    tool_name: &str,
-    keys: Vec<K>,
-    fetch: F,
-) -> ApprovalResolution
-where
-    K: Serialize,
-    F: FnOnce() -> Fut,
-    Fut: Future<Output = ReviewDecision>,
-{
-    // To be defensive here, don't bother with checking the cache if keys are empty.
-    if keys.is_empty() {
-        return ApprovalResolution::response(fetch().await);
-    }
-
-    // Reuse each serialized key if the user grants session approval. Keep failed
-    // serializations as misses so they can never accidentally authorize a call.
-    let serialized_keys = keys
-        .iter()
-        .map(|key| ApprovalStore::serialized_key(tool_name, key))
-        .collect::<Vec<_>>();
-    let already_approved = {
-        let store = services.tool_approvals.lock().await;
-        serialized_keys.iter().all(|key| {
-            matches!(
-                key.as_ref().and_then(|key| store.map.get(key)),
-                Some(ReviewDecision::ApprovedForSession)
-            )
-        })
-    };
-
-    if already_approved {
-        return ApprovalResolution {
-            decision: ReviewDecision::ApprovedForSession,
-            source: codex_otel::ToolDecisionSource::CachedApproval,
-        };
-    }
-
-    let decision = fetch().await;
-
-    services.session_telemetry.counter(
-        "codex.approval.requested",
-        /*inc*/ 1,
-        &[
-            ("tool", tool_name),
-            ("approved", decision.to_opaque_string()),
-        ],
-    );
-
-    if matches!(decision, ReviewDecision::ApprovedForSession) {
-        let mut store = services.tool_approvals.lock().await;
-        for key in serialized_keys.into_iter().flatten() {
-            store.map.insert(key, ReviewDecision::ApprovedForSession);
-        }
-    }
-
-    ApprovalResolution::response(decision)
 }
 
 #[derive(Clone)]
@@ -192,123 +70,6 @@ impl PermissionRequestPayload {
         }
     }
 }
-
-const PROMPT_CONFLICT_REASON: &str =
-    "approval required by policy, but AskForApproval is set to Never";
-const REJECT_SANDBOX_APPROVAL_REASON: &str =
-    "approval required by policy, but AskForApproval::Granular.sandbox_approval is false";
-const REJECT_RULES_APPROVAL_REASON: &str =
-    "approval required by policy rule, but AskForApproval::Granular.rules is false";
-
-/// Whether an already-required prompt may be shown. This never grants approval.
-pub(crate) enum ApprovalPrompt {
-    Rule,
-    Sandbox,
-}
-
-impl ApprovalPrompt {
-    pub(crate) fn rejection_reason(self, policy: AskForApproval) -> Option<&'static str> {
-        match policy {
-            AskForApproval::Never => Some(PROMPT_CONFLICT_REASON),
-            AskForApproval::OnRequest | AskForApproval::UnlessTrusted => None,
-            AskForApproval::Granular(config) => match self {
-                Self::Rule => (!config.allows_rules_approval()).then_some(REJECT_RULES_APPROVAL_REASON),
-                Self::Sandbox => {
-                    (!config.allows_sandbox_approval()).then_some(REJECT_SANDBOX_APPROVAL_REASON)
-                }
-            },
-        }
-    }
-}
-
-// Specifies what tool orchestrator should do with a given tool call.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum ExecApprovalRequirement {
-    /// No approval required for this tool call.
-    Skip {
-        /// True only when every command segment was explicitly allowed. Readonly
-        /// provenance checks consume this; launch profile enforcement is independent.
-        bypass_sandbox: bool,
-        /// Retained as part of the authorization envelope, even without a prompt.
-        proposed_execpolicy_amendment: Option<ExecPolicyAmendment>,
-    },
-    /// Approval required for this tool call.
-    NeedsApproval {
-        reason: Option<String>,
-        /// Proposed execpolicy amendment to skip future approvals for similar commands
-        /// See core/src/exec_policy/amendments.rs for how proposed_execpolicy_amendment is derived.
-        proposed_execpolicy_amendment: Option<ExecPolicyAmendment>,
-    },
-    /// Execution forbidden for this tool call.
-    Forbidden { reason: String, source: &'static str },
-    /// The classifier itself failed; no policy decision or execution occurred.
-    ClassificationFailed { reason: String },
-}
-
-impl ExecApprovalRequirement {
-    pub fn proposed_execpolicy_amendment(&self) -> Option<&ExecPolicyAmendment> {
-        match self {
-            Self::NeedsApproval {
-                proposed_execpolicy_amendment,
-                ..
-            }
-            | Self::Skip {
-                proposed_execpolicy_amendment,
-                ..
-            } => proposed_execpolicy_amendment.as_ref(),
-            Self::Forbidden { .. } | Self::ClassificationFailed { .. } => None,
-        }
-    }
-}
-
-pub(crate) fn same_exec_authorization_envelope(
-    original: &ExecApprovalRequirement,
-    canonical: &ExecApprovalRequirement,
-) -> bool {
-    // Fail closed on every policy-visible detail, including approval reasons and proposed policy
-    // amendments. The canonical target is an internal compatibility check only; the original
-    // PowerShell requirement remains the one consumed by the execution path.
-    original == canonical
-}
-
-/// - Never: do not ask
-/// - OnRequest: ask unless filesystem access is unrestricted
-/// - Granular: ask unless filesystem access is unrestricted, but auto-reject
-///   when granular sandbox approval is disabled.
-/// - UnlessTrusted: always ask
-pub(crate) fn default_exec_approval_requirement(
-    policy: AskForApproval,
-    file_system_sandbox_policy: &FileSystemSandboxPolicy,
-) -> ExecApprovalRequirement {
-    let needs_approval = match policy {
-        AskForApproval::Never => false,
-        AskForApproval::OnRequest | AskForApproval::Granular(_) => {
-            matches!(
-                file_system_sandbox_policy.kind,
-                FileSystemSandboxKind::Restricted
-            )
-        }
-        AskForApproval::UnlessTrusted => true,
-    };
-
-    if needs_approval && ApprovalPrompt::Sandbox.rejection_reason(policy).is_some() {
-        ExecApprovalRequirement::Forbidden {
-            reason: "approval policy disallowed sandbox approval prompt".to_string(),
-            source: "approval_policy",
-        }
-    } else if needs_approval {
-        ExecApprovalRequirement::NeedsApproval {
-            reason: None,
-            proposed_execpolicy_amendment: None,
-        }
-    } else {
-        ExecApprovalRequirement::Skip {
-            bypass_sandbox: false,
-            proposed_execpolicy_amendment: None,
-        }
-    }
-}
-
 
 pub(crate) trait Approvable<Req> {
     type ApprovalKey: Hash + Eq + Clone + Debug + Serialize;

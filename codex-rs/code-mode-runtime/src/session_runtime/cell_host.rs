@@ -1,3 +1,8 @@
+//! Connecting one cell to session-owned state.
+
+mod pending_spill;
+mod storage_failure;
+
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Instant;
@@ -9,8 +14,6 @@ use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 
 use super::CellEvent;
-use super::CellId;
-use super::Inner;
 use super::NestedToolCall;
 use super::OutputItem;
 use super::RuntimeCellHost;
@@ -22,16 +25,20 @@ use super::terminal::cell_event_resident_bytes;
 use super::terminal::drop_cached_on_blocking_thread;
 use super::terminal::materialize_terminal_parts;
 use super::terminal::output_items_resident_bytes;
-use super::terminal::retire_spill;
 use crate::cell_actor::CellHost;
 use crate::cell_actor::CellState;
 use crate::cell_actor::CellToolCall;
 use crate::cell_actor::CompletionCommit;
 use crate::runtime::StoredValue;
-use crate::runtime::stored_value_limit_message;
 use crate::runtime::stored_values_with_writes_within_limits;
+use pending_spill::PendingTerminalSpill;
+use pending_spill::TERMINAL_SPILL_TIMEOUT;
+use storage_failure::StoreCommitFailure;
+use storage_failure::snapshot_precommit_timeout;
+use storage_failure::storage_failure_event;
+use storage_failure::storage_failure_event_with_status;
+use storage_failure::storage_rejected_event;
 
-const TERMINAL_SPILL_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(100);
 // Bound durable preparation across sessions, not just through each session's
 // one-at-a-time commit gate. Charge estimated additional resident output.
 const SNAPSHOT_PREP_BYTES_LIMIT: usize = 384 * 1024 * 1024;
@@ -44,41 +51,6 @@ impl<D: SessionRuntimeDelegate> RuntimeCellHost<D> {
         let weight = u32::try_from(bytes).ok()?;
         let bytes = Arc::clone(&self.inner.spill_bytes).try_acquire_many_owned(weight).ok()?;
         Some((job, bytes))
-    }
-}
-
-// Owns the byte-accounting transition even if the close hook unwinds while
-// calling its delegate. It never publishes over a newer receipt.
-struct PendingTerminalSpill<'a, D: SessionRuntimeDelegate> {
-    inner: &'a Inner<D>,
-    cell_id: &'a CellId,
-    inline: Arc<CachedCellEvent>,
-    bytes: usize,
-    settled: bool,
-}
-
-impl<D: SessionRuntimeDelegate> PendingTerminalSpill<'_, D> {
-    fn finish(&mut self, replacement: (Arc<CachedCellEvent>, usize)) {
-        let mut retired_spills = Vec::new();
-        {
-            let mut cache = self.inner.terminal_cells.lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if cache.entry(self.cell_id).is_some_and(|entry| Arc::ptr_eq(&entry, &self.inline)) {
-                cache.insert_cached(self.cell_id.clone(), replacement, &mut retired_spills);
-            } else {
-                retire_spill(replacement.0, &mut retired_spills);
-            }
-        }
-        self.settled = true;
-        self.inner.spawn_spill_cleanup(retired_spills);
-    }
-}
-
-impl<D: SessionRuntimeDelegate> Drop for PendingTerminalSpill<'_, D> {
-    fn drop(&mut self) {
-        if !self.settled {
-            self.finish((Arc::clone(&self.inline), self.bytes));
-        }
     }
 }
 
@@ -639,67 +611,5 @@ impl<D: SessionRuntimeDelegate> CellHost for RuntimeCellHost<D> {
             pending.finish(replacement);
         }
         finalized_termination
-    }
-}
-
-fn snapshot_precommit_timeout(event: CellEvent) -> CellEvent {
-    storage_failure_event(
-        event,
-        "snapshot commit deadline expired; no values committed".into(),
-    )
-}
-
-fn storage_rejected_event(event: CellEvent) -> CellEvent {
-    storage_failure_event(event, stored_value_limit_message())
-}
-
-#[derive(serde::Serialize)]
-#[serde(rename_all = "snake_case")]
-enum StoreCommitFailure {
-    Rejected,
-    Unknown,
-}
-
-fn storage_failure_event(event: CellEvent, limit_error: String) -> CellEvent {
-    storage_failure_event_with_status(event, limit_error, StoreCommitFailure::Rejected)
-}
-
-fn storage_failure_event_with_status(
-    event: CellEvent,
-    limit_error: String,
-    status: StoreCommitFailure,
-) -> CellEvent {
-    match event {
-        CellEvent::Completed {
-            content_items,
-            error_text,
-            output_loss,
-        } => {
-            let recovery = match status {
-                StoreCommitFailure::Rejected =>
-                    "inspect retained nested call receipts; recompute only the rejected named-state transaction",
-                StoreCommitFailure::Unknown =>
-                    "inspect current named state and retained nested call receipts; durability is unconfirmed, so do not assume a rejected transaction or replay the cell",
-            };
-            // This is a rejected local transaction, not rollback of nested
-            // tools, or an uncertain durable publication of committed values.
-            // Preserve the distinction across both session transports.
-            let error_text = Some(serde_json::json!({
-                "kind": "code_mode_store_commit_failure",
-                "version": 1,
-                "store_commit": status,
-                "message": limit_error,
-                "script_error": error_text,
-                "external_effects_rolled_back": false,
-                "automatic_replay_allowed": false,
-                "recovery": recovery,
-            }).to_string());
-            CellEvent::Completed {
-                content_items,
-                error_text,
-                output_loss,
-            }
-        }
-        event => event,
     }
 }

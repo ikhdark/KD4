@@ -6,6 +6,18 @@ use codex_agent_task_store::CriterionStatus;
 use codex_agent_task_store::NonproductiveRecovery;
 use codex_agent_task_store::PendingTerminalOutcome;
 use codex_agent_task_store::ReceiptDraft;
+use chrono::DateTime;
+use chrono::Utc;
+use codex_agent_task_store::AgentTaskBinding;
+use codex_agent_task_store::AssignmentId;
+use codex_agent_task_store::AttemptId;
+use codex_protocol::protocol::AgentStatus;
+use codex_protocol::protocol::EventMsg;
+use codex_protocol::protocol::TurnCompletionAssessment;
+use std::collections::HashSet;
+use std::sync::Arc;
+use super::AgentTaskCoordinator;
+use tracing::warn;
 
 pub(crate) enum TerminalRecovery {
     SettledOrPending,
@@ -687,5 +699,47 @@ impl AgentTaskCoordinator {
             self.forget_attempt_writes(binding.attempt_id);
         }
         settled
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct TerminalDispatchRetry {
+    binding: AgentTaskBinding,
+    status: AgentStatus,
+    event: EventMsg,
+}
+
+pub(crate) struct TerminalDispatchOwner {
+    coordinator: AgentTaskCoordinator,
+    binding: AgentTaskBinding,
+    turn_id: String,
+}
+
+impl Drop for TerminalDispatchOwner {
+    fn drop(&mut self) {
+        self.coordinator.finish_terminal_dispatch(self.binding.attempt_id, &self.turn_id);
+    }
+}
+
+fn terminal_assessment(event: &EventMsg) -> Option<&TurnCompletionAssessment> {
+    match event {
+        EventMsg::TurnComplete(event) => event.timing.as_ref(),
+        EventMsg::TurnAborted(event) => event.timing.as_ref(),
+        _ => None,
+    }
+    .and_then(|timing| timing.completion_assessment.as_ref())
+}
+
+pub(crate) fn terminal_completion_diagnostics(turn_id: &str, event: &EventMsg) -> Option<String> {
+    match event {
+        EventMsg::TurnComplete(completed) => Some(
+            terminal_assessment(event)
+                .and_then(|assessment| assessment.bounded_summary(&completed.turn_id))
+                .unwrap_or_else(|| crate::agent::status::NO_COMPLETION_DIAGNOSTICS.to_string()),
+        ),
+        EventMsg::TurnAborted(_) => Some(format!(
+            "Host terminal boundary for turn {turn_id}: turn aborted; partial effects may remain."
+        )),
+        _ => None,
     }
 }

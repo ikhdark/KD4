@@ -5,13 +5,13 @@ use tokio_util::sync::CancellationToken;
 
 use super::DirectFileSystem;
 use super::check_file_system_cancelled;
-use super::resolve_existing_path;
 use super::run_cancellable_file_system_task;
 use crate::CopyOptions;
 use crate::CreateDirectoryOptions;
 use crate::FileSystemResult;
 use crate::FileSystemSandboxContext;
 use crate::RemoveOptions;
+use std::path::PathBuf;
 
 impl DirectFileSystem {
     pub(super) async fn write_file(
@@ -255,4 +255,30 @@ fn symlink_points_to_directory(source: &Path) -> io::Result<bool> {
     Ok(std::fs::symlink_metadata(source)?
         .file_type()
         .is_symlink_dir())
+}
+
+pub(crate) fn resolve_existing_path(path: &Path) -> io::Result<PathBuf> {
+    let mut unresolved_suffix = Vec::new();
+    let mut existing_path = path;
+    loop {
+        match std::fs::symlink_metadata(existing_path) {
+            Ok(_) => break, // Even a dangling link is an existing directory entry.
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+        let Some(file_name) = existing_path.file_name() else {
+            break;
+        };
+        unresolved_suffix.push(file_name.to_os_string());
+        let Some(parent) = existing_path.parent() else {
+            break;
+        };
+        existing_path = parent;
+    }
+
+    let mut resolved = std::fs::canonicalize(existing_path)?;
+    for file_name in unresolved_suffix.iter().rev() {
+        resolved.push(file_name);
+    }
+    Ok(resolved)
 }

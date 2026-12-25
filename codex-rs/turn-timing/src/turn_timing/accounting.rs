@@ -1,15 +1,21 @@
+//! Per-attempt model usage receipts and their claim-once settlement.
+
+mod credit_balance;
+mod estimator_calibration;
+
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 
 use codex_protocol::protocol::SamplingAttemptUsageReceipt;
 use codex_protocol::protocol::TokenUsage;
-use codex_protocol::protocol::TurnTimingAttemptKind;
 use codex_protocol::protocol::TurnTimingProviderTokenUsage;
 
 use super::{
-    ArchiveEvent, ArchiveProducer, ModelAttemptUsage, ModelRequestTiming, NANOS_PER_MILLISECOND,
+    ArchiveEvent, ArchiveProducer, ModelAttemptUsage, ModelRequestTiming,
     TurnTimingState,
 };
+pub(super) use credit_balance::CreditBalanceWindow;
+pub(super) use credit_balance::credit_delta_text;
 
 type ModelUsageIdentity = (String, String);
 
@@ -70,42 +76,6 @@ impl ModelUsageReceipts {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default)]
-pub(super) enum CreditBalanceWindow {
-    #[default]
-    Unbound,
-    Account {
-        start: Option<f64>,
-        end: Option<f64>,
-    },
-    Incomparable,
-}
-
-fn observed_credit_balance(
-    credits: Option<&codex_protocol::protocol::CreditsSnapshot>,
-) -> Option<f64> {
-    credits
-        .filter(|credits| !credits.unlimited)?
-        .balance
-        .as_deref()?
-        .parse::<f64>()
-        .ok()
-        .filter(|value| value.is_finite() && *value >= 0.0)
-}
-
-/// Balances arrive as decimal strings but are held as `f64`; a raw difference
-/// prints binary noise ("0.20000000000000107"). Nine decimals keep any real
-/// credit amount and drop that noise.
-pub(super) fn credit_delta_text(delta: f64) -> String {
-    let text = format!("{delta:.9}");
-    let text = text.trim_end_matches('0').trim_end_matches('.');
-    if text.is_empty() || text == "-0" {
-        "0".to_string()
-    } else {
-        text.to_string()
-    }
-}
-
 impl ModelRequestTiming {
     fn unreported_details(&self, attempt: &str) -> (Option<u64>, bool) {
         let estimate = self.request_token_categories.as_ref().map(|tokens| tokens.local_input_estimate);
@@ -116,60 +86,6 @@ impl ModelRequestTiming {
 }
 
 impl TurnTimingState {
-    pub fn bind_credit_balance_scope(
-        &self,
-        account_known: bool,
-        account_changed: bool,
-        baseline: Option<&codex_protocol::protocol::CreditsSnapshot>,
-    ) {
-        let mut state = self.state();
-        if state.completed_snapshot.is_some() {
-            return;
-        }
-        match state.credit_balance {
-            CreditBalanceWindow::Unbound if account_known => {
-                state.credit_balance = CreditBalanceWindow::Account {
-                    start: observed_credit_balance(baseline),
-                    end: None,
-                };
-            }
-            CreditBalanceWindow::Account { .. } if !account_known || account_changed => {
-                state.credit_balance = CreditBalanceWindow::Incomparable;
-            }
-            _ => {}
-        }
-    }
-
-    pub fn record_provider_quota_windows(
-        &self,
-        snapshot: &codex_protocol::protocol::RateLimitSnapshot,
-    ) {
-        let sample = self.clock.sample();
-        let mut state = self.state();
-        if state.completed_snapshot.is_none()
-            && let Some(elapsed_ns) = state.elapsed_since_start(sample.time.monotonic_ns)
-            && let Ok(elapsed_ms) = u64::try_from(elapsed_ns / NANOS_PER_MILLISECOND)
-        {
-            state.measurements.provider_quota_windows(elapsed_ms, snapshot);
-        }
-    }
-
-    pub fn observe_credits(&self, credits: Option<&codex_protocol::protocol::CreditsSnapshot>) {
-        let Some(balance) = observed_credit_balance(credits) else {
-            return;
-        };
-        let mut state = self.state();
-        if state.completed_snapshot.is_none()
-            && let CreditBalanceWindow::Account { start, end } = &mut state.credit_balance
-        {
-            if start.is_none() {
-                *start = Some(balance);
-            } else {
-                *end = Some(balance);
-            }
-        }
-    }
-
     pub fn record_generation_token_usage(&self, usage: Option<&TokenUsage>) {
         let Some(usage) = usage else {
             return;
@@ -268,13 +184,6 @@ impl TurnTimingState {
         }
     }
 
-    pub fn record_model_estimator_model(&self, sampling: &str, attempt: &str, model: &str) {
-        let mut state = self.state();
-        if let Some(request) = state.model_requests.iter_mut().find(|request| request.has_attempt(sampling, attempt)) {
-            request.estimator_model = Some(model.to_owned());
-        }
-    }
-
     /// Called under the session accounting lock, with no await before commit.
     pub fn claim_current_model_usage(
         &self, usage: &TokenUsage, delivered: Option<&codex_api::ResponseAttemptIdentity>,
@@ -317,29 +226,6 @@ impl TurnTimingState {
         let pending = std::mem::take(&mut self.model_usage_receipts
             .lock().unwrap_or_else(std::sync::PoisonError::into_inner).pending);
         pending.into_iter().map(|(identity, usage)| (usage, latest == Some(&identity))).collect()
-    }
-
-    pub fn prompt_token_calibration_with_estimator(
-        &self, model: &str, usage: &TokenUsage, local: i64,
-    ) -> Option<(u64, u64)> {
-        let input = usage.known_input()?;
-        let (completed, primary, single_attempt, estimator_matches, usage_matches) = {
-            let state = self.state();
-            let request = state.model_requests.last()?;
-            (
-                request.completed_ns.is_some(),
-                request.attempt_kind == TurnTimingAttemptKind::Primary,
-                request.physical_attempt_ids.len() == 1,
-                request.estimator_model.as_deref() == Some(model),
-                request
-                    .token_usage
-                    .as_ref()
-                    .is_some_and(|usage| usage.input_tokens == input as u64),
-            )
-        };
-        (completed && primary && single_attempt && estimator_matches && usage_matches
-            && input > 0 && local > 0)
-            .then_some((local as u64, input as u64))
     }
 
     pub fn mark_model_responses_accounted(&self, count: u64) {

@@ -1,14 +1,12 @@
-use super::QueueKick;
-use super::QueueKickTarget;
-use super::QueueOrigin;
-use super::QueueOrigins;
-use super::QueueRetirement;
 use super::ThreadQueueRequestProcessor;
 use crate::request_processors::Arc;
 use crate::request_processors::ConnectionId;
 use crate::request_processors::ThreadId;
 use indexmap::IndexSet;
 use tokio_util::sync::CancellationToken;
+use indexmap::IndexMap;
+use super::super::ConnectionRequestId;
+use super::super::HashMap;
 
 impl QueueOrigins {
     pub(super) fn begin_kick_wait(
@@ -270,4 +268,57 @@ impl ThreadQueueRequestProcessor {
             .retire_connection(connection_id);
         self.origins_changed(changed);
     }
+}
+
+#[derive(Clone)]
+pub(crate) struct QueueOrigin {
+    pub(crate) request_id: ConnectionRequestId,
+    pub(crate) client_name: Option<String>,
+    pub(crate) client_version: Option<String>,
+    pub(crate) supports_openai_form_elicitation: bool,
+}
+
+#[derive(Default)]
+pub(super) struct QueueOrigins {
+    kick_waiters: HashMap<ThreadId, QueueKick>,
+    pub(super) recovery_requests: HashMap<ThreadId, bool>,
+    pub(super) pause_fences: HashMap<ThreadId, PauseFence>,
+    pub(super) refused_starts: HashMap<ThreadId, RefusedQueueStart>,
+    submissions: HashMap<ThreadId, HashMap<String, QueueOrigin>>,
+    // Only keys live here; the capabilities themselves are owned by submissions.
+    // Dense buckets make disconnect visit only live keys for that connection.
+    by_connection: HashMap<ConnectionId, IndexMap<ThreadId, IndexSet<String>>>,
+    // A failed storage retirement must still fence late capability admission.
+    // The next successful queue-lock owner completes this in-memory retirement.
+    pub(super) retiring: HashMap<ThreadId, QueueRetirement>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum QueueRetirement {
+    Reversible,
+    Deleted,
+}
+
+pub(super) enum QueueKickTarget {
+    Current,
+    Exposed(String),
+}
+
+pub(super) struct QueueKick {
+    cancel: Arc<CancellationToken>,
+    requested: Option<QueueKickTarget>,
+}
+
+#[derive(Clone)]
+pub(super) struct PauseFence {
+    pub(super) generation: Arc<()>,
+    pub(super) failed: bool,
+}
+
+#[derive(Clone)]
+pub(super) struct RefusedQueueStart {
+    pub(super) submission_id: String,
+    pub(super) turn_id: String,
+    pub(super) paused_before_claim: bool,
+    pub(super) execution_started_before_claim: Option<u64>,
 }

@@ -1,13 +1,14 @@
 //! Enforceable source-write contracts and bounded, content-bound source manifests.
+mod source_manifest;
+
 use crate::{Assignment, AttemptAmendment, CapabilityProfile,
-    RepoScope, StoreError, StoreResult, WorkspaceManifestEntry};
-use chrono::{DateTime, Utc};
+    RepoScope, StoreError, StoreResult};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
-use std::collections::HashSet;
-use std::io::Read;
 use std::path::Path;
+pub use source_manifest::SourceManifest;
+pub use source_manifest::capture_source_manifest;
+pub use source_manifest::dispatch_manifest;
+pub(crate) use source_manifest::intent_manifest;
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
@@ -138,179 +139,6 @@ impl<'a> SourceWriteAuthorizer<'a> {
         }
         Ok(())
     }
-}
-
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-pub struct SourceManifest {
-    pub schema_version: u32,
-    pub repository_id: String,
-    pub workspace_id: String,
-    pub scopes: Vec<RepoScope>,
-    pub entries: Vec<WorkspaceManifestEntry>,
-    pub sha256: String,
-    pub captured_at: DateTime<Utc>,
-}
-
-impl SourceManifest {
-    pub fn verify(&self) -> StoreResult<()> {
-        let bytes = serde_json::to_vec(&(self.schema_version, &self.repository_id,
-            &self.workspace_id, &self.scopes, &self.entries))?;
-        if self.schema_version != 1 || hex::encode(Sha256::digest(bytes)) != self.sha256 {
-            return Err(StoreError::InvalidTaskCapsule("source manifest identity mismatch".into()));
-        }
-        Ok(())
-    }
-}
-
-/// Complete within the declared scopes or an error; never a partial manifest.
-/// File count, file size, cumulative bytes and cumulative discovered nodes
-/// bound both capture and memory.
-pub fn capture_source_manifest(root: &Path, scopes: &[RepoScope]) -> StoreResult<SourceManifest> {
-    const FILE_LIMIT: usize = 4096;
-    const NODE_LIMIT: usize = 8192;
-    const FILE_BYTES: u64 = 8 * 1024 * 1024;
-    const TOTAL_BYTES: u64 = 64 * 1024 * 1024;
-    let file_limit_exceeded = || StoreError::InvalidScope("source manifest exceeds bounded file count".into());
-    let root = std::fs::canonicalize(root)?;
-    let identity = crate::scope::repository_identity(&root)?;
-    if scopes.len() > FILE_LIMIT {
-        return Err(file_limit_exceeded());
-    }
-    let scopes = crate::normalize_repo_scopes(&root, scopes)?;
-    let mut pending = scopes.iter().map(|scope| (scope.path.clone(), scope.recursive, 0_usize)).collect::<Vec<_>>();
-    // DFS from the shallowest roots first: if a narrower recursive scope
-    // overlaps one, the wider traversal applies its depth limit before reuse.
-    pending.sort_by_key(|(path, _, _)| std::cmp::Reverse(
-        if path == "." { 0 } else { path.split('/').count() }
-    ));
-    let mut discovered = pending.len();
-    let mut scanned = HashSet::new();
-    let mut entries = BTreeMap::new();
-    let mut total = 0_u64;
-    let mut buffer = [0_u8; 65536];
-    while let Some((path, recursive, depth)) = pending.pop() {
-        if depth > 64 {
-            return Err(StoreError::InvalidScope("source manifest exceeds the maximum depth of 64; declare narrower scopes".into()));
-        }
-        if pending.len() + entries.len() >= FILE_LIMIT {
-            return Err(file_limit_exceeded());
-        }
-        if contains_git_directory(&path) {
-            return Err(StoreError::InvalidScope("source manifest includes a repository administration directory (.git); declare scopes that exclude it".into()));
-        }
-        if entries.contains_key(&path) || recursive && scanned.contains(&path) { continue; }
-        let target = root.join(&path);
-        let metadata = match std::fs::symlink_metadata(&target) {
-            Ok(metadata) => metadata,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                entries.insert(path.clone(), WorkspaceManifestEntry { path, content_hash: None, existed: false });
-                continue;
-            }
-            Err(error) => return Err(error.into()),
-        };
-        if metadata.file_type().is_symlink() {
-            return Err(StoreError::InvalidScope(format!("source manifests require non-symlink paths: {path}")));
-        }
-        if metadata.is_dir() {
-            if !recursive { return Err(StoreError::InvalidScope(format!("directory source scope must be recursive: {path}"))); }
-            scanned.insert(path);
-            for child in std::fs::read_dir(&target)? {
-                let child = child?;
-                discovered += 1;
-                if discovered > NODE_LIMIT {
-                    return Err(StoreError::InvalidScope("source manifest exceeds cumulative traversal budget; declare narrower scopes".into()));
-                }
-                if child.file_type()?.is_symlink() {
-                    return Err(StoreError::InvalidScope("source manifest encountered a symlink entry".into()));
-                }
-                let native = child.path();
-                let relative = native.strip_prefix(&root)
-                    .map_err(|error| StoreError::InvalidScope(error.to_string()))?;
-                let child = crate::scope::native_relative_path(relative)?;
-                let child = crate::normalize_repo_path(&root, &child)?;
-                pending.push((child, true, depth + 1));
-                if pending.len() + entries.len() > FILE_LIMIT {
-                    return Err(file_limit_exceeded());
-                }
-            }
-            continue;
-        }
-        let (mut file, before) = codex_file_system::open_confined_file_with_metadata(&root, &target)?;
-        if !before.is_file() || before.len() > FILE_BYTES {
-            return Err(StoreError::InvalidScope(format!("source manifest file unsupported or exceeds 8 MiB: {path}")));
-        }
-        let file_id = codex_file_system::file_identity(&file)?;
-        let mut digest = Sha256::new();
-        let mut count = 0_u64;
-        loop {
-            let n = file.read(&mut buffer)?;
-            if n == 0 { break; }
-            count += n as u64;
-            total += n as u64;
-            if count > FILE_BYTES || total > TOTAL_BYTES {
-                return Err(StoreError::InvalidScope("source manifest exceeds bounded byte budget".into()));
-            }
-            digest.update(&buffer[..n]);
-        }
-        let after = file.metadata()?;
-        let (named_file, named) = codex_file_system::open_confined_file_with_metadata(&root, &target)?;
-        if codex_file_system::file_identity(&named_file)? != file_id
-            || before.len() != count || after.len() != count || named.len() != count
-            || before.modified()? != after.modified()? || named.modified()? != after.modified()?
-            || crate::normalize_repo_path(&root, &path)? != path
-        {
-            return Err(StoreError::InvalidScope(format!("source changed during manifest capture: {path}")));
-        }
-        entries.insert(path.clone(), WorkspaceManifestEntry {
-            path, content_hash: Some(hex::encode(digest.finalize())), existed: true,
-        });
-    }
-    let mut manifest = SourceManifest { schema_version: 1,
-        repository_id: identity.id,
-        workspace_id: identity.workspace_id,
-        scopes, entries: entries.into_values().collect(), sha256: String::new(), captured_at: Utc::now() };
-    manifest.sha256 = hex::encode(Sha256::digest(serde_json::to_vec(&(manifest.schema_version,
-        &manifest.repository_id, &manifest.workspace_id, &manifest.scopes, &manifest.entries))?));
-    Ok(manifest)
-}
-
-pub fn dispatch_manifest(assignment: &Assignment, amendment: Option<&AttemptAmendment>)
-    -> StoreResult<SourceManifest>
-{
-    bound_manifest(assignment, amendment, false)
-}
-
-/// Diagnostic handles can supply advisory coordinates, never write authority.
-pub(crate) fn intent_manifest(assignment: &Assignment, amendment: Option<&AttemptAmendment>)
-    -> StoreResult<SourceManifest>
-{
-    bound_manifest(assignment, amendment, assignment.write_scope.is_empty() && amendment.is_none())
-}
-
-fn bound_manifest(assignment: &Assignment, amendment: Option<&AttemptAmendment>, diagnostic: bool)
-    -> StoreResult<SourceManifest>
-{
-    let manifest = if let Some(amendment) = amendment {
-        amendment.source_manifest.clone().ok_or_else(||
-            StoreError::InvalidTaskCapsule("correction attempt has no host source baseline; create a replacement assignment".into()))?
-    } else {
-        let capsule: crate::TaskCapsuleV1 = serde_json::from_str(assignment.task_capsule.as_deref()
-            .ok_or_else(|| StoreError::InvalidTaskCapsule("writable dispatch requires its immutable source capsule".into()))?)?;
-        let manifest = capsule.source_manifest.ok_or_else(||
-            StoreError::InvalidTaskCapsule("historical dispatch has no source manifest; create a replacement typed assignment".into()))?;
-        if capsule.assignment_id != assignment.assignment_id || capsule.workspace_manifest_hash != manifest.sha256
-            || capsule.source_manifest_error.is_some() {
-            return Err(StoreError::InvalidTaskCapsule("dispatch capsule identity mismatch".into()));
-        }
-        manifest
-    };
-    manifest.verify()?;
-    if manifest.repository_id != assignment.repository_id || manifest.workspace_id != assignment.workspace_id
-        || (!diagnostic && manifest.scopes != assignment.write_scope)
-    {
-        return Err(StoreError::InvalidTaskCapsule("dispatch source manifest is not bound to this assignment".into()));
-    }
-    Ok(manifest)
 }
 
 /// Canonicalize absolute patch endpoints, including absent files, without lexical

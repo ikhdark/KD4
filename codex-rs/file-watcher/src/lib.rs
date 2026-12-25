@@ -3,7 +3,9 @@
 
 mod backend;
 mod delivery;
+mod event_paths;
 mod ingress;
+mod observed_changes;
 mod paths;
 mod reconcile;
 mod registration;
@@ -28,12 +30,8 @@ use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use notify::Event;
-use notify::EventKind;
 use notify::RecommendedWatcher;
 use notify::RecursiveMode;
-use notify::event::ModifyKind;
-use notify::event::RenameMode;
 use tokio::runtime::Handle;
 use tokio::sync::mpsc;
 use tokio::sync::watch;
@@ -48,6 +46,8 @@ use ingress::RawEventAdmission;
 use ingress::RawEventIngress;
 use ingress::RawOverflowCause;
 use ingress::create_backend;
+use observed_changes::ObservedChanges;
+use observed_changes::is_mutating_event;
 
 // Keep the original crate-level target when logging from worker modules.
 const TRACE_TARGET: &str = module_path!();
@@ -644,119 +644,5 @@ fn check_registration_active(abandoned: Option<&AtomicBool>) -> notify::Result<(
 fn request_reconciliation(reconcile_tx: Option<&mpsc::Sender<()>>) {
     if let Some(tx) = reconcile_tx {
         let _ = tx.try_send(());
-    }
-}
-
-fn is_mutating_event(event: &Event) -> bool {
-    matches!(
-        event.kind,
-        EventKind::Create(_) | EventKind::Modify(_) | EventKind::Remove(_)
-    )
-}
-
-/// Returns whether the object previously at each event path may be gone. A
-/// backend watch rooted at such a path can be dropped: notify's Windows backend
-/// unwatches a watched directory once it reports that directory's removal.
-fn event_may_drop_watch_root(event: &Event) -> bool {
-    match event.kind {
-        EventKind::Remove(_) => true,
-        EventKind::Modify(ModifyKind::Name(mode)) => mode != RenameMode::To,
-        _ => false,
-    }
-}
-
-/// Backend observations reconciled in one pass.
-#[derive(Default)]
-struct ObservedChanges {
-    /// Changed paths reported by the backend.
-    paths: Vec<PathBuf>,
-    /// Windows directory metadata reports from a shared ancestor watch must
-    /// not broaden a stable directory-rooted subscription to its own metadata.
-    root_metadata_paths: HashSet<PathBuf>,
-    structural_paths: HashSet<PathBuf>,
-    /// Paths whose previous object was removed or renamed away, or that a
-    /// backend error named; a backend watch rooted there may be gone.
-    lost_watch_roots: Vec<PathBuf>,
-    /// Whether changes were lost, so every watch is re-resolved and every
-    /// subscriber must rescan instead of relying on `paths`.
-    rescan_required: bool,
-    /// Whether loss could have hidden a native registration failure.
-    #[cfg(windows)]
-    rearm_all: bool,
-    /// Registration IDs that lost events, with true when the native watch
-    /// also stopped delivering. A successful rearm still needs a refresh.
-    #[cfg(windows)]
-    native_loss: HashMap<u64, bool>,
-}
-
-impl ObservedChanges {
-    fn record(&mut self, raw_event: notify::Result<Event>) {
-        match raw_event {
-            Ok(event) => {
-                #[cfg(windows)]
-                if event.need_rescan() {
-                    if let Some(id) = event.attrs.user_data() {
-                        self.native_loss.entry(id).or_insert(false);
-                    } else {
-                        self.rescan_required = true;
-                        self.rearm_all = true;
-                    }
-                    return;
-                }
-                if !is_mutating_event(&event) || event.paths.is_empty() {
-                    return;
-                }
-                if event_may_drop_watch_root(&event) {
-                    self.lost_watch_roots.extend(event.paths.iter().cloned());
-                }
-                if self.rescan_required {
-                    return;
-                }
-                if cfg!(windows) && event.kind == EventKind::Modify(ModifyKind::Any) {
-                    self.root_metadata_paths.extend(event.paths.iter().cloned());
-                } else {
-                    self.structural_paths.extend(event.paths.iter().cloned());
-                }
-                self.paths.extend(event.paths);
-            }
-            Err(err) => {
-                warn!("file watcher error requiring rescan: {err}");
-                #[cfg(windows)]
-                {
-                    // A pathless decoder error reports incomplete details,
-                    // not a stopped watch. A separate error with the same
-                    // ID reports failed rearm, even in a later batch.
-                    let failed = !err.paths.is_empty()
-                        || !matches!(&err.kind, notify::ErrorKind::Io(error)
-                            if error.kind() == std::io::ErrorKind::InvalidData);
-                    if let Some(id) = err.user_data() {
-                        *self.native_loss.entry(id).or_default() |= failed;
-                        return;
-                    }
-                    if err.paths.is_empty() && failed {
-                        self.rearm_all = true;
-                    }
-                }
-                self.lost_watch_roots.extend(err.paths);
-                self.rescan_required = true;
-            }
-        }
-    }
-
-    fn is_empty(&self) -> bool {
-        #[cfg(windows)]
-        if !self.native_loss.is_empty() {
-            return false;
-        }
-        self.paths.is_empty() && self.lost_watch_roots.is_empty() && !self.rescan_required
-    }
-
-    fn normalize(&mut self) {
-        self.root_metadata_paths
-            .retain(|path| !self.structural_paths.contains(path));
-        self.paths.sort_unstable();
-        self.paths.dedup();
-        self.lost_watch_roots.sort_unstable();
-        self.lost_watch_roots.dedup();
     }
 }

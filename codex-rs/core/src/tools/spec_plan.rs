@@ -1,37 +1,27 @@
+//! The order in which the tool router is planned.
+
 mod code_mode;
 mod collaboration;
+mod inventory;
+mod namespaces;
 mod sources;
+mod tool_search;
+mod worker_exposure;
 
-use std::collections::HashMap;
-use crate::agent::task_capabilities::TypedToolClass;
 use crate::session::step_context::StepContext;
-use crate::session::turn_context::TurnContext;
-use crate::tools::exposure::AgentSurfaceStage;
 use crate::tools::exposure::ToolExposureIdentity;
-use crate::tools::handlers::CodeModeWaitHandler;
-use crate::tools::handlers::McpHandler;
 use crate::tools::handlers::ToolSearchHandler;
 use crate::tools::handlers::ToolSearchHandlerCache;
 use codex_tools::builtin_specs::WaitAgentTimeoutOptions;
-use crate::tools::registry::CoreToolRuntime;
-use crate::tools::registry::RegisteredTool;
 use crate::tools::registry::ToolExposure;
 use crate::tools::registry::ToolRegistry;
 use crate::tools::router::ToolRouter;
 use crate::tools::router::ToolRouterParams;
-use codex_context_fragments::ModelContextBudget;
-use codex_login::AuthManager;
 use codex_mcp::ToolInfo;
 use codex_protocol::dynamic_tools::DynamicToolSpec;
-use codex_protocol::openai_models::InputModality;
-use codex_protocol::protocol::SessionSource;
 use codex_tools::ToolCall as ExtensionToolCall;
 use codex_tools::ToolExecutor;
-use codex_tools::ToolName;
 use codex_tools::ToolSpec;
-use codex_tools::default_namespace_description;
-use std::collections::BTreeMap;
-use std::collections::HashSet;
 use std::sync::Arc;
 use tracing::instrument;
 use tracing::warn;
@@ -40,98 +30,23 @@ use code_mode::prepend_code_mode_executors;
 use collaboration::wait_agent_timeout_options;
 use sources::add_tool_sources;
 pub(crate) use sources::shell_approval_surface;
+pub(crate) use namespaces::apply_fair_description_budget;
+pub(crate) use tool_search::search_tool_enabled;
+pub(crate) use tool_search::tool_search_cache_context;
+pub(super) use inventory::REJECTED_TOOL_WARNING_PREFIX;
+pub(super) use tool_search::registered_search_sources;
+use inventory::PlannedTools;
+use inventory::reserve_generated_control_names;
+use inventory::retain_unique_planned_tool_names;
+use namespaces::apply_namespace_description_budget;
+use namespaces::merge_into_namespaces;
+use namespaces::quarantine_conflicting_namespaces;
+use tool_search::append_tool_search_executor;
+use tool_search::promote_deferred_tools;
+use worker_exposure::restrict_worker_tool_exposure;
 
-const IMAGE_GEN_NAMESPACE: &str = "image_gen";
-const IMAGEGEN_TOOL_NAME: &str = "imagegen";
-pub(super) const REJECTED_TOOL_WARNING_PREFIX: &str = "Tool registration rejected (not callable): ";
-
-#[derive(Default)]
-struct PlannedTools {
-    runtimes: Vec<RegisteredTool>,
-    warnings: Vec<String>,
-}
-
-impl PlannedTools {
-    fn reject_tool(&mut self, name: &ToolName, error: &dyn std::fmt::Display) {
-        warn!(%name, %error, "tool registration rejected");
-        // Diagnostic metadata only: never register a permissive replacement.
-        let count = self
-            .warnings
-            .iter()
-            .filter(|warning| warning.starts_with(REJECTED_TOOL_WARNING_PREFIX))
-            .count();
-        if count > 16 {
-            return;
-        }
-        let warning = if count == 16 {
-            format!(
-                "{REJECTED_TOOL_WARNING_PREFIX}additional rejected tools omitted; see host logs."
-            )
-        } else {
-            let bounded = |text: String, limit| {
-                if text.len() <= limit {
-                    text
-                } else {
-                    format!("{}…", &text[..text.floor_char_boundary(limit)])
-                }
-            };
-            format!(
-                "{REJECTED_TOOL_WARNING_PREFIX}{}: {}. Repair the installed contract; repeated discovery will not make it callable.",
-                bounded(name.to_string(), 256),
-                bounded(error.to_string(), 384)
-            )
-        };
-        self.warnings.push(warning);
-    }
-
-    fn add_with_authorization_class<T>(&mut self, handler: T, class: TypedToolClass)
-    where
-        T: CoreToolRuntime + 'static,
-    {
-        self.runtimes
-            .push(RegisteredTool::new(Arc::new(handler), class));
-    }
-
-    fn add_arc_with_exposure_and_authorization_class(
-        &mut self,
-        runtime: Arc<dyn CoreToolRuntime>,
-        exposure: ToolExposure,
-        class: TypedToolClass,
-    ) {
-        self.runtimes
-            .push(RegisteredTool::with_exposure(runtime, exposure, class));
-    }
-
-    fn add_with_exposure_and_authorization_class<T>(
-        &mut self,
-        handler: T,
-        exposure: ToolExposure,
-        class: TypedToolClass,
-    ) where
-        T: CoreToolRuntime + 'static,
-    {
-        self.runtimes.push(RegisteredTool::with_exposure(
-            Arc::new(handler),
-            exposure,
-            class,
-        ));
-    }
-
-    fn add_mcp_runtime(&mut self, handler: McpHandler, exposure: ToolExposure, authority: String) {
-        self.runtimes.push(
-            RegisteredTool::with_exposure(
-                Arc::new(handler),
-                exposure,
-                TypedToolClass::DynamicExternal,
-            )
-            .with_provider_authority(authority),
-        );
-    }
-
-    fn runtimes(&self) -> &[RegisteredTool] {
-        &self.runtimes
-    }
-}
+// Child modules log under this module's path, so existing log filters keep matching.
+const LOG_TARGET: &str = module_path!();
 
 #[derive(Clone, Copy)]
 struct CoreToolPlanContext<'a> {
@@ -238,47 +153,6 @@ fn build_tool_specs_and_registry(
     Ok((specs, registry, warnings, search_sources))
 }
 
-/// Final registration determines membership and lexical order. Prefer the
-/// prepared handler's immutable metadata on both fresh and warm cache hits.
-pub(super) fn registered_search_sources(
-    registry: &ToolRegistry,
-    prepared: Option<(&ToolSearchHandler, &HashMap<ToolName, usize>)>,
-) -> String {
-    let infos = registry
-        .manifest_entries()
-        .into_iter()
-        .filter(|tool| tool.exposure() == ToolExposure::Deferred)
-        .filter_map(|tool| {
-            let info = prepared
-                .and_then(|(handler, indexes)| {
-                    indexes.get(tool.tool_name()).map(|index| &handler.search_infos()[*index])
-                })
-                .or_else(|| tool.search_info_ref())?;
-            Some((info, tool.authorization_class().native_capability_group()))
-        });
-    crate::tools::handlers::tool_search_spec::render_tool_search_sources(infos)
-}
-
-fn promote_deferred_tools(turn_context: &TurnContext, planned_tools: &mut PlannedTools) {
-    let search_enabled = search_tool_enabled(turn_context);
-    for runtime in &mut planned_tools.runtimes {
-        if runtime.exposure() != ToolExposure::Deferred {
-            continue;
-        }
-        if !search_enabled {
-            runtime.set_exposure(ToolExposure::Direct);
-        } else if runtime.search_info_ref().is_none() {
-            let warning = format!(
-                "Tool `{}` was promoted to direct exposure because its deferred runtime has no search metadata.",
-                runtime.tool_name()
-            );
-            warn!("{warning}");
-            planned_tools.warnings.push(warning);
-            runtime.set_exposure(ToolExposure::Direct);
-        }
-    }
-}
-
 #[instrument(level = "trace", skip_all)]
 fn build_model_visible_specs_and_registry(
     mut planned_tools: PlannedTools,
@@ -298,354 +172,4 @@ fn build_model_visible_specs_and_registry(
     let model_visible_specs = merge_into_namespaces(specs);
 
     (model_visible_specs, registry, warnings)
-}
-
-fn retain_unique_tool_name(
-    seen_tool_names: &mut HashSet<ToolName>,
-    tool_name: ToolName,
-    warnings: &mut Vec<String>,
-) -> bool {
-    if seen_tool_names.insert(tool_name.clone()) {
-        return true;
-    }
-
-    let warning = format!(
-        "Tool `{tool_name}` was not loaded because that name is already registered. Rename or disable the conflicting tool."
-    );
-    warn!("{warning}");
-    warnings.push(warning);
-    false
-}
-
-fn retain_unique_planned_tool_names(planned_tools: &mut PlannedTools) {
-    let PlannedTools {
-        runtimes,
-        warnings,
-    } = planned_tools;
-    let mut seen_tool_names = HashSet::new();
-    runtimes.retain(|runtime| {
-        retain_unique_tool_name(&mut seen_tool_names, runtime.tool_name().clone(), warnings)
-    });
-}
-
-fn reserve_generated_control_names(turn_context: &TurnContext, planned_tools: &mut PlannedTools) {
-    let mut reserved = HashSet::from([
-        ToolName::plain(codex_code_mode::PUBLIC_TOOL_NAME),
-        CodeModeWaitHandler.tool_name(),
-    ]);
-    // Resolve code-mode collisions first: a displaced deferred tool must not
-    // cause tool search to capture a contract absent from the final registry.
-    let has_searchable_tools = planned_tools.runtimes.iter().any(|tool| {
-        !reserved.contains(tool.tool_name())
-            && tool.exposure() == ToolExposure::Deferred
-            && tool.search_info_ref().is_some()
-    });
-    if search_tool_enabled(turn_context) && has_searchable_tools {
-        reserved.insert(ToolName::plain(codex_tools::TOOL_SEARCH_TOOL_NAME));
-    }
-    let PlannedTools {
-        runtimes, warnings, ..
-    } = planned_tools;
-    runtimes.retain(|tool| {
-        retain_unique_tool_name(&mut reserved, tool.tool_name().clone(), warnings)
-    });
-}
-
-fn apply_namespace_description_budget(planned_tools: &mut PlannedTools) {
-    let mut namespace_order = Vec::new();
-    let mut descriptions = BTreeMap::<String, String>::new();
-    for spec in planned_tools
-        .runtimes
-        .iter()
-        .map(RegisteredTool::spec)
-    {
-        let ToolSpec::Namespace(namespace) = spec else {
-            continue;
-        };
-        if !descriptions.contains_key(&namespace.name) {
-            namespace_order.push(namespace.name.clone());
-            descriptions.insert(namespace.name.clone(), namespace.description.clone());
-        } else if descriptions
-            .get(&namespace.name)
-            .is_some_and(|description| description.trim().is_empty())
-            && !namespace.description.trim().is_empty()
-        {
-            descriptions.insert(namespace.name.clone(), namespace.description.clone());
-        }
-    }
-
-    for namespace_name in &namespace_order {
-        let Some(description) = descriptions.get_mut(namespace_name) else {
-            unreachable!("collected namespace description");
-        };
-        if description.trim().is_empty() {
-            *description = default_namespace_description(namespace_name);
-        }
-    }
-    // Keep the authoritative guidance intact for lazy discovery and resolution.
-    // Only the final model-visible projection applies the shared byte budget.
-
-    for runtime in &mut planned_tools.runtimes {
-        if let ToolSpec::Namespace(namespace) = runtime.spec()
-            && let Some(description) = descriptions.get(&namespace.name)
-            && &namespace.description != description
-            && let ToolSpec::Namespace(namespace) = runtime.spec_mut()
-        {
-            namespace.description.clone_from(description);
-        }
-    }
-}
-
-pub(crate) fn apply_fair_description_budget(descriptions: &mut [String]) {
-    if descriptions.is_empty() {
-        return;
-    }
-    let mut budget = ModelContextBudget::default();
-    let mut lengths = descriptions.iter().map(String::len).collect::<Vec<_>>();
-    lengths.sort_unstable();
-    let mut remaining_bytes = budget.remaining_bytes();
-    let mut remaining_items = lengths.len();
-    let mut per_item_cap = usize::MAX;
-    for length in lengths {
-        let fair_share = remaining_bytes / remaining_items;
-        if length > fair_share {
-            per_item_cap = fair_share;
-            break;
-        }
-        remaining_bytes -= length;
-        remaining_items -= 1;
-    }
-
-    for description in descriptions {
-        *description = budget
-            .take_up_to(description, per_item_cap)
-            .unwrap_or_default()
-            .into_owned();
-    }
-}
-
-pub(crate) fn search_tool_enabled(turn_context: &TurnContext) -> bool {
-    turn_context.model_info.supports_search_tool
-}
-
-pub(crate) fn active_collaboration_namespace(
-    turn_context: &TurnContext,
-    agent_surface_stage: AgentSurfaceStage,
-) -> Option<&str> {
-    if agent_surface_stage == AgentSurfaceStage::Prohibited {
-        return None;
-    }
-    turn_context.config.multi_agent_v2.tool_namespace.as_deref()
-}
-
-fn standalone_image_generation_model_visible(turn_context: &TurnContext) -> bool {
-    turn_context
-        .auth_manager
-        .as_deref()
-        .is_some_and(AuthManager::has_auth)
-        && turn_context
-            .model_info
-            .input_modalities
-            .contains(&InputModality::Image)
-}
-
-/// The request manifest and the nested catalog need both hashes of every tool, and
-/// each one serializes that tool's whole contract: the slowest step of a router build.
-fn warm_tool_contract_hashes(executors: &[RegisteredTool]) {
-    let threads = std::thread::available_parallelism().map_or(1, usize::from).min(8);
-    std::thread::scope(|scope| {
-        for chunk in executors.chunks(executors.len().div_ceil(threads).max(1)) {
-            scope.spawn(move || {
-                for executor in chunk {
-                    executor.effective_contract_revision();
-                    executor.canonical_spec_sha256();
-                }
-            });
-        }
-    });
-}
-
-#[instrument(level = "trace", skip_all, fields(tool_spec_count = specs.len()))]
-fn merge_into_namespaces(specs: Vec<ToolSpec>) -> Vec<ToolSpec> {
-    let conflicts = conflicting_namespace_metadata(specs.iter());
-    let mut merged_specs = Vec::with_capacity(specs.len());
-    let mut namespace_indices = BTreeMap::<String, usize>::new();
-    for spec in specs {
-        match spec {
-            ToolSpec::Namespace(mut namespace) => {
-                if conflicts.contains(&namespace.name) {
-                    continue;
-                }
-                if let Some(index) = namespace_indices.get(&namespace.name).copied() {
-                    let ToolSpec::Namespace(existing_namespace) = &mut merged_specs[index] else {
-                        unreachable!("namespace index must point to a namespace spec");
-                    };
-                    if existing_namespace.description.trim().is_empty()
-                        && !namespace.description.trim().is_empty()
-                    {
-                        existing_namespace.description = namespace.description;
-                    }
-                    existing_namespace.tools.append(&mut namespace.tools);
-                    continue;
-                }
-
-                namespace_indices.insert(namespace.name.clone(), merged_specs.len());
-                merged_specs.push(ToolSpec::Namespace(namespace));
-            }
-            spec => merged_specs.push(spec),
-        }
-    }
-
-    for spec in &mut merged_specs {
-        let ToolSpec::Namespace(namespace) = spec else {
-            continue;
-        };
-
-        namespace.sort_tools_by_name();
-
-        if namespace.description.trim().is_empty() {
-            namespace.description = default_namespace_description(&namespace.name);
-        }
-    }
-
-    let namespace_indices = merged_specs
-        .iter()
-        .enumerate()
-        .filter_map(|(index, spec)| matches!(spec, ToolSpec::Namespace(_)).then_some(index))
-        .collect::<Vec<_>>();
-    let mut descriptions = namespace_indices
-        .iter()
-        .map(|&index| match &merged_specs[index] {
-            ToolSpec::Namespace(namespace) => namespace.description.clone(),
-            _ => unreachable!("collected namespace index"),
-        })
-        .collect::<Vec<_>>();
-    apply_fair_description_budget(&mut descriptions);
-    for (index, description) in namespace_indices.into_iter().zip(descriptions) {
-        let ToolSpec::Namespace(namespace) = &mut merged_specs[index] else {
-            unreachable!("collected namespace index");
-        };
-        namespace.description = description;
-    }
-
-    merged_specs
-}
-
-fn quarantine_conflicting_namespaces(planned: &mut PlannedTools) {
-    let conflicts =
-        conflicting_namespace_metadata(planned.runtimes.iter().map(RegisteredTool::spec));
-    for name in &conflicts {
-        planned.warnings.push(format!(
-            "Namespace `{name}` was not loaded: conflicting descriptions."
-        ));
-    }
-    let allowed =
-        |spec: &ToolSpec| !matches!(spec, ToolSpec::Namespace(ns) if conflicts.contains(&ns.name));
-    planned.runtimes.retain(|runtime| allowed(runtime.spec()));
-}
-
-fn conflicting_namespace_metadata<'a>(
-    specs: impl IntoIterator<Item = &'a ToolSpec>,
-) -> std::collections::BTreeSet<String> {
-    let mut descriptions = BTreeMap::<&str, &str>::new();
-    let mut conflicts = std::collections::BTreeSet::new();
-    for spec in specs {
-        if let ToolSpec::Namespace(namespace) = spec {
-            let description = namespace.description.as_str();
-            if description.trim().is_empty() {
-                continue;
-            }
-            if descriptions
-                .insert(&namespace.name, description)
-                .is_some_and(|previous| previous != description)
-            {
-                conflicts.insert(namespace.name.clone());
-            }
-        }
-    }
-    conflicts
-}
-
-fn restrict_worker_tool_exposure(
-    turn_context: &TurnContext,
-    runtimes: &mut [RegisteredTool],
-    patch_exposed: bool,
-) {
-    if !matches!(turn_context.session_source, SessionSource::SubAgent(_)) {
-        return;
-    }
-    // Narrow advertisement only. Keep the registered runtime so stale direct
-    // calls still reach assignment authorization, including terminal blockers.
-    for tool in runtimes {
-        let available = tool.authorization_class().available_to_subagents()
-            && !matches!(tool.tool_name().name.as_str(), "spawn_agent" | "followup_task" | "set_agent_gate")
-            && (tool.authorization_class() != TypedToolClass::StructuredEdit
-                || tool.tool_name().name == "apply_patch");
-        if !available {
-            tool.set_exposure(ToolExposure::Hidden);
-        } else if !patch_exposed && tool.tool_name().name == "apply_patch" {
-            // A worker that authorization always refuses for apply_patch does not
-            // advertise it; the runtime stays registered for the typed refusal.
-            tool.set_exposure(ToolExposure::Hidden);
-        }
-    }
-}
-
-#[instrument(level = "trace", skip_all)]
-fn append_tool_search_executor(
-    context: &CoreToolPlanContext<'_>,
-    planned_tools: &mut PlannedTools,
-) -> Option<(Arc<ToolSearchHandler>, HashMap<ToolName, usize>)> {
-    let turn_context = context.step_context.turn.as_ref();
-    if !search_tool_enabled(turn_context) {
-        return None;
-    }
-
-    let (names, search_infos): (Vec<_>, Vec<_>) = planned_tools
-        .runtimes()
-        .iter()
-        .filter(|executor| executor.exposure() == ToolExposure::Deferred)
-        .filter_map(|tool| Some((tool.tool_name().clone(), tool.search_info()?)))
-        .unzip();
-    if search_infos.is_empty() {
-        return None;
-    }
-
-    let cache_context = tool_search_cache_context(context.step_context, context.exposure_identity);
-    let handler = context
-        .tool_search_handler_cache
-        .get_or_build(search_infos, cache_context);
-    planned_tools.runtimes.insert(
-        0,
-        RegisteredTool::new(handler.clone(), TypedToolClass::ReadSearch),
-    );
-    Some((
-        handler,
-        names
-            .into_iter()
-            .enumerate()
-            .map(|(index, name)| (name, index))
-            .collect(),
-    ))
-}
-
-/// Inventory equality does not prove discovery completeness or access scope.
-pub(crate) fn tool_search_cache_context(
-    step_context: &StepContext,
-    exposure_identity: &ToolExposureIdentity,
-) -> serde_json::Value {
-    let turn_context = step_context.turn.as_ref();
-    serde_json::json!({
-        "enumeration_complete": step_context.mcp_discovery_complete(),
-        "mcp_generation": step_context.mcp.generation(),
-        "exposure": exposure_identity,
-        "permissions": turn_context.permission_profile,
-        "approval": turn_context.approval_policy.value(),
-        "environment_generation": step_context.environments.generation,
-        "local_cwd": step_context.environments.cwd(),
-        "local_ready": step_context.environments.primary().is_some(),
-        "roots": step_context.selected_capability_roots.iter()
-            .map(codex_exec_server::ResolvedSelectedCapabilityRoot::selected_root)
-            .collect::<Vec<_>>(),
-    })
 }

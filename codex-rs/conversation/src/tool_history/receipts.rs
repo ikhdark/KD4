@@ -1,5 +1,8 @@
 //! Render bounded receipts and authenticate recorded tool and tool-search outputs.
 
+mod delivery;
+mod tool_search;
+
 use std::sync::Arc;
 
 use codex_protocol::models::ResponseItem;
@@ -21,53 +24,16 @@ use super::default_true;
 use super::is_sha256_hex;
 use super::sha256;
 use super::textual_output_identity;
-
-pub const UNAVAILABLE_MODEL_PROJECTION: &str =
-    "Tool execution completed, but its full result could not be preserved for model delivery.";
-pub const MODEL_DELIVERY_UNAVAILABLE_PREFIX: &str = "<tool_result_delivery_unavailable>";
-
-pub fn is_model_delivery_unavailable_receipt(item: &ResponseItem, call_id: &str) -> bool {
-    let ResponseItem::Message { role, content, .. } = item else {
-        return false;
-    };
-    let [codex_protocol::models::ContentItem::InputText { text }] = content.as_slice() else {
-        return false;
-    };
-    role == "developer"
-        && text
-            .strip_prefix(MODEL_DELIVERY_UNAVAILABLE_PREFIX)
-            .and_then(|json| serde_json::from_str::<serde_json::Value>(json).ok())
-            .is_some_and(|value| value["version"] == 1 && value["call_id"] == call_id)
-}
-
-/// Pairing repairs provider ordering; it does not attest model delivery.
-/// Only an immediately adjacent host receipt can qualify a matching result.
-pub fn is_unavailable_tool_result(item: &ResponseItem, next: Option<&ResponseItem>) -> bool {
-    let call_id = match item {
-        ResponseItem::FunctionCallOutput { call_id, output, .. }
-        | ResponseItem::CustomToolCallOutput { call_id, output, .. } => {
-            if output.body.to_text().is_some_and(|text| text == UNAVAILABLE_MODEL_PROJECTION) {
-                return true;
-            }
-            call_id
-        }
-        ResponseItem::ToolSearchOutput { call_id: Some(call_id), execution, status, .. }
-            if execution == codex_tools::CodeModeToolSearchStatus::EXECUTION =>
-        {
-            if status != codex_tools::CodeModeToolSearchStatus::Completed.as_str() {
-                return true;
-            }
-            call_id
-        }
-        _ => return false,
-    };
-    crate::tool_occurrence::is_missing_result(item)
-        || next.is_some_and(|next| is_model_delivery_unavailable_receipt(next, call_id))
-}
+pub use delivery::MODEL_DELIVERY_UNAVAILABLE_PREFIX;
+pub use delivery::UNAVAILABLE_MODEL_PROJECTION;
+pub use delivery::is_model_delivery_unavailable_receipt;
+pub use delivery::is_unavailable_tool_result;
+pub use tool_search::TOOL_SEARCH_RECEIPT_VERSION;
+pub use tool_search::ToolSearchReceiptV1;
+pub use tool_search::tool_search_receipt_id;
 
 const RECEIPT_VERSION: u8 = 2;
 const LEGACY_RECEIPT_VERSION: u8 = 1;
-pub const TOOL_SEARCH_RECEIPT_VERSION: u8 = 3;
 const RECEIPT_MAX_TOKENS: usize = 256;
 const RECEIPT_DIGEST_TARGET_TOKENS: usize = 96;
 
@@ -160,60 +126,6 @@ impl ToolHistoryReceipt {
                     && receipt.retrieval.tool == "read_tool_output"
             }
         }
-    }
-}
-
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-pub struct ToolSearchReceiptV1 {
-    pub version: u8,
-    pub receipt_id: String,
-    pub call_id: String,
-    pub status: String,
-    pub execution: String,
-    pub arguments: serde_json::Value,
-    pub result_set_sha256: String,
-    pub result_count: usize,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub callable_count: Option<usize>,
-    pub omitted_result_count: Option<usize>,
-    pub complete: bool,
-    pub ordered_tool_identities: Vec<String>,
-    pub omitted_identity_count: usize,
-}
-
-impl ToolSearchReceiptV1 {
-    pub fn is_valid(&self, call_id: &str, status: &str, execution: &str) -> bool {
-        ((self.version == 2 && self.callable_count.is_none())
-            || (self.version == TOOL_SEARCH_RECEIPT_VERSION && self.callable_count.is_some()))
-            && self.call_id == call_id
-            && self.status == status
-            && self.execution == execution
-            && is_sha256_hex(&self.result_set_sha256)
-            && self.receipt_id
-                == tool_search_receipt_id(
-                    call_id,
-                    status,
-                    execution,
-                    &self.arguments,
-                    &self.result_set_sha256,
-                    self.result_count,
-                    self.callable_count,
-                    self.omitted_result_count,
-                    self.complete,
-                    self.omitted_identity_count,
-                    &self.ordered_tool_identities,
-                )
-            && self
-                .ordered_tool_identities
-                .len()
-                .checked_add(self.omitted_identity_count)
-                .is_some_and(|count| match self.callable_count {
-                    Some(expected) => count == expected,
-                    None => count <= self.result_count,
-                })
-            && (!self.complete
-                || (status == codex_tools::CodeModeToolSearchStatus::Completed.as_str()
-                    && self.omitted_result_count.unwrap_or(0) == 0))
     }
 }
 
@@ -660,47 +572,4 @@ fn receipt_id_for(
             .as_bytes()
         ))[..16]
     )
-}
-
-#[allow(clippy::too_many_arguments)]
-#[expect(
-    clippy::expect_used,
-    reason = "receipt identity serializes only strings, integers, booleans and JSON values into an infallible Vec sink; a fallback hash would alias distinct receipts"
-)]
-pub fn tool_search_receipt_id(
-    call_id: &str,
-    status: &str,
-    execution: &str,
-    arguments: &serde_json::Value,
-    result_set_sha256: &str,
-    result_count: usize,
-    callable_count: Option<usize>,
-    omitted_result_count: Option<usize>,
-    complete: bool,
-    omitted_identity_count: usize,
-    ordered_tool_identities: &[String],
-) -> String {
-    // Versioned positional encoding avoids cloning the argument object and
-    // every identity into a temporary JSON map on each bounded-prefix trial.
-    let semantic_identity = serde_json::to_vec(&(
-        call_id,
-        status,
-        execution,
-        arguments,
-        result_set_sha256,
-        result_count,
-        omitted_result_count,
-        complete,
-        omitted_identity_count,
-        ordered_tool_identities,
-    ))
-    .expect("tool search receipt fields serialize");
-    match callable_count {
-        None => format!("tsr2-{}", &sha256(&semantic_identity)[..16]),
-        Some(count) => {
-            let mut bytes = semantic_identity;
-            bytes.extend_from_slice(format!(":callables:{count}").as_bytes());
-            format!("tsr3-{}", &sha256(&bytes)[..16])
-        }
-    }
 }

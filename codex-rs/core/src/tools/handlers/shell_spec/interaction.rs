@@ -9,9 +9,9 @@ use crate::unified_exec::ProcessEventFilter;
 
 use super::DO_NOT_RESTART;
 use super::bounded_integer;
-use super::output::process_event_output_schema;
-use super::output::process_output_cursor_schema;
-use super::output::process_status_output_schema;
+use crate::tools::handlers::shell_spec::observation_output::process_event_output_schema;
+use crate::tools::handlers::shell_spec::observation_output::process_output_cursor_schema;
+use crate::tools::handlers::shell_spec::observation_output::process_status_output_schema;
 use super::output::unified_exec_output_schema;
 use super::quiet_on_success_schema;
 

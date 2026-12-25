@@ -1,12 +1,19 @@
 //! Nonterminal evidence uses the task store, not ancestor progress mail or a
 //! worker-private artifact. Reads retain the existing team boundary.
 
-use std::collections::BTreeMap;
+mod grouping;
+mod status_reconstruction;
 
 use super::*;
 use crate::agent::control::completion::Acceptance;
 use codex_agent_task_store::AgentPartialResult;
 use codex_agent_task_store::PartialResultDraft;
+use grouping::group;
+use grouping::group_spec;
+use status_reconstruction::ReconstructedStatuses;
+use status_reconstruction::may_contain_status_publication;
+use status_reconstruction::reconstruct_statuses;
+use status_reconstruction::status_recovery_error;
 
 const PUBLISH_TOOL: &str = "publish_agent_partial_result";
 const GET_TOOL: &str = "get_agent_partial_result";
@@ -26,20 +33,6 @@ define_handler!(
 define_handler!(GetAgentPartialResultHandler, GET_TOOL, get_spec, get, true);
 define_handler!(GroupAgentFindingsHandler, GROUP_TOOL, group_spec, group, true);
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct FindingReportRef {
-    assignment_id: AssignmentId,
-    attempt_id: AttemptId,
-    version: u32,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct GroupArgs {
-    results: Vec<FindingReportRef>,
-}
-
 // A valid canonical artifact is not proof the parent acquired these
 // reports. Check the direct spill threshold as well as the history policy.
 async fn reports_fit(output: &(dyn ToolOutput + Sync), invocation: &ToolInvocation) -> bool {
@@ -53,120 +46,6 @@ async fn reports_fit(output: &(dyn ToolOutput + Sync), invocation: &ToolInvocati
         return false;
     }
     crate::tools::context::ensure_exact_model_delivery(output, invocation).is_ok()
-}
-
-async fn group(invocation: ToolInvocation) -> Result<Box<dyn ToolOutput>, FunctionCallError> {
-    let ToolPayload::Function { ref arguments } = invocation.payload else {
-        return Err(FunctionCallError::RespondToModel(format!(
-            "{GROUP_TOOL} requires function arguments"
-        )));
-    };
-    let args: GroupArgs = parse_arguments(arguments)?;
-    if args.results.is_empty() {
-        return Err(FunctionCallError::RespondToModel("finding report selection cannot be empty".into()));
-    }
-    let coordinator = invocation.session.services.agent_control.task_coordinator();
-    let store = coordinator.store().ok_or_else(||
-        FunctionCallError::RespondToModel("finding report store unavailable".into()))?;
-    let mut seen = BTreeSet::new();
-    let mut reports = Vec::new();
-    for reference in args.results {
-        if !seen.insert((reference.assignment_id, reference.attempt_id, reference.version)) {
-            return Err(FunctionCallError::RespondToModel("duplicate report reference; no occurrence counts were combined".into()));
-        }
-        let task = load_authorized_task(coordinator, &invocation.step_context.turn,
-            reference.assignment_id, 0, GROUP_TOOL).await?;
-        let result = store.get_agent_partial_result(task.assignment.root_session_id,
-            reference.assignment_id, Some(reference.attempt_id), Some(reference.version)).await
-            .map_err(|error| task_store_error(GROUP_TOOL, error))?
-            .ok_or_else(|| FunctionCallError::RespondToModel("selected immutable finding report is unavailable; selection was not silently omitted".into()))?;
-        reports.push(result);
-    }
-    // Equality is deliberately conservative. Similar prose, common paths, or a
-    // common defect alone are never a causal-equivalence proof. Different source
-    // hashes, locations, report evidence or limitations keep separate groups and
-    // verification obligations, even when the finding's own fields match.
-    // Serialize shared report context once, not once per finding. Keys borrow
-    // these immutable contexts and findings; original reports remain untouched.
-    let report_contexts = reports.iter().map(|report| {
-        serde_json::to_string(&(
-            &report.repository_id, &report.workspace_id, &report.result.sources,
-            &report.result.evidence, &report.result.limitations,
-        ))
-    }).collect::<Result<Vec<_>, _>>()
-        .map_err(|error| FunctionCallError::RespondToModel(error.to_string()))?;
-    let mut exact = std::collections::BTreeMap::new();
-    let mut candidates = std::collections::BTreeMap::<String, Vec<usize>>::new();
-    let mut groups = Vec::<JsonValue>::new();
-    for (report_index, report) in reports.iter().enumerate() {
-        for (finding_index, finding) in report.result.findings.iter().enumerate() {
-            let key = (
-                &report_contexts[report_index],
-                &finding.defect, &finding.trigger, &finding.remedy,
-                &finding.locations, &finding.evidence,
-            );
-            let index = if let Some(index) = exact.get(&key) { *index } else {
-                let index = groups.len();
-                exact.insert(key, index);
-                groups.push(json!({"kind":"exact_report_equivalence", "members":[], "reported_occurrence_count":0_u64}));
-                let candidate = serde_json::to_string(&(&finding.defect, &finding.trigger, &finding.remedy))
-                    .map_err(|error| FunctionCallError::RespondToModel(error.to_string()))?;
-                candidates.entry(candidate).or_default().push(index);
-                index
-            };
-            let count = groups[index]["reported_occurrence_count"].as_u64().unwrap_or(0)
-                .checked_add(finding.occurrence_count).ok_or_else(||
-                    FunctionCallError::RespondToModel("reported occurrence count overflow; original reports remain retained".into()))?;
-            groups[index]["reported_occurrence_count"] = json!(count);
-            groups[index]["members"].as_array_mut().ok_or_else(||
-                FunctionCallError::RespondToModel("invalid finding group".into()))?
-                .push(json!({"report_index":report_index, "finding_index":finding_index, "original_id":finding.id}));
-        }
-    }
-    let verification_candidates = candidates.into_values().filter(|indices| indices.len() > 1)
-        .map(|indices| json!({"groups":indices, "reason":"matching defect/trigger/remedy but distinct locations, repository/workspace, source identities, evidence or limitations; verify every occurrence separately"}))
-        .collect::<Vec<_>>();
-    let output = codex_tools::JsonToolOutput::new(json!({
-        "reports":reports, "groups":groups, "verification_candidates":verification_candidates,
-        "acceptance":Acceptance::NotEvaluated, "discards_reports":false,
-        "count_semantics":"sum of original reported counts, not unique physical defects",
-    }));
-    // Retention is not acquisition. Leave wakes pending for reports that do not fit.
-    if !reports_fit(&output, &invocation).await {
-        return crate::tools::context::deliver_exact_or_retain(output, &invocation).await;
-    }
-    // A large nested group can be returned as a recovery pointer instead
-    // of the reports. Leave those wakes deliverable rather than acknowledging
-    // an acquisition that did not include the report bodies.
-    let reports_inline = !matches!(
-        invocation.source,
-        crate::tools::context::ToolCallSource::CodeMode { .. }
-    ) || serde_json::to_vec(output.value()).is_ok_and(|encoded| {
-        encoded.len() <= codex_code_mode::host::MAX_FRAME_BYTES / 2 - 1024 * 1024
-    });
-    if reports_inline && let Some(root) = coordinator.root_session_id() {
-        record_result_consumption(&invocation, &store, &root, &reports).await;
-    }
-    Ok(boxed_tool_output(output))
-}
-
-fn group_spec() -> ToolSpec {
-    function_spec(GROUP_TOOL,
-        "Losslessly group findings from exact immutable worker partial-result versions. \
-         Only identical defect, trigger, remedy, locations, repository/workspace, source identities/hashes, finding and report evidence, and report limitations form a group; \
-         each original report, finding ID, location, evidence and occurrence count remains in reports, indexed by group members. \
-         Counts sum reported occurrences, not unique physical defects. \
-         Matching defect/trigger/remedy with distinct evidence, locations or limitations remains a verification candidate, not permission to discard a report or skip any occurrence. \
-         Provisional claims are not independently verified by grouping. \
-         Missing, unauthorized or duplicate report selections fail the whole call instead of silently narrowing coverage. \
-         Reports without structured findings remain intact. \
-         This read-only tool does not change acceptance, receipts, gates or work obligations.",
-        object_schema([("results", JsonSchema::array(object_schema([
-            ("assignment_id", assignment_id_schema()),
-            ("attempt_id", JsonSchema::string(None)),
-            ("version", JsonSchema::integer(Some("Exact immutable partial-result version, starting at 1.".into()))),
-        ], &["assignment_id", "attempt_id", "version"]), Some("Nonempty exact immutable worker report selections; none may be omitted on failure.".into())))], &["results"]),
-    )
 }
 
 #[derive(Deserialize)]
@@ -184,105 +63,6 @@ struct GetArgs {
     version: Option<u32>,
     #[serde(default)]
     reconstruct_statuses: bool,
-}
-
-#[derive(Clone, Copy, Deserialize, Serialize)]
-#[serde(rename_all = "snake_case")]
-enum FindingStatus {
-    Pass,
-    Fail,
-    Unknown,
-}
-
-type StatusMap = BTreeMap<String, FindingStatus>;
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct StatusDelta {
-    base: u32,
-    set: StatusMap,
-    remove: Vec<String>,
-}
-
-#[derive(Serialize)]
-struct ReconstructedStatuses {
-    base_version: u32,
-    version: u32,
-    statuses: StatusMap,
-}
-
-fn valid_status_id(id: &str) -> bool {
-    matches!(id.as_bytes(), [b'F', b'0'..=b'9', b'0'..=b'9'])
-}
-
-fn valid_status_ids(statuses: &StatusMap) -> bool {
-    statuses.keys().all(|id| valid_status_id(id))
-}
-
-fn may_contain_status_publication(result: &AgentPartialResult) -> bool {
-    result.version == 2
-        && serde_json::from_str::<JsonValue>(&result.result.evidence)
-            .ok()
-            .and_then(|wire| {
-                wire.as_object().map(|fields| {
-                    (fields.contains_key("base")
-                        && fields.contains_key("set")
-                        && fields.contains_key("remove"))
-                        || fields.keys().all(|id| valid_status_id(id))
-                })
-            })
-            .unwrap_or(false)
-}
-
-fn reconstruct_statuses(
-    base: &AgentPartialResult,
-    next: &AgentPartialResult,
-) -> Result<ReconstructedStatuses, &'static str> {
-    if base.assignment_id != next.assignment_id
-        || base.attempt_id != next.attempt_id
-        || base.version != 1
-        || next.version != 2
-    {
-        return Err("expected exact versions 1 and 2 of the same attempt");
-    }
-    const INVALID_BASE: &str = "invalid base snapshot";
-    const INVALID_DELTA: &str = "invalid status delta";
-    const INVALID_FULL: &str = "invalid full snapshot";
-    let mut statuses: StatusMap =
-        serde_json::from_str(&base.result.evidence).map_err(|_| INVALID_BASE)?;
-    if !valid_status_ids(&statuses) {
-        return Err(INVALID_BASE);
-    }
-    let wire: JsonValue =
-        serde_json::from_str(&next.result.evidence).map_err(|_| "invalid status publication")?;
-    if wire.get("base").is_some() {
-        let delta: StatusDelta =
-            serde_json::from_value(wire).map_err(|_| INVALID_DELTA)?;
-        let removals: BTreeSet<_> = delta.remove.iter().collect();
-        if delta.base != base.version
-            || !valid_status_ids(&delta.set)
-            || removals.len() != delta.remove.len()
-            || removals
-                .iter()
-                .any(|id| !statuses.contains_key(*id) || delta.set.contains_key(*id))
-        {
-            return Err(INVALID_DELTA);
-        }
-        for id in &delta.remove {
-            statuses.remove(id);
-        }
-        statuses.extend(delta.set);
-    } else {
-        statuses = serde_json::from_value(wire).map_err(|_| INVALID_FULL)?;
-        if !valid_status_ids(&statuses) {
-            return Err(INVALID_FULL);
-        }
-    }
-    Ok(ReconstructedStatuses {
-        base_version: base.version,
-        version: next.version,
-        statuses,
-    })
 }
 
 #[derive(Serialize)]
@@ -445,10 +225,6 @@ async fn get(invocation: ToolInvocation) -> Result<Box<dyn ToolOutput>, Function
         record_result_consumption(&invocation, &store, &root, std::slice::from_ref(result)).await;
     }
     Ok(boxed_tool_output(response))
-}
-
-fn status_recovery_error(message: &str) -> FunctionCallError {
-    FunctionCallError::RespondToModel(format!("{GET_TOOL}: provisional status recovery: {message}"))
 }
 
 // The native tool acquisition itself is the consumer boundary (including

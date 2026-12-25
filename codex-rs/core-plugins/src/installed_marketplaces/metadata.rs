@@ -10,6 +10,7 @@ use std::io::ErrorKind;
 use std::io::Read;
 use std::path::Path;
 use std::path::PathBuf;
+use super::metadata;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ConfiguredGitMarketplace {
@@ -236,4 +237,31 @@ fn check_metadata_size(contents: &[u8]) -> Result<(), String> {
 
 fn installed_marketplace_metadata_path(root: &Path) -> PathBuf {
     root.join(MARKETPLACE_INSTALL_METADATA_FILE)
+}
+
+/// Source binding is independent of revision: a compatible source may advance.
+pub(crate) fn configured_marketplace_source_identity(
+    marketplace_name: &str,
+    marketplace: &toml::Value,
+) -> Result<String, String> {
+    match marketplace.get("source_type").and_then(toml::Value::as_str) {
+        Some("git") => metadata::configured_git_marketplace_source_identity(marketplace_name, marketplace),
+        Some("local") => {
+            let source = marketplace.get("source").and_then(toml::Value::as_str)
+                .filter(|source| !source.is_empty()).ok_or_else(|| "local marketplace is missing source".to_string())?;
+            local_marketplace_source_identity(Path::new(source))
+        }
+        _ => Err(format!("marketplace `{marketplace_name}` has no verifiable source; add or upgrade it again")),
+    }
+}
+
+fn local_marketplace_source_identity(root: &Path) -> Result<String, String> {
+    let root = std::fs::canonicalize(root)
+        .map_err(|err| format!("failed to resolve marketplace source: {err}"))?;
+    serde_json::to_string(&("local", root)).map_err(|err| err.to_string())
+}
+
+pub(crate) fn marketplace_source_identity(root: &Path) -> Result<String, String> {
+    metadata::installed_marketplace_source_identity(root)?
+        .map_or_else(|| local_marketplace_source_identity(root), Ok)
 }

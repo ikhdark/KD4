@@ -1,5 +1,8 @@
 //! Model request diagnostics, continuation identities and generation accounting.
 
+mod continuation_receipt;
+mod generation_counts;
+
 use std::collections::BTreeMap;
 
 use schemars::JsonSchema;
@@ -9,6 +12,14 @@ use ts_rs::TS;
 
 use crate::protocol::TokenUsage;
 use crate::protocol::TokenUsageCoverage;
+pub use continuation_receipt::DeterministicContinuationClass;
+pub use continuation_receipt::DeterministicContinuationHostAction;
+pub use continuation_receipt::TurnTimingDeterministicContinuationReceipt;
+pub use generation_counts::TurnTimingAttemptKindCounts;
+pub use generation_counts::TurnTimingGenerationDispositionCounts;
+pub use generation_counts::TurnTimingGenerationPurposeAggregate;
+pub use generation_counts::TurnTimingGenerationPurposeCounts;
+pub use generation_counts::TurnTimingGenerationReasonCounts;
 
 /// Semantic basis used by request token-category accounting.
 ///
@@ -312,198 +323,6 @@ pub enum TurnTimingGenerationPurpose {
     TerminalCompletionReasoning,
 }
 
-#[derive(Debug, Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq, JsonSchema, TS)]
-#[serde(rename_all = "snake_case")]
-#[ts(rename_all = "snake_case", export_to = "v2/")]
-pub enum DeterministicContinuationClass {
-    #[default]
-    UnchangedWait,
-    ArtifactRange,
-    AgentEventWait,
-}
-
-#[derive(Debug, Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq, JsonSchema, TS)]
-#[serde(rename_all = "snake_case")]
-#[ts(rename_all = "snake_case", export_to = "v2/")]
-pub enum DeterministicContinuationHostAction {
-    #[default]
-    AwaitStateChange,
-    DrainArtifactRanges,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, JsonSchema, TS)]
-#[schemars(rename_all = "camelCase")]
-#[ts(rename_all = "camelCase", export_to = "v2/")]
-pub struct TurnTimingDeterministicContinuationReceipt {
-    pub class: DeterministicContinuationClass,
-    pub resource_identity_hash: String,
-    pub state_revision: String,
-    pub host_action: DeterministicContinuationHostAction,
-    pub wire_identity: String,
-    /// Internal proof of the owner-specific action bounds. The owning
-    /// subsystem retains the exact typed bounds; telemetry identity carries
-    /// only this redacted hash. It is intentionally absent from every wire,
-    /// schema, and generated TypeScript representation.
-    #[schemars(skip)]
-    #[ts(skip)]
-    pub action_bounds_hash: String,
-    pub suppressed_continuation_count: u32,
-}
-
-impl TurnTimingDeterministicContinuationReceipt {
-    pub fn new(
-        class: DeterministicContinuationClass,
-        resource_identity_hash: String,
-        state_revision: String,
-        host_action: DeterministicContinuationHostAction,
-        action_bounds_hash: String,
-        suppressed_continuation_count: u32,
-    ) -> Self {
-        let wire_identity = derive_continuation_wire_identity(
-            class,
-            &resource_identity_hash,
-            &state_revision,
-            host_action,
-        );
-        Self {
-            class,
-            resource_identity_hash,
-            state_revision,
-            host_action,
-            wire_identity,
-            action_bounds_hash,
-            suppressed_continuation_count,
-        }
-    }
-
-    pub fn wire_identity(&self) -> String {
-        self.expected_wire_identity()
-    }
-
-    pub fn runtime_identity(&self) -> Option<String> {
-        if self.action_bounds_hash.is_empty() {
-            return None;
-        }
-        Some(format!(
-            "{}|bounds:{}:{}",
-            self.expected_wire_identity(),
-            self.action_bounds_hash.len(),
-            self.action_bounds_hash,
-        ))
-    }
-
-    fn expected_wire_identity(&self) -> String {
-        derive_continuation_wire_identity(
-            self.class,
-            &self.resource_identity_hash,
-            &self.state_revision,
-            self.host_action,
-        )
-    }
-}
-
-fn derive_continuation_wire_identity(
-    class: DeterministicContinuationClass,
-    resource_identity_hash: &str,
-    state_revision: &str,
-    host_action: DeterministicContinuationHostAction,
-) -> String {
-    fn class_name(class: DeterministicContinuationClass) -> &'static str {
-        match class {
-            DeterministicContinuationClass::UnchangedWait => "unchanged_wait",
-            DeterministicContinuationClass::ArtifactRange => "artifact_range",
-            DeterministicContinuationClass::AgentEventWait => "agent_event_wait",
-        }
-    }
-    fn action_name(action: DeterministicContinuationHostAction) -> &'static str {
-        match action {
-            DeterministicContinuationHostAction::AwaitStateChange => "await_state_change",
-            DeterministicContinuationHostAction::DrainArtifactRanges => "drain_artifact_ranges",
-        }
-    }
-    format!(
-        "v1|{}|{}:{}|{}:{}|{}",
-        class_name(class),
-        resource_identity_hash.len(),
-        resource_identity_hash,
-        state_revision.len(),
-        state_revision,
-        action_name(host_action),
-    )
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct DeterministicContinuationReceiptRef<'a> {
-    class: DeterministicContinuationClass,
-    resource_identity_hash: &'a str,
-    state_revision: &'a str,
-    host_action: DeterministicContinuationHostAction,
-    wire_identity: String,
-    suppressed_continuation_count: u32,
-}
-
-impl Serialize for TurnTimingDeterministicContinuationReceipt {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: serde::Serializer,
-    {
-        let expected = self.expected_wire_identity();
-        DeterministicContinuationReceiptRef {
-            class: self.class,
-            resource_identity_hash: &self.resource_identity_hash,
-            state_revision: &self.state_revision,
-            host_action: self.host_action,
-            wire_identity: expected,
-            suppressed_continuation_count: self.suppressed_continuation_count,
-        }
-        .serialize(serializer)
-    }
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct DeterministicContinuationReceiptOwned {
-    class: DeterministicContinuationClass,
-    resource_identity_hash: String,
-    state_revision: String,
-    host_action: DeterministicContinuationHostAction,
-    #[serde(default)]
-    wire_identity: Option<String>,
-    suppressed_continuation_count: u32,
-}
-
-impl<'de> Deserialize<'de> for TurnTimingDeterministicContinuationReceipt {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        let wire = DeterministicContinuationReceiptOwned::deserialize(deserializer)?;
-        let expected = derive_continuation_wire_identity(
-            wire.class,
-            &wire.resource_identity_hash,
-            &wire.state_revision,
-            wire.host_action,
-        );
-        if let Some(serialized) = wire.wire_identity
-            && serialized != expected
-        {
-            return Err(serde::de::Error::custom(
-                "deterministic continuation wireIdentity does not match its canonical public fields",
-            ));
-        }
-        Ok(Self {
-            class: wire.class,
-            resource_identity_hash: wire.resource_identity_hash,
-            state_revision: wire.state_revision,
-            host_action: wire.host_action,
-            wire_identity: expected,
-            action_bounds_hash: String::new(),
-            suppressed_continuation_count: wire.suppressed_continuation_count,
-        })
-    }
-}
-
 #[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq, Eq, JsonSchema, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export_to = "v2/")]
@@ -617,100 +436,4 @@ pub enum TurnTimingAttemptKind {
     #[default]
     Primary,
     Retry,
-}
-
-#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq, Eq, JsonSchema, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export_to = "v2/")]
-pub struct TurnTimingGenerationReasonCounts {
-    pub initial: u32,
-    pub tool_continuation: u32,
-    pub compaction: u32,
-    pub subagent: u32,
-    pub other: u32,
-}
-
-#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq, Eq, JsonSchema, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export_to = "v2/")]
-pub struct TurnTimingGenerationDispositionCounts {
-    #[serde(default)]
-    pub unknown: u32,
-    #[serde(default)]
-    pub decision_bearing: u32,
-    #[serde(default)]
-    pub deterministic: u32,
-}
-
-#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq, Eq, JsonSchema, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export_to = "v2/")]
-pub struct TurnTimingGenerationPurposeCounts {
-    pub initial_reasoning: u32,
-    pub implementation_decision: u32,
-    pub wait: u32,
-    pub failure_diagnosis: u32,
-    pub validation_interpretation: u32,
-    pub repair: u32,
-    pub coordination: u32,
-    pub artifact_continuation: u32,
-    pub compaction_recovery: u32,
-    pub terminal_completion_reasoning: u32,
-}
-
-#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq, Eq, JsonSchema, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export_to = "v2/")]
-pub struct TurnTimingGenerationPurposeAggregate {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub coverage: Option<TokenUsageCoverage>,
-    /// Expected physical usage reports. Absent in legacy aggregates and when
-    /// model request history is truncated; in that case token totals cover
-    /// retained history only, not the whole turn.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub expected_usage_count: Option<u64>,
-    /// Attributable reports observed. Totals are lower bounds unless equal to expected.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub observed_usage_count: Option<u64>,
-    pub purpose: TurnTimingGenerationPurpose,
-    pub generations: u32,
-    pub model_stream_wait_ns: u64,
-    /// Sum of dispatch-to-first-actionable-output latency for requests where
-    /// an actionable output was observed.
-    #[serde(default)]
-    pub decision_latency_ns: u64,
-    #[serde(default)]
-    pub decision_ready_requests: u32,
-    pub tool_calls: u32,
-    /// Sum of per-generation unioned tool-active durations. Parallel tools
-    /// within one generation are not double-counted.
-    #[serde(default)]
-    pub tool_active_union_ns: u64,
-    pub output_tokens: u64,
-    pub reasoning_output_tokens: u64,
-    #[serde(default)]
-    pub input_tokens: u64,
-    #[serde(default)]
-    pub cached_input_tokens: u64,
-    /// Provider remainder, not visible/final text. Completeness also requires
-    /// TurnTiming.model_request_history_truncated == Some(false).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub output_excluding_reported_reasoning_tokens: Option<u64>,
-    /// Deprecated compatibility remainder; never add it to the canonical field.
-    #[serde(default)]
-    pub visible_output_tokens: u64,
-    #[serde(default)]
-    pub total_tokens: u64,
-}
-
-#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq, Eq, JsonSchema, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export_to = "v2/")]
-pub struct TurnTimingAttemptKindCounts {
-    pub primary: u32,
-    pub retry: u32,
 }

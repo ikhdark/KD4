@@ -1,8 +1,7 @@
-use codex_shell_command::git;
-use codex_shell_command::git::GlobalOption;
+//! The order in which repairs and lints run.
+
 use std::path::Path;
 
-use crate::command_search::rg_search_path_indices;
 use crate::command_shape::CommandInvocation;
 pub use crate::command_syntax::CommandSyntax;
 pub use crate::command_syntax::direct_shell_syntax;
@@ -20,42 +19,30 @@ pub use crate::managed_cargo_lane::compilation_sources;
 
 mod cargo_registry;
 pub(crate) mod formatter;
+mod git_status;
+mod issue;
 mod lints;
+mod local_read;
+mod rg_leaf_glob;
+mod source_paging;
 mod sqlite;
 
 use lints::preflight_command_issue;
 use lints::preflight_command_issues;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CommandPreflightIssueCode {
-    CargoRegistryHome,
-    DirectArgvPowerShellCmdlet,
-    KnownFlagTypo,
-    RgLiteralGlobPath,
-    RgRustModulePath,
-    SqliteOrderBy,
-    PowerShellSyntax,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum CommandPreflightRetry {
-    Argv { program: String, args: Vec<String> },
-    PowerShellScript { script_body: String },
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum CommandPreflightRejected {
-    Argv(Vec<String>),
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct CommandPreflightIssue {
-    code: CommandPreflightIssueCode,
-    rejected: CommandPreflightRejected,
-    detail: String,
-    guidance: Option<String>,
-    retry: Option<CommandPreflightRetry>,
-}
+pub use issue::CommandPreflightError;
+pub use issue::CommandPreflightIssueCode;
+pub use issue::CommandPreflightRejected;
+pub use issue::CommandPreflightRetry;
+use git_status::git_status_read_only_equivalent;
+use issue::CommandPreflightIssue;
+use issue::truncate;
+use local_read::repair_local_read;
+use rg_leaf_glob::LeafResolution;
+use rg_leaf_glob::local_search_path;
+use rg_leaf_glob::powershell_invocation;
+use rg_leaf_glob::repair_powershell_rg_leaf_glob;
+use rg_leaf_glob::resolve_rg_leaf_glob;
+use source_paging::source_paging_advisory;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommandPreflightOutcome {
@@ -78,138 +65,6 @@ impl CommandPreflightOutcome {
             (Some(repair), Some(advisory)) => Some(format!("{repair}\n{advisory}")),
             (repair, advisory) => repair.clone().or_else(|| advisory.clone()),
         }
-    }
-}
-
-impl CommandPreflightIssue {
-    fn reject(
-        code: CommandPreflightIssueCode,
-        rejected: CommandPreflightRejected,
-        detail: String,
-        guidance: Option<String>,
-        retry: Option<CommandPreflightRetry>,
-    ) -> Self {
-        Self {
-            code,
-            rejected,
-            detail,
-            guidance,
-            retry,
-        }
-    }
-
-    pub fn render_for_model(&self) -> String {
-        let mut rendered = format!(
-            "Command rejected: `{}`\nReason: {}",
-            self.rejected.render_for_model(),
-            self.detail
-        );
-        match &self.retry {
-            Some(retry) => {
-                rendered.push_str("\nUse: ");
-                rendered.push_str(&retry.render_for_model());
-                rendered.push('.');
-            }
-            None => {
-                if let Some(guidance) = &self.guidance {
-                    rendered.push_str("\nUse: ");
-                    rendered.push_str(guidance);
-                }
-            }
-        }
-        rendered
-    }
-
-    fn render_advisory_for_model(&self) -> String {
-        let mut rendered = format!(
-            "Command preflight advisory ({}): {}",
-            self.code.tool_error_kind(),
-            self.detail
-        );
-        if let Some(guidance) = &self.guidance {
-            rendered.push_str(" To search it, ");
-            rendered.push_str(guidance);
-        }
-        rendered.push_str(" The script is unchanged. Inspect this search's exit status and stderr; ");
-        rendered.push_str(crate::command_search::RG_PATH_ERROR_NOTE);
-        rendered.push_str(" Preserve successful results from other commands and correct only the failed search.");
-        rendered
-    }
-}
-
-impl CommandPreflightIssueCode {
-    fn tool_error_kind(self) -> &'static str {
-        match self {
-            Self::CargoRegistryHome => "cargo_registry_home",
-            Self::DirectArgvPowerShellCmdlet => "direct_argv_powershell_cmdlet",
-            Self::KnownFlagTypo => "known_flag_typo",
-            Self::RgLiteralGlobPath => "rg_literal_glob_path",
-            Self::RgRustModulePath => "rg_rust_module_path",
-            Self::SqliteOrderBy => "sqlite_order_by",
-            Self::PowerShellSyntax => "powershell_syntax",
-        }
-    }
-}
-
-impl CommandPreflightRejected {
-    fn render_for_model(&self) -> String {
-        match self {
-            Self::Argv(argv) => truncate(&codex_shell_command::parse_command::shlex_join(argv)),
-        }
-    }
-}
-
-impl CommandPreflightRetry {
-    fn render_for_model(&self) -> String {
-        match self {
-            Self::Argv { program, args } => format!(
-                "program: {}, args: [{}]",
-                json_string(program),
-                args.iter()
-                    .map(|arg| json_string(arg))
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ),
-            Self::PowerShellScript { script_body } => {
-                format!("script_body: {}", json_string(script_body))
-            }
-        }
-    }
-}
-
-/// A preflight refusal. Display is the unchanged model-facing text.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CommandPreflightError {
-    /// The typed rejection; `None` when analysis itself failed.
-    pub issue: Option<CommandPreflightIssueCode>,
-    message: String,
-}
-
-impl std::fmt::Display for CommandPreflightError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str(&self.message)
-    }
-}
-
-impl CommandPreflightError {
-    /// Only for handlers that return this before launching anything, so no
-    /// command started either way. A typed rejection is the handler's own
-    /// refusal. An analysis failure establishes no cause, so it stays `failed`
-    /// and makes no retry claim.
-    pub fn into_pre_launch_error(self, message: String) -> codex_tools::FunctionCallError {
-        use codex_protocol::tool_failure::ToolFailure;
-        use codex_protocol::tool_failure::ToolFailureCode;
-        let failure = match self.issue {
-            None => ToolFailure::no_effects(ToolFailureCode::Failed, message),
-            Some(issue) => {
-                let code = match issue {
-                    CommandPreflightIssueCode::PowerShellSyntax => ToolFailureCode::InvalidSyntax,
-                    _ => ToolFailureCode::InvalidInput,
-                };
-                ToolFailure::handler_refusal(code, message, issue.tool_error_kind())
-            }
-        };
-        codex_tools::FunctionCallError::structured(failure)
     }
 }
 
@@ -332,141 +187,6 @@ pub async fn preflight_invocation_in_environment(
     Ok(outcome)
 }
 
-/// Only normalize literal operands. The rewritten invocation still goes through
-/// validation, permission checks and executable resolution at the launch owner.
-fn repair_local_read(
-    invocation: &CommandInvocation,
-    command: &[String],
-    cwd: &Path,
-    rg_configured: bool,
-) -> Option<CommandPreflightOutcome> {
-    let CommandInvocation::Argv { program, args } = invocation else {
-        return None;
-    };
-    let (image, operands) = command.split_first()?;
-    if image != program || operands != args {
-        return None;
-    }
-    let (code, index, value, detail) = if matches_ignore_ascii_case(program, &["rg", "rg.exe"]) {
-        let (index, path) = crate::command_search::rg_module_operand(command, cwd, rg_configured)?;
-        let change = format!("{} -> {}", json_string(&command[index]), json_string(&path));
-        (
-            CommandPreflightIssueCode::RgRustModulePath,
-            index - 1,
-            path,
-            change,
-        )
-    } else if matches_ignore_ascii_case(program, &["sqlite3", "sqlite3.exe"]) {
-        let [mode, database, query] = args.as_slice() else {
-            return None;
-        };
-        if mode != "-readonly" || database.is_empty() || database.starts_with('-') {
-            return None;
-        }
-        let (query, change) = sqlite::qualify_order_by(query)?;
-        (CommandPreflightIssueCode::SqliteOrderBy, 2, query, change)
-    } else {
-        return None;
-    };
-    let mut args = args.clone();
-    args[index] = value;
-    let repaired = CommandInvocation::Argv {
-        program: program.clone(),
-        args,
-    };
-    preflight_command_issue(&repaired.to_direct_argv()?).ok()?;
-    Some(CommandPreflightOutcome {
-        validation_invocations: vec![repaired.clone()],
-        invocation: repaired,
-        repair_notice: Some(format!(
-            "Command preflight repaired a read operand ({}): {detail}",
-            code.tool_error_kind()
-        )),
-        advisory: None,
-    })
-}
-
-fn repair_powershell_rg_leaf_glob(
-    invocation: &CommandInvocation,
-    command: &[String],
-    cwd: &Path,
-) -> Option<CommandPreflightOutcome> {
-    if invocation.is_argv() {
-        return None;
-    }
-    // The existing AST classifier excludes pipelines, redirections, variables,
-    // compound statements and profile-dependent interpretation. Keep the shell
-    // instead of claiming native executable resolution is proven here.
-    let candidate =
-        codex_shell_command::powershell::parse_noprofile_powershell_command_into_direct_argv(
-            command,
-        )?;
-    // Script advisers cannot consume leaf observations; avoid probing the
-    // directory unless this command is eligible for equivalent repair.
-    if !codex_shell_command::is_safe_command::is_known_safe_direct_argv(&candidate.argv) {
-        return None;
-    }
-    let (program, args) = candidate.argv.split_first()?;
-    let LeafResolution::Repair(repaired) = resolve_rg_leaf_glob(
-        &CommandInvocation::Argv {
-            program: program.clone(),
-            args: args.to_vec(),
-        },
-        cwd,
-        /*rg_configured*/ true,
-    )? else { return None; };
-    let argv = repaired.invocation.to_direct_argv()?;
-    let rewritten = powershell_invocation(invocation, &argv)?;
-    Some(CommandPreflightOutcome {
-        validation_invocations: repaired.validation_invocations,
-        repair_notice: Some(read_only_repair_notice(
-            CommandPreflightIssueCode::RgLiteralGlobPath,
-            invocation,
-            &rewritten,
-        )),
-        invocation: rewritten,
-        advisory: None,
-    })
-}
-
-fn powershell_invocation(
-    invocation: &CommandInvocation,
-    argv: &[String],
-) -> Option<CommandInvocation> {
-    let script = format!(
-        "& {}",
-        argv.iter()
-            .map(|arg| format!(
-                "'{}'",
-                codex_shell_command::escape_powershell_single_quoted(arg)
-            ))
-            .collect::<Vec<_>>()
-            .join(" ")
-    );
-    Some(match invocation {
-        CommandInvocation::Script(_) => CommandInvocation::Script(script),
-        CommandInvocation::PowerShellScript(_) => CommandInvocation::PowerShellScript(script),
-        CommandInvocation::Argv { .. } => return None,
-    })
-}
-
-enum LeafResolution {
-    Repair(CommandPreflightOutcome),
-    Advice(String),
-}
-
-fn local_search_path(path: &Path) -> Option<std::path::PathBuf> {
-    use std::path::{Component, Prefix};
-
-    // A containment check after canonicalization alone can contact a share.
-    if !path.is_absolute() || !matches!(path.components().next(),
-        Some(Component::Prefix(prefix)) if matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)))
-    {
-        return None;
-    }
-    path.canonicalize().ok()
-}
-
 /// `is_known_safe_direct_argv` wants a leading `--no-config`. When no
 /// configuration can load, a copy carrying it proves the same behavior.
 fn rg_glob_repair_is_safe(argv: &[String], rg_configured: bool) -> bool {
@@ -484,169 +204,6 @@ fn rg_glob_repair_is_safe(argv: &[String], rg_configured: bool) -> bool {
     let mut guarded = argv.to_vec();
     guarded.insert(1, "--no-config".to_string());
     is_known_safe_direct_argv(&guarded)
-}
-
-fn resolve_rg_leaf_glob(
-    invocation: &CommandInvocation,
-    cwd: &Path,
-    rg_configured: bool,
-) -> Option<LeafResolution> {
-    let argv = invocation.to_direct_argv()?;
-    if !argv.first().is_some_and(|program| is_rg_program(program))
-        || lints::rg_glob_option_after_separator(&argv).is_some()
-    {
-        return None;
-    }
-    let indices = rg_search_path_indices(&argv)?;
-    // Expand one leaf glob in place, not a global --glob that would narrow
-    // other roots. The shared argument parser keeps patterns/flag values out.
-    let globs = indices
-        .iter()
-        .copied()
-        .filter(|&index| argv[index].contains('*'))
-        .collect::<Vec<_>>();
-    let [operand_index] = globs.as_slice() else {
-        return None;
-    };
-    let operand = &argv[*operand_index];
-    let root = local_search_path(cwd)?;
-    for &index in &indices {
-        if index == *operand_index {
-            continue;
-        }
-        // Preserve uncertainty rather than guessing another missing operand.
-        let path = local_search_path(&cwd.join(&argv[index]))?;
-        if !path.starts_with(&root) {
-            return None;
-        }
-    }
-    let path = Path::new(operand);
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    let leaf = path.file_name()?.to_str()?;
-    let parent_text = parent.to_str()?;
-    // Path::file_name drops trailing separators and normalizes a final ".".
-    // A directory-only operand must never expand to ordinary files.
-    if operand.rsplit(['/', '\\']).next() != Some(leaf)
-        || codex_utils_absolute_path::has_path_wildcards(parent_text)
-        || parent_text.contains(['[', ']'])
-        || leaf.contains(['?', '[', ']', '{', '}'])
-        || leaf.contains("**")
-    {
-        return None;
-    }
-    let pattern = glob::Pattern::new(leaf).ok()?;
-    let directory = local_search_path(&cwd.join(parent))?;
-    if !directory.starts_with(&root) {
-        return None;
-    }
-    let mut matches = Vec::new();
-    for (index, entry) in std::fs::read_dir(directory).ok()?.enumerate() {
-        if index >= 4096 {
-            return None;
-        }
-        let entry = entry.ok()?;
-        let name = entry.file_name();
-        let name = name.to_str()?;
-        // Apply shell-style leading-dot rules to files and directories alike.
-        // An excluded entry is not a match and must not veto other operands.
-        if (name.starts_with('.') && !leaf.starts_with('.')) || !pattern.matches(name) {
-            continue;
-        }
-        // Matched directories are normal rg operands. Never dereference links
-        // or silently drop a matched but unsupported filesystem entry.
-        let file_type = entry.file_type().ok()?;
-        if !(file_type.is_file() || file_type.is_dir()) || matches.len() >= 256 {
-            return None;
-        }
-        matches.push(parent.join(name).to_str()?.to_string());
-    }
-    if matches.is_empty() {
-        return Some(LeafResolution::Advice(
-            "\nNo matching leaf in the inspected directory. Do not drop that root silently.".into(),
-        ));
-    }
-    matches.sort();
-    // Explicit roots are useful even when configuration prevents automatic
-    // repair. Never launch an injected --no-config or turn advice into an
-    // approved retry.
-    if !rg_glob_repair_is_safe(&argv, rg_configured) {
-        let paths = serde_json::to_string(&matches).ok()?;
-        if paths.len() > 2048 { return None; }
-        return Some(LeafResolution::Advice(format!(
-            "\nObserved paths for the wildcard: {paths}. Keep other roots and flags intact. No command was run."
-        )));
-    }
-    let mut repaired_argv = argv[..*operand_index].to_vec();
-    // Prevent a matched '-name' from becoming an option, including a helper.
-    if *operand_index == argv.len() - 1 && !repaired_argv.iter().any(|arg| arg == "--") {
-        repaired_argv.push("--".to_string());
-    }
-    repaired_argv.extend(matches);
-    repaired_argv.extend_from_slice(&argv[*operand_index + 1..]);
-    if !rg_glob_repair_is_safe(&repaired_argv, rg_configured) {
-        return None;
-    }
-    // Do not chain a typo fix with this expansion.
-    preflight_command_issue(&repaired_argv).ok()?;
-    let repaired = CommandInvocation::Argv {
-        program: repaired_argv[0].clone(),
-        args: repaired_argv[1..].to_vec(),
-    };
-    Some(LeafResolution::Repair(CommandPreflightOutcome {
-        validation_invocations: vec![repaired.clone()],
-        repair_notice: Some(read_only_repair_notice(
-            CommandPreflightIssueCode::RgLiteralGlobPath,
-            invocation,
-            &repaired,
-        )),
-        invocation: repaired,
-        advisory: None,
-    }))
-}
-
-fn source_paging_advisory(argv_commands: &[Vec<String>]) -> Option<&'static str> {
-    let mut reads = 0;
-    let mut paged = false;
-    for argv in argv_commands {
-        let (program, args) = argv.split_first()?;
-        if program.eq_ignore_ascii_case("Get-Content") {
-            // Encoding conversions, byte streams and live tails are not native
-            // UTF-8 snapshot reads. Do not suggest replacing their semantics.
-            if args.iter().any(|arg| {
-                arg.starts_with('-')
-                    && !["-LiteralPath", "-Path", "-TotalCount", "-Head"]
-                        .iter()
-                        .any(|allowed| arg.eq_ignore_ascii_case(allowed))
-            }) {
-                return None;
-            }
-            reads += 1;
-            paged |= args.windows(2).any(|pair| {
-                matches_ignore_ascii_case(&pair[0], &["-TotalCount", "-Head"])
-                    && pair[1].parse::<usize>().is_ok()
-            });
-        } else if program.eq_ignore_ascii_case("Select-Object") {
-            if args.is_empty()
-                || args.len() % 2 != 0
-                || !args.as_chunks::<2>().0.iter().all(|pair| {
-                    matches_ignore_ascii_case(&pair[0], &["-Skip", "-First"])
-                        && pair[1].parse::<usize>().is_ok()
-                })
-            {
-                return None;
-            }
-            paged = true;
-        } else {
-            // Mixed scripts may transform data or mutate state. Leave them alone.
-            return None;
-        }
-    }
-    (reads > 0 && paged).then_some(
-        "Source-read advisory: this shell read runs unchanged. For later UTF-8 reads, batch 1-based inclusive read_file line selectors (-Skip N starts at N+1); check each result and file_complete, and recover omissions from the snapshot. Keep shell-specific semantics and don't reread delivered data.",
-    )
 }
 
 fn preflight_invocation_with_equivalent_repair_detailed(
@@ -768,50 +325,6 @@ fn preflight_invocation_with_equivalent_repair_detailed(
     })
 }
 
-fn git_status_read_only_equivalent(invocation: &CommandInvocation) -> Option<CommandInvocation> {
-    let CommandInvocation::Argv { program, args } = invocation else {
-        return None;
-    };
-    if !git::is_git_program(program) {
-        return None;
-    }
-    let mut locks_disabled = false;
-    let mut fsmonitor_disabled = false;
-    let (subcommand_index, subcommand) = git::subcommand(args, |_, option| {
-        match option {
-            GlobalOption::NoOptionalLocks => locks_disabled = true,
-            GlobalOption::Config(config) | GlobalOption::ConfigEnv(config) => {
-                let (key, value) = config.split_once('=').unwrap_or((config, ""));
-                if key.eq_ignore_ascii_case("core.fsmonitor") {
-                    fsmonitor_disabled = matches!(option, GlobalOption::Config(_)) && value == "false";
-                }
-            }
-            _ => {}
-        }
-        true
-    })?;
-    if subcommand != "status" || (locks_disabled && fsmonitor_disabled) {
-        return None;
-    }
-
-    let mut repaired_args = Vec::with_capacity(args.len() + 3);
-    if !locks_disabled {
-        repaired_args.push("--no-optional-locks".to_string());
-    }
-    // Command-line Git config values apply in order. Place the normalization
-    // after the user's globals so an earlier hook setting cannot override it.
-    let (global_args, subcommand_and_args) = args.split_at(subcommand_index);
-    repaired_args.extend_from_slice(global_args);
-    if !fsmonitor_disabled {
-        repaired_args.extend(["-c".to_string(), "core.fsmonitor=false".to_string()]);
-    }
-    repaired_args.extend_from_slice(subcommand_and_args);
-    Some(CommandInvocation::Argv {
-        program: program.clone(),
-        args: repaired_args,
-    })
-}
-
 fn read_only_repair_notice(
     code: CommandPreflightIssueCode,
     original: &CommandInvocation,
@@ -824,21 +337,3 @@ fn read_only_repair_notice(
         truncate(&repaired.display_command())
     )
 }
-
-fn json_string(value: &str) -> String {
-    serde_json::to_string(value).unwrap_or_else(|_| format!("{value:?}"))
-}
-
-fn truncate(value: &str) -> String {
-    const MAX: usize = 240;
-    if value.len() <= MAX {
-        value.to_string()
-    } else {
-        let mut end = MAX;
-        while !value.is_char_boundary(end) {
-            end -= 1;
-        }
-        format!("{}...", &value[..end])
-    }
-}
-

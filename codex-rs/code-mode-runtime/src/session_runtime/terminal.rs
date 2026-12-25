@@ -1,15 +1,14 @@
+//! The cache of delivered terminal events.
+
+mod copy_budget;
+mod spill;
+
 use std::collections::HashMap;
 use std::collections::VecDeque;
-use std::io::BufReader;
-use std::io::BufWriter;
-use std::io::Write;
 use std::sync::Arc;
 
 use tokio::sync::OwnedSemaphorePermit;
-use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
-use tokio_util::task::TaskTracker;
-use tokio_util::task::task_tracker::TaskTrackerToken;
 
 use super::CellEvent;
 use super::CellId;
@@ -24,16 +23,15 @@ use super::actor_error;
 use super::snapshot;
 use crate::cell_actor::CellError;
 use crate::cell_actor::CellHandle;
+pub(crate) use copy_budget::with_terminal_copy_budget;
+pub(super) use spill::TerminalSpill;
 
 pub(super) const TERMINAL_CELL_CACHE_CAPACITY: usize = 256;
 /// Output retained for re-observing delivered terminal events, matching the
 /// session's stored-value budget. Oversized events spill to owned temporary files.
 pub(super) const TERMINAL_CELL_CACHE_MAX_BYTES: usize = 8 * 1024 * 1024;
 pub(super) const TERMINAL_REPLAY_MAX_BYTES: usize = 128 * 1024 * 1024;
-const TERMINAL_COPY_BYTES_LIMIT: usize = 256 * 1024 * 1024;
 const NO_REPLAY: &str = "do not replay its effects";
-static TERMINAL_COPY_BYTES: Semaphore = Semaphore::const_new(TERMINAL_COPY_BYTES_LIMIT);
-static TERMINAL_COPY_JOBS: Semaphore = Semaphore::const_new(4);
 
 #[derive(Default)]
 pub(super) struct TerminalCellCache {
@@ -50,104 +48,6 @@ pub(super) enum CachedCellEvent {
     Durable(Arc<snapshot::CompletedSnapshotEvent>),
     // Lifecycle survives payload eviction without reopening the spill under a lock.
     Spilled(Option<TerminalSpill>, usize, TerminalState),
-}
-
-pub(super) struct TerminalSpill {
-    owned: Option<OwnedTerminalSpill>,
-    runtime: tokio::runtime::Handle,
-}
-
-struct OwnedTerminalSpill {
-    // Drop the file before releasing the tracker token.
-    file: tempfile::NamedTempFile,
-    _storage_owner: TaskTrackerToken,
-}
-
-impl TerminalSpill {
-    fn file(&self) -> &tempfile::NamedTempFile {
-        &self.owned.as_ref().unwrap_or_else(|| unreachable!("live spill owns its file")).file
-    }
-
-    fn runtime_handle(&self) -> tokio::runtime::Handle {
-        tokio::runtime::Handle::try_current().unwrap_or_else(|_| self.runtime.clone())
-    }
-}
-
-impl Drop for TerminalSpill {
-    fn drop(&mut self) {
-        // An observation cancelled before blocking admission can hold the last
-        // alias. Keep the storage token until the private file has been dropped.
-        if let Some(owned) = self.owned.take() {
-            drop(self.runtime_handle().spawn_blocking(move || drop(owned)));
-        }
-    }
-}
-
-// serde_json emits many small writes. Flush explicitly so an I/O error cannot
-// be hidden by BufWriter::drop before a receipt or snapshot is published.
-fn write_buffered_json(writer: impl Write, value: &impl serde::Serialize) -> Result<(), String> {
-    let mut writer = BufWriter::new(writer);
-    serde_json::to_writer(&mut writer, value).map_err(|error| error.to_string())?;
-    writer.flush().map_err(|error| error.to_string())
-}
-
-impl CachedCellEvent {
-    // Called only after admission, off the async runtime and outside lifecycle locks.
-    pub(super) fn spill(
-        &self,
-        storage_tasks: &TaskTracker,
-        byte_budget: &Arc<Semaphore>,
-    ) -> Result<Option<Arc<Self>>, String> {
-        let Self::Inline(event, resident_bytes) = self else {
-            unreachable!("only inline events can spill");
-        };
-        // The caller already covers the resident source. Admit any additional
-        // encoded bytes before writing the file, without making a payload copy.
-        let mut counter = crate::runtime::JsonByteCounter::default();
-        serde_json::to_writer(&mut counter, event.as_ref()).map_err(|error| error.to_string())?;
-        let spill_weight = counter.bytes.saturating_add(cell_event_fixed_bytes(event));
-        let additional = spill_weight.saturating_sub(*resident_bytes);
-        let Ok(additional) = u32::try_from(additional) else { return Ok(None) };
-        let Ok(_encoded_budget) = Arc::clone(byte_budget).try_acquire_many_owned(additional) else {
-            return Ok(None);
-        };
-        let mut file = tempfile::NamedTempFile::new().map_err(|error| error.to_string())?;
-        write_buffered_json(file.as_file_mut(), event.as_ref())?;
-        let spill = TerminalSpill {
-            owned: Some(OwnedTerminalSpill {
-                file,
-                _storage_owner: storage_tasks.token(),
-            }),
-            runtime: tokio::runtime::Handle::current(),
-        };
-        Ok(Some(Arc::new(Self::Spilled(
-            Some(spill),
-            (*resident_bytes).max(spill_weight),
-            terminal_completion(event),
-        ))))
-    }
-
-    fn read(&self) -> Result<CellEvent, Error> {
-        match self {
-            Self::Inline(event, _) => Ok(event.as_ref().clone()),
-            Self::Durable(event) => Ok(event.read()),
-            Self::Spilled(Some(spill), _, terminal_state) => spill.file().reopen()
-                .map_err(|error| {
-                    let state = match terminal_state {
-                        TerminalState::Completed => "completed",
-                        TerminalState::Interrupted => "was interrupted",
-                        TerminalState::Unknown => "ended",
-                    };
-                    Error::Runtime(format!(
-                        "terminal cell result is unavailable: {error}; the cell {state}; {NO_REPLAY}"
-                    ))
-                })
-                .and_then(|file| serde_json::from_reader(BufReader::new(file)).map_err(|error| Error::Runtime(
-                    format!("terminal cell result cannot be decoded: {error}; {NO_REPLAY}")
-                ))),
-            Self::Spilled(None, ..) => Err(Error::ShuttingDown),
-        }
-    }
 }
 
 impl TerminalCellCache {
@@ -315,33 +215,6 @@ pub(super) fn cell_event_resident_bytes(event: &CellEvent) -> usize {
     };
     std::mem::size_of::<CellEvent>().saturating_add(error_bytes)
         .saturating_add(output_items_resident_bytes(cell_event_items(event)))
-}
-
-// Copies on the observation/cancellation path can outlive a dropped waiter.
-// Keep their permits in the blocking job, separate from snapshot permits so
-// even an unsettled snapshot cannot block the copy needed to report its status.
-pub(crate) async fn with_terminal_copy_budget<T: Send + 'static>(
-    bytes: usize,
-    work: impl FnOnce() -> T + Send + 'static,
-) -> T {
-    if bytes <= 64 * 1024 {
-        return work();
-    }
-    let Ok(job) = TERMINAL_COPY_JOBS.acquire().await else {
-        unreachable!("terminal copy jobs semaphore is never closed");
-    };
-    let Ok(bytes) = TERMINAL_COPY_BYTES
-        .acquire_many(bytes.min(TERMINAL_COPY_BYTES_LIMIT) as u32)
-        .await
-    else {
-        unreachable!("terminal copy bytes semaphore is never closed");
-    };
-    tokio::task::spawn_blocking(move || {
-        let _permits = (job, bytes);
-        work()
-    })
-    .await
-    .unwrap_or_else(|error| panic!("terminal copy worker: {error:?}"))
 }
 
 pub(crate) async fn materialize_terminal_parts(

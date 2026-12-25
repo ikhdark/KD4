@@ -1,4 +1,8 @@
-use crate::config::OtelExporter;
+//! The metrics client: validated instruments, default tags, flush and shutdown.
+
+mod export_pipeline;
+mod histogram_buckets;
+
 use crate::metrics::MetricsError;
 use crate::metrics::Result;
 use crate::metrics::config::MetricsConfig;
@@ -7,7 +11,6 @@ use crate::metrics::timer::Timer;
 use crate::metrics::validation::validate_metric_name;
 use crate::metrics::validation::validate_tag;
 use crate::metrics::validation::validate_tags;
-use codex_utils_string::sanitize_metric_tag_value;
 use opentelemetry::InstrumentationScope;
 use opentelemetry::KeyValue;
 use opentelemetry::metrics::Counter;
@@ -15,18 +18,8 @@ use opentelemetry::metrics::Gauge;
 use opentelemetry::metrics::Histogram;
 use opentelemetry::metrics::Meter;
 use opentelemetry::metrics::MeterProvider as _;
-use opentelemetry_otlp::OTEL_EXPORTER_OTLP_METRICS_ENDPOINT;
-use opentelemetry_otlp::OTEL_EXPORTER_OTLP_METRICS_INSECURE;
-use opentelemetry_otlp::OTEL_EXPORTER_OTLP_METRICS_TIMEOUT;
-use opentelemetry_otlp::WithExportConfig;
-use opentelemetry_otlp::WithHttpConfig;
-use opentelemetry_otlp::WithTonicConfig;
-use opentelemetry_otlp::tonic_types::metadata::MetadataMap;
 use opentelemetry_sdk::Resource;
-use opentelemetry_sdk::metrics::InstrumentKind;
 use opentelemetry_sdk::metrics::ManualReader;
-use opentelemetry_sdk::metrics::PeriodicReader;
-use opentelemetry_sdk::metrics::Pipeline;
 use opentelemetry_sdk::metrics::SdkMeterProvider;
 use opentelemetry_sdk::metrics::Temporality;
 use opentelemetry_sdk::metrics::data::ResourceMetrics;
@@ -36,60 +29,22 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::Mutex;
-use std::sync::Weak;
 use std::time::Duration;
 use tracing::debug;
+use export_pipeline::build_otlp_metric_exporter;
+use export_pipeline::build_provider;
+use export_pipeline::os_resource_attributes;
+use histogram_buckets::SECOND_DURATION_BOUNDARIES;
+use histogram_buckets::WIRE_BYTE_BOUNDARIES;
+use histogram_buckets::millisecond_duration_boundaries;
+
+// Child modules log under this module's path, so existing log filters keep matching.
+const LOG_TARGET: &str = module_path!();
 
 const ENV_ATTRIBUTE: &str = "env";
-const METER_NAME: &str = "codex";
 const MILLISECOND_DURATION_UNIT: &str = "ms";
 const MILLISECOND_DURATION_DESCRIPTION: &str = "Duration in milliseconds.";
-const MILLISECOND_DURATION_BOUNDARIES: &[f64] = &[
-    0.0, 5.0, 10.0, 25.0, 50.0, 75.0, 100.0, 250.0, 500.0, 750.0, 1000.0, 2500.0, 5000.0, 7500.0,
-    10000.0,
-];
-// Preserve the existing boundaries for comparable buckets; extend each family
-// in the range where the previous histogram lost resolution.
-const PHASE_DURATION_BOUNDARIES_MS: &[f64] = &[
-    0.0, 0.01, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 25.0, 50.0, 75.0, 100.0, 250.0,
-    500.0, 750.0, 1000.0, 2500.0, 5000.0, 7500.0, 10000.0,
-];
-const OPERATION_DURATION_BOUNDARIES_MS: &[f64] = &[
-    0.0, 5.0, 10.0, 25.0, 50.0, 75.0, 100.0, 250.0, 500.0, 750.0, 1000.0, 2500.0, 5000.0, 7500.0,
-    10000.0, 15000.0, 30000.0, 60000.0, 120000.0, 300000.0, 600000.0,
-];
-const WIRE_BYTE_BOUNDARIES: &[f64] = &[
-    0.0, 5.0, 10.0, 25.0, 50.0, 75.0, 100.0, 250.0, 500.0, 750.0, 1000.0, 2500.0, 5000.0, 7500.0,
-    10000.0, 16384.0, 32768.0, 65536.0, 131072.0, 262144.0, 524288.0, 1048576.0, 4194304.0, 16777216.0,
-    67108864.0,
-];
 const SECOND_DURATION_UNIT: &str = "s";
-const SECOND_DURATION_BOUNDARIES: &[f64] = &[
-    0.0, 0.00001, 0.00005, 0.0001, 0.00025, 0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.075,
-    0.1, 0.25, 0.5, 0.75, 1.0, 2.5, 5.0, 7.5, 10.0, 15.0, 30.0, 60.0, 120.0, 300.0, 600.0,
-];
-
-fn millisecond_duration_boundaries(name: &str) -> &'static [f64] {
-    match name {
-        names::STARTUP_PHASE_DURATION_METRIC
-        | names::TOOL_LIFECYCLE_PHASE_DURATION_METRIC => PHASE_DURATION_BOUNDARIES_MS,
-        names::API_CALL_DURATION_METRIC
-        | names::WEBSOCKET_REQUEST_DURATION_METRIC
-        | names::TOOL_CALL_DURATION_METRIC
-        | names::TURN_E2E_DURATION_METRIC
-        | names::TURN_TTFT_DURATION_METRIC
-        | names::TURN_TTFM_DURATION_METRIC
-        | names::RESPONSES_API_OVERHEAD_DURATION_METRIC
-        | names::RESPONSES_API_INFERENCE_TIME_DURATION_METRIC
-        | names::SSE_EVENT_DURATION_METRIC
-        | names::WEBSOCKET_EVENT_DURATION_METRIC
-        | names::RESPONSES_API_ENGINE_IAPI_TTFT_DURATION_METRIC
-        | names::RESPONSES_API_ENGINE_SERVICE_TTFT_DURATION_METRIC
-        | names::RESPONSES_API_ENGINE_IAPI_TBT_DURATION_METRIC
-        | names::RESPONSES_API_ENGINE_SERVICE_TBT_DURATION_METRIC => OPERATION_DURATION_BOUNDARIES_MS,
-        _ => MILLISECOND_DURATION_BOUNDARIES,
-    }
-}
 
 #[derive(Debug, Eq, Hash, PartialEq)]
 struct InstrumentKey<'a> {
@@ -128,39 +83,6 @@ impl InstrumentKey<'_> {
             unit: self.unit,
             description: self.description.map(|value| Cow::Owned(value.into_owned())),
         }
-    }
-}
-
-#[derive(Clone, Debug)]
-struct SharedManualReader {
-    inner: Arc<ManualReader>,
-}
-
-impl SharedManualReader {
-    fn new(inner: Arc<ManualReader>) -> Self {
-        Self { inner }
-    }
-}
-
-impl MetricReader for SharedManualReader {
-    fn register_pipeline(&self, pipeline: Weak<Pipeline>) {
-        self.inner.register_pipeline(pipeline);
-    }
-
-    fn collect(&self, rm: &mut ResourceMetrics) -> opentelemetry_sdk::error::OTelSdkResult {
-        self.inner.collect(rm)
-    }
-
-    fn force_flush(&self) -> opentelemetry_sdk::error::OTelSdkResult {
-        self.inner.force_flush()
-    }
-
-    fn shutdown_with_timeout(&self, timeout: Duration) -> opentelemetry_sdk::error::OTelSdkResult {
-        self.inner.shutdown_with_timeout(timeout)
-    }
-
-    fn temporality(&self, kind: InstrumentKind) -> Temporality {
-        self.inner.temporality(kind)
     }
 }
 
@@ -692,121 +614,3 @@ impl MetricsClient {
         self.0.shutdown()
     }
 }
-
-fn os_resource_attributes() -> Vec<KeyValue> {
-    let os_info = os_info::get();
-    let os_type_raw = os_info.os_type().to_string();
-    let os_type = sanitize_metric_tag_value(os_type_raw.as_str());
-    let os_version_raw = os_info.version().to_string();
-    let os_version = sanitize_metric_tag_value(os_version_raw.as_str());
-    let mut attributes = Vec::new();
-    if os_type != "unspecified" {
-        attributes.push(KeyValue::new("os", os_type));
-    }
-    if os_version != "unspecified" {
-        attributes.push(KeyValue::new("os_version", os_version));
-    }
-    attributes
-}
-
-fn build_provider<E>(
-    resource: Resource,
-    exporter: E,
-    interval: Option<Duration>,
-    runtime_reader: Option<Arc<ManualReader>>,
-) -> (SdkMeterProvider, Meter)
-where
-    E: opentelemetry_sdk::metrics::exporter::PushMetricExporter + 'static,
-{
-    let mut reader_builder = PeriodicReader::builder(exporter);
-    if let Some(interval) = interval {
-        reader_builder = reader_builder.with_interval(interval);
-    }
-    let reader = reader_builder.build();
-    let mut provider_builder = SdkMeterProvider::builder().with_resource(resource);
-    if let Some(reader) = runtime_reader {
-        provider_builder = provider_builder.with_reader(SharedManualReader::new(reader));
-    }
-    let provider = provider_builder.with_reader(reader).build();
-    let meter = provider.meter(METER_NAME);
-    (provider, meter)
-}
-
-fn build_otlp_metric_exporter(
-    exporter: OtelExporter,
-    temporality: Temporality,
-) -> Result<opentelemetry_otlp::MetricExporter> {
-    match exporter {
-        OtelExporter::None => Err(MetricsError::ExporterDisabled),
-        OtelExporter::Statsig => build_otlp_metric_exporter(
-            crate::config::resolve_exporter(&OtelExporter::Statsig),
-            temporality,
-        ),
-        OtelExporter::OtlpGrpc {
-            endpoint,
-            headers,
-            tls,
-        } => {
-            debug!("Using OTLP Grpc exporter for metrics: {endpoint}");
-
-            let header_map = crate::otlp::build_header_map(&headers).map_err(|err| {
-                MetricsError::InvalidConfig {
-                    message: err.to_string(),
-                }
-            })?;
-
-            let (channel, timeout) = crate::otlp::build_grpc_channel(
-                &endpoint,
-                tls.as_ref(),
-                OTEL_EXPORTER_OTLP_METRICS_ENDPOINT,
-                OTEL_EXPORTER_OTLP_METRICS_INSECURE,
-                OTEL_EXPORTER_OTLP_METRICS_TIMEOUT,
-            )
-            .map_err(|err| MetricsError::InvalidConfig {
-                message: err.to_string(),
-            })?;
-
-            opentelemetry_otlp::MetricExporter::builder()
-                .with_tonic()
-                .with_channel(channel)
-                .with_timeout(timeout)
-                .with_temporality(temporality)
-                .with_metadata(MetadataMap::from_headers(header_map))
-                .build()
-                .map_err(|source| MetricsError::ExporterBuild { source })
-        }
-        OtelExporter::OtlpHttp {
-            endpoint,
-            headers,
-            protocol,
-            tls,
-        } => {
-            debug!("Using OTLP Http exporter for metrics: {endpoint}");
-            crate::otlp::build_header_map(&headers).map_err(|err| MetricsError::InvalidConfig {
-                message: err.to_string(),
-            })?;
-
-            let mut exporter_builder = opentelemetry_otlp::MetricExporter::builder()
-                .with_http()
-                .with_endpoint(endpoint)
-                .with_temporality(temporality)
-                .with_protocol(crate::otlp::http_protocol(protocol))
-                .with_headers(headers);
-
-            let client = crate::otlp::build_http_client(
-                tls.as_ref()
-                    .unwrap_or(&crate::config::OtelTlsConfig::default()),
-                OTEL_EXPORTER_OTLP_METRICS_TIMEOUT,
-            )
-            .map_err(|err| MetricsError::InvalidConfig {
-                message: err.to_string(),
-            })?;
-            exporter_builder = exporter_builder.with_http_client(client);
-
-            exporter_builder
-                .build()
-                .map_err(|source| MetricsError::ExporterBuild { source })
-        }
-    }
-}
-

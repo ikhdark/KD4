@@ -1,7 +1,33 @@
+//! Turning spawn arguments into a running session.
+
 use super::*;
-use std::time::UNIX_EPOCH;
-use codex_analytics::SubAgentThreadStartedInput;
 use codex_model_provider::create_model_provider;
+use codex_analytics::AnalyticsEventsClient;
+use codex_core_plugins::PluginsManager;
+use codex_exec_server::EnvironmentManager;
+use codex_extension_api::ExtensionDataInit;
+use codex_extension_api::LoadedUserInstructions;
+use codex_login::AuthManager;
+use codex_models_manager::manager::SharedModelsManager;
+use codex_protocol::ThreadId;
+use codex_protocol::dynamic_tools::DynamicToolSpec;
+use codex_protocol::protocol::InitialHistory;
+use codex_protocol::protocol::SessionSource;
+use codex_protocol::protocol::ThreadSource;
+use codex_protocol::protocol::W3cTraceContext;
+use codex_thread_store::LocalThreadStore;
+use crate::agent::AgentControl;
+use crate::attestation::AttestationProvider;
+use crate::config::Config;
+use crate::environment_selection::TurnEnvironmentSnapshot;
+use crate::exec_policy::ExecPolicyManager;
+use crate::mcp::McpManager;
+use std::sync::Arc;
+use tokio::sync::watch;
+use tracing::Instrument;
+use tracing::error;
+use tracing::info_span;
+use tracing::warn;
 
 fn event_channel() -> (async_channel::Sender<Event>, async_channel::Receiver<Event>) {
     // The queue bounds the event count. Only live-only offers are also capped
@@ -298,39 +324,32 @@ fn session_permission_profile_state_from_config(
     Ok(config.permissions.permission_profile_state().clone())
 }
 
-pub(crate) fn emit_subagent_session_started(
-    analytics_events_client: &AnalyticsEventsClient,
-    client_metadata: AppServerClientMetadata,
-    session_id: SessionId,
-    thread_id: ThreadId,
-    parent_thread_id: Option<ThreadId>,
-    thread_config: ThreadConfigSnapshot,
-    subagent_source: SubAgentSource,
-) {
-    let AppServerClientMetadata {
-        client_name,
-        client_version,
-    } = client_metadata;
-    let (Some(client_name), Some(client_version)) = (client_name, client_version) else {
-        tracing::warn!(target: "codex_core::session", "skipping subagent thread analytics: missing inherited client metadata");
-        return;
-    };
-    let created_at = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs();
-    analytics_events_client.track_subagent_thread_started(SubAgentThreadStartedInput {
-        session_id: session_id.to_string(),
-        thread_id: thread_id.to_string(),
-        parent_thread_id: parent_thread_id.map(|thread_id| thread_id.to_string()),
-        forked_from_thread_id: thread_config
-            .forked_from_thread_id
-            .map(|thread_id| thread_id.to_string()),
-        product_client_id: thread_config.originator.clone(),
-        client_name,
-        client_version,
-        model: thread_config.model,
-        subagent_source,
-        created_at,
-    });
+pub(crate) struct CodexSpawnArgs {
+    pub(crate) config: Config,
+    pub(crate) user_instructions: LoadedUserInstructions,
+    pub(crate) installation_id: String,
+    pub(crate) auth_manager: Arc<AuthManager>,
+    pub(crate) models_manager: SharedModelsManager,
+    pub(crate) environment_manager: Arc<EnvironmentManager>,
+    pub(crate) plugins_manager: Arc<PluginsManager>,
+    pub(crate) mcp_manager: Arc<McpManager>,
+    pub(crate) code_mode_session_provider: Arc<dyn codex_code_mode::CodeModeSessionProvider>,
+    pub(crate) extensions: Arc<codex_extension_api::ExtensionRegistry<crate::config::Config>>,
+    pub(crate) conversation_history: InitialHistory,
+    pub(crate) session_source: SessionSource,
+    pub(crate) forked_from_thread_id: Option<ThreadId>,
+    pub(crate) parent_thread_id: Option<ThreadId>,
+    pub(crate) thread_source: Option<ThreadSource>,
+    pub(crate) originator: String,
+    pub(crate) agent_control: AgentControl,
+    pub(crate) dynamic_tools: Vec<DynamicToolSpec>,
+    pub(crate) metrics_service_name: Option<String>,
+    pub(crate) inherited_exec_policy: Option<Arc<ExecPolicyManager>>,
+    pub(crate) inherited_environments: Option<TurnEnvironmentSnapshot>,
+    pub(crate) parent_trace: Option<W3cTraceContext>,
+    pub(crate) thread_extension_init: ExtensionDataInit,
+    pub(crate) supports_openai_form_elicitation: bool,
+    pub(crate) analytics_events_client: Option<AnalyticsEventsClient>,
+    pub(crate) thread_store: Arc<LocalThreadStore>,
+    pub(crate) attestation_provider: Option<Arc<dyn AttestationProvider>>,
 }

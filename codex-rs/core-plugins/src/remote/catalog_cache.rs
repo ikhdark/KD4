@@ -6,6 +6,15 @@ use serde::Serialize;
 use std::path::Path;
 use std::path::PathBuf;
 use tracing::warn;
+use crate::remote::RemoteDiscoverablePlugin;
+use crate::remote::RemotePluginCatalogError;
+use crate::remote::RemotePluginScope;
+use crate::remote::catalog_cache;
+use crate::remote::non_empty_string;
+use crate::remote::remote_plugin_config_id;
+use crate::remote::transport::ensure_chatgpt_auth;
+use crate::remote::transport::fetch_directory_plugins_for_scope_with_client;
+use std::collections::HashSet;
 
 const REMOTE_PLUGIN_CATALOG_DISK_CACHE_SCHEMA_VERSION: u8 = 2;
 const REMOTE_PLUGIN_CATALOG_DISK_CACHE_DIR: &str = "cache/remote_plugin_catalog";
@@ -227,4 +236,104 @@ fn cache_path(codex_home: &Path, cache_key: &RemotePluginCatalogCacheKey) -> Pat
     codex_home
         .join(REMOTE_PLUGIN_CATALOG_DISK_CACHE_DIR)
         .join(format!("{cache_key_hash:016x}.json"))
+}
+
+pub(crate) async fn refresh_global_remote_plugin_catalog(
+    codex_home: &Path,
+    config: &RemotePluginServiceConfig,
+    auth: Option<&CodexAuth>,
+) -> Result<(), RemotePluginCatalogError> {
+    let auth = ensure_chatgpt_auth(auth)?;
+    let backoff = catalog_cache::OversizeBackoff::new(codex_home, config, auth);
+    if backoff.active().await && backoff.matches(config, auth) {
+        tracing::debug!(
+            target: "codex_core_plugins::remote",
+            "deferring automatic refresh of recently oversized global plugin catalog"
+        );
+        return Ok(());
+    }
+    let result = fetch_and_cache_global_remote_plugin_catalog(codex_home, config, Some(auth)).await;
+    if matches!(result, Err(RemotePluginCatalogError::ListingTooLarge))
+        && backoff.matches(config, auth)
+    {
+        backoff.record().await;
+    }
+    result
+}
+
+pub async fn fetch_and_cache_global_remote_plugin_catalog(
+    codex_home: &Path,
+    config: &RemotePluginServiceConfig,
+    auth: Option<&CodexAuth>,
+) -> Result<(), RemotePluginCatalogError> {
+    let auth = ensure_chatgpt_auth(auth)?;
+    let client = &config.http_clients;
+    let plugins = fetch_directory_plugins_for_scope_with_client(
+        client,
+        config,
+        auth,
+        RemotePluginScope::Global,
+    )
+    .await?;
+    catalog_cache::write_cached_global_directory_plugins(codex_home, config, auth, plugins).await;
+    Ok(())
+}
+
+pub async fn observe_cached_global_remote_plugin_catalog(
+    codex_home: &Path,
+    config: &RemotePluginServiceConfig,
+    auth: Option<&CodexAuth>,
+) -> Option<GlobalRemotePluginCatalogObservation> {
+    let auth = ensure_chatgpt_auth(auth).ok()?;
+    Some(catalog_cache::observe_cached_global_directory_plugins_async(codex_home, config, auth).await)
+}
+
+pub async fn cached_global_remote_discoverable_plugins(
+    codex_home: &Path,
+    config: &RemotePluginServiceConfig,
+    auth: &CodexAuth,
+) -> Vec<RemoteDiscoverablePlugin> {
+    let mut plugins =
+        catalog_cache::load_cached_global_directory_plugins_async(codex_home, config, auth)
+            .await
+            .unwrap_or_default();
+    dedup_cached_directory_plugins(&mut plugins);
+    plugins.into_iter()
+        .filter_map(|plugin| match remote_discoverable_plugin_from_directory_item(&plugin) {
+            Ok(plugin) => Some(plugin),
+            Err(err) => {
+                tracing::warn!(
+                    target: "codex_core_plugins::remote",
+                    error = %err, "ignoring cached remote plugin recommendation entry"
+                );
+                None
+            }
+        })
+        .collect()
+}
+
+pub(super) fn dedup_cached_directory_plugins(plugins: &mut Vec<RemotePluginDirectoryItem>) {
+    // Older cache files can predate overlap handling. Apply the same first-record policy.
+    let mut seen = HashSet::new();
+    plugins.retain(|plugin| seen.insert(plugin.id.clone()));
+}
+
+fn remote_discoverable_plugin_from_directory_item(
+    plugin: &RemotePluginDirectoryItem,
+) -> Result<RemoteDiscoverablePlugin, RemotePluginCatalogError> {
+    let plugin_id = remote_plugin_config_id(plugin)?;
+    let display_name =
+        non_empty_string(Some(&plugin.release.display_name)).unwrap_or_else(|| plugin.name.clone());
+    let description = non_empty_string(plugin.release.interface.short_description.as_deref())
+        .or_else(|| non_empty_string(Some(&plugin.release.description)));
+
+    Ok(RemoteDiscoverablePlugin {
+        config_id: plugin_id.as_key(),
+        remote_plugin_id: plugin.id.clone(),
+        name: display_name,
+        description,
+        app_ids: plugin.release.app_ids.clone(),
+        install_policy: plugin.installation_policy,
+        availability: plugin.availability.into_protocol(),
+    })
 }

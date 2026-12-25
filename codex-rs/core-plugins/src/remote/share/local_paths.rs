@@ -8,6 +8,9 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Mutex;
 use tokio::sync::oneshot;
+use super::local_paths;
+use super::super::*;
+use tracing::warn;
 
 const PLUGIN_SHARE_LOCAL_PATHS_FILE: &str = ".tmp/plugin-share-local-paths-v1.json";
 
@@ -263,4 +266,29 @@ fn write_plugin_share_local_paths(
 
 fn plugin_share_local_paths_path(codex_home: &Path) -> PathBuf {
     codex_home.join(PLUGIN_SHARE_LOCAL_PATHS_FILE)
+}
+
+pub fn load_plugin_share_remote_ids_by_local_path(
+    codex_home: &Path,
+) -> io::Result<BTreeMap<AbsolutePathBuf, String>> {
+    let local_paths = local_paths::load_plugin_share_local_paths(codex_home)?;
+    let mut remote_ids = BTreeMap::new();
+    let mut ambiguous = std::collections::BTreeSet::new();
+    for (remote_plugin_id, local_plugin_path) in local_paths {
+        if !is_valid_remote_plugin_id(&remote_plugin_id) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("invalid remote plugin id in share local path mapping: {remote_plugin_id}"),
+            ));
+        }
+        if ambiguous.contains(&local_plugin_path) {
+            continue;
+        }
+        if remote_ids.insert(local_plugin_path.clone(), remote_plugin_id).is_some() {
+            remote_ids.remove(&local_plugin_path);
+            warn!(target: super::LOG_TARGET, path = %local_plugin_path.display(), "ignoring ambiguous local plugin share association");
+            ambiguous.insert(local_plugin_path);
+        }
+    }
+    Ok(remote_ids)
 }

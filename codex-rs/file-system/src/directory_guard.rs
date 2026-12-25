@@ -1,31 +1,22 @@
+//! Pinning a directory chain without following links, and listing or validating what is pinned.
+
+mod native_open;
+mod patch_parents;
+
 use std::ffi::OsStr;
 use std::ffi::c_void;
 use std::fs::File;
 use std::fs::OpenOptions;
 use std::io;
-use std::mem::size_of;
-use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::MetadataExt;
 use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::AsRawHandle;
-use std::os::windows::io::FromRawHandle;
 use std::path::Component;
 use std::path::Path;
 use std::path::PathBuf;
-use std::ptr;
 use windows_sys::Win32::Foundation::HANDLE;
 use windows_sys::Win32::Foundation::NTSTATUS;
-use windows_sys::Win32::Foundation::OBJ_CASE_INSENSITIVE;
-use windows_sys::Win32::Foundation::OBJ_DONT_REPARSE;
-use windows_sys::Win32::Foundation::RtlNtStatusToDosError;
-use windows_sys::Win32::Foundation::STATUS_FILE_IS_A_DIRECTORY;
-use windows_sys::Win32::Foundation::STATUS_REPARSE_POINT_ENCOUNTERED;
-use windows_sys::Win32::Foundation::UNICODE_STRING;
-use windows_sys::Win32::Security::SECURITY_QUALITY_OF_SERVICE;
-use windows_sys::Win32::Security::SecurityIdentification;
-use windows_sys::Win32::Storage::FileSystem::DELETE;
 use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
-use windows_sys::Win32::Storage::FileSystem::FILE_DISPOSITION_INFO;
 use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS;
 use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
 use windows_sys::Win32::Storage::FileSystem::FILE_LIST_DIRECTORY;
@@ -34,153 +25,13 @@ use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_DELETE;
 use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
 use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_WRITE;
 use windows_sys::Win32::Storage::FileSystem::FILE_TRAVERSE;
-use windows_sys::Win32::Storage::FileSystem::FileDispositionInfo;
-use windows_sys::Win32::Storage::FileSystem::SYNCHRONIZE;
-use windows_sys::Win32::Storage::FileSystem::SetFileInformationByHandle;
-
-/// Open creation handles stay live until settlement: a reused numeric ID
-/// after removal cannot be confused with one of this patch's objects.
-pub struct CreatedPatchParents(Vec<(PathBuf, File)>);
-
-impl CreatedPatchParents {
-    pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
-    }
-
-    /// Remove children before parents. A concurrently populated directory
-    /// remains intact; no attribute check is used as a substitute for rmdir.
-    pub fn rollback(self) -> io::Result<()> {
-        let mut failures = Vec::new();
-        for (path, created) in self.0.into_iter().rev() {
-            if let Err(error) = remove_created_empty_directory(&path, &created) {
-                failures.push(format!("{}: {error}", path.display()));
-            }
-        }
-        if failures.is_empty() {
-            Ok(())
-        } else {
-            Err(io::Error::other(failures.join("; ")))
-        }
-    }
-}
-
-#[derive(Debug)]
-struct PatchParentRecoveryRequired {
-    creation: io::Error,
-    rollback: io::Error,
-}
-
-impl std::fmt::Display for PatchParentRecoveryRequired {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}; parent directory rollback incomplete: {}", self.creation, self.rollback)
-    }
-}
-
-impl std::error::Error for PatchParentRecoveryRequired {}
-
-/// Failed creation left directory effects before the caller could receive a lease.
-pub fn is_patch_parent_recovery_required(error: &io::Error) -> bool {
-    error.get_ref().is_some_and(|cause| cause.is::<PatchParentRecoveryRequired>())
-}
-
-/// Ensure the directory tree exists, recording only FILE_CREATE outcomes.
-/// Walk from an owned root instead of reopening mutable parent spellings.
-pub fn create_patch_parent_directories(path: &Path) -> io::Result<CreatedPatchParents> {
-    let path = normalize_guarded_path(path)?;
-    let mut created = CreatedPatchParents(Vec::new());
-    if let Err(error) = ensure_patch_parents(&path, &mut created) {
-        // Creation may have failed after some parents had already been made.
-        return match created.rollback() {
-            Ok(()) => Err(error),
-            Err(rollback) => Err(io::Error::new(
-                error.kind(),
-                PatchParentRecoveryRequired { creation: error, rollback },
-            )),
-        };
-    }
-    Ok(created)
-}
-
-fn ensure_patch_parents(path: &Path, created: &mut CreatedPatchParents) -> io::Result<()> {
-    let mut current = PathBuf::new();
-    let mut chain = Vec::new();
-    for component in path.components() {
-        current.push(component);
-        match component {
-            Component::Prefix(_) | Component::CurDir => {}
-            Component::RootDir => chain.push(pin_directory_by_path(&current)?),
-            Component::Normal(name) => {
-                let parent = chain.last().ok_or_else(missing_guarded_root)?;
-                let open = || open_child_directory(parent, name);
-                let pinned = match open() {
-                    Ok(pinned) => pinned,
-                    Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                        match create_pinned_directory(parent, name) {
-                            Ok(handle) => {
-                                let index = created.0.len();
-                                created.0.push((current.clone(), handle));
-                                let pinned = open()?;
-                                let original = &created.0[index].1;
-                                if crate::file_identity(original)? != crate::file_identity(&pinned)? {
-                                    return Err(io::Error::other("created patch parent was replaced"));
-                                }
-                                pinned
-                            }
-                            // Another writer already made this directory. It
-                            // must not be enrolled in this patch's rollback.
-                            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => open()?,
-                            Err(error) => return Err(directory_pin_error(&current, error)),
-                        }
-                    }
-                    Err(error) => return Err(directory_pin_error(&current, error)),
-                };
-                check_pinned_directory(&pinned)?;
-                chain.push(pinned);
-            }
-            Component::ParentDir => return Err(missing_guarded_root()),
-        }
-    }
-    Ok(())
-}
-
-fn remove_created_empty_directory(path: &Path, original: &File) -> io::Result<()> {
-    let parent_path = path.parent().ok_or_else(missing_guarded_root)?;
-    let name = path.file_name().ok_or_else(missing_guarded_root)?;
-    let parents = match lock_normalized_directory_chain(parent_path) {
-        Ok(parents) => parents,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(error),
-    };
-    let parent = parents.last().ok_or_else(missing_guarded_root)?;
-    let current = match open_pinned_existing(
-        parent, name, FILE_READ_ATTRIBUTES | DELETE,
-        FILE_SHARE_READ | FILE_SHARE_WRITE, true,
-    ) {
-        Ok(current) => current,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(error),
-    };
-    if crate::file_identity(original)? != crate::file_identity(&current)? {
-        return Ok(());
-    }
-    check_pinned_directory(&current)?;
-    // The open denies rename/delete and SetFileInformationByHandle acts on
-    // the bound directory. Windows atomically refuses a nonempty directory.
-    let info = FILE_DISPOSITION_INFO { DeleteFile: 1 };
-    // SAFETY: current is live with DELETE access and info has the required layout.
-    if unsafe {
-        SetFileInformationByHandle(
-            current.as_raw_handle(), FileDispositionInfo,
-            (&info as *const FILE_DISPOSITION_INFO).cast(),
-            size_of::<FILE_DISPOSITION_INFO>() as u32,
-        )
-    } == 0 {
-        // A concurrent occupant must be preserved, but the parent we
-        // created still exists. Do not certify complete rollback.
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
-}
+pub use patch_parents::CreatedPatchParents;
+pub use patch_parents::create_patch_parent_directories;
+pub use patch_parents::is_patch_parent_recovery_required;
+pub(crate) use native_open::create_pinned_new;
+pub(crate) use native_open::open_pinned_existing;
+use native_open::IoStatusBlock;
+use native_open::ObjectAttributes;
 
 /// Pin every directory in a native absolute spelling against rename/removal.
 /// Open each child relative to its pinned parent without following a reparse
@@ -571,29 +422,6 @@ fn check_pinned_directory(handle: &File) -> io::Result<()> {
     Ok(())
 }
 
-// Match the WDK ABI without enabling its kernel-mode bindings for this crate.
-#[repr(C)]
-struct ObjectAttributes {
-    length: u32,
-    root_directory: HANDLE,
-    object_name: *const UNICODE_STRING,
-    attributes: u32,
-    security_descriptor: *const c_void,
-    security_quality_of_service: *const SECURITY_QUALITY_OF_SERVICE,
-}
-
-#[repr(C)]
-union IoStatus {
-    status: NTSTATUS,
-    pointer: *mut c_void,
-}
-
-#[repr(C)]
-struct IoStatusBlock {
-    status: IoStatus,
-    information: usize,
-}
-
 #[link(name = "ntdll", kind = "raw-dylib")]
 unsafe extern "system" {
     fn NtCreateFile(
@@ -609,138 +437,4 @@ unsafe extern "system" {
         ea_buffer: *const c_void,
         ea_length: u32,
     ) -> NTSTATUS;
-}
-
-const FILE_OPEN: u32 = 1;
-const FILE_CREATE: u32 = 2;
-const FILE_DIRECTORY_FILE: u32 = 1;
-const FILE_SYNCHRONOUS_IO_NONALERT: u32 = 0x0020;
-const FILE_NON_DIRECTORY_FILE: u32 = 0x0040;
-const FILE_OPEN_FOR_BACKUP_INTENT: u32 = 0x4000;
-const FILE_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-
-/// Open one existing object relative to an already-open directory. The
-/// caller still checks the returned object's type and reparse attributes.
-pub(crate) fn open_pinned_existing(
-    parent: &File,
-    name: &OsStr,
-    desired_access: u32,
-    share_mode: u32,
-    backup_semantics: bool,
-) -> io::Result<File> {
-    let type_options = if backup_semantics {
-        FILE_OPEN_FOR_BACKUP_INTENT
-    } else {
-        FILE_NON_DIRECTORY_FILE
-    };
-    open_pinned(parent, name, desired_access, share_mode,
-        FILE_OPEN_REPARSE_POINT | type_options, FILE_OPEN)
-}
-
-/// Create one new regular file without reopening any pathname component.
-pub(crate) fn create_pinned_new(
-    parent: &File,
-    name: &OsStr,
-    desired_access: u32,
-    share_mode: u32,
-) -> io::Result<File> {
-    open_pinned(parent, name, desired_access, share_mode,
-        FILE_OPEN_REPARSE_POINT | FILE_NON_DIRECTORY_FILE, FILE_CREATE)
-}
-
-fn create_pinned_directory(parent: &File, name: &OsStr) -> io::Result<File> {
-    open_pinned(parent, name, FILE_READ_ATTRIBUTES,
-        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-        FILE_DIRECTORY_FILE, FILE_CREATE)
-}
-
-fn open_pinned(
-    parent: &File,
-    name: &OsStr,
-    desired_access: u32,
-    share_mode: u32,
-    options: u32,
-    disposition: u32,
-) -> io::Result<File> {
-    let mut wide = name.encode_wide().collect::<Vec<_>>();
-    let invalid_component = || {
-        io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "guarded open requires one native child name",
-        )
-    };
-    if wide.is_empty()
-        || matches!(wide.as_slice(), [0x2e] | [0x2e, 0x2e])
-        || wide.iter().any(|unit| matches!(*unit, 0 | 0x2f | 0x5c))
-    {
-        return Err(invalid_component());
-    }
-    let length = wide
-        .len()
-        .checked_mul(size_of::<u16>())
-        .and_then(|bytes| u16::try_from(bytes).ok())
-        .ok_or_else(invalid_component)?;
-    let name = UNICODE_STRING {
-        Length: length,
-        MaximumLength: length,
-        Buffer: wide.as_mut_ptr(),
-    };
-    let qos = SECURITY_QUALITY_OF_SERVICE {
-        Length: size_of::<SECURITY_QUALITY_OF_SERVICE>() as u32,
-        ImpersonationLevel: SecurityIdentification,
-        ContextTrackingMode: 0, // Static tracking, as in SECURITY_IDENTIFICATION.
-        EffectiveOnly: 0,
-    };
-    let attributes = ObjectAttributes {
-        length: size_of::<ObjectAttributes>() as u32,
-        root_directory: parent.as_raw_handle(),
-        object_name: &name,
-        // Start at the parent object rather than looking up its name again.
-        // Refuse any reparse that the filesystem or a filter still reports.
-        attributes: OBJ_CASE_INSENSITIVE | OBJ_DONT_REPARSE,
-        security_descriptor: ptr::null(),
-        security_quality_of_service: &qos,
-    };
-    let mut status_block = IoStatusBlock {
-        status: IoStatus {
-            pointer: ptr::null_mut(),
-        },
-        information: 0,
-    };
-    let mut handle = ptr::null_mut();
-    // SAFETY: parent keeps the root handle alive, the counted UTF-16 name and
-    // attributes live throughout the synchronous call, and both outputs are
-    // valid writable storage.
-    let status = unsafe {
-        NtCreateFile(
-            &mut handle,
-            desired_access | SYNCHRONIZE,
-            &attributes,
-            &mut status_block,
-            ptr::null(),
-            0,
-            share_mode,
-            disposition,
-            FILE_SYNCHRONOUS_IO_NONALERT | options,
-            ptr::null(),
-            0,
-        )
-    };
-    if status == STATUS_REPARSE_POINT_ENCOUNTERED {
-        return Err(path_mismatch(
-            io::ErrorKind::PermissionDenied,
-            "guarded open refuses a reparse point",
-        ));
-    }
-    if status < 0 {
-        // SAFETY: the conversion accepts any NTSTATUS value and uses no pointers.
-        let error = io::Error::from_raw_os_error(unsafe { RtlNtStatusToDosError(status) as i32 });
-        return Err(if status == STATUS_FILE_IS_A_DIRECTORY {
-            path_mismatch(error.kind(), error.to_string())
-        } else {
-            error
-        });
-    }
-    // SAFETY: NtCreateFile succeeded and transferred ownership of this handle.
-    Ok(unsafe { File::from_raw_handle(handle) })
 }

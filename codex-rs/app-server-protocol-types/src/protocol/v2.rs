@@ -22,6 +22,9 @@ mod remote_control;
 mod thread;
 mod turn;
 mod windows_sandbox;
+mod error_info;
+mod approval_policy;
+mod legacy_sandbox;
 
 pub use account::*;
 pub use apps::*;

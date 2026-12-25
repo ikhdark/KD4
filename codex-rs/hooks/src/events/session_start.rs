@@ -7,8 +7,8 @@ use codex_protocol::protocol::HookRunSummary;
 use codex_utils_absolute_path::AbsolutePathBuf;
 
 use super::common;
-use super::common::ContextInjectingHandlerData;
-use super::common::ContextInjectingHookOutcome;
+use crate::events::added_context::ContextInjectingHandlerData;
+use crate::events::added_context::ContextInjectingHookOutcome;
 use crate::engine::CommandShell;
 use crate::engine::ConfiguredHandler;
 use crate::engine::ScopedRunGate;

@@ -1,95 +1,21 @@
+//! Scans one rollout for metadata and classifies why a scan failed.
+
+mod record_filter;
+
 use crate::compression;
 use crate::list::parse_timestamp_uuid_from_filename;
 use crate::payload_artifact::PayloadDependencyVersion;
 use crate::wire::RolloutWireFormat;
 use crate::wire::decode_rollout_line;
-use crate::wire::rollout_record_tag;
-use crate::wire::take_string_field;
-use chrono::DateTime;
-use chrono::NaiveDateTime;
-use chrono::Timelike;
-use chrono::Utc;
 use codex_protocol::ThreadId;
-use codex_protocol::protocol::AskForApproval;
-use codex_protocol::protocol::RolloutItem;
-use codex_protocol::protocol::SandboxPolicy;
-use codex_protocol::protocol::SessionMetaLine;
-use codex_protocol::protocol::SessionSource;
 use codex_state::ExtractionOutcome;
-use codex_state::ThreadMetadataBuilder;
 use std::collections::BTreeMap;
 use std::path::Path;
 
 use super::BackfillReadStop;
 use super::BackfillReader;
 use super::RolloutMetadataAccumulator;
-
-pub(crate) fn builder_from_session_meta(
-    session_meta: &SessionMetaLine,
-    rollout_path: &Path,
-) -> Option<ThreadMetadataBuilder> {
-    let created_at = parse_timestamp_to_utc(session_meta.meta.timestamp.as_str())?;
-    let mut builder = ThreadMetadataBuilder::new(
-        session_meta.meta.id,
-        rollout_path.to_path_buf(),
-        created_at,
-        session_meta.meta.source.clone(),
-    );
-    builder.session_id = Some(session_meta.meta.session_id);
-    builder.forked_from_id = session_meta.meta.forked_from_id;
-    builder.parent_thread_id = session_meta.meta.parent_thread_id;
-    builder.model_provider = session_meta.meta.model_provider.clone();
-    builder.agent_nickname = session_meta.meta.agent_nickname.clone();
-    builder.agent_role = session_meta.meta.agent_role.clone();
-    builder.agent_path = session_meta.meta.agent_path.clone();
-    builder.cwd = session_meta.meta.cwd.clone();
-    builder.cli_version = Some(session_meta.meta.cli_version.clone());
-    builder.sandbox_policy = SandboxPolicy::new_read_only_policy();
-    builder.approval_mode = AskForApproval::OnRequest;
-    if let Some(git) = session_meta.git.as_ref() {
-        builder.git_sha = git.commit_hash.as_ref().map(|sha| sha.0.clone());
-        builder.git_branch = git.branch.clone();
-        builder.git_origin_url = git.repository_url.clone();
-    }
-    Some(builder)
-}
-
-pub fn builder_from_items(
-    items: &[RolloutItem],
-    rollout_path: &Path,
-) -> Option<ThreadMetadataBuilder> {
-    if let Some(session_meta) = items.iter().find_map(|item| match item {
-        RolloutItem::SessionMeta(meta_line) => Some(meta_line),
-        RolloutItem::ResponseItem(_)
-        | RolloutItem::ToolManifest(_)
-        | RolloutItem::ContextReplay { .. }
-        | RolloutItem::SamplingBoundary(_)
-        | RolloutItem::ReasoningGeneration(_)
-        | RolloutItem::SessionDiagnostics(_)
-        | RolloutItem::InterAgentCommunicationMetadata { .. }
-        | RolloutItem::Compacted(_)
-        | RolloutItem::TurnContext(_)
-        | RolloutItem::WorldState(_)
-        | RolloutItem::AdditionalContextState { .. }
-        | RolloutItem::EventMsg(_) => None,
-    }) && let Some(builder) = builder_from_session_meta(session_meta, rollout_path)
-    {
-        return Some(builder);
-    }
-
-    let file_name = rollout_path.file_name()?.to_str()?;
-    let file_name = compression::parse_rollout_file_name(file_name)?;
-    let (created_ts, uuid) = parse_timestamp_uuid_from_filename(file_name)?;
-    let created_at =
-        DateTime::<Utc>::from_timestamp(created_ts.unix_timestamp(), 0)?.with_nanosecond(0)?;
-    let id = ThreadId::from_string(&uuid.to_string()).ok()?;
-    Some(ThreadMetadataBuilder::new(
-        id,
-        rollout_path.to_path_buf(),
-        created_at,
-        SessionSource::default(),
-    ))
-}
+use record_filter::metadata_record_needs_parse;
 
 pub(crate) async fn extract_metadata_from_rollout(
     rollout_path: &Path,
@@ -352,79 +278,6 @@ fn is_unknown_record_type(error: &std::io::Error, line: &str) -> bool {
         })
 }
 
-/// Whether a raw JSONL record can change thread metadata.
-///
-/// This recognizes only the exact shape the current writer emits; any other prefix,
-/// including unsupported format versions, keeps the canonical
-/// decoder and its errors. Keep it in step with
-/// [`codex_state::rollout_item_affects_thread_metadata`], and with the reference
-/// candidates in `payload_artifact::is_artifact_candidate`.
-fn metadata_record_needs_parse(line: &[u8]) -> bool {
-    let Some((tag, rest)) = rollout_record_tag(line) else {
-        return true;
-    };
-    match tag {
-        b"response_item"
-        | b"world_state"
-        | b"compacted"
-        | b"tool_manifest"
-        | b"sampling_boundary"
-        | b"reasoning_generation"
-        | b"session_diagnostics"
-        | b"context_replay"
-        | b"inter_agent_communication"
-        | b"inter_agent_communication_metadata"
-        | b"additional_context_state" => false,
-        b"event_msg" => event_record_needs_parse(rest),
-        crate::payload_artifact::KIND_BYTES => reference_record_needs_parse(rest),
-        _ => true,
-    }
-}
-
-fn event_record_needs_parse(rest: &[u8]) -> bool {
-    let Some((event, rest)) = take_string_field(rest, br#","payload":{"type":""#) else {
-        return true;
-    };
-    match event {
-        b"token_count"
-        | b"thread_settings_applied"
-        | b"task_started" => true,
-        b"item_completed" => completed_item_needs_parse(rest),
-        _ => false,
-    }
-}
-
-/// Completed items dominate rollout bytes, yet only a user message affects metadata.
-fn completed_item_needs_parse(rest: &[u8]) -> bool {
-    let Some((_, rest)) = take_string_field(rest, br#","thread_id":""#) else {
-        return true;
-    };
-    let Some((_, rest)) = take_string_field(rest, br#","turn_id":""#) else {
-        return true;
-    };
-    match take_string_field(rest, br#","item":{"type":""#) {
-        Some((item, _)) => item == b"UserMessage",
-        None => true,
-    }
-}
-
-fn reference_record_needs_parse(rest: &[u8]) -> bool {
-    let Some((_, rest)) = take_string_field(rest, br#","payload":{"sha256":""#) else {
-        return true;
-    };
-    let Some(rest) = rest.strip_prefix(br#","bytes":"#) else {
-        return true;
-    };
-    let digits = rest.iter().take_while(|byte| byte.is_ascii_digit()).count();
-    match take_string_field(&rest[digits..], br#","item_type":""#) {
-        // Writers offload only patch ends, terminal events, manifests and timing
-        // checkpoints besides session metadata; none of those affect metadata.
-        Some((b"tool_manifest" | b"sampling_boundary" | b"context_replay"
-            | b"session_diagnostics" | b"event_msg", _)) => false,
-        _ => true,
-    }
-}
-
 /// Extraction failed only after referenced payload artifacts were unreadable.
 #[derive(Debug)]
 struct RepairablePayloadGap(String);
@@ -472,16 +325,4 @@ pub(super) fn unsupported_rollout_dependencies(error: &anyhow::Error) -> Option<
         .get_ref()?
         .downcast_ref::<UnsupportedRollout>()
         .map(|failure| failure.dependencies.as_slice())
-}
-
-fn parse_timestamp_to_utc(ts: &str) -> Option<DateTime<Utc>> {
-    const FILENAME_TS_FORMAT: &str = "%Y-%m-%dT%H-%M-%S";
-    if let Ok(naive) = NaiveDateTime::parse_from_str(ts, FILENAME_TS_FORMAT) {
-        let dt = DateTime::<Utc>::from_naive_utc_and_offset(naive, Utc);
-        return dt.with_nanosecond(0);
-    }
-    if let Ok(dt) = DateTime::parse_from_rfc3339(ts) {
-        return Some(dt.with_timezone(&Utc));
-    }
-    None
 }

@@ -3,6 +3,10 @@
 //! Local rollout removal can be staged so callers that also own SQLite state have one logical
 //! commit point. An interrupted database decision leaves its stage for tombstone recovery.
 
+mod archive_expiry;
+mod auxiliary_storage;
+mod created_thread_rollback;
+mod preflight;
 mod recovery;
 mod staging;
 
@@ -12,145 +16,30 @@ use std::sync::Arc;
 
 use codex_rollout::ARCHIVED_SESSIONS_SUBDIR;
 use codex_rollout::DeleteStageKind;
-use codex_rollout::SESSIONS_SUBDIR;
 use codex_rollout::remove_threads_name_entries;
 
 use super::LocalThreadStore;
-use super::rollout_path::matching_rollout_file_name;
-use super::rollout_path::scoped_rollout_path;
-use crate::DeleteThreadParams;
 use crate::ThreadStoreError;
 use crate::ThreadStoreResult;
 
 pub(super) use recovery::DeleteRecovery;
 pub(super) use recovery::recover_deletes_for_threads;
 pub(super) use recovery::recover_staged_deletes;
-pub(super) use staging::expire_archives;
+pub(super) use crate::local::delete_thread::archive_expiry::expire_archives;
 use staging::stage_thread_deletes_inner;
+pub use auxiliary_storage::thread_mailbox_path;
+pub(super) use created_thread_rollback::rollback_created_thread;
+pub(super) use preflight::preflight_delete_thread;
+use auxiliary_storage::AUXILIARY_RETIREMENT_PENDING;
+use auxiliary_storage::mark_storage_retired;
+use auxiliary_storage::retire_auxiliary_storage;
+use auxiliary_storage::storage_retired_marker_path;
+use auxiliary_storage::validate_storage_retired_marker;
+use created_thread_rollback::RollbackStagingRetry;
+use created_thread_rollback::check_rollback_staging_cutoff;
+use preflight::checked_rollout_path;
 
 const MAX_RECOVERY_ENTRIES: usize = 4096;
-
-/// Receiver mail is retired under the existing per-thread storage owner.
-pub fn thread_mailbox_path(home: &Path, id: codex_protocol::ThreadId) -> PathBuf {
-    home.join("agent-mailbox").join(format!("{id}.json"))
-}
-
-fn auxiliary_paths(id: codex_protocol::ThreadId) -> [PathBuf; 7] {
-    [
-        PathBuf::from("tool-history").join(format!("{id}.json")),
-        PathBuf::from("tool-history").join(format!("{id}.journal.jsonl")),
-        PathBuf::from("tool-history").join(format!("{id}.attempts")),
-        PathBuf::from("tool-history").join(format!("{id}.attempts-migration")),
-        // Retire files from older versions even though command execution no longer writes them.
-        PathBuf::from("command-execution-cache").join(format!("{id}.json")),
-        PathBuf::from("code-mode-state").join(format!("{id}.json")),
-        thread_mailbox_path(Path::new(""), id),
-    ]
-}
-
-fn auxiliary_owners(
-    home: &Path,
-    id: codex_protocol::ThreadId,
-) -> std::io::Result<Vec<std::fs::File>> {
-    // All acquisitions are nonblocking. Stable lock files are never staged or
-    // unlinked: sessions, detached cache commits and snapshot runtimes share them.
-    let mut owners = Vec::new();
-    for relative in [
-        PathBuf::from("tool-output-residency").join(format!("{id}.lock")),
-        PathBuf::from("tool-history").join(format!(".{id}.owner.lock")),
-        PathBuf::from("code-mode-state").join(format!("{id}.lock")),
-    ] {
-        let path = home.join(relative);
-        std::fs::create_dir_all(
-            path.parent()
-                .ok_or_else(|| std::io::Error::other("owner has no parent"))?,
-        )?;
-        let owner = std::fs::File::options()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(path)?;
-        owner.try_lock().map_err(std::io::Error::from)?;
-        owners.push(owner);
-    }
-    Ok(owners)
-}
-
-const STORAGE_RETIRED_MARKER: &[u8] = b"KD4_THREAD_STORAGE_RETIRED_V1\n";
-
-fn storage_retired_marker_path(home: &Path, id: codex_protocol::ThreadId) -> PathBuf {
-    home.join("tool-history").join(format!("{id}.retired"))
-}
-
-fn validate_storage_retired_marker(path: &Path) -> std::io::Result<()> {
-    use std::io::Read;
-    let invalid_marker = || std::io::Error::other("invalid retired storage marker; files retained");
-    let file = codex_rollout::open_regular_rollout_identity_file(path)?;
-    if file.metadata()?.len() != STORAGE_RETIRED_MARKER.len() as u64
-        || std::fs::canonicalize(path)? != path
-    {
-        return Err(invalid_marker());
-    }
-    let mut contents = Vec::new();
-    file.take(STORAGE_RETIRED_MARKER.len() as u64 + 1)
-        .read_to_end(&mut contents)?;
-    if contents != STORAGE_RETIRED_MARKER {
-        return Err(invalid_marker());
-    }
-    Ok(())
-}
-
-fn mark_storage_retired(home: &Path, id: codex_protocol::ThreadId) -> std::io::Result<()> {
-    let directory = home.join("tool-history");
-    std::fs::create_dir_all(&directory)?;
-    let home = std::fs::canonicalize(home)?;
-    let path = storage_retired_marker_path(&home, id);
-    let directory = home.join("tool-history");
-    if std::fs::canonicalize(&directory)? != directory {
-        return Err(std::io::Error::other(
-            "indirect retired storage marker directory; files retained",
-        ));
-    }
-    match std::fs::symlink_metadata(&path) {
-        Ok(_) => return validate_storage_retired_marker(&path),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error),
-    }
-
-    // Publish only complete, synced bytes. The temporary file owns cleanup
-    // on failure; no path here overwrites or removes an existing marker.
-    let mut staged = tempfile::NamedTempFile::new_in(&directory)?;
-    std::io::Write::write_all(staged.as_file_mut(), STORAGE_RETIRED_MARKER)?;
-    staged.as_file().sync_all()?;
-    match staged.persist_noclobber(&path) {
-        Ok(_) => Ok(()),
-        Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => {
-            validate_storage_retired_marker(&path)
-        }
-        Err(error) => Err(error.error),
-    }
-}
-
-fn retire_auxiliary_storage(home: &Path, id: codex_protocol::ThreadId) -> std::io::Result<()> {
-    let _owners = auxiliary_owners(home, id)?;
-    let home = std::fs::canonicalize(home)?;
-    for relative in auxiliary_paths(id) {
-        let path = home.join(relative);
-        let metadata = match std::fs::symlink_metadata(&path) {
-            Ok(metadata) => metadata,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(error) => return Err(error),
-        };
-        if !metadata.is_file() || std::fs::canonicalize(&path)? != path {
-            return Err(std::io::Error::other("indirect auxiliary storage retained"));
-        }
-        std::fs::remove_file(path)?;
-    }
-    Ok(())
-}
-
-const AUXILIARY_RETIREMENT_PENDING: &str = ".auxiliary-retirement.pending";
 
 async fn require_sqlite_absent(store: &LocalThreadStore) -> ThreadStoreResult<()> {
     let path = codex_state::state_db_path(&store.config.sqlite_home);
@@ -183,8 +72,6 @@ struct StagedRolloutFile {
     original_path: PathBuf,
     staged_path: PathBuf,
 }
-
-
 
 /// A rollback guard for one or more local thread rollout deletions.
 ///
@@ -482,205 +369,9 @@ impl Drop for StagedRolloutFiles {
     }
 }
 
-#[derive(Clone)]
-struct RollbackStagingRetry {
-    deadline: tokio::time::Instant,
-    conflict_message: String,
-}
-
-fn check_rollback_staging_cutoff(retry: Option<&RollbackStagingRetry>) -> ThreadStoreResult<()> {
-    if let Some(retry) = retry
-        && tokio::time::Instant::now() >= retry.deadline
-    {
-        return Err(ThreadStoreError::Conflict {
-            message: retry.conflict_message.clone(),
-        });
-    }
-    Ok(())
-}
-
-pub(super) async fn rollback_created_thread(
-    store: &LocalThreadStore,
-    thread_id: codex_protocol::ThreadId,
-) -> ThreadStoreResult<()> {
-    let store = store.clone();
-    // StateRuntime may await auxiliary cleanup after its primary transaction
-    // commits. Retain the staged files until the whole commit path finishes,
-    // so dropping the caller cannot restore files for an already-deleted row.
-    tokio::spawn(async move {
-        if store.live_recorder(thread_id).await.is_ok() {
-            super::live_writer::discard_thread(&store, thread_id).await?;
-        }
-        // Background rollout maintenance may briefly own the moves lock just
-        // when startup needs to roll back an unadmitted thread. Retry only
-        // pre-staging ownership conflicts, never a database commit or an
-        // arbitrary persistence failure. Each failed attempt releases its
-        // guards before sleeping; the existing owned task retains cleanup if
-        // the request stops waiting.
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
-        let mut retry = None;
-        let staged = loop {
-            match stage_thread_deletes_inner(&store, &[thread_id], retry.clone()).await {
-                Ok(staged) => break staged,
-                Err(ThreadStoreError::Conflict { message }) => {
-                    let retry = retry.get_or_insert(RollbackStagingRetry {
-                        deadline,
-                        conflict_message: message,
-                    });
-                    check_rollback_staging_cutoff(Some(retry))?;
-                    tokio::time::sleep_until(
-                        deadline.min(
-                            tokio::time::Instant::now() + std::time::Duration::from_millis(25),
-                        ),
-                    )
-                    .await;
-                }
-                Err(error) => return Err(error),
-            }
-        };
-        commit_thread_delete(staged, thread_id).await
-    })
-    .await
-    .map_err(|err| ThreadStoreError::Internal {
-        message: format!("thread rollback persistence task failed: {err}"),
-    })?
-}
-
-async fn commit_thread_delete(
-    mut staged: StagedThreadDelete<'_>,
-    thread_id: codex_protocol::ThreadId,
-) -> ThreadStoreResult<()> {
-    // Recovery already ran before staging acquired rollout-moves.lock.
-    if let Some(state_db) = staged.store.state_db.as_ref()
-        && let Err(err) = staged.database_decision(state_db.delete_thread(thread_id)).await
-    {
-        staged.rollback().await;
-        return Err(ThreadStoreError::Internal {
-            message: format!("failed to delete state for thread {thread_id}: {err}"),
-        });
-    }
-    let database_committed = staged.store.state_db.is_some();
-    staged.commit(database_committed).await
-}
-
 pub(super) async fn stage_thread_deletes<'a>(
     store: &'a LocalThreadStore,
     thread_ids: &[codex_protocol::ThreadId],
 ) -> ThreadStoreResult<StagedThreadDelete<'a>> {
     stage_thread_deletes_inner(store, thread_ids, None).await
-}
-
-pub(super) async fn preflight_delete_thread(
-    store: &LocalThreadStore,
-    params: DeleteThreadParams,
-) -> ThreadStoreResult<()> {
-    let thread_id = params.thread_id;
-    // Allow the store's first-use recovery before inspecting paths. The
-    // destructive staging path independently requires a complete recovery pass.
-    let _ = store.state_db().await;
-    let rollout_paths = rollout_paths(store, thread_id).await?;
-    if rollout_paths.is_empty() && store.live_recorder(thread_id).await.is_err() {
-        let indexed = match &store.state_db {
-            Some(db) => db.get_thread(thread_id).await.map_err(delete_recovery_error)?.is_some(),
-            None => false,
-        };
-        if !indexed {
-            return Err(ThreadStoreError::ThreadNotFound { thread_id });
-        }
-    }
-    let codex_home = store.config.codex_home.clone();
-    tokio::task::spawn_blocking(move || {
-        for rollout_path in rollout_paths {
-            preflight_rollout_file(&codex_home, rollout_path.as_path(), thread_id)?;
-        }
-        Ok(())
-    })
-    .await
-    .map_err(|err| ThreadStoreError::Internal {
-        message: format!("thread deletion preflight worker failed: {err}"),
-    })?
-}
-
-async fn rollout_paths(
-    store: &LocalThreadStore,
-    thread_id: codex_protocol::ThreadId,
-) -> ThreadStoreResult<Vec<PathBuf>> {
-    codex_rollout::find_thread_rollout_paths(&store.config.codex_home, thread_id)
-        .await
-        .map_err(delete_recovery_error)
-}
-
-fn preflight_rollout_file(
-    codex_home: &Path,
-    rollout_path: &Path,
-    thread_id: codex_protocol::ThreadId,
-) -> ThreadStoreResult<()> {
-    let plain_path = codex_rollout::plain_rollout_path(rollout_path);
-    for path in codex_rollout::rollout_files_for_deletion(&plain_path)
-        .map_err(delete_recovery_error)?
-    {
-        let checked_path = checked_rollout_path(codex_home, path.as_path(), thread_id)?;
-        if checked_path
-            .try_exists()
-            .map_err(|err| ThreadStoreError::Internal {
-                message: format!(
-                    "failed to inspect rollout file `{}` before deletion: {err}",
-                    checked_path.display()
-                ),
-            })?
-        {
-            preflight_delete_access(checked_path.as_path())?;
-        }
-    }
-    Ok(())
-}
-
-#[cfg(windows)]
-fn preflight_delete_access(path: &Path) -> ThreadStoreResult<()> {
-    use std::os::windows::fs::OpenOptionsExt;
-
-    const DELETE_ACCESS: u32 = 0x0001_0000;
-    const FILE_SHARE_READ: u32 = 0x0000_0001;
-    const FILE_SHARE_WRITE: u32 = 0x0000_0002;
-    const FILE_SHARE_DELETE: u32 = 0x0000_0004;
-
-    std::fs::OpenOptions::new()
-        .access_mode(DELETE_ACCESS)
-        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
-        .open(path)
-        .map(|_| ())
-        .map_err(|err| ThreadStoreError::Internal {
-            message: format!("rollout file `{}` cannot be deleted: {err}", path.display()),
-        })
-}
-
-#[cfg(not(windows))]
-fn preflight_delete_access(path: &Path) -> ThreadStoreResult<()> {
-    // Unix unlink permission belongs to the containing directory. The actual
-    // staged rename remains the permission check; here verify ordinary identity.
-    codex_rollout::open_regular_rollout_identity_file(path)
-        .map(drop)
-        .map_err(delete_recovery_error)
-}
-
-fn checked_rollout_path(
-    codex_home: &Path,
-    rollout_path: &Path,
-    thread_id: codex_protocol::ThreadId,
-) -> ThreadStoreResult<PathBuf> {
-    let canonical_rollout_path =
-        scoped_rollout_path(codex_home.join(SESSIONS_SUBDIR), rollout_path, "sessions")
-            .or_else(|_| {
-                scoped_rollout_path(
-                    codex_home.join(ARCHIVED_SESSIONS_SUBDIR),
-                    rollout_path,
-                    "archived sessions",
-                )
-            })
-            .or_else(|err| match rollout_path.try_exists() {
-                Ok(false) => Ok(rollout_path.to_path_buf()),
-                Ok(true) | Err(_) => Err(err),
-            })?;
-    matching_rollout_file_name(&canonical_rollout_path, thread_id, rollout_path)?;
-    Ok(canonical_rollout_path)
 }

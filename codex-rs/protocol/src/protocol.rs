@@ -10,17 +10,20 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use serde::Deserializer;
 use serde::Serialize;
-use serde_json::Value;
 use strum_macros::Display;
 use ts_rs::TS;
 
-use crate::ThreadId;
 use crate::approvals::ElicitationRequestEvent;
-use crate::items::TurnItem;
-use crate::models::ResponseItem;
 use crate::plan_tool::UpdatePlanArgs;
 use crate::request_permissions::RequestPermissionsEvent;
 
+mod agent_status;
+mod context_markers;
+mod error_events;
+mod item_events;
+mod model_notices;
+mod notices;
+mod product;
 mod rollout;
 mod session;
 mod submission;
@@ -69,6 +72,39 @@ pub use usage::{
     SamplingAttemptUsageReceipt, SpendControlLimitSnapshot, TokenCountEvent, TokenUsage,
     TokenUsageCoverage, TokenUsageInfo, TokenUsageIntervalCoverage,
 };
+pub use agent_status::AgentStatus;
+pub use agent_status::CollabAgentRef;
+pub use agent_status::SubAgentActivityKind;
+pub use context_markers::APPS_INSTRUCTIONS_CLOSE_TAG;
+pub use context_markers::APPS_INSTRUCTIONS_OPEN_TAG;
+pub use context_markers::ENVIRONMENT_CONTEXT_CLOSE_TAG;
+pub use context_markers::ENVIRONMENT_CONTEXT_OPEN_TAG;
+pub use context_markers::MULTI_AGENT_MODE_CLOSE_TAG;
+pub use context_markers::MULTI_AGENT_MODE_OPEN_TAG;
+pub use context_markers::PLUGINS_INSTRUCTIONS_CLOSE_TAG;
+pub use context_markers::PLUGINS_INSTRUCTIONS_OPEN_TAG;
+pub use context_markers::USER_MESSAGE_BEGIN;
+pub use context_markers::strip_user_message_prefix;
+pub use error_events::CodexErrorInfo;
+pub use error_events::ErrorEvent;
+pub use error_events::NonSteerableTurnKind;
+pub use error_events::StreamErrorEvent;
+pub use item_events::AgentMessageContentDeltaEvent;
+pub use item_events::AgentReasoningSectionBreakEvent;
+pub use item_events::ItemCompletedEvent;
+pub use item_events::ItemStartedEvent;
+pub use item_events::RawResponseItemEvent;
+pub use item_events::ReasoningContentDeltaEvent;
+pub use item_events::ReasoningRawContentDeltaEvent;
+pub use model_notices::ModelRerouteEvent;
+pub use model_notices::ModelRerouteReason;
+pub use model_notices::ModelVerification;
+pub use model_notices::ModelVerificationEvent;
+pub use model_notices::SafetyBufferingEvent;
+pub use model_notices::TurnModerationMetadataEvent;
+pub use notices::DeprecationNoticeEvent;
+pub use notices::WarningEvent;
+pub use product::Product;
 
 fn deserialize_present_option<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
 where
@@ -147,38 +183,6 @@ pub use crate::timing::profile::TurnTimingToolClosure;
 pub use crate::timing::profile::TurnTimingToolDurationsNs;
 pub use crate::timing::profile::TurnTimingToolLifecycleEvent;
 pub use crate::timing::profile::TurnTimingUnions;
-
-pub const ENVIRONMENT_CONTEXT_OPEN_TAG: &str = "<environment_context>";
-pub const ENVIRONMENT_CONTEXT_CLOSE_TAG: &str = "</environment_context>";
-pub const APPS_INSTRUCTIONS_OPEN_TAG: &str = "<apps_instructions>";
-pub const APPS_INSTRUCTIONS_CLOSE_TAG: &str = "</apps_instructions>";
-pub const PLUGINS_INSTRUCTIONS_OPEN_TAG: &str = "<plugins_instructions>";
-pub const PLUGINS_INSTRUCTIONS_CLOSE_TAG: &str = "</plugins_instructions>";
-pub const MULTI_AGENT_MODE_OPEN_TAG: &str = "<multi_agent_mode>";
-pub const MULTI_AGENT_MODE_CLOSE_TAG: &str = "</multi_agent_mode>";
-pub const USER_MESSAGE_BEGIN: &str = "## My request for Codex:";
-
-/// Removes the model-context prefix from a user message before displaying it.
-pub fn strip_user_message_prefix(text: &str) -> &str {
-    let text = text.trim();
-    if let Some(request) = text.strip_prefix(USER_MESSAGE_BEGIN) {
-        return request.trim();
-    }
-    // Desktop/IDE wrappers put the request header on its own line after a
-    // recognized context preamble. A quoted marker in ordinary prose is data.
-    if text.starts_with("# Context from my IDE setup:")
-        || text.starts_with("# Files mentioned by the user:")
-    {
-        for (offset, _) in text.match_indices(USER_MESSAGE_BEGIN) {
-            if text[..offset].ends_with('\n')
-                && let Some(request) = text[offset..].strip_prefix(USER_MESSAGE_BEGIN)
-            {
-                return request.trim();
-            }
-        }
-    }
-    text
-}
 
 /// Event Queue Entry - events from agent
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -304,302 +308,10 @@ pub enum EventMsg {
     ReasoningRawContentDelta(ReasoningRawContentDeltaEvent),
 }
 
-/// Agent lifecycle status, derived from emitted events.
-#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq, JsonSchema, TS, Default)]
-#[serde(rename_all = "snake_case")]
-#[ts(rename_all = "snake_case")]
-pub enum AgentStatus {
-    /// Agent is waiting for initialization.
-    #[default]
-    PendingInit,
-    /// Agent is currently running.
-    Running,
-    /// Agent's current turn was interrupted and it may receive more input.
-    Interrupted,
-    /// Agent is done. Contains the final assistant message.
-    Completed(Option<String>),
-    /// Agent completed by surfacing an authoritative typed tool result.
-    CompletedWithSurface {
-        last_agent_message: Option<String>,
-        surfaced_result: SurfacedToolResult,
-    },
-    /// Execution stopped at a capacity boundary. Acceptance is independently
-    /// owned by task receipts; preserve the report even without acceptance.
-    Stopped {
-        last_agent_message: Option<String>,
-        stop_cause: TurnExecutionStopCause,
-    },
-    /// Agent encountered an error.
-    Errored(String),
-    /// Agent has been shutdown.
-    Shutdown,
-    /// Agent is not found.
-    NotFound,
-}
-
-/// Turn kinds that reject same-turn steering.
-#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, JsonSchema, TS)]
-#[serde(rename_all = "snake_case")]
-#[ts(rename_all = "snake_case")]
-pub enum NonSteerableTurnKind {
-    Review,
-    Compact,
-}
-
-/// Codex errors that we expose to clients.
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, JsonSchema, TS)]
-#[serde(rename_all = "snake_case")]
-#[ts(rename_all = "snake_case")]
-pub enum CodexErrorInfo {
-    ContextWindowExceeded,
-    UsageLimitExceeded,
-    ServerOverloaded,
-    CyberPolicy,
-    HttpConnectionFailed {
-        http_status_code: Option<u16>,
-    },
-    /// Failed to connect to the response SSE stream.
-    ResponseStreamConnectionFailed {
-        http_status_code: Option<u16>,
-    },
-    InternalServerError,
-    Unauthorized,
-    BadRequest,
-    SandboxError,
-    /// The response SSE stream disconnected in the middle of a turnbefore completion.
-    ResponseStreamDisconnected {
-        http_status_code: Option<u16>,
-    },
-    /// Reached the retry limit for responses.
-    ResponseTooManyFailedAttempts {
-        http_status_code: Option<u16>,
-    },
-    /// Returned when `turn/start` or `turn/steer` is submitted while the current active turn
-    /// cannot accept same-turn steering, for example manual `/compact`.
-    ActiveTurnNotSteerable {
-        turn_kind: NonSteerableTurnKind,
-    },
-    ThreadRollbackFailed,
-    Other,
-}
-
-impl CodexErrorInfo {
-    /// Whether this error should mark the current turn as failed when replaying history.
-    pub fn affects_turn_status(&self) -> bool {
-        match self {
-            Self::ThreadRollbackFailed | Self::ActiveTurnNotSteerable { .. } => false,
-            Self::ContextWindowExceeded
-            | Self::UsageLimitExceeded
-            | Self::ServerOverloaded
-            | Self::CyberPolicy
-            | Self::HttpConnectionFailed { .. }
-            | Self::ResponseStreamConnectionFailed { .. }
-            | Self::InternalServerError
-            | Self::Unauthorized
-            | Self::BadRequest
-            | Self::SandboxError
-            | Self::ResponseStreamDisconnected { .. }
-            | Self::ResponseTooManyFailedAttempts { .. }
-            | Self::Other => true,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize, TS, JsonSchema)]
-pub struct RawResponseItemEvent {
-    pub item: ResponseItem,
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize, TS, JsonSchema)]
-pub struct ItemStartedEvent {
-    pub thread_id: ThreadId,
-    pub turn_id: String,
-    pub item: TurnItem,
-    pub started_at_ms: i64,
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize, TS, JsonSchema)]
-pub struct ItemCompletedEvent {
-    pub thread_id: ThreadId,
-    pub turn_id: String,
-    pub item: TurnItem,
-    pub completed_at_ms: i64,
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize, TS, JsonSchema)]
-pub struct AgentMessageContentDeltaEvent {
-    pub thread_id: String,
-    pub turn_id: String,
-    pub item_id: String,
-    pub delta: String,
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize, TS, JsonSchema)]
-pub struct ReasoningContentDeltaEvent {
-    pub thread_id: String,
-    pub turn_id: String,
-    pub item_id: String,
-    pub delta: String,
-    pub summary_index: i64,
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize, TS, JsonSchema)]
-pub struct ReasoningRawContentDeltaEvent {
-    pub thread_id: String,
-    pub turn_id: String,
-    pub item_id: String,
-    pub delta: String,
-    pub content_index: i64,
-}
-
 // Individual event payload types matching each `EventMsg` variant.
-
-#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq, JsonSchema, TS)]
-pub struct ErrorEvent {
-    pub message: String,
-    #[serde(default)]
-    pub codex_error_info: Option<CodexErrorInfo>,
-}
-
-impl ErrorEvent {
-    /// Whether this error should mark the current turn as failed when replaying history.
-    pub fn affects_turn_status(&self) -> bool {
-        self.codex_error_info
-            .as_ref()
-            .is_none_or(CodexErrorInfo::affects_turn_status)
-    }
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema, TS)]
-pub struct WarningEvent {
-    pub message: String,
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq, JsonSchema, TS)]
-#[serde(rename_all = "snake_case")]
-#[ts(rename_all = "snake_case")]
-pub enum ModelRerouteReason {
-    HighRiskCyberActivity,
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq, JsonSchema, TS)]
-pub struct ModelRerouteEvent {
-    pub from_model: String,
-    pub to_model: String,
-    pub reason: ModelRerouteReason,
-}
-
-#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq, JsonSchema, TS)]
-#[serde(rename_all = "snake_case")]
-#[ts(rename_all = "snake_case")]
-pub enum ModelVerification {
-    TrustedAccessForCyber,
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq, JsonSchema, TS)]
-pub struct ModelVerificationEvent {
-    pub verifications: Vec<ModelVerification>,
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, JsonSchema, TS)]
-pub struct TurnModerationMetadataEvent {
-    pub metadata: Value,
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq, JsonSchema, TS)]
-pub struct SafetyBufferingEvent {
-    pub model: String,
-    pub use_cases: Vec<String>,
-    pub reasons: Vec<String>,
-    pub show_buffering_ui: bool,
-    pub faster_model: Option<String>,
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema, TS)]
-pub struct AgentReasoningSectionBreakEvent {
-    pub item_id: String,
-    pub summary_index: i64,
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema, TS)]
-pub struct DeprecationNoticeEvent {
-    /// Concise summary of what is deprecated.
-    pub summary: String,
-    /// Optional extra guidance, such as migration steps or rationale.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub details: Option<String>,
-}
 
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema, TS)]
 pub struct ThreadRolledBackEvent {
     /// Number of user turns that were removed from context.
     pub num_turns: u32,
 }
-
-#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema, TS)]
-pub struct StreamErrorEvent {
-    pub message: String,
-    #[serde(default)]
-    pub codex_error_info: Option<CodexErrorInfo>,
-    /// Optional details about the underlying stream failure (often the same
-    /// human-readable message that is surfaced as the terminal error if retries
-    /// are exhausted).
-    #[serde(default)]
-    pub additional_details: Option<String>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema, TS)]
-#[serde(rename_all = "lowercase")]
-#[ts(rename_all = "lowercase")]
-pub enum Product {
-    #[serde(alias = "CHATGPT")]
-    Chatgpt,
-    #[serde(alias = "CODEX")]
-    Codex,
-    #[serde(alias = "ATLAS")]
-    Atlas,
-}
-impl Product {
-    pub fn to_app_platform(self) -> &'static str {
-        match self {
-            Self::Chatgpt => "chat",
-            Self::Codex => "codex",
-            Self::Atlas => "atlas",
-        }
-    }
-
-    pub fn from_session_source_name(value: &str) -> Option<Self> {
-        let normalized = value.trim().to_ascii_lowercase();
-        match normalized.as_str() {
-            "chatgpt" => Some(Self::Chatgpt),
-            "codex" => Some(Self::Codex),
-            "atlas" => Some(Self::Atlas),
-            _ => None,
-        }
-    }
-
-    pub fn matches_product_restriction(&self, products: &[Product]) -> bool {
-        products.is_empty() || products.contains(self)
-    }
-}
-#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq, JsonSchema, TS)]
-pub struct CollabAgentRef {
-    /// Thread ID of the receiver/new agent.
-    pub thread_id: ThreadId,
-    /// Optional nickname assigned to an AgentControl-spawned sub-agent.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub agent_nickname: Option<String>,
-    /// Optional role (agent_role) assigned to an AgentControl-spawned sub-agent.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub agent_role: Option<String>,
-}
-
-#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq, JsonSchema, TS)]
-#[serde(rename_all = "snake_case")]
-#[ts(rename_all = "snake_case")]
-pub enum SubAgentActivityKind {
-    Started,
-    Interacted,
-    Interrupted,
-}
-

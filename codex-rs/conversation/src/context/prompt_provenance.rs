@@ -1,4 +1,8 @@
+//! The provenance sidecar: how each request item gets its attribution.
+
+mod aligned_items;
 mod breakdown;
+mod category;
 mod measurement;
 
 pub use breakdown::PromptContextBreakdown;
@@ -8,7 +12,6 @@ pub use measurement::strip_prompt_image_urls;
 
 use measurement::CheckpointWriter;
 use crate::digest_writer::DigestWriter;
-use crate::stable_context::StableContextKind;
 use crate::stable_context::StableContextManifest;
 use codex_protocol::ResponseItemId;
 use codex_protocol::models::ContentItem;
@@ -23,223 +26,18 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::Weak;
+pub use category::PromptContextCategory;
+pub(crate) use aligned_items::PromptItemProvenance;
+use aligned_items::AlignedPromptItems;
+use category::category_for_stable_kind;
 
 // These identities live only in the in-memory sidecar. One JSON message follows
 // the domain, so no length prefix or serialized buffer is needed.
 const RESPONSE_ITEM_FINGERPRINT_DOMAIN: &[u8] = b"codex.prompt-response-item.v2";
 
-#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
-pub enum PromptContextCategory {
-    BaseSystem,
-    ToolSchemas,
-    DiscoveredToolSchemas,
-    Repository,
-    AgentRole,
-    Plugins,
-    PluginCatalog,
-    AppDesktop,
-    EnvironmentPermissions,
-    TaskInput,
-    History,
-    /// Client-executed tool results returned to the model (command output,
-    /// file bodies, MCP results). Their calls and other items stay `History`.
-    ToolOutputs,
-    OtherInjected,
-}
-
-impl PromptContextCategory {
-    pub const ALL: [Self; 13] = [
-        Self::BaseSystem,
-        Self::ToolSchemas,
-        Self::DiscoveredToolSchemas,
-        Self::Repository,
-        Self::AgentRole,
-        Self::Plugins,
-        Self::PluginCatalog,
-        Self::AppDesktop,
-        Self::EnvironmentPermissions,
-        Self::TaskInput,
-        Self::History,
-        Self::ToolOutputs,
-        Self::OtherInjected,
-    ];
-
-    pub const FIXED_PREFIX: [Self; 9] = [
-        Self::BaseSystem,
-        Self::ToolSchemas,
-        Self::Repository,
-        Self::AgentRole,
-        Self::Plugins,
-        Self::PluginCatalog,
-        Self::AppDesktop,
-        Self::EnvironmentPermissions,
-        Self::OtherInjected,
-    ];
-
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::BaseSystem => "base_system",
-            Self::ToolSchemas => "tool_schemas",
-            Self::DiscoveredToolSchemas => "discovered_tool_schemas",
-            Self::Repository => "repository",
-            Self::AgentRole => "agent_role",
-            Self::Plugins => "plugins",
-            Self::PluginCatalog => "plugin_catalog",
-            Self::AppDesktop => "app_desktop",
-            Self::EnvironmentPermissions => "environment_permissions",
-            Self::TaskInput => "task_input",
-            Self::History => "history",
-            Self::ToolOutputs => "tool_outputs",
-            Self::OtherInjected => "other_injected",
-        }
-    }
-
-    /// Context deliberately selected by the harness for the current request.
-    /// This is an operational proxy, not a claim about model attention.
-    /// Catalogs, generic extension text, and merely available tool schemas are
-    /// excluded; schemas selected by the model are accounted for after the
-    /// response completes.
-    pub const fn is_producer_selected_context(self) -> bool {
-        matches!(
-            self,
-            Self::BaseSystem
-                | Self::Repository
-                | Self::AgentRole
-                | Self::Plugins
-                | Self::AppDesktop
-                | Self::EnvironmentPermissions
-                | Self::TaskInput
-                | Self::History
-                | Self::ToolOutputs
-        )
-    }
-}
-
 /// Measurement-only category hints keyed by canonical response-item
 /// fingerprints. The vectors preserve mixed-message contribution ordering.
 type PromptContributionsByItem = Arc<BTreeMap<[u8; 32], Arc<[Option<PromptContextCategory>]>>>;
-
-#[derive(Clone, Debug, Default)]
-pub(crate) struct PromptItemProvenance {
-    categories: Arc<[Option<PromptContextCategory>]>,
-    exact_categories: Option<Arc<[Option<PromptContextCategory>]>>,
-    current_input: bool,
-}
-
-impl PromptItemProvenance {
-    fn new(categories: Vec<Option<PromptContextCategory>>, current_input: bool) -> Self {
-        Self {
-            categories: categories.into(),
-            exact_categories: None,
-            current_input,
-        }
-    }
-
-    fn categories(&self) -> &[Option<PromptContextCategory>] {
-        self.exact_categories.as_deref().unwrap_or(&self.categories)
-    }
-}
-
-#[derive(Debug)]
-enum AlignedPromptChunk {
-    Items(Arc<[PromptItemProvenance]>),
-    Pair { older: Arc<Self>, newer: Arc<Self> },
-}
-
-/// Keep the assembled prefix and append chunks immutable across snapshots.
-/// Equal-rank chunks merge by sharing their children, not copying entries.
-/// The root list and traversal stack are logarithmic in the number of appends.
-#[derive(Clone, Debug, Default)]
-struct AlignedPromptItems {
-    base: Arc<[PromptItemProvenance]>,
-    suffix: Arc<[(usize, Arc<AlignedPromptChunk>)]>,
-    // Exact built-in fragments change only a few aligned positions. Keep the
-    // prepared base and append chunks shared instead of flattening them.
-    replacements: Option<Arc<BTreeMap<usize, PromptItemProvenance>>>,
-    len: usize,
-}
-
-impl From<Vec<PromptItemProvenance>> for AlignedPromptItems {
-    fn from(items: Vec<PromptItemProvenance>) -> Self {
-        Self {
-            len: items.len(),
-            base: items.into(),
-            ..Self::default()
-        }
-    }
-}
-
-impl AlignedPromptItems {
-    fn appended(&self, items: Arc<[PromptItemProvenance]>) -> Self {
-        if items.is_empty() {
-            return self.clone();
-        }
-        let len = self.len + items.len();
-        if self.len == 0 {
-            return Self {
-                base: items,
-                len,
-                ..Self::default()
-            };
-        }
-        let mut suffix = self.suffix.to_vec();
-        let mut rank = 0;
-        let mut chunk = Arc::new(AlignedPromptChunk::Items(items));
-        while let Some((_, older)) = suffix.pop_if(|(older_rank, _)| *older_rank == rank) {
-            chunk = Arc::new(AlignedPromptChunk::Pair {
-                older,
-                newer: chunk,
-            });
-            rank += 1;
-        }
-        suffix.push((rank, chunk));
-        Self {
-            base: Arc::clone(&self.base),
-            suffix: suffix.into(),
-            replacements: self.replacements.clone(),
-            len,
-        }
-    }
-
-    fn iter(&self) -> impl Iterator<Item = &PromptItemProvenance> {
-        // Readers walk aligned positions in request order. Visit each chunk
-        // once, without flattening entries or descending the tree per item.
-        let mut pending = self
-            .suffix
-            .iter()
-            .rev()
-            .map(|(_, chunk)| chunk.as_ref())
-            .collect::<Vec<_>>();
-        let suffix = std::iter::from_fn(move || {
-            while let Some(chunk) = pending.pop() {
-                match chunk {
-                    AlignedPromptChunk::Items(items) => return Some(items.iter()),
-                    AlignedPromptChunk::Pair { older, newer } => {
-                        pending.push(newer.as_ref());
-                        pending.push(older.as_ref());
-                    }
-                }
-            }
-            None
-        });
-        let mut replacements = self.replacements.iter().flat_map(|items| items.iter());
-        let mut next_replacement = replacements.next();
-        self.base
-            .iter()
-            .chain(suffix.flatten())
-            .enumerate()
-            .map(move |(index, provenance)| {
-                if let Some((replacement_index, replacement)) = next_replacement
-                    && *replacement_index == index
-                {
-                    next_replacement = replacements.next();
-                    replacement
-                } else {
-                    provenance
-                }
-            })
-    }
-}
 
 #[derive(Clone, Debug)]
 struct RetainedToolResultTokens {
@@ -741,33 +539,4 @@ fn prompt_item_requires_fingerprint(
     current_input: bool,
 ) -> bool {
     current_input || categories.iter().any(Option::is_some)
-}
-
-fn category_for_stable_kind(kind: StableContextKind) -> PromptContextCategory {
-    match kind {
-        StableContextKind::BaseModel => PromptContextCategory::BaseSystem,
-        StableContextKind::ToolSchemas => PromptContextCategory::ToolSchemas,
-        StableContextKind::Repository | StableContextKind::RepositoryObservation => {
-            PromptContextCategory::Repository
-        }
-        StableContextKind::DesktopApp | StableContextKind::AppContext => {
-            PromptContextCategory::AppDesktop
-        }
-        StableContextKind::Plugins => PromptContextCategory::Plugins,
-        StableContextKind::RecommendedPlugins => PromptContextCategory::PluginCatalog,
-        StableContextKind::Environment | StableContextKind::EnvironmentPermissions => {
-            PromptContextCategory::EnvironmentPermissions
-        }
-        StableContextKind::RootCoordinator
-        | StableContextKind::MultiAgent
-        | StableContextKind::MultiAgentUsageHint => PromptContextCategory::AgentRole,
-        StableContextKind::RequestUserInput
-        | StableContextKind::Wait
-        | StableContextKind::TurnContribution
-        | StableContextKind::DynamicHistory
-        | StableContextKind::TaskState
-        | StableContextKind::ModelSwitch
-        | StableContextKind::Personality
-        | StableContextKind::DeveloperInstructions => PromptContextCategory::OtherInjected,
-    }
 }

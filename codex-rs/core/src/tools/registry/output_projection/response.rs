@@ -7,8 +7,8 @@ use serde_json::Value;
 use std::sync::Arc;
 use super::recovery::drained_content_survived;
 use super::rendering::BoundedModelProjection;
-use super::rendering::project_borrowed_response_item;
-use super::rendering::projected_response_item;
+use crate::tools::registry::output_projection::response_text::project_borrowed_response_item;
+use crate::tools::registry::output_projection::response_text::projected_response_item;
 use super::rendering::render_projection_with_exact_metrics;
 
 pub(crate) struct ModelToolProjection {

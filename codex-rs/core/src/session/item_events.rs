@@ -1,3 +1,5 @@
+//! Publishing the start and completion of a turn item.
+
 use super::*;
 use crate::parse_turn_item;
 
@@ -27,46 +29,6 @@ impl Session {
             item,
             started_at_ms: now_unix_timestamp_ms(),
         })
-    }
-
-    /// Record item history before live publication. Ordered acceptance is not durability.
-    pub(crate) async fn record_dynamic_tool_event(&self, event: EventMsg) -> bool {
-        let thread = self.live_thread();
-        if !thread.should_persist_event(&event) {
-            return false;
-        }
-        match thread.append_items_ordered(&[RolloutItem::EventMsg(event)]).await {
-            Ok(()) => true,
-            Err(error) => {
-                error!(target: "codex_core::session", "failed to record dynamic tool event: {error:#}");
-                false
-            }
-        }
-    }
-
-    /// The sole live start also triggers the app-server's client request.
-    pub(crate) async fn dispatch_dynamic_tool_start(
-        &self,
-        turn_context: &TurnContext,
-        event: EventMsg,
-    ) -> bool {
-        let mut accepted = None;
-        self.deliver_event_raw_with_receipt(
-            Event { id: turn_context.sub_id.clone(), msg: event },
-            Some(&mut accepted),
-        )
-        .await;
-        accepted.is_some()
-    }
-
-    /// Close a persisted start without emitting an unmatched live completion.
-    pub(crate) async fn record_dynamic_tool_completion(
-        &self,
-        turn_context: &TurnContext,
-        item: TurnItem,
-    ) {
-        let event = self.turn_item_completed_event(turn_context, item);
-        self.record_dynamic_tool_event(event).await;
     }
 
     /// Start the ordered append independently of the command caller. The caller
@@ -135,7 +97,7 @@ impl Session {
         })
     }
 
-    async fn emit_turn_item_completed_inner(
+    pub(super) async fn emit_turn_item_completed_inner(
         &self,
         turn_context: &TurnContext,
         item: TurnItem,
@@ -170,41 +132,6 @@ impl Session {
             .await;
     }
 
-    #[expect(
-        clippy::await_holding_invalid_type,
-        reason = "active turn checks and turn state updates must remain atomic"
-    )]
-    pub async fn notify_dynamic_tool_response(
-        &self,
-        turn_id: &str,
-        call_id: &str,
-        response: DynamicToolOutcome,
-    ) {
-        let entry = {
-            let mut active = self.active_turn.lock().await;
-            match active.as_mut() {
-                Some(at) => {
-                    let mut ts = at.turn_state.lock().await;
-                    ts.remove_pending_dynamic_tool(call_id, turn_id)
-                }
-                None => None,
-            }
-        };
-        match entry {
-            Some(tx_response) => {
-                if tx_response.send(response).is_err() {
-                    warn!(target: "codex_core::session",
-                        call_id,
-                        "dynamic tool response arrived after its receiver closed"
-                    );
-                }
-            }
-            None => {
-                warn!(target: "codex_core::session", "No pending dynamic tool call found for call_id: {call_id}");
-            }
-        }
-    }
-
     pub(crate) async fn record_response_item_and_emit_turn_item(
         &self,
         turn_context: &TurnContext,
@@ -235,77 +162,4 @@ impl Session {
         Ok(true)
     }
 
-    pub(crate) async fn record_user_prompt_and_emit_turn_item(
-        self: &Arc<Self>,
-        turn_context: &Arc<TurnContext>,
-        input: &[UserInput],
-        mut response_item: ResponseItem,
-        identity: UserInputIdentity,
-        steering: bool,
-    ) -> std::io::Result<()> {
-        turn_context.turn_timing_state.record_user_input();
-        let mut user_message_item = UserMessageItem::new(input);
-        let suffix = identity
-            .accepted_receipt()
-            .map_or(user_message_item.id.as_str(), |receipt| {
-                receipt.item_id_suffix.as_str()
-            });
-        let response_item_id = ResponseItemId::with_suffix(
-            crate::event_mapping::USER_INPUT_ITEM_ID_BASE,
-            suffix,
-        );
-        user_message_item.id = response_item_id.to_string();
-        user_message_item.client_id = identity.client_id().map(str::to_owned);
-        response_item.set_id(Some(response_item_id));
-        // Persist the user message to history, but emit the turn item from `UserInput` so
-        // UI-only `text_elements` are preserved. `ResponseItem::Message` does not carry
-        // those spans, and `record_response_item_and_emit_turn_item` would drop them.
-        // Recovered steering can arrive in the next turn's startup batch.
-        // Its durable input receipt retains the original admission kind.
-        let anchor_steering = steering || identity.is_receipted_steering();
-        self.record_conversation_items_committed(
-            turn_context, std::slice::from_ref(&response_item), false, (None, None), anchor_steering, None,
-        ).await?;
-        let turn_item = TurnItem::UserMessage(user_message_item);
-        self.emit_turn_item_started(turn_context, &turn_item).await;
-        let UserInputIdentity::Receipted(receipt) = identity else {
-            self.emit_turn_item_completed(turn_context, turn_item).await;
-            return Ok(());
-        };
-        // Preserve the only durable copy of UI spans until the completion
-        // append, not merely the subsequent durability barrier, succeeded.
-        let appended = std::sync::OnceLock::new();
-        self.emit_turn_item_completed_inner(turn_context, turn_item, Some(&|result| {
-            let _ = appended.set(result);
-        })).await;
-        if !matches!(appended.get(), Some(BackgroundCommandAppendReceipt::Accepted)) {
-            tracing::warn!(target: "codex_core::session", "user item projection deferred to durable history reconciliation");
-            // A canonical ID prevents cold recovery from sampling this prompt.
-            if let Err(error) = self.live_thread().flush_durable().await {
-                tracing::error!(target: "codex_core::session", %error, "could not confirm recorded input durability");
-            }
-            return Ok(());
-        }
-        if let Err(error) = self.complete_accepted_input_receipt(&receipt).await
-        {
-            // Canonical append has committed. Never return this prompt to
-            // runnable recovery merely because receipt settlement failed.
-            tracing::warn!(target: "codex_core::session", %error, "recorded input receipt settlement remains pending");
-            let session = Arc::clone(self);
-            let custody = self.retain_tool_dispatch_commit();
-            tokio::spawn(async move {
-                let _custody = custody;
-                for delay in [100, 500, 1000] {
-                    tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
-                    if session.complete_accepted_input_receipt(&receipt).await.is_ok() { return; }
-                }
-                // Cold recovery recognizes the deterministic recorded ID.
-                tracing::error!(target: "codex_core::session", "input receipt settlement deferred to durable history reconciliation");
-            });
-        }
-        // Keep the accepted input ordered in the rollout, then let the sampling or terminal
-        // barrier materialize the complete prefix once. Materializing here would force an extra
-        // disk transaction immediately before every initial model request.
-        Ok(())
-    }
 }

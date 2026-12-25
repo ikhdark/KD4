@@ -1,5 +1,5 @@
 use super::APPROVED_PLAN_ID_PREFIX;
-use super::checklist::account_for_removed_steps;
+use crate::plan_store::removed_steps::account_for_removed_steps;
 use super::mapped_requirement_ids;
 use super::PlanLineage;
 use super::PlanStore;

@@ -2,6 +2,7 @@ use std::io;
 use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
 use std::sync::atomic::Ordering;
+use super::ChildTerminator;
 
 type ProcessReconciliation = Box<dyn FnMut() -> io::Result<()> + Send>;
 
@@ -171,4 +172,53 @@ impl Drop for ReconciliationStartupRetry {
         reconciliation_queue().0.lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner).retry_scheduled = false;
     }
+}
+
+pub(super) fn reconcile_kill(result: io::Result<()>, reported_failure: &mut bool) -> io::Result<()> {
+    match result {
+        Err(error) if error.kind() == io::ErrorKind::Unsupported => Ok(()),
+        Err(error) => {
+            if error.kind() != io::ErrorKind::WouldBlock && !*reported_failure {
+                log::warn!(target: super::LOG_TARGET, "process shutdown not confirmed; retaining cleanup owner: {error}");
+                *reported_failure = true;
+            }
+            Err(error)
+        }
+        Ok(()) => Ok(()),
+    }
+}
+
+#[cfg(windows)]
+pub(crate) fn require_tree_empty(result: io::Result<bool>) -> io::Result<()> {
+    if result? {
+        Ok(())
+    } else {
+        Err(io::ErrorKind::WouldBlock.into())
+    }
+}
+
+pub(crate) fn retain_terminator(killer: Box<dyn ChildTerminator>) {
+    let mut killer = Some(killer);
+    let mut reported_failure = false;
+    retain_process_reconciliation(
+        "codex-tree-cleanup",
+        move || {
+            match killer.as_mut().and_then(|killer| killer.try_kill()) {
+                Some(result) => reconcile_kill(result, &mut reported_failure),
+                None => {
+                    if let Some(mut killer) = killer.take() {
+                        retain_blocking_process_reconciliation(
+                            "codex-driver-tree-cleanup",
+                            move || reconcile_kill(killer.kill(), &mut reported_failure),
+                            |error| log::error!(target: super::LOG_TARGET, "could not schedule driver tree cleanup; terminator retained: {error}"),
+                        );
+                    }
+                    Ok(())
+                }
+            }
+        },
+        |error| log::error!(
+            target: super::LOG_TARGET, "could not start tree cleanup reconciliation; shutdown uncertain, terminator retained: {error}"
+        ),
+    );
 }

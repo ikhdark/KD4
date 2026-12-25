@@ -19,11 +19,9 @@
 //! error before the caller starts network traffic.
 //!
 
-use std::borrow::Cow;
 use std::env;
 use std::fs;
 use std::io;
-use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -31,7 +29,6 @@ use codex_utils_der::trusted_certificate_for_server_auth;
 use codex_utils_rustls_provider::ensure_rustls_crypto_provider;
 use rustls::ClientConfig;
 use rustls_pki_types::CertificateDer;
-use rustls_pki_types::pem::PemObject;
 use rustls_pki_types::pem::SectionKind;
 use rustls_pki_types::pem::{self};
 use thiserror::Error;
@@ -39,9 +36,12 @@ use tracing::info;
 use tracing::warn;
 
 mod cache;
+mod pem_sections;
 
 use cache::cached_reqwest_certificates;
 use cache::cached_rustls_client_config;
+use pem_sections::CaBundlePem;
+use pem_sections::NormalizedPem;
 
 // Keep cache diagnostics on the existing module target.
 const TRACE_TARGET: &str = module_path!();
@@ -49,7 +49,6 @@ const TRACE_TARGET: &str = module_path!();
 pub const CODEX_CA_CERT_ENV: &str = "CODEX_CA_CERTIFICATE";
 pub const SSL_CERT_FILE_ENV: &str = "SSL_CERT_FILE";
 const CA_CERT_HINT: &str = "If you set CODEX_CA_CERTIFICATE or SSL_CERT_FILE, ensure it points to a PEM file containing one or more CERTIFICATE blocks, or unset it to use system roots.";
-type PemSection = (SectionKind, Vec<u8>);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CustomCaPolicy {
@@ -361,7 +360,6 @@ fn validate_rustls_ca_environment(
 /// Reads CA configuration from the real process environment.
 struct ProcessEnv;
 
-
 /// Identifies the CA bundle selected for a client and the policy decision that selected it.
 ///
 /// This is the concrete output of the environment-precedence logic. Callers use `source_env` for
@@ -481,106 +479,3 @@ impl ConfiguredCaBundle {
         }
     }
 }
-
-/// Filter CRLs before either PEM decoder sees their payload.
-struct CaBundlePem<'a> {
-    contents: Cow<'a, [u8]>,
-    ignored_crls: bool,
-}
-
-impl<'a> CaBundlePem<'a> {
-    fn new(pem: &'a [u8]) -> Self {
-        let mut filtered = Vec::new();
-        let mut retained_from = 0;
-        let mut offset = 0;
-        let mut in_crl = false;
-        let mut ignored_crls = false;
-        for line in pem.split_inclusive(|byte| matches!(*byte, b'\n' | b'\r')) {
-            let line_end = offset + line.len();
-            if line.starts_with(b"-----BEGIN ") {
-                // A new block ends even an unterminated CRL.
-                if in_crl {
-                    retained_from = offset;
-                }
-                in_crl = line.trim_ascii_end() == b"-----BEGIN X509 CRL-----";
-                if in_crl {
-                    filtered.extend_from_slice(&pem[retained_from..offset]);
-                    // Preserve a section boundary without asking the PEM parser
-                    // to decode anything. This must not join two fragments of a certificate.
-                    filtered.extend_from_slice(
-                        b"-----BEGIN OMITTED CRL-----\n-----END OMITTED CRL-----\n",
-                    );
-                    ignored_crls = true;
-                }
-            }
-            if in_crl {
-                retained_from = line_end;
-                if line.starts_with(b"-----END X509 CRL-----") {
-                    in_crl = false;
-                }
-            }
-            offset = line_end;
-        }
-        let contents = if ignored_crls {
-            filtered.extend_from_slice(&pem[retained_from..]);
-            Cow::Owned(filtered)
-        } else {
-            Cow::Borrowed(pem)
-        };
-        Self {
-            contents,
-            ignored_crls,
-        }
-    }
-}
-
-/// PEM blocks retain their original label so auxiliary data is trimmed only for trusted certs.
-struct NormalizedPem {
-    blocks: Vec<(bool, String)>,
-}
-
-impl NormalizedPem {
-    fn from_pem_data(source_env: &'static str, path: &Path, pem_data: &[u8]) -> Self {
-        let pem = String::from_utf8_lossy(pem_data);
-        let mut blocks = Vec::new();
-        let mut contents = String::new();
-        let mut trusted = false;
-        for line in pem.lines() {
-            if line.starts_with("-----BEGIN ") {
-                if !contents.is_empty() {
-                    blocks.push((trusted, std::mem::take(&mut contents)));
-                }
-                trusted = line.trim_end() == "-----BEGIN TRUSTED CERTIFICATE-----";
-            }
-            let line = if trusted {
-                match line.trim_end() {
-                    "-----BEGIN TRUSTED CERTIFICATE-----" => "-----BEGIN CERTIFICATE-----",
-                    "-----END TRUSTED CERTIFICATE-----" => "-----END CERTIFICATE-----",
-                    _ => line,
-                }
-            } else {
-                line
-            };
-            contents.push_str(line);
-            contents.push('\n');
-        }
-        if !contents.is_empty() {
-            blocks.push((trusted, contents));
-        }
-        if blocks.iter().any(|(trusted, _)| *trusted) {
-            info!(source_env, ca_path = %path.display(),
-                "normalizing OpenSSL TRUSTED CERTIFICATE labels in custom CA bundle");
-        }
-        Self { blocks }
-    }
-
-    fn sections(
-        &self,
-    ) -> impl Iterator<Item = Result<(SectionKind, Vec<u8>, bool), pem::Error>> + '_ {
-        self.blocks.iter().flat_map(|(trusted, contents)| {
-            PemSection::pem_slice_iter(contents.as_bytes())
-                .map(move |section| section.map(|(kind, der)| (kind, der, *trusted)))
-        })
-    }
-}
-

@@ -1,15 +1,11 @@
-use futures::FutureExt;
+//! The wait tool.
+
 use serde::Deserialize;
-use sha2::Digest;
-use sha2::Sha256;
 use std::sync::Arc;
 use std::time::Duration;
 use std::time::Instant;
-use tracing::warn;
 
 use crate::FunctionCallError;
-use crate::session::InputQueueActivity;
-use crate::tools::context::FunctionToolOutput;
 use crate::tools::context::ToolInvocation;
 use crate::tools::context::ToolOutput;
 use crate::tools::context::ToolPayload;
@@ -19,34 +15,22 @@ use crate::tools::registry::CoreToolRuntime;
 use crate::tools::registry::PostToolUsePayload;
 use crate::tools::registry::PreToolUsePayload;
 use crate::tools::registry::ToolExecutor;
-use codex_code_mode::WaitOutcome;
-use codex_protocol::protocol::DeterministicContinuationClass;
-use codex_protocol::protocol::DeterministicContinuationHostAction;
-use codex_protocol::protocol::TurnAbortReason;
-use codex_protocol::protocol::TurnTimingDeterministicContinuationReceipt;
 use codex_tools::ToolName;
 use codex_tools::ToolSpec;
 
 use super::ExecContext;
 use super::WAIT_TOOL_NAME;
-use super::packet_observation::CellDispatchLease;
+use crate::tools::code_mode::cell_lease::CellDispatchLease;
 use super::runtime_response::emit_failed_code_mode_cell_item;
 use super::runtime_response::handle_runtime_response;
 use super::wait_spec::create_wait_tool;
+use crate::tools::code_mode::decision_wait::hold_until_state_change;
+use crate::tools::code_mode::cell_termination::observe_cell_termination;
+use crate::tools::code_mode::wait_evidence::terminal_wait_owner_signal;
 
-// The runtime may spend two seconds draining already-issued notifications.
-// Give it time to commit the terminal response and retained output afterward;
-// matching that inner deadline races cleanup and discards recoverable evidence.
-const INTERRUPTED_CELL_TERMINATION_GRACE: Duration = Duration::from_secs(5);
-// Bounds the detached termination observer for runtimes without their own
-// deadline. The remote session keeps an accepted terminate in its own task
-// until the host's stall-compensated deadline settles it (dropping it would
-// fail the shared host connection closed for every thread), so this limit
-// ends only the observation, never that request.
-const DETACHED_TERMINATION_OBSERVATION_LIMIT: Duration = Duration::from_secs(60);
-// Most cells preempted by already-queued mail finish well inside a second,
-// which is far less than the model request needed to wait for them again.
-const MAILBOX_PREEMPTION_GRACE: Duration = Duration::from_secs(1);
+// Child modules log under this module's path, so existing log filters keep matching.
+pub(super) const LOG_TARGET: &str = module_path!();
+
 /// Default for bounded polls. Passive wait_for_output owns
 /// continuation internally; cell waits wake on decisions, input, or the actor's idle bound.
 pub(crate) const NESTED_DEFAULT_POLL: Duration = Duration::from_secs(285);
@@ -223,278 +207,6 @@ fn failed_cell_owner_call_id<'a>(
     original_exec_call_id.unwrap_or(wait_call_id)
 }
 
-pub(super) async fn terminate_interrupted_cell(
-    exec: &ExecContext,
-    cell_id: &codex_code_mode::CellId,
-) -> Result<codex_code_mode::WaitOutcome, String> {
-    // A cancelled wait is not itself a user interrupt. The turn records its
-    // abort reason before waking this handler; only that recorded origin can
-    // request typed interruption of the cell.
-    let interrupt_cause = exec
-        .turn
-        .cancellation_cause
-        .get()
-        .filter(|cause| {
-            matches!(
-                cause,
-                codex_code_mode::CancellationCause::TurnAborted {
-                    reason: TurnAbortReason::Interrupted,
-                }
-            )
-        })
-        .cloned();
-    observe_cell_termination(exec, cell_id, interrupt_cause, None).await
-}
-
-async fn observe_cell_termination(
-    exec: &ExecContext,
-    cell_id: &codex_code_mode::CellId,
-    interrupt_cause: Option<codex_code_mode::CancellationCause>,
-    cancellation: Option<&tokio_util::sync::CancellationToken>,
-) -> Result<codex_code_mode::WaitOutcome, String> {
-    if cancellation.is_some_and(tokio_util::sync::CancellationToken::is_cancelled) {
-        return Err("termination cancelled before request admission; cell state is unknown".into());
-    }
-    // Bound the foreground observation, not the already-owned request.
-    let session = Arc::clone(&exec.session);
-    let detached_cell_id = cell_id.clone();
-    let mut termination = tokio::spawn(async move {
-        tokio::time::timeout(
-            DETACHED_TERMINATION_OBSERVATION_LIMIT,
-            session
-                .services
-                .code_mode_service
-                .terminate_with_interrupt_cause(detached_cell_id, interrupt_cause),
-        )
-        .await
-        .unwrap_or_else(|_| Err("code-mode cell termination observation expired".to_string()))
-    });
-    let observation_failure = |status: &str| {
-        format!("code-mode cell {cell_id} termination observation {status}; effects and buffered output are unknown")
-    };
-    let observation = tokio::select! {
-        biased;
-        result = tokio::time::timeout(INTERRUPTED_CELL_TERMINATION_GRACE, &mut termination) => result,
-        _ = async {
-            match cancellation {
-                Some(cancellation) => cancellation.cancelled().await,
-                None => std::future::pending::<()>().await,
-            }
-        } => return Err(observation_failure("cancelled; the termination owner continues")),
-    };
-    match observation {
-        Ok(Ok(Ok(response))) => Ok(response),
-        Ok(Ok(Err(error))) => {
-            warn!(
-                turn_id = %exec.turn.sub_id,
-                runtime_cell_id = %cell_id,
-                %error,
-                "failed to terminate code mode cell"
-            );
-            Err(error)
-        }
-        Ok(Err(join_error)) => {
-            warn!(
-                turn_id = %exec.turn.sub_id,
-                runtime_cell_id = %cell_id,
-                error = %join_error,
-                "code mode cell termination task failed"
-            );
-            Err(observation_failure("failed"))
-        }
-        Err(_) => {
-            warn!(
-                turn_id = %exec.turn.sub_id,
-                runtime_cell_id = %cell_id,
-                grace_ms = INTERRUPTED_CELL_TERMINATION_GRACE.as_millis(),
-                "timed out terminating code mode cell"
-            );
-            Err(observation_failure("timed out"))
-        }
-    }
-}
-
-fn terminal_wait_owner_signal(
-    outcome: &codex_code_mode::WaitOutcome,
-    cell_id: &codex_code_mode::CellId,
-) -> Option<serde_json::Value> {
-    let response = match outcome {
-        codex_code_mode::WaitOutcome::LiveCell(response) => response,
-        // Missing lifecycle evidence reports uncertainty, not a terminal
-        // owner state. Retained terminal receipts arrive as LiveCell.
-        codex_code_mode::WaitOutcome::MissingCell(_) => return None,
-    };
-    let state = response.state();
-    if !state.is_terminal() {
-        return None;
-    }
-    Some(serde_json::json!({
-        "authoritative_wait_owner_v1": {
-            "adapter": crate::session::turn_execution::WaitOwnerAdapter::CodeModeCell.as_str(),
-            "disposition": crate::session::turn_execution::AuthoritativeWaitDisposition::Terminal.as_str(),
-            "owner": cell_id.as_str(),
-            "state_revision": state,
-        }
-    }))
-}
-
-impl ExecContext {
-    pub(super) async fn subscribe_cell_activity(&self) -> (
-        Option<Arc<tokio::sync::Mutex<crate::state::TurnState>>>,
-        tokio::sync::watch::Receiver<InputQueueActivity>,
-        Option<InputQueueActivity>,
-    ) {
-        let queue = &self.session.input_queue;
-        let turn_state = queue.turn_state_for_sub_id(&self.session.active_turn, &self.turn.sub_id).await;
-        let (receiver, pending) = queue.subscribe_code_mode_activity(turn_state.as_deref(), false).await;
-        (turn_state, receiver, pending)
-    }
-}
-
-/// One decision wait for either entry point. The session, not this observer,
-/// retains a submitted receive if steering drops the wait.
-pub(super) async fn hold_until_state_change(
-    exec: &ExecContext,
-    cell_id: &codex_code_mode::CellId,
-    turn_state: Option<&tokio::sync::Mutex<crate::state::TurnState>>,
-    activity_rx: tokio::sync::watch::Receiver<InputQueueActivity>,
-    cancellation_token: &tokio_util::sync::CancellationToken,
-    cancellation_message: &'static str,
-) -> Result<WaitOutcome, String> {
-    let result = async {
-        let cancelled = || Err(cancellation_message.to_string());
-        if cancellation_token.is_cancelled() {
-            return cancelled();
-        }
-        let input = queued_activity(exec, turn_state, activity_rx.clone(), false);
-        let observation = exec.session.services.code_mode_service.wait_for_decision(cell_id.clone());
-        tokio::pin!(input, observation);
-
-        // Retained input wins before the first observation poll. Afterwards
-        // a simultaneous decision wins; input stays queued for the next turn.
-        let activity = match input.as_mut().now_or_never() {
-            Some(activity) => activity,
-            None => tokio::select! {
-                biased;
-                _ = cancellation_token.cancelled() => return cancelled(),
-                result = &mut observation => return result,
-                activity = &mut input => activity,
-            },
-        };
-        // Whether mail was already queued or just arrived, give an imminent
-        // decision the same grace without restarting the observation.
-        let activity = if activity == InputQueueActivity::Mailbox {
-            tokio::select! {
-                biased;
-                _ = cancellation_token.cancelled() => return cancelled(),
-                result = &mut observation => return result,
-                activity = queued_activity(exec, turn_state, activity_rx, true) => activity,
-                _ = tokio::time::sleep(MAILBOX_PREEMPTION_GRACE) => activity,
-            }
-        } else {
-            activity
-        };
-        Ok(WaitOutcome::LiveCell(input_activity_response(cell_id, activity)))
-    }
-    .await;
-    // Release the observer before starting termination. A successful decision
-    // still wins if the caller was cancelled as the host answered.
-    match result {
-        Err(_) if cancellation_token.is_cancelled() => terminate_interrupted_cell(exec, cell_id).await,
-        result => result,
-    }
-}
-
-async fn queued_activity(
-    exec: &ExecContext,
-    turn_state: Option<&tokio::sync::Mutex<crate::state::TurnState>>,
-    mut activity_rx: tokio::sync::watch::Receiver<InputQueueActivity>,
-    steering_only: bool,
-) -> InputQueueActivity {
-    loop {
-        // Mark the wake seen before reading retained state: anything arriving
-        // during the read is either in that state or leaves another wake.
-        let internal_completion =
-            *activity_rx.borrow_and_update() == InputQueueActivity::InternalCompletion;
-        if let Some(activity) = exec
-            .session
-            .input_queue
-            .pending_activity(turn_state, internal_completion)
-            .await
-            && (!steering_only || activity == InputQueueActivity::Steer)
-        {
-            return activity;
-        }
-        if activity_rx.changed().await.is_err() {
-            std::future::pending::<()>().await;
-        }
-    }
-}
-
-
-fn unchanged_wait_receipt(
-    cell_id: &codex_code_mode::CellId,
-    suppressed_continuation_count: u32,
-) -> TurnTimingDeterministicContinuationReceipt {
-    let resource_identity_hash = hex::encode(Sha256::digest(
-        format!("code-mode-cell\0{}", cell_id.as_str()).as_bytes(),
-    ));
-    TurnTimingDeterministicContinuationReceipt {
-        class: DeterministicContinuationClass::UnchangedWait,
-        wire_identity: String::new(),
-        resource_identity_hash,
-        // Cell ids are allocated from a never-reused lifecycle namespace by
-        // the code-mode owner. Pair that lifecycle identity with its running
-        // phase instead of reporting one constant revision for every cell.
-        state_revision: hex::encode(Sha256::digest(format!(
-            "code-mode-cell-lifecycle\0{}\0running",
-            cell_id.as_str()
-        ))),
-        host_action: DeterministicContinuationHostAction::AwaitStateChange,
-        action_bounds_hash: hex::encode(Sha256::digest(
-            b"operation-lifetime:cell-terminal-or-turn-cancellation",
-        )),
-        suppressed_continuation_count,
-    }
-}
-
-fn input_activity_response(
-    cell_id: &codex_code_mode::CellId,
-    activity: InputQueueActivity,
-) -> codex_code_mode::RuntimeResponse {
-    let text = match activity {
-        InputQueueActivity::Mailbox => "Wait interrupted by mailbox activity.",
-        InputQueueActivity::Steer => "Wait interrupted by new user input.",
-        InputQueueActivity::InternalCompletion => {
-            "A deferred MCP result is waiting in your next response. Read it instead of polling."
-        }
-    };
-    codex_code_mode::RuntimeResponse::Yielded {
-        cell_id: cell_id.clone(),
-        content_items: vec![codex_code_mode::FunctionCallOutputContentItem::InputText {
-            text: text.to_string(),
-        }],
-    }
-}
-
-pub(super) fn attach_drained_wait_evidence(
-    exec: &ExecContext,
-    mut output: FunctionToolOutput,
-    cell_id: &codex_code_mode::CellId,
-    drained_observations: u32,
-) -> FunctionToolOutput {
-    exec.turn
-        .turn_timing_state
-        .record_internally_drained_waits(drained_observations);
-    if drained_observations > 0 {
-        output = output.with_deterministic_continuation_receipt(unchanged_wait_receipt(
-            cell_id,
-            drained_observations,
-        ));
-    }
-    output
-}
-
 impl CoreToolRuntime for CodeModeWaitHandler {
     fn tool_execution_timing(&self) -> crate::tools::registry::ToolExecutionTiming {
         // Like exec, this wrapper includes idle cell orchestration. Only the
@@ -542,5 +254,3 @@ impl CoreToolRuntime for CodeModeWaitHandler {
         None
     }
 }
-
-

@@ -1,3 +1,7 @@
+//! The in-process session that serves protocol calls.
+
+mod protocol_conversion;
+
 use std::sync::Arc;
 use std::time::Duration;
 use std::time::Instant;
@@ -9,13 +13,8 @@ use codex_code_mode_protocol::CodeModeSession;
 use codex_code_mode_protocol::CodeModeSessionDelegate;
 use codex_code_mode_protocol::CodeModeSessionResultFuture;
 use codex_code_mode_protocol::DEFAULT_EXEC_YIELD_TIME_MS;
-use codex_code_mode_protocol::DEFAULT_TOOL_TIMEOUT_MS;
 use codex_code_mode_protocol::ExecuteRequest;
-use codex_code_mode_protocol::FunctionCallOutputContentItem;
-use codex_code_mode_protocol::ImageDetail;
-use codex_code_mode_protocol::MAX_TOOL_TIMEOUT_MS;
 use codex_code_mode_protocol::NestedCancellation;
-use codex_code_mode_protocol::RuntimeResponse;
 use codex_code_mode_protocol::StartedCell;
 use codex_code_mode_protocol::WaitOutcome;
 use codex_code_mode_protocol::WaitRequest;
@@ -24,6 +23,12 @@ use tokio_util::sync::CancellationToken;
 
 use crate::session_runtime as runtime;
 use crate::session_runtime::SessionRuntime;
+use protocol_conversion::missing_cell_response;
+use protocol_conversion::protocol_cell_id;
+use protocol_conversion::runtime_cell_id;
+use protocol_conversion::runtime_request;
+use protocol_conversion::runtime_response;
+use protocol_conversion::wait_outcome;
 
 /// Runs sessions on V8 in this process. The host serves its sessions with it;
 /// Codex reaches it only through the host.
@@ -279,103 +284,6 @@ impl runtime::SessionRuntimeDelegate for ProtocolDelegate {
 
     fn cell_closed(&self, cell_id: &runtime::CellId) {
         self.delegate.cell_closed(&protocol_cell_id(cell_id));
-    }
-}
-
-fn runtime_request(request: ExecuteRequest) -> runtime::CreateCellRequest {
-    let default_tool_timeout_ms = request
-        .default_tool_timeout_ms
-        .unwrap_or(DEFAULT_TOOL_TIMEOUT_MS)
-        .min(MAX_TOOL_TIMEOUT_MS);
-    runtime::CreateCellRequest {
-        state_path: request.state_path,
-        tool_call_id: request.tool_call_id,
-        enabled_tools: request.enabled_tools,
-        source: request.source,
-        default_tool_timeout_ms,
-    }
-}
-
-fn runtime_cell_id(cell_id: &CellId) -> runtime::CellId {
-    runtime::CellId::new(cell_id.as_str())
-}
-
-fn protocol_cell_id(cell_id: &runtime::CellId) -> CellId {
-    CellId::new(cell_id.as_str().to_string())
-}
-
-fn runtime_response(
-    cell_id: &CellId,
-    event: runtime::CellEvent,
-) -> Result<RuntimeResponse, String> {
-    match event {
-        runtime::CellEvent::Yielded { content_items } => Ok(RuntimeResponse::Yielded {
-            cell_id: cell_id.clone(),
-            content_items: content_items.into_iter().map(output_item).collect(),
-        }),
-        runtime::CellEvent::ExplicitYield { content_items } => Ok(RuntimeResponse::ExplicitYield {
-            cell_id: cell_id.clone(),
-            content_items: content_items.into_iter().map(output_item).collect(),
-        }),
-        runtime::CellEvent::Completed {
-            content_items,
-            error_text,
-            output_loss,
-        } => Ok(RuntimeResponse::Result {
-            cell_id: cell_id.clone(),
-            content_items: content_items.into_iter().map(output_item).collect(),
-            error_text,
-            output_loss,
-        }),
-        runtime::CellEvent::Terminated { content_items } => Ok(RuntimeResponse::Terminated {
-            cell_id: cell_id.clone(),
-            content_items: content_items.into_iter().map(output_item).collect(),
-        }),
-    }
-}
-
-fn output_item(item: runtime::OutputItem) -> FunctionCallOutputContentItem {
-    match item {
-        runtime::OutputItem::Text { text } => FunctionCallOutputContentItem::InputText { text },
-        runtime::OutputItem::AttributedText { text, attribution } => {
-            FunctionCallOutputContentItem::AttributedText {
-                text,
-                attribution: *attribution,
-            }
-        }
-        runtime::OutputItem::Image { image_url, detail } => {
-            FunctionCallOutputContentItem::InputImage {
-                image_url,
-                detail: detail.map(|detail| match detail {
-                    runtime::ImageDetail::Auto => ImageDetail::Auto,
-                    runtime::ImageDetail::Low => ImageDetail::Low,
-                    runtime::ImageDetail::High => ImageDetail::High,
-                    runtime::ImageDetail::Original => ImageDetail::Original,
-                }),
-            }
-        }
-    }
-}
-
-fn wait_outcome(
-    cell_id: CellId,
-    result: Result<runtime::CellEvent, runtime::Error>,
-) -> Result<WaitOutcome, String> {
-    match result {
-        Ok(event) => Ok(WaitOutcome::LiveCell(runtime_response(&cell_id, event)?)),
-        Err(runtime::Error::MissingCell(_) | runtime::Error::ClosedCell(_)) => {
-            Ok(WaitOutcome::MissingCell(missing_cell_response(cell_id)))
-        }
-        Err(error) => Err(error.to_string()),
-    }
-}
-
-fn missing_cell_response(cell_id: CellId) -> RuntimeResponse {
-    RuntimeResponse::Result {
-        error_text: Some(runtime::unavailable_result(cell_id.as_str(), runtime::TerminalState::Unknown).to_string()),
-        output_loss: None,
-        cell_id,
-        content_items: Vec::new(),
     }
 }
 

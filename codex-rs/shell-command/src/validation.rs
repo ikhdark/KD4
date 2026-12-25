@@ -1,8 +1,10 @@
 //! Command recognition and launch policy. Neither proves that a command ran.
 
 mod arguments;
+mod observation_wait;
 mod operations;
 mod policy;
+mod powershell;
 mod runner;
 mod shell;
 mod source;
@@ -14,7 +16,6 @@ pub use arguments::cargo_option;
 pub use arguments::cargo_option_args;
 use arguments::cargo_subcommand_index;
 pub use arguments::is_python_launcher;
-use arguments::just_option_value_count;
 use arguments::node_exec_arguments;
 use arguments::node_exec_child;
 pub use arguments::python_module;
@@ -40,7 +41,6 @@ pub use shell::is_execution_wrapper;
 use shell::is_shell_assignment;
 use shell::powershell_if_statement_parts;
 use shell::split_deterministic_script;
-use shell::split_script;
 pub use shell::standalone_argv;
 pub use shell::standalone_powershell_argv;
 pub use static_checks::node_typescript_args;
@@ -52,6 +52,10 @@ pub use typescript::typescript_references;
 
 use serde::Deserialize;
 use serde::Serialize;
+pub use observation_wait::is_build_or_discovery;
+pub use observation_wait::script_prefers_long_observation_wait;
+pub use powershell::classify_powershell_script_with_runners;
+use powershell::classify_powershell_redirection_candidates;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -113,58 +117,6 @@ impl ValidationClassification {
     }
 }
 
-pub fn classify_powershell_script_with_runners(
-    script: &str,
-    runners: &[RepositoryRunner],
-) -> ValidationClassification {
-    // Preserve control-flow information before the PowerShell parser flattens
-    // pipelines and command chains into argv leaves.
-    let simple = classify_simple_script(script, 0, runners, true);
-    if matches!(
-        simple,
-        ValidationClassification::Validation {
-            exit_code_is_authoritative: true,
-            ..
-        }
-    ) {
-        return simple;
-    }
-    let executable = crate::PowershellAnalysisScope::selected_executable();
-    let Some(analysis) = crate::command_safety::try_parse_powershell_ast_analysis(&executable, script)
-    else {
-        return if script.contains(['<', '>']) {
-            classify_powershell_redirection_candidates(&executable, script, 0, runners)
-        } else {
-            simple
-        };
-    };
-    // For a single literal Cargo invocation under modern PowerShell argv
-    // semantics, an unquoted Windows path is data. Like the literal path,
-    // the final native command's success/failure determines command success;
-    // this does not assert its exact numeric exit code or prove execution.
-    if let Some(candidate) = analysis.direct_argv.as_ref()
-        && let Some((program, args)) = literal_cargo_argv(&candidate.argv)
-    {
-        return classify_argv_with_runners(program, args, runners);
-    }
-    if analysis.commands.is_empty() {
-        return simple;
-    }
-    let combined =
-        combine_validation_classifications(analysis.commands.into_iter().filter_map(|argv| {
-            let mut arguments = argv.into_iter();
-            let program = arguments.next()?;
-            Some(classify_argv_with_runners(
-                &program,
-                &arguments.collect::<Vec<_>>(),
-                runners,
-            ))
-        }));
-    // The flattened fallback discards exit guards and control-flow lineage.
-    // Without the singleton proof it recovers intent, not exit authority.
-    combined.without_exit_authority()
-}
-
 pub fn combine_validation_classifications(
     classifications: impl IntoIterator<Item = ValidationClassification>,
 ) -> ValidationClassification {
@@ -203,35 +155,6 @@ pub fn combine_validation_classifications(
                 && exit_code_is_authoritative
                 && !saw_opaque,
         }
-    }
-}
-
-fn classify_powershell_redirection_candidates(
-    executable: &str,
-    script: &str,
-    depth: usize,
-    runners: &[RepositoryRunner],
-) -> ValidationClassification {
-    // The exact parser rejects redirection, but the AST-based fallback
-    // separates command elements from redirection targets. Its argv prefixes
-    // are intent only: they can be incomplete or from unexecuted branches.
-    let possible = crate::command_safety::possible_powershell_ast_commands(executable, script);
-    let mut classification = combine_validation_classifications(
-        possible.commands.iter().filter_map(|argv| {
-            let (program, args) = argv.split_first()?;
-            Some(classify_argv_at_depth(program, args, depth + 1, runners))
-        }),
-    );
-    if let ValidationClassification::Validation {
-        has_unclassified_targets,
-        exit_code_is_authoritative,
-        ..
-    } = &mut classification {
-        *has_unclassified_targets = true;
-        *exit_code_is_authoritative = false;
-        classification
-    } else {
-        ValidationClassification::Opaque
     }
 }
 
@@ -581,89 +504,4 @@ pub fn is_standalone_cargo_fmt_check(program: &str, args: &[String]) -> bool {
                     && is_standalone_cargo_fmt_check(program, args)
             })
         })
-}
-
-/// Build and inventory commands may compile, but do not establish a test pass.
-pub fn is_build_or_discovery<'a>(mut program: &'a str, mut args: &'a [String]) -> bool {
-    // Match the same bounded wrapper traversal used for validation intent. A
-    // wrapper that does not run its child cannot inherit its observation wait.
-    for _ in 0..=MAX_WRAPPER_DEPTH {
-        let binary = normalized_program_name(program);
-        if !is_execution_wrapper(&binary) {
-            return is_direct_build_or_discovery(&binary, args);
-        }
-        let ExecutionWrapper::Child(index) = decode_execution_wrapper(&binary, args) else {
-            return false;
-        };
-        program = &args[index];
-        args = &args[index + 1..];
-    }
-    false
-}
-
-fn is_direct_build_or_discovery(program: &str, args: &[String]) -> bool {
-    if !matches!(program, "cargo" | "cargo-real") {
-        let subcommand = args.first().map(String::as_str);
-        return match program {
-            "npm" | "pnpm" | "yarn" | "bun" => {
-                matches!(subcommand, Some("install" | "ci" | "add" | "build"))
-                    || (subcommand == Some("run") && args.get(1).is_some_and(|arg| arg == "build"))
-            }
-            "go" => matches!(subcommand, Some("build" | "install" | "generate")),
-            "dotnet" => matches!(subcommand, Some("build" | "restore" | "publish")),
-            "git" => matches!(subcommand, Some("clone" | "fetch")),
-            "just" => {
-                // Recipe arguments and option values are not recipe names.
-                // Publishing is long-running work, never validation evidence.
-                let mut index = 0;
-                while let Some(argument) = args.get(index) {
-                    let value_count = just_option_value_count(argument);
-                    if value_count > 0 {
-                        index += value_count + 1;
-                    } else if argument.starts_with('-') || argument.contains('=') {
-                        index += 1;
-                    } else {
-                        return matches!(
-                            argument.as_str(),
-                            "publish-local-codex-final"
-                                | "publish-local-codex-rebuild"
-                                | "publish-local-codex-pgo"
-                        );
-                    }
-                }
-                false
-            }
-            "make" | "ninja" | "msbuild" => true,
-            "cmake" => matches!(subcommand, Some("--build" | "--install")),
-            _ => false,
-        };
-    }
-    let Ok(Some(index)) = cargo_subcommand_index(args) else {
-        return false;
-    };
-    matches!(args[index].as_str(), "build" | "b")
-        || (args[index] == "nextest" && args.get(index + 1).is_some_and(|arg| arg == "list"))
-}
-
-/// Reuse the shell classifier's quote-aware command splitting for observation
-/// policy. This does not authorize execution or establish validation coverage.
-pub fn script_prefers_long_observation_wait(script: &str) -> bool {
-    // Pipelines can hide a native command's exit status, but not its need for
-    // a long observation window. Keep this separate from evidence classification.
-    let Some((commands, _)) = split_script(script, true) else {
-        return false;
-    };
-    commands.into_iter().any(|command| {
-        let Some(words) = shlex::split(command) else {
-            return false;
-        };
-        let Some(index) = words.iter().position(|word| !is_shell_assignment(word)) else {
-            return false;
-        };
-        is_build_or_discovery(&words[index], &words[index + 1..])
-            || matches!(
-                classify_argv(&words[index], &words[index + 1..]),
-                ValidationClassification::Validation { .. }
-            )
-    })
 }

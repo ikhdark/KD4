@@ -1,3 +1,5 @@
+//! Snapshot to wire projection.
+
 use std::collections::BTreeMap;
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -21,10 +23,12 @@ use generation_diagnostics::{
     purpose_aggregates, unique_generation_failure_signature_count,
     wait_generations_with_same_revision_count,
 };
-use super::{
-    ClientCriticalPhaseTiming, ModelRequestTiming, ModelRequestTimingFields, TurnTimingSnapshot,
-    dependency, duration_from_nanos, public_ms, public_ns,
-};
+use super::ModelRequestTiming;
+use super::ModelRequestTimingFields;
+use super::TurnTimingSnapshot;
+use super::dependency;
+use super::duration_from_nanos;
+use super::clock::NANOS_PER_MILLISECOND;
 
 impl TurnTimingSnapshot {
     pub fn inclusive_duration(&self) -> Option<Duration> {
@@ -455,27 +459,6 @@ impl TurnTimingSnapshot {
     }
 }
 
-impl ClientCriticalPhaseTiming {
-    fn protocol_phases(&self, saturation_count: &mut u32) -> BTreeMap<String, u64> {
-        [
-            ("preparation", self.preparation_ns),
-            ("router_build", self.router_build_ns),
-            ("executor_readiness_wait", self.executor_readiness_wait_ns),
-            ("startup_prewarm_wait", self.startup_prewarm_wait_ns),
-            ("persistence", self.persistence_ns),
-            ("history_snapshot", self.history_snapshot_ns),
-            ("normalization", self.normalization_ns),
-            ("prompt_construction", self.prompt_construction_ns),
-            ("request_transformation", self.request_transformation_ns),
-            ("serialization", self.serialization_ns),
-            ("transport_readiness", self.transport_readiness_ns),
-        ]
-        .into_iter()
-        .map(|(name, value)| (name.to_string(), public_ns(value, saturation_count)))
-        .collect()
-    }
-}
-
 impl ModelRequestTiming {
     pub(super) fn protocol_model_request(
         &self,
@@ -576,4 +559,18 @@ impl ModelRequestTiming {
                 .map(|value| public_ms(value, saturation_count)),
         }
     }
+}
+
+pub(super) fn public_ns(nanos: u128, saturation_count: &mut u32) -> u64 {
+    match u64::try_from(nanos) {
+        Ok(nanos) => nanos,
+        Err(_) => {
+            *saturation_count = saturation_count.saturating_add(1);
+            u64::MAX
+        }
+    }
+}
+
+pub(super) fn public_ms(nanos: u128, saturation_count: &mut u32) -> u64 {
+    public_ns(nanos / NANOS_PER_MILLISECOND, saturation_count)
 }

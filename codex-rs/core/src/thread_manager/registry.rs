@@ -1,6 +1,16 @@
 use super::*;
 use std::sync::TryLockError;
 use std::sync::mpsc;
+use codex_protocol::ThreadId;
+use crate::codex_thread::CodexThread;
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::sync::Mutex;
+use std::sync::PoisonError;
+use std::sync::Weak;
+use tokio::sync::Mutex as AsyncMutex;
+use tokio::sync::OwnedMutexGuard;
+use tokio::sync::broadcast;
 
 const THREAD_REGISTRY_RECLAIM_BATCH: usize = 16;
 
@@ -247,5 +257,47 @@ impl ThreadManagerState {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(thread_id, Arc::downgrade(thread));
         let _ = self.thread_created_tx.send(thread_id);
+    }
+}
+
+pub(super) const THREAD_CREATED_CHANNEL_CAPACITY: usize = 1024;
+
+pub(crate) struct ThreadRegistryLease {
+    // Unlock before releasing the entry reference.
+    _guard: OwnedMutexGuard<()>,
+    pub(super) entry: Arc<ThreadRegistryLeaseEntry>,
+}
+
+pub(crate) trait V2ResidencyOwner: Send + Sync {
+    fn retire_resident_generation(&self, thread_id: ThreadId, expected: &Arc<CodexThread>);
+}
+
+/// Keeps this ID's publication fence alive for a charged residency generation.
+#[derive(Clone)]
+pub(crate) struct V2ResidencyRegistration {
+    _entry: Arc<ThreadRegistryLeaseEntry>,
+}
+
+pub(super) struct ThreadRegistryLeaseEntry {
+    pub(super) thread_id: ThreadId,
+    lock: Arc<AsyncMutex<()>>,
+    registry: Weak<ThreadRegistryLeases>,
+    v2_residency_owners: std::sync::Mutex<Vec<Weak<dyn V2ResidencyOwner>>>,
+}
+
+/// Keeps the exact notified thread instance loaded while a consumer registers it.
+pub struct ThreadCreatedThreadGuard {
+    thread_id: ThreadId,
+    thread: Arc<CodexThread>,
+    _thread_registry_lease: ThreadRegistryLease,
+}
+
+impl ThreadCreatedThreadGuard {
+    pub fn thread_id(&self) -> ThreadId {
+        self.thread_id
+    }
+
+    pub fn thread(&self) -> &Arc<CodexThread> {
+        &self.thread
     }
 }

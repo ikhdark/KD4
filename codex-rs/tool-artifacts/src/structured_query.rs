@@ -1,6 +1,9 @@
 //! Bounded analytical projections. A prefix digest is never an edit guard.
+mod predicate;
+mod projection;
+
 use codex_protocol::artifact::script_pages::serialized_len;
-use crate::structured::{Filter, Format, MalformedRows};
+use crate::structured::{Format, MalformedRows};
 use serde::Deserialize;
 use serde_json::{Value, json, value::RawValue};
 use sha2::{Digest, Sha256};
@@ -9,6 +12,12 @@ use std::io::{BufRead, BufReader, Read};
 use std::path::PathBuf;
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
+use predicate::Patterns;
+use predicate::Predicate;
+use projection::Expression;
+use projection::Scalar;
+use projection::finite_number;
+use projection::project;
 
 const MIB: usize = 1 << 20;
 type Result<T> = std::result::Result<T, String>;
@@ -40,126 +49,6 @@ struct Pin {
     prefix_sha256: String,
 }
 
-#[derive(Deserialize)]
-#[serde(untagged, deny_unknown_fields)]
-enum Expression {
-    Pointer(String),
-    Derived {
-        op: Scalar,
-        pointer: String,
-        other: Option<String>,
-        n: Option<usize>,
-    },
-}
-#[derive(Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum Scalar {
-    ByteLen,
-    CharLen,
-    LineCount,
-    Sha256,
-    Prefix,
-    NumSub,
-    Coalesce,
-}
-
-#[derive(Deserialize)]
-#[serde(untagged, deny_unknown_fields)]
-enum Predicate {
-    All { all: Vec<Self> },
-    Any { any: Vec<Self> },
-    Not { not: Box<Self> },
-    Regex { pointer: String, regex: String },
-    In { pointer: String, r#in: Vec<Value> },
-    Leaf(Filter),
-    Equality {
-        #[serde(deserialize_with = "equality_filter")]
-        eq: Filter,
-    },
-}
-
-fn equality_filter<'de, D: serde::Deserializer<'de>>(
-    deserializer: D,
-) -> std::result::Result<Filter, D::Error> {
-    let (pointer, value) = <(String, Value)>::deserialize(deserializer)?;
-    Ok(Filter {
-        pointer,
-        op: crate::structured::Operator::Eq,
-        value: Some(value),
-    })
-}
-
-type Patterns = BTreeMap<String, regex::Regex>;
-impl Predicate {
-    fn prepare(&self, paths: &mut BTreeSet<String>, patterns: &mut Patterns) -> Result<()> {
-        match self {
-            Self::All { all: items } | Self::Any { any: items } => {
-                for p in items {
-                    p.prepare(paths, patterns)?;
-                }
-            }
-            Self::Not { not } => not.prepare(paths, patterns)?,
-            Self::Regex { pointer, regex } => {
-                if regex.len() > 1024 || patterns.len() >= 8 {
-                    return Err("Use at most eight regex filters of at most 1024 bytes each, or use an exact in filter".into());
-                }
-                patterns.insert(
-                    regex.clone(),
-                    regex::RegexBuilder::new(regex)
-                        .size_limit(MIB)
-                        .dfa_size_limit(MIB)
-                        .build()
-                        .map_err(|error| format!("Invalid Rust regex (1 MiB compile limit, no lookaround or backreferences): {error}. Simplify or use an exact in filter."))?,
-                );
-                paths.insert(pointer.clone());
-            }
-            Self::In { pointer, .. } => {
-                paths.insert(pointer.clone());
-            }
-            Self::Leaf(f) | Self::Equality { eq: f } => {
-                if !f.has_valid_operand() {
-                    return Err("invalid filter operand".into());
-                }
-                paths.insert(f.pointer.clone());
-            }
-        }
-        Ok(())
-    }
-    fn accepts(&self, row: &Value, patterns: &Patterns) -> Result<bool> {
-        match self {
-            Self::All { all } => {
-                for p in all {
-                    if !p.accepts(row, patterns)? {
-                        return Ok(false);
-                    }
-                }
-                Ok(true)
-            }
-            Self::Any { any } => {
-                for p in any {
-                    if p.accepts(row, patterns)? {
-                        return Ok(true);
-                    }
-                }
-                Ok(false)
-            }
-            Self::Not { not } => Ok(!not.accepts(row, patterns)?),
-            Self::Regex { pointer, regex } => {
-                let Some(s) = row.pointer(pointer).and_then(Value::as_str) else {
-                    return Ok(false);
-                };
-                if s.len() > crate::ARTIFACT_REGEX_MAX_SEARCH_BYTES {
-                    return Err(format!("Regex field exceeds {} bytes; choose a smaller field or an exact in filter", crate::ARTIFACT_REGEX_MAX_SEARCH_BYTES));
-                }
-                Ok(patterns[regex].is_match(s))
-            }
-            Self::In { pointer, r#in } => {
-                Ok(row.pointer(pointer).is_some_and(|v| r#in.contains(v)))
-            }
-            Self::Leaf(f) | Self::Equality { eq: f } => crate::structured::matches(row, f),
-        }
-    }
-}
 fn err(e: impl std::fmt::Display) -> String {
     e.to_string()
 }
@@ -188,48 +77,7 @@ fn prune(raw: &RawValue, paths: &[&str]) -> Result<Value> {
     }
     Ok(out)
 }
-fn finite_number(value: &Value) -> Option<f64> {
-    value.as_f64().or_else(|| value.as_str()?.parse().ok()).filter(|x| x.is_finite())
-}
 
-fn project(expr: &Expression, row: &Value) -> Result<Value> {
-    let get = |p: &str| row.pointer(p).unwrap_or(&Value::Null);
-    let Expression::Derived {
-        op,
-        pointer,
-        other,
-        n,
-    } = expr
-    else {
-        let Expression::Pointer(p) = expr else {
-            unreachable!()
-        };
-        return Ok(get(p).clone());
-    };
-    let v = get(pointer);
-    let s = v.as_str();
-    let b = other.as_deref().map(get);
-    Ok(match op {
-        Scalar::ByteLen => json!(s.map(str::len)),
-        Scalar::CharLen => json!(s.map(|s| s.chars().count())),
-        Scalar::LineCount => json!(s.map(|s| s.lines().count())),
-        Scalar::Sha256 => json!(s.map(|s| hex::encode(Sha256::digest(s)))),
-        Scalar::Prefix => json!(s.map(|s| s.chars().take(n.unwrap_or(160)).collect::<String>())),
-        Scalar::NumSub => json!(
-            finite_number(v)
-                .zip(b.and_then(finite_number))
-                .map(|(a, b)| a - b)
-                .filter(|x| x.is_finite())
-        ),
-        Scalar::Coalesce => {
-            if v.is_null() {
-                b.cloned().unwrap_or_default()
-            } else {
-                v.clone()
-            }
-        }
-    })
-}
 #[derive(Default)]
 struct Group {
     count: usize,

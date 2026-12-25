@@ -1,8 +1,11 @@
+//! One native process: its handle, observed state, stdin and terminal completion.
+
 #![allow(clippy::module_inception)]
 
 pub(super) mod events;
 mod output;
 pub(super) mod shutdown_receipt;
+mod spawn_lifecycle;
 mod termination;
 
 use std::sync::Arc;
@@ -30,80 +33,15 @@ use super::process_state::ProcessState;
 
 const MISSING_LOCAL_EXIT_STATUS_MESSAGE: &str = "local process exit status channel closed";
 
-pub(crate) trait SpawnLifecycle: std::fmt::Debug + Send + Sync {
-    /// Returns file descriptors that must stay open across the child `exec()`.
-    ///
-    /// The returned descriptors must already be valid in the parent process and
-    /// stay valid until `after_spawn()` runs, which is the first point where
-    /// the parent may release its copies.
-    fn inherited_fds(&self) -> Vec<i32> {
-        Vec::new()
-    }
-
-    fn after_spawn(&mut self) {}
-
-    fn owns_execution_resources(&self) -> bool {
-        false
-    }
-}
-
-pub(crate) type SpawnLifecycleHandle = Box<dyn SpawnLifecycle>;
-
-/// Records process creation, so an owner can tell a definite pre-creation
-/// failure from a possible start.
-#[derive(Debug)]
-pub(crate) struct ObservedSpawnLifecycle {
-    spawned: Arc<AtomicBool>,
-    _validation_resource: Option<crate::validation_resources::ValidationResourceLease>,
-}
-
-impl ObservedSpawnLifecycle {
-    pub(crate) fn new(
-        spawned: Arc<AtomicBool>,
-        validation_resource: Option<crate::validation_resources::ValidationResourceLease>,
-    ) -> Self {
-        Self { spawned, _validation_resource: validation_resource }
-    }
-}
-
-impl SpawnLifecycle for ObservedSpawnLifecycle {
-    fn after_spawn(&mut self) {
-        self.spawned.store(true, Ordering::Release);
-    }
-
-    fn owns_execution_resources(&self) -> bool {
-        self._validation_resource.is_some()
-    }
-}
-
 pub(crate) use output::OutputBuffer;
 pub(crate) use output::OutputHandles;
 pub(crate) use output::ProcessOutputChunk;
 pub(crate) use output::ProcessOutputSnapshot;
+pub(crate) use spawn_lifecycle::ObservedSpawnLifecycle;
+pub(crate) use spawn_lifecycle::SpawnLifecycleHandle;
+use termination::ValidationInterruption;
 
 type TerminalCompletionReceiver = watch::Receiver<Option<Result<(), String>>>;
-
-#[derive(Clone, Copy)]
-enum ValidationInterruption {
-    ExplicitCancellation,
-    ExecutorCancellation,
-    LocalExitObservationLost,
-}
-
-/// Dropping a confirmation future is not a successful shutdown receipt.
-struct TerminationAttempt<'a>(&'a UnifiedExecProcess);
-
-impl Drop for TerminationAttempt<'_> {
-    fn drop(&mut self) {
-        self.0.state_tx.send_modify(|state| {
-            if state.shutdown == Some(crate::tools::context::ExecShutdownStatus::CancellationRequested) {
-                state.shutdown = Some(crate::tools::context::ExecShutdownStatus::ShutdownUncertain);
-                state.shutdown_error = Some("shutdown confirmation was interrupted; process owner and recovery handles remain retained".into());
-            }
-        });
-        self.0.publish_late_shutdown();
-    }
-}
 
 /// Process state and output custody over a native PTY or pipe session.
 pub(crate) struct UnifiedExecProcess {

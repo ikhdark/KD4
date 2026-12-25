@@ -5,6 +5,8 @@ use codex_otel::sanitize_metric_tag_value;
 use codex_protocol::mcp::CallToolResult;
 use serde_json::Value as JsonValue;
 use tracing::Span;
+use crate::session::session::Session;
+use tracing::field::Empty;
 
 const MCP_CALL_COUNT_METRIC: &str = "codex.mcp.call";
 const MCP_CALL_DURATION_METRIC: &str = "codex.mcp.call.duration_ms";
@@ -164,3 +166,32 @@ fn truncate_str_to_char_boundary(value: &str, max_chars: usize) -> &str {
     }
 }
 
+pub(super) fn mcp_tool_call_span(
+    session: &Session,
+    turn_context: &TurnContext,
+    fields: McpToolCallSpanFields<'_>,
+) -> Span {
+    tracing::info_span!(
+        target: super::LOG_TARGET, "mcp.tools.call",
+        otel.kind = "client",
+        rpc.system = "jsonrpc",
+        rpc.method = "tools/call",
+        mcp.server.name = fields.server_name,
+        mcp.transport = "stdio",
+        tool.name = fields.tool_name,
+        tool.call_id = fields.call_id,
+        conversation.id = %session.thread_id,
+        session.id = %session.thread_id,
+        turn.id = turn_context.sub_id.as_str(),
+        codex.mcp.target.id = Empty,
+        codex.mcp.server_user_flow.triggered = Empty,
+        error.type = Empty,
+        codex.mcp.error.code = Empty,
+    )
+}
+
+pub(super) struct McpToolCallSpanFields<'a> {
+    pub(super) server_name: &'a str,
+    pub(super) tool_name: &'a str,
+    pub(super) call_id: &'a str,
+}

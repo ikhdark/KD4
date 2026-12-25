@@ -1,6 +1,8 @@
 //! Plugin and marketplace requests use the catalog and sharing records defined here.
 
 mod catalog;
+mod marketplace;
+mod sharing;
 
 pub use catalog::*;
 
@@ -10,6 +12,23 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use serde::Serialize;
 use ts_rs::TS;
+pub use marketplace::MarketplaceAddParams;
+pub use marketplace::MarketplaceAddResponse;
+pub use marketplace::MarketplaceRemoveParams;
+pub use marketplace::MarketplaceRemoveResponse;
+pub use marketplace::MarketplaceUpgradeErrorInfo;
+pub use marketplace::MarketplaceUpgradeParams;
+pub use marketplace::MarketplaceUpgradeResponse;
+pub use sharing::PluginShareCheckoutParams;
+pub use sharing::PluginShareCheckoutResponse;
+pub use sharing::PluginShareDeleteParams;
+pub use sharing::PluginShareDeleteResponse;
+pub use sharing::PluginShareListParams;
+pub use sharing::PluginShareListResponse;
+pub use sharing::PluginShareSaveParams;
+pub use sharing::PluginShareSaveResponse;
+pub use sharing::PluginShareUpdateTargetsParams;
+pub use sharing::PluginShareUpdateTargetsResponse;
 
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, JsonSchema, TS)]
 #[serde(rename_all = "camelCase")]
@@ -30,76 +49,6 @@ pub enum PluginRemoteErrorReason {
 pub struct PluginRemoteErrorData {
     pub reason: PluginRemoteErrorReason,
     pub retryable: bool,
-}
-
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export_to = "v2/")]
-pub struct MarketplaceAddParams {
-    #[schemars(schema_with = "codex_protocol::validation::nonblank_text_schema")]
-    pub source: String,
-    #[ts(optional = nullable)]
-    pub ref_name: Option<String>,
-    #[ts(optional = nullable)]
-    pub sparse_paths: Option<Vec<String>>,
-}
-
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export_to = "v2/")]
-pub struct MarketplaceAddResponse {
-    pub marketplace_name: String,
-    pub installed_root: AbsolutePathBuf,
-    pub already_added: bool,
-}
-
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export_to = "v2/")]
-pub struct MarketplaceRemoveParams {
-    /// Local marketplace segment. Reserved Windows device names are invalid.
-    #[schemars(regex(pattern = r"^[A-Za-z0-9_-]+$"))]
-    pub marketplace_name: String,
-}
-
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export_to = "v2/")]
-pub struct MarketplaceRemoveResponse {
-    pub marketplace_name: String,
-    pub installed_root: Option<AbsolutePathBuf>,
-}
-
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export_to = "v2/")]
-pub struct MarketplaceUpgradeParams {
-    /// Select one configured Git marketplace by name. Omit or pass null to select all.
-    #[ts(optional = nullable)]
-    pub marketplace_name: Option<String>,
-}
-
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export_to = "v2/")]
-pub struct MarketplaceUpgradeResponse {
-    /// Selected configured Git marketplace names, including selections that failed.
-    pub selected_marketplaces: Vec<String>,
-    /// Activated marketplace roots. The final path component is the marketplace name;
-    /// this array is not positionally aligned with `selectedMarketplaces`.
-    /// Marketplaces that were already current have no entry here.
-    pub upgraded_roots: Vec<AbsolutePathBuf>,
-    /// Upgrade and subsequent plugin cache refresh errors. A refresh error does not undo
-    /// a reported activation; it can identify a marketplace, a path, or the whole selection.
-    pub errors: Vec<MarketplaceUpgradeErrorInfo>,
-}
-
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, JsonSchema, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export_to = "v2/")]
-pub struct MarketplaceUpgradeErrorInfo {
-    pub marketplace_name: String,
-    pub message: String,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
@@ -266,105 +215,6 @@ fn plugin_target_params_schema(
     rules.else_schema = Some(Box::new(remote.into()));
     schema.into()
 }
-
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export_to = "v2/")]
-pub struct PluginShareSaveParams {
-    pub plugin_path: AbsolutePathBuf,
-    /// Omit or pass null to create a share; supply the remote ID to republish its contents.
-    #[ts(optional = nullable)]
-    #[schemars(length(min = 1), regex(pattern = r"^[A-Za-z0-9_~-]+$"))]
-    pub remote_plugin_id: Option<String>,
-    /// On creation, omit or pass null to leave visibility to the service default.
-    /// On republishing, omit or pass null to leave visibility unchanged; other values are rejected.
-    #[ts(optional = nullable)]
-    #[schemars(with = "Option<PluginShareUpdateDiscoverability>")]
-    #[ts(as = "Option<PluginShareUpdateDiscoverability>")]
-    pub discoverability: Option<PluginShareDiscoverability>,
-    /// On creation, omit or pass null to leave targets unspecified, or pass [] to supply
-    /// no explicit targets. UNLISTED still grants workspace link access.
-    /// On republishing, omit or pass null to leave targets unchanged; any array is rejected.
-    /// Only user and group targets are accepted, not workspace principals.
-    /// Identical entries are collapsed; conflicting roles for one principal are rejected.
-    #[ts(optional = nullable)]
-    pub share_targets: Option<Vec<PluginShareTarget>>,
-}
-
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export_to = "v2/")]
-pub struct PluginShareSaveResponse {
-    pub remote_plugin_id: String,
-    pub share_url: String,
-}
-
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export_to = "v2/")]
-pub struct PluginShareUpdateTargetsParams {
-    #[schemars(length(min = 1), regex(pattern = r"^[A-Za-z0-9_~-]+$"))]
-    pub remote_plugin_id: String,
-    /// Supply visibility and targets together; omission does not preserve either value.
-    pub discoverability: PluginShareUpdateDiscoverability,
-    /// Only user and group targets are accepted, not workspace principals.
-    /// Identical entries are collapsed; conflicting roles for one principal are rejected.
-    pub share_targets: Vec<PluginShareTarget>,
-}
-
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export_to = "v2/")]
-pub struct PluginShareUpdateTargetsResponse {
-    pub principals: Vec<PluginSharePrincipal>,
-    pub discoverability: PluginShareDiscoverability,
-}
-
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export_to = "v2/")]
-pub struct PluginShareListParams {}
-
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export_to = "v2/")]
-pub struct PluginShareListResponse {
-    pub data: Vec<PluginShareListItem>,
-}
-
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export_to = "v2/")]
-pub struct PluginShareCheckoutParams {
-    #[schemars(length(min = 1), regex(pattern = r"^[A-Za-z0-9_~-]+$"))]
-    pub remote_plugin_id: String,
-}
-
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export_to = "v2/")]
-pub struct PluginShareCheckoutResponse {
-    pub remote_plugin_id: String,
-    pub plugin_id: String,
-    pub plugin_name: String,
-    pub plugin_path: AbsolutePathBuf,
-    pub marketplace_name: String,
-    pub marketplace_path: AbsolutePathBuf,
-    pub remote_version: Option<String>,
-}
-
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export_to = "v2/")]
-pub struct PluginShareDeleteParams {
-    #[schemars(length(min = 1), regex(pattern = r"^[A-Za-z0-9_~-]+$"))]
-    pub remote_plugin_id: String,
-}
-
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export_to = "v2/")]
-pub struct PluginShareDeleteResponse {}
 
 /// Select exactly one marketplace. The unused selector may be omitted or null.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, TS)]

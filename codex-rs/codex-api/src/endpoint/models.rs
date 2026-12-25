@@ -1,6 +1,6 @@
 use crate::auth::SharedAuthProvider;
 use crate::endpoint::session::EndpointSession;
-use crate::endpoint::session::process_json_response;
+use crate::endpoint::json_jobs::process_json_response;
 use crate::error::ApiError;
 use crate::provider::Provider;
 use codex_client::HttpTransport;

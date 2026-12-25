@@ -8,6 +8,7 @@ use serde_json::json;
 
 use super::GetAgentTaskResult;
 use super::JsonValue;
+use super::super::*;
 
 const MAX_PROJECTED_CHANGED_PATHS: usize = 8;
 const MAX_PROJECTED_PROOF_REFERENCES: usize = 8;
@@ -554,4 +555,48 @@ pub(super) fn task_projection_json_pointers(
         append_receipt_details(&mut selectors, receipt, &EMBEDDED);
     }
     selectors
+}
+
+const TASK_OUTPUT_INLINE_LIMIT_BYTES: usize = 8 * 1024;
+
+pub(super) fn bounded_task_projection_metadata<T: Serialize>(
+    full: &T,
+    mut essential_inline: JsonValue,
+    predetermined_json_pointers: Vec<codex_tools::ToolOutputProjectionJsonPointer>,
+) -> Option<codex_tools::ToolOutputProjectionMetadata> {
+    let spillable = serde_json::to_string(full).ok()?;
+    let inline_bytes = serde_json::to_vec(&essential_inline).ok()?.len();
+    if inline_bytes > TASK_OUTPUT_INLINE_LIMIT_BYTES {
+        tracing::error!(
+            target: super::LOG_TARGET, inline_bytes,
+            inline_limit = TASK_OUTPUT_INLINE_LIMIT_BYTES,
+            "bounded task output projection exceeded its hard inline limit"
+        );
+        essential_inline = json!({
+            "assignment_id": essential_inline.get("assignment_id"),
+            "attempt_id": essential_inline.get("attempt_id"),
+            "status": essential_inline.get("status").or_else(|| essential_inline.get("attempt_state")),
+            "projection_truncated": true,
+            // Counts from the larger projection exclude the arrays dropped here.
+            "omitted_item_counts": null,
+        });
+    }
+    Some(codex_tools::ToolOutputProjectionMetadata {
+        outcome: codex_tools::ToolOutputOutcome::Success,
+        diagnostic_class: codex_tools::ToolOutputDiagnosticClass::Normal,
+        fragments: Vec::new(),
+        spillable_text: vec![spillable.into()],
+        essential_inline,
+        requested_limit: None,
+        predetermined_ranges: Vec::new(),
+        predetermined_json_pointers,
+    })
+}
+
+// Canonical task JSON keeps its pointer index; the generic ToolOutput
+// fallback can instead select a single spillable text fragment.
+pub(super) fn canonical_task_json(value: &impl Serialize) -> Option<codex_tools::CanonicalToolResult> {
+    serde_json::to_value(value)
+        .ok()
+        .map(codex_tools::CanonicalToolResult::json)
 }

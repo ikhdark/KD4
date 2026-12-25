@@ -1,5 +1,8 @@
 use super::*;
 use tracing::info;
+use std::sync::Arc;
+use std::time::Duration;
+use tracing::warn;
 
 async fn cancel_startup_work(sess: &Arc<Session>) {
     sess.startup_timing.record_session_cancellation();
@@ -489,3 +492,5 @@ pub(super) async fn finish_shutdown(sess: &Arc<Session>, sub_id: String, mut run
     sess.deliver_event_raw(event).await;
     true
 }
+
+pub(in crate::session) const TOOL_HISTORY_SHUTDOWN_FLUSH_TIMEOUT: Duration = Duration::from_secs(2);

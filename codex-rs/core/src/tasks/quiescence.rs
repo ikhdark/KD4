@@ -1,0 +1,126 @@
+//! Owns stopping a turn's worker within the interruption deadlines.
+
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
+use std::time::Duration;
+
+use tokio::sync::Notify;
+use tracing::warn;
+
+use crate::state::RunningTask;
+
+const GRACEFUL_INTERRUPTION_MARGIN: Duration = Duration::from_millis(250);
+
+const GRACEFUL_INTERRUPTION_TIMEOUT: Duration =
+    crate::tools::parallel::TOOL_RUNTIME_CLEANUP_DEADLINE
+        .saturating_add(GRACEFUL_INTERRUPTION_MARGIN);
+
+pub(super) const FORCED_INTERRUPTION_TIMEOUT: Duration = Duration::from_secs(1);
+
+pub(super) struct WorkerDoneNotifier {
+    pub(super) notify: Arc<Notify>,
+    pub(super) worker_done: Arc<AtomicBool>,
+}
+
+impl Drop for WorkerDoneNotifier {
+    fn drop(&mut self) {
+        self.worker_done.store(true, Ordering::Release);
+        self.notify.notify_waiters();
+        self.notify.notify_one();
+    }
+}
+
+async fn wait_for_worker_done(done: &Notify, worker_done: &AtomicBool) {
+    loop {
+        let notified = done.notified();
+        if worker_done.load(Ordering::Acquire) {
+            return;
+        }
+        notified.await;
+    }
+}
+
+pub(super) async fn abort_worker_and_wait(task: &RunningTask) {
+    task.worker_abort_handle.abort();
+    if tokio::time::timeout(
+        FORCED_INTERRUPTION_TIMEOUT,
+        wait_for_worker_done(&task.done, &task.worker_done),
+    )
+    .await
+    .is_err()
+    {
+        // Tokio cannot interrupt synchronous code. Tool admission is already
+        // sealed, so this worker must not hold terminal publication hostage.
+        warn!(target: super::LOG_TARGET, turn_id = %task.turn_context.sub_id, "turn worker has not stopped after forced cancellation");
+    }
+}
+
+async fn drain_auxiliary_tasks(tasks: &mut tokio::task::JoinSet<()>) {
+    while let Some(result) = tasks.join_next().await {
+        if let Err(err) = result
+            && !err.is_cancelled()
+        {
+            warn!(target: super::LOG_TARGET, %err, "turn auxiliary task failed while terminalizing");
+        }
+    }
+}
+
+async fn wait_for_turn_tasks(task: &mut RunningTask, wait_for_worker: bool) {
+    let done = &task.done;
+    let worker_done = &task.worker_done;
+    tokio::join!(
+        async {
+            if wait_for_worker {
+                wait_for_worker_done(done, worker_done).await;
+            }
+        },
+        drain_auxiliary_tasks(&mut task.auxiliary_tasks),
+    );
+}
+
+pub(super) async fn quiesce_turn_tasks(task: &mut RunningTask, wait_for_worker: bool) {
+    task.auxiliary_cancellation_token.cancel();
+    if tokio::time::timeout(
+        GRACEFUL_INTERRUPTION_TIMEOUT,
+        wait_for_turn_tasks(task, wait_for_worker),
+    )
+    .await
+    .is_ok()
+    {
+        return;
+    }
+
+    // Both owners cross the same deadline. Send every needed abort before
+    // waiting for any forced confirmation; accounting and persistence follow.
+    let force_worker = wait_for_worker && !task.worker_done.load(Ordering::Acquire);
+    if force_worker {
+        task.turn_context.paired_lifecycle().seal();
+        task.worker_abort_handle.abort();
+    }
+    if !task.auxiliary_tasks.is_empty() {
+        task.auxiliary_tasks.abort_all();
+    }
+    let forced_deadline = tokio::time::Instant::now() + FORCED_INTERRUPTION_TIMEOUT;
+
+    if force_worker {
+        warn!(
+            target: super::LOG_TARGET, "task {} didn't complete gracefully after {}ms",
+            task.turn_context.sub_id,
+            GRACEFUL_INTERRUPTION_TIMEOUT.as_millis()
+        );
+    }
+    if tokio::time::timeout_at(forced_deadline, wait_for_turn_tasks(task, wait_for_worker))
+        .await
+        .is_err()
+    {
+        // Tokio cannot interrupt synchronous code. Tool admission is already
+        // sealed, so unconfirmed shutdown must not hold terminalization hostage.
+        if wait_for_worker && !task.worker_done.load(Ordering::Acquire) {
+            warn!(target: super::LOG_TARGET, turn_id = %task.turn_context.sub_id, "turn worker has not stopped after forced cancellation");
+        }
+        if !task.auxiliary_tasks.is_empty() {
+            warn!(target: super::LOG_TARGET, turn_id = %task.turn_context.sub_id, "turn auxiliary tasks have not stopped after forced cancellation");
+        }
+    }
+}

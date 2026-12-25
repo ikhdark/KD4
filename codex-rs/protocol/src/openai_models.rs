@@ -4,141 +4,37 @@
 //! are used to preserve compatibility when older payloads omit newly introduced attributes.
 
 use std::collections::HashSet;
-use std::fmt;
-use std::str::FromStr;
 
 use schemars::JsonSchema;
-use schemars::r#gen::SchemaGenerator;
-use schemars::schema::InstanceType;
-use schemars::schema::Metadata;
-use schemars::schema::Schema;
-use schemars::schema::SchemaObject;
-use schemars::schema::StringValidation;
 use serde::Deserialize;
 use serde::Deserializer;
 use serde::Serialize;
-use serde::Serializer;
-use serde::de::Error;
 use strum_macros::Display;
 use strum_macros::EnumIter;
 use tracing::warn;
 use ts_rs::TS;
 
-use crate::config_types::Personality;
 use crate::config_types::ReasoningSummary;
-use crate::config_types::SERVICE_TIER_DEFAULT_REQUEST_VALUE;
-use crate::config_types::ServiceTier;
 use crate::config_types::Verbosity;
 
+mod context_budget;
+mod instruction_template;
 mod presets;
+mod reasoning_effort;
+mod service_tier;
 
 pub use presets::{
     ModelAvailabilityNux, ModelInfoUpgrade, ModelPreset, ModelUpgrade, ModelVisibility,
 };
+pub use instruction_template::ApprovalMessages;
+pub use instruction_template::ModelInstructionsVariables;
+pub use instruction_template::ModelMessages;
+pub use instruction_template::PERSONALITY_PLACEHOLDER;
+pub use reasoning_effort::ReasoningEffort;
+pub use service_tier::SPEED_TIER_FAST;
 
-pub const PERSONALITY_PLACEHOLDER: &str = "{{ personality }}";
-pub const SPEED_TIER_FAST: &str = "fast";
-
-/// See https://platform.openai.com/docs/guides/reasoning?api-mode=responses#get-started-with-reasoning
-#[derive(Debug, Default, Clone, PartialEq, Eq, TS, Hash)]
-#[ts(type = "string")]
-pub enum ReasoningEffort {
-    None,
-    Minimal,
-    Low,
-    #[default]
-    Medium,
-    High,
-    XHigh,
-    Max,
-    Ultra,
-    /// A model-defined effort value that this client does not know yet.
-    Custom(String),
-}
-
-impl ReasoningEffort {
-    /// Returns the exact value used on the wire.
-    pub fn as_str(&self) -> &str {
-        match self {
-            Self::None => "none",
-            Self::Minimal => "minimal",
-            Self::Low => "low",
-            Self::Medium => "medium",
-            Self::High => "high",
-            Self::XHigh => "xhigh",
-            Self::Max => "max",
-            Self::Ultra => "ultra",
-            Self::Custom(effort) => effort,
-        }
-    }
-}
-
-impl fmt::Display for ReasoningEffort {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-impl JsonSchema for ReasoningEffort {
-    fn schema_name() -> String {
-        "ReasoningEffort".to_string()
-    }
-
-    fn json_schema(_generator: &mut SchemaGenerator) -> Schema {
-        Schema::Object(SchemaObject {
-            instance_type: Some(InstanceType::String.into()),
-            metadata: Some(Box::new(Metadata {
-                description: Some(
-                    "A non-empty reasoning effort value advertised by the model.".to_string(),
-                ),
-                ..Default::default()
-            })),
-            string: Some(Box::new(StringValidation {
-                min_length: Some(1),
-                ..Default::default()
-            })),
-            ..Default::default()
-        })
-    }
-}
-
-impl Serialize for ReasoningEffort {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        serializer.serialize_str(self.as_str())
-    }
-}
-
-impl<'de> Deserialize<'de> for ReasoningEffort {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        let effort = String::deserialize(deserializer)?;
-        effort.parse().map_err(D::Error::custom)
-    }
-}
-
-impl FromStr for ReasoningEffort {
-    type Err = String;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s {
-            "none" => Ok(Self::None),
-            "minimal" => Ok(Self::Minimal),
-            "low" => Ok(Self::Low),
-            "medium" => Ok(Self::Medium),
-            "high" => Ok(Self::High),
-            "xhigh" => Ok(Self::XHigh),
-            "max" => Ok(Self::Max),
-            "ultra" => Ok(Self::Ultra),
-            "" => Err("reasoning_effort must not be empty".to_string()),
-            effort => Ok(Self::Custom(effort.to_string())),
-        }
-    }
-}
+// Child modules log under this module's path, so existing log filters keep matching.
+const LOG_TARGET: &str = module_path!();
 
 /// Canonical user-input modality tags advertised by a model.
 #[derive(
@@ -253,7 +149,6 @@ impl TruncationPolicyConfig {
         }
     }
 }
-
 
 const fn default_effective_context_window_percent() -> i64 {
     95
@@ -481,213 +376,10 @@ impl ModelInfo {
         Ok(())
     }
 
-    pub fn resolved_context_window(&self) -> Option<i64> {
-        self.context_window.or(self.max_context_window)
-    }
-
-    /// Input capacity after reserving the configured headroom.
-    pub fn effective_context_window(&self) -> Option<i64> {
-        self.resolved_context_window().map(|window| {
-            let percent = self.effective_context_window_percent;
-            if (1..=100).contains(&percent) {
-                // The scaled result fits in i64, but the intermediate product may not.
-                ((i128::from(window) * i128::from(percent)) / 100) as i64
-            } else {
-                // Preserve the legacy result for callers that bypass capability validation.
-                window.saturating_mul(percent) / 100
-            }
-        })
-    }
-
-    /// Model-derived ceiling before applying the optional per-model override.
-    pub fn default_auto_compact_token_limit(&self) -> Option<i64> {
-        self
-            .resolved_context_window()
-            .zip(self.effective_context_window())
-            .map(|(context_window, effective_window)| {
-                let default_limit = ((i128::from(context_window) * 9) / 10) as i64;
-                default_limit.min(effective_window)
-            })
-    }
-
-    pub fn auto_compact_token_limit(&self) -> Option<i64> {
-        let context_limit = self.default_auto_compact_token_limit();
-        let config_limit = self.auto_compact_token_limit;
-        if let Some(context_limit) = context_limit {
-            return Some(
-                config_limit.map_or(context_limit, |limit| std::cmp::min(limit, context_limit)),
-            );
-        }
-        config_limit
-    }
-
-    /// In body-after-prefix mode the carried input is not billable growth,
-    /// but it still occupies the physical window. Keep the model's normal
-    /// fraction of usable headroom in the remaining space. A lower configured
-    /// body limit is absolute, not a percentage and not charged for the prefix.
-    pub fn auto_compact_body_limit(&self, prefill: Option<i64>) -> Option<i64> {
-        let limit = self.auto_compact_token_limit()?;
-        let (Some(prefix), Some(window), Some(ceiling)) = (
-            prefill.filter(|n| *n > 0),
-            self.effective_context_window().filter(|n| *n > 0),
-            self.default_auto_compact_token_limit(),
-        ) else {
-            return Some(limit);
-        };
-        let remaining = window.saturating_sub(prefix).max(0);
-        let body = i128::from(remaining) * i128::from(ceiling) / i128::from(window);
-        // Zero growth never trips a soft limit just because the prefix is
-        // large. The independent physical check still covers the whole input.
-        Some(limit.min((body as i64).max(1)))
-    }
-
-    pub fn supports_personality(&self) -> bool {
-        self.model_messages
-            .as_ref()
-            .is_some_and(ModelMessages::supports_personality)
-    }
-
-    /// Render an authored template without falling back to the base instructions.
-    /// `None` selects the catalog default; `Some(Personality::None)` removes the style.
-    pub fn render_instructions_template(&self, personality: Option<Personality>) -> Option<String> {
-        let messages = self.model_messages.as_ref()?;
-        let template = messages.instructions_template.as_ref()?;
-        let style = messages.personality_message(personality).unwrap_or_default();
-        Some(template.replace(PERSONALITY_PLACEHOLDER, style))
-    }
-}
-
-/// A strongly-typed template for assembling model instructions and developer messages. If
-/// instructions_* is populated and valid, it will override base_instructions.
-#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq, TS, JsonSchema)]
-pub struct ModelMessages {
-    pub instructions_template: Option<String>,
-    pub instructions_variables: Option<ModelInstructionsVariables>,
-    pub approvals: Option<ApprovalMessages>,
-}
-
-#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq, TS, JsonSchema)]
-pub struct ApprovalMessages {
-    pub on_request: Option<String>,
-}
-
-impl ModelMessages {
-    fn has_personality_placeholder(&self) -> bool {
-        self.instructions_template
-            .as_ref()
-            .map(|spec| spec.contains(PERSONALITY_PLACEHOLDER))
-            .unwrap_or(false)
-    }
-
-    fn supports_personality(&self) -> bool {
-        self.has_personality_placeholder()
-            && self
-                .instructions_variables
-                .as_ref()
-                .is_some_and(ModelInstructionsVariables::is_complete)
-    }
-
-    pub fn get_personality_message(&self, personality: Option<Personality>) -> Option<String> {
-        self.personality_message(personality).map(str::to_owned)
-    }
-
-    fn personality_message(&self, personality: Option<Personality>) -> Option<&str> {
-        self.instructions_variables
-            .as_ref()
-            .and_then(|variables| variables.personality_message(personality))
-    }
-}
-
-#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq, TS, JsonSchema)]
-pub struct ModelInstructionsVariables {
-    pub personality_default: Option<String>,
-    pub personality_friendly: Option<String>,
-    pub personality_pragmatic: Option<String>,
-}
-
-impl ModelInstructionsVariables {
-    pub fn is_complete(&self) -> bool {
-        self.personality_default.is_some()
-            && self.personality_friendly.is_some()
-            && self.personality_pragmatic.is_some()
-    }
-
-    pub fn get_personality_message(&self, personality: Option<Personality>) -> Option<String> {
-        self.personality_message(personality).map(str::to_owned)
-    }
-
-    fn personality_message(&self, personality: Option<Personality>) -> Option<&str> {
-        match personality {
-            Some(Personality::None) => Some(""),
-            Some(Personality::Friendly) => self.personality_friendly.as_deref(),
-            Some(Personality::Pragmatic) => self.personality_pragmatic.as_deref(),
-            None => self.personality_default.as_deref(),
-        }
-    }
 }
 
 /// Response wrapper for `/models`.
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq, TS, JsonSchema, Default)]
 pub struct ModelsResponse {
     pub models: Vec<ModelInfo>,
-}
-
-fn supports_service_tier(
-    service_tiers: &[ModelServiceTier],
-    additional_speed_tiers: &[String],
-    service_tier: &str,
-) -> bool {
-    // Legacy Fast metadata remains additive when a catalog also supplies modern tiers.
-    service_tiers.iter().any(|tier| tier.id == service_tier)
-        || (service_tier == ServiceTier::Fast.request_value()
-            && additional_speed_tiers
-                .iter()
-                .any(|tier| tier == SPEED_TIER_FAST))
-}
-
-impl ModelInfo {
-    /// Standard is a routing preference; named tiers require catalog support.
-    pub fn accepts_configured_service_tier(&self, service_tier: &str) -> bool {
-        service_tier == SERVICE_TIER_DEFAULT_REQUEST_VALUE || self.supports_service_tier(service_tier)
-    }
-
-    pub fn validate_explicit_flex(&self, service_tier: Option<&str>) -> Result<(), String> {
-        if service_tier != Some(ServiceTier::Flex.request_value())
-            || self.supports_service_tier(ServiceTier::Flex.request_value())
-        {
-            return Ok(());
-        }
-        let alternatives = std::iter::once(SERVICE_TIER_DEFAULT_REQUEST_VALUE)
-            .chain(self.service_tiers.iter().map(|tier| tier.id.as_str()))
-            .collect::<Vec<_>>()
-            .join(", ");
-        Err(format!(
-            "Flex routing is not advertised for model `{}`. Choose one of: {alternatives}.",
-            self.slug
-        ))
-    }
-
-    pub fn supports_service_tier(&self, service_tier: &str) -> bool {
-        supports_service_tier(
-            &self.service_tiers,
-            &self.additional_speed_tiers,
-            service_tier,
-        )
-    }
-
-    pub fn service_tier_for_request(&self, service_tier: Option<String>) -> Option<String> {
-        service_tier.filter(|service_tier| {
-            if self.accepts_configured_service_tier(service_tier) {
-                return true;
-            }
-            // Session callers surface a user-facing warning before filtering.
-            // Keep the final transport guard observable for other callers too.
-            tracing::warn!(
-                model = %self.slug,
-                service_tier = %service_tier,
-                "omitting service tier not advertised as supported by the request model"
-            );
-            false
-        })
-    }
 }

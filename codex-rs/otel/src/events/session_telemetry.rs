@@ -1,20 +1,18 @@
+//! Session telemetry identity: metadata, builders, construction and the session-start event.
+
+mod metric_recording;
+mod pending_observation;
+mod plugin_install;
 mod tools;
 mod transport;
+mod user_prompt;
 
 use crate::events::emission::log_and_trace_event;
 use crate::events::emission::log_event;
 use crate::events::emission::trace_event;
-use crate::metrics::MetricTags;
 use crate::metrics::MetricsClient;
-use crate::metrics::MetricsError;
-use crate::metrics::PLUGIN_INSTALL_ELICITATION_SENT_METRIC;
-use crate::metrics::PLUGIN_INSTALL_SUGGESTION_METRIC;
-use crate::metrics::Result as MetricsResult;
 use crate::metrics::STARTUP_PHASE_DURATION_METRIC;
-use crate::metrics::SessionMetricTagValues;
 use crate::metrics::TURN_TTFT_DURATION_METRIC;
-use crate::metrics::runtime_metrics::RuntimeMetricsSummary;
-use crate::metrics::timer::Timer;
 use crate::sanitize_metric_tag_value;
 use codex_protocol::auth::AuthMode;
 use codex_protocol::ThreadId;
@@ -24,100 +22,23 @@ use codex_protocol::protocol::AskForApproval;
 use codex_protocol::protocol::SandboxPolicy;
 use codex_protocol::protocol::SessionSource;
 use codex_protocol::protocol::SubAgentSource;
-use codex_protocol::user_input::UserInput;
 use opentelemetry::KeyValue;
-use opentelemetry_sdk::metrics::data::ResourceMetrics;
 use std::sync::Arc;
 use std::sync::OnceLock;
 use std::time::Duration;
-use std::time::Instant;
+use pending_observation::ABANDONED_OUTCOME;
+use pending_observation::ABANDONED_TAGS;
+use pending_observation::PendingObservation;
+use plugin_install::bool_tag;
+
+// Child modules log under this module's path, so existing log filters keep matching.
+const LOG_TARGET: &str = module_path!();
 
 /// Output dimensions recorded by tool-result events; the body is not retained.
 #[derive(Clone, Copy, Debug)]
 pub struct ToolResultOutputStats {
     pub utf8_bytes: usize,
     pub line_count: usize,
-}
-
-const ABANDONED_OUTCOME: &str = "abandoned";
-const ABANDONED_TAGS: [(&str, &str); 2] = [
-    ("outcome", ABANDONED_OUTCOME),
-    ("success", "unknown"),
-];
-
-fn bool_tag(value: bool) -> &'static str {
-    if value { "true" } else { "false" }
-}
-
-struct PendingObservation<F: FnOnce(Duration)> {
-    started: Instant,
-    abandoned: Option<F>,
-}
-
-impl<F: FnOnce(Duration)> PendingObservation<F> {
-    fn new(abandoned: F) -> Self {
-        Self {
-            started: Instant::now(),
-            abandoned: Some(abandoned),
-        }
-    }
-    fn finish(mut self) -> Duration {
-        self.abandoned = None;
-        self.started.elapsed()
-    }
-}
-
-impl<F: FnOnce(Duration)> Drop for PendingObservation<F> {
-    fn drop(&mut self) {
-        if let Some(abandoned) = self.abandoned.take() {
-            abandoned(self.started.elapsed());
-        }
-    }
-}
-
-#[derive(Debug, PartialEq, Eq)]
-struct UserPromptSummary {
-    prompt: Option<String>,
-    prompt_length: usize,
-    text_input_count: usize,
-    image_input_count: usize,
-    local_image_input_count: usize,
-}
-
-fn summarize_user_prompt(items: &[UserInput], include_prompt: bool) -> UserPromptSummary {
-    let mut summary = UserPromptSummary {
-        prompt: include_prompt.then(|| {
-            let bytes = items
-                .iter()
-                .filter_map(|item| match item {
-                    UserInput::Text { text, .. } => Some(text.len()),
-                    _ => None,
-                })
-                .sum();
-            String::with_capacity(bytes)
-        }),
-        prompt_length: 0,
-        text_input_count: 0,
-        image_input_count: 0,
-        local_image_input_count: 0,
-    };
-
-    for item in items {
-        match item {
-            UserInput::Text { text, .. } => {
-                summary.prompt_length += text.chars().count();
-                summary.text_input_count += 1;
-                if let Some(prompt) = &mut summary.prompt {
-                    prompt.push_str(text);
-                }
-            }
-            UserInput::Image { .. } => summary.image_input_count += 1,
-            UserInput::LocalImage { .. } => summary.local_image_input_count += 1,
-            _ => {}
-        }
-    }
-
-    summary
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -198,65 +119,6 @@ impl SessionTelemetry {
         self
     }
 
-    fn record_metric(
-        &self,
-        tags: &[(&str, &str)],
-        record: impl FnOnce(&MetricsClient, MetricTags<'_>) -> MetricsResult<()>,
-    ) -> MetricsResult<()> {
-        let Some(metrics) = &self.metrics else {
-            return Ok(());
-        };
-        record(metrics, self.metric_tags(metrics, tags)?)
-    }
-
-    pub fn counter(&self, name: &str, inc: i64, tags: &[(&str, &str)]) {
-        let res = self.record_metric(tags, |metrics, tags| {
-            metrics.counter_with_tags(name, inc, tags)
-        });
-
-        if let Err(e) = res {
-            tracing::warn!("metrics counter [{name}] failed: {e}");
-        }
-    }
-
-    /// Record through the floating-point histogram; large integers may round.
-    pub fn histogram(&self, name: &str, value: i64, tags: &[(&str, &str)]) {
-        let res = self.record_metric(tags, |metrics, tags| {
-            metrics.histogram_with_tags(name, value, tags)
-        });
-
-        if let Err(e) = res {
-            tracing::warn!("metrics histogram [{name}] failed: {e}");
-        }
-    }
-
-    pub fn record_duration(&self, name: &str, duration: Duration, tags: &[(&str, &str)]) {
-        let res = self.record_metric(tags, |metrics, tags| {
-            metrics.record_duration_with_tags(name, duration, tags)
-        });
-
-        if let Err(e) = res {
-            tracing::warn!("metrics duration [{name}] failed: {e}");
-        }
-    }
-
-    fn record_count_and_duration(
-        &self,
-        count_name: &str,
-        duration_name: &str,
-        inc: i64,
-        duration: Duration,
-        tags: &[(&str, &str)],
-    ) {
-        let res = self.record_metric(tags, |metrics, tags| {
-            metrics.record_count_and_duration_with_tags(count_name, duration_name, inc, duration, tags)
-        });
-
-        if let Err(e) = res {
-            tracing::warn!("paired metrics [{count_name}, {duration_name}] failed: {e}");
-        }
-    }
-
     /// Records a coarse startup phase for production latency breakdowns.
     pub fn record_startup_phase(
         &self,
@@ -295,132 +157,6 @@ impl SessionTelemetry {
             log: {},
             trace: {},
         );
-    }
-
-    /// Records the moment a plugin or connector install elicitation is dispatched.
-    pub fn record_plugin_install_elicitation_sent(
-        &self,
-        tool_type: &str,
-        tool_id: &str,
-        tool_name: &str,
-    ) {
-        self.counter(
-            PLUGIN_INSTALL_ELICITATION_SENT_METRIC,
-            /*inc*/ 1,
-            &[("tool_type", tool_type)],
-        );
-        log_and_trace_event!(
-            self,
-            common: {
-                event.name = "codex.plugin_install_elicitation_sent",
-                plugin_install.tool_type = tool_type,
-                plugin_install.tool_id = tool_id,
-                plugin_install.tool_name = tool_name,
-            },
-            log: {},
-            trace: {},
-        );
-    }
-
-    /// Records the outcome of a surfaced plugin or connector install suggestion.
-    pub fn record_plugin_install_suggestion(
-        &self,
-        tool_type: &str,
-        tool_id: &str,
-        tool_name: &str,
-        response_action: &str,
-        user_confirmed: bool,
-        completed: bool,
-    ) {
-        let completed_tag = bool_tag(completed);
-        self.counter(
-            PLUGIN_INSTALL_SUGGESTION_METRIC,
-            /*inc*/ 1,
-            &[
-                ("tool_type", tool_type),
-                ("response_action", response_action),
-                ("completed", completed_tag),
-            ],
-        );
-        log_and_trace_event!(
-            self,
-            common: {
-                event.name = "codex.plugin_install_suggestion",
-                plugin_install.tool_type = tool_type,
-                plugin_install.tool_id = tool_id,
-                plugin_install.tool_name = tool_name,
-                plugin_install.response_action = response_action,
-                plugin_install.user_confirmed = user_confirmed,
-                plugin_install.completed = completed,
-            },
-            log: {},
-            trace: {},
-        );
-    }
-
-    pub fn start_timer(&self, name: &str, tags: &[(&str, &str)]) -> Result<Timer, MetricsError> {
-        let Some(metrics) = &self.metrics else {
-            return Err(MetricsError::ExporterDisabled);
-        };
-        let tags = self.tags_with_metadata(tags)?;
-        metrics.start_timer(name, &tags)
-    }
-
-    /// Drain this client's delta reader. With global metrics this is process-wide,
-    /// not a per-session snapshot; only the interval owner should collect it.
-    pub fn snapshot_metrics(&self) -> MetricsResult<ResourceMetrics> {
-        let Some(metrics) = &self.metrics else {
-            return Err(MetricsError::ExporterDisabled);
-        };
-        metrics.snapshot()
-    }
-
-    /// One collection interval in two views. The snapshot preserves metric
-    /// names, scopes and attribute points (including lifecycle and e2e), while
-    /// the compact observation sums intentionally discard those dimensions.
-    /// Errors remain explicit instead of looking like a zero-activity interval.
-    pub fn runtime_metrics_diagnostics(&self) -> MetricsResult<(RuntimeMetricsSummary, ResourceMetrics)> {
-        let snapshot = self.snapshot_metrics()?;
-        let summary = RuntimeMetricsSummary::from_snapshot(&snapshot);
-        Ok((summary, snapshot))
-    }
-
-    fn metric_tags<'a>(
-        &'a self,
-        metrics: &MetricsClient,
-        overrides: &'a [(&'a str, &'a str)],
-    ) -> MetricsResult<MetricTags<'a>> {
-        let base = if let Some(base) = self.metrics_base.get() {
-            base
-        } else {
-            let base = metrics.prepare_attributes(&self.metadata_tag_refs()?)?;
-            self.metrics_base.get_or_init(|| base)
-        };
-        Ok(MetricTags {
-            base: Some(base.as_ref()),
-            overrides,
-        })
-    }
-
-    fn tags_with_metadata<'a>(
-        &'a self,
-        tags: &'a [(&'a str, &'a str)],
-    ) -> MetricsResult<Vec<(&'a str, &'a str)>> {
-        let mut merged = self.metadata_tag_refs()?;
-        merged.extend(tags.iter().copied());
-        Ok(merged)
-    }
-
-    fn metadata_tag_refs(&self) -> MetricsResult<Vec<(&str, &str)>> {
-        SessionMetricTagValues {
-            auth_mode: self.metadata.auth_mode.as_deref(),
-            session_source: self.metadata.session_source.as_str(),
-            originator: self.metadata.originator.as_str(),
-            service_name: self.metadata.service_name.as_deref(),
-            model: self.metadata.metrics_model.as_str(),
-            app_version: self.metadata.app_version,
-        }
-        .into_tags()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -493,32 +229,4 @@ impl SessionTelemetry {
         );
     }
 
-    pub fn user_prompt(&self, items: &[UserInput]) {
-        let log_enabled = self.model_attempt_logging_enabled();
-        if !log_enabled
-            && !tracing::enabled!(
-                target: crate::targets::OTEL_TRACE_SAFE_TARGET,
-                tracing::Level::INFO
-            )
-        {
-            return;
-        }
-        let summary = summarize_user_prompt(items, self.metadata.log_user_prompts && log_enabled);
-        let prompt_to_log = summary.prompt.as_deref().unwrap_or("[REDACTED]");
-
-        log_event!(
-            self,
-            event.name = "codex.user_prompt",
-            prompt_length = %summary.prompt_length,
-            prompt = %prompt_to_log,
-        );
-        trace_event!(
-            self,
-            event.name = "codex.user_prompt",
-            prompt_length = %summary.prompt_length,
-            text_input_count = summary.text_input_count as i64,
-            image_input_count = summary.image_input_count as i64,
-            local_image_input_count = summary.local_image_input_count as i64,
-        );
-    }
 }

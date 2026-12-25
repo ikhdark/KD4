@@ -1,89 +1,22 @@
+//! The generic function tool output with its failure wrapper.
+
 use codex_protocol::models::FunctionCallOutputContentItem;
 use codex_protocol::models::ResponseInputItem;
 use codex_protocol::models::function_call_output_content_items_to_text;
 use codex_protocol::protocol::TurnTimingDeterministicContinuationReceipt;
 use codex_protocol::tool_failure::ToolFailure;
 use codex_tools::CanonicalToolResult;
-use codex_tools::CodeModeToolSearchStatus;
 use codex_tools::ToolOutputDiagnosticClass;
 use codex_tools::ToolOutputOutcome;
 use codex_tools::ToolOutputOutcomeContext;
 use codex_tools::ToolOutputProjectionMetadata;
 use codex_tools::ToolOutputSkipDisposition;
-use codex_tools::code_mode_tool_search_result;
-use codex_tools::telemetry_preview_json;
 use codex_tools::telemetry_preview_text_parts;
 use serde_json::Value as JsonValue;
 use codex_tools::ToolOutput;
 use codex_tools::ToolPayload;
-
-use super::function_tool_response;
-
-#[derive(Clone)]
-pub struct ToolSearchOutput {
-    pub search_complete: bool,
-    pub tools: Vec<JsonValue>,
-    pub omitted_result_count: usize,
-    pub activated_omitted_tools: Vec<String>,
-    pub unactivated_matches: Vec<String>,
-    pub unmatched_identifiers: Vec<String>,
-    pub exact_name_ambiguity: Option<JsonValue>,
-}
-
-impl ToolSearchOutput {
-    pub(crate) fn serialization_error(err: serde_json::Error) -> String {
-        format!("failed to serialize tool_search output: {err}")
-    }
-
-    fn status(&self) -> CodeModeToolSearchStatus {
-        if self.search_complete {
-            CodeModeToolSearchStatus::Completed
-        } else {
-            CodeModeToolSearchStatus::Incomplete
-        }
-    }
-}
-
-impl ToolOutput for ToolSearchOutput {
-    fn log_preview(&self) -> String {
-        telemetry_preview_json(&self.tools)
-            .unwrap_or_else(Self::serialization_error)
-    }
-
-    fn success_for_logging(&self) -> bool {
-        true
-    }
-
-    fn to_response_item(&self, call_id: &str, _payload: &ToolPayload) -> ResponseInputItem {
-        self.status().response_item(
-            call_id.to_string(),
-            self.tools.clone(),
-            Some(self.omitted_result_count),
-        )
-    }
-
-    fn code_mode_result(&self, _payload: &ToolPayload) -> JsonValue {
-        let mut result = code_mode_tool_search_result(
-            self.status(),
-            self.tools.clone(),
-            Some(self.omitted_result_count),
-        );
-        if !self.activated_omitted_tools.is_empty() {
-            result["activated_omitted_tools"] = serde_json::json!(self.activated_omitted_tools);
-            result["resolution"] = serde_json::json!({"helper":"resolve_tool", "argument":"exact activated_omitted_tools name"});
-        }
-        if !self.unactivated_matches.is_empty() {
-            result["unactivated_matches"] = serde_json::json!(self.unactivated_matches);
-        }
-        if !self.unmatched_identifiers.is_empty() {
-            result["unmatched_identifiers"] = serde_json::json!(self.unmatched_identifiers);
-        }
-        if let Some(ambiguity) = &self.exact_name_ambiguity {
-            result["exact_name_ambiguity"] = ambiguity.clone();
-        }
-        result
-    }
-}
+use codex_protocol::models::FunctionCallOutputBody;
+use codex_protocol::models::FunctionCallOutputPayload;
 
 pub struct FunctionToolOutput {
     /// Control and recovery information that must survive output projection.
@@ -102,7 +35,6 @@ pub struct FunctionToolOutput {
     pub deterministic_continuation_owner_key: Option<String>,
     pub skip_disposition: Option<ToolOutputSkipDisposition>,
 }
-
 
 impl FunctionToolOutput {
     pub fn from_text(text: String, success: Option<bool>) -> Self {
@@ -372,5 +304,41 @@ impl ToolOutput for FunctionToolFailureOutput {
             "output": self.output.code_mode_result(payload),
             "tool_failure": self.failure,
         })
+    }
+}
+
+pub(super) fn function_tool_response(
+    call_id: &str,
+    payload: &ToolPayload,
+    body: Vec<FunctionCallOutputContentItem>,
+    success: Option<bool>,
+) -> ResponseInputItem {
+    let mut body = body;
+    let body = if body.len() == 1 {
+        match body.pop() {
+            Some(FunctionCallOutputContentItem::InputText { text }) => {
+                FunctionCallOutputBody::Text(text)
+            }
+            Some(item) => {
+                body.push(item);
+                FunctionCallOutputBody::ContentItems(body)
+            }
+            None => FunctionCallOutputBody::ContentItems(body),
+        }
+    } else {
+        FunctionCallOutputBody::ContentItems(body)
+    };
+
+    if matches!(payload, ToolPayload::Custom { .. }) {
+        return ResponseInputItem::CustomToolCallOutput {
+            call_id: call_id.to_string(),
+            name: None,
+            output: FunctionCallOutputPayload { body, success },
+        };
+    }
+
+    ResponseInputItem::FunctionCallOutput {
+        call_id: call_id.to_string(),
+        output: FunctionCallOutputPayload { body, success },
     }
 }

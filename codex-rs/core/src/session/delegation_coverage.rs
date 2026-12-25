@@ -1,5 +1,8 @@
 use super::*;
 use codex_verification::delegation::Settlement;
+use std::sync::Arc;
+use tracing::debug;
+use tracing::warn;
 
 /// Reconciliation transfers custody, never semantic acceptance.
 fn delegation_settlement(task: &codex_agent_task_store::AgentTask) -> Option<String> {
@@ -485,4 +488,19 @@ impl UnlaunchedDispatch {
             Ok(())
         })
     }
+}
+
+/// Coverage rows this session opened for a known assignment and has not closed.
+/// Cache of durable sender-bound spawn rows; legacy unbound rows remain parent-owned.
+#[derive(Default)]
+pub(crate) struct DelegationDispatches(std::sync::Mutex<Vec<DelegationDispatch>>);
+
+#[derive(Clone)]
+pub(super) struct DelegationDispatch {
+    coverage_id: String,
+    turn_id: String,
+    call_id: String,
+    assignment_id: codex_agent_task_store::AssignmentId,
+    /// A terminal attempt already found not to close the row.
+    examined_attempt: Option<codex_agent_task_store::AttemptId>,
 }

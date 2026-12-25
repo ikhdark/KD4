@@ -1,72 +1,9 @@
 //! Packet observation custody, output budgeting, and terminal settlement.
 
-use std::sync::Arc;
-
 use codex_code_mode::CellId;
-use codex_code_mode::WaitOutcome;
 
 use super::CodeModePacketReceipt;
 use super::CodeModeService;
-
-#[derive(Clone)]
-pub(super) struct CellDispatchLease {
-    state: Arc<CellDispatchLeaseState>,
-}
-
-struct CellDispatchLeaseState {
-    session: Arc<crate::session::session::Session>,
-    cell_id: CellId,
-    keep_open: std::sync::atomic::AtomicBool,
-}
-
-impl CellDispatchLease {
-    pub(super) fn new(
-        session: Arc<crate::session::session::Session>,
-        cell_id: CellId,
-    ) -> Self {
-        Self {
-            state: Arc::new(CellDispatchLeaseState {
-                session,
-                cell_id,
-                keep_open: std::sync::atomic::AtomicBool::new(false),
-            }),
-        }
-    }
-
-    /// Decide custody before fallible presentation. Missing cells have no
-    /// live dispatch, but neither a miss nor an observation error proves that
-    /// the script never ran. A transport error leaves the cell recoverable.
-    pub(super) fn observe(&self, result: Result<WaitOutcome, String>) -> (WaitOutcome, bool) {
-        let (outcome, observation_failed) = match result {
-            Ok(outcome @ WaitOutcome::LiveCell(_)) => (outcome, false),
-            Ok(outcome @ WaitOutcome::MissingCell(_)) => (outcome, true),
-            Err(error) => {
-                let response = super::runtime_response::observation_error_response(
-                    &self.state.cell_id,
-                    error,
-                );
-                (WaitOutcome::LiveCell(response), true)
-            }
-        };
-        if let WaitOutcome::LiveCell(response) = &outcome
-            && (observation_failed || !response.is_terminal())
-        {
-            self.state.keep_open.store(true, std::sync::atomic::Ordering::Release);
-        }
-        (outcome, observation_failed)
-    }
-}
-
-impl Drop for CellDispatchLeaseState {
-    fn drop(&mut self) {
-        if !self.keep_open.load(std::sync::atomic::Ordering::Acquire) {
-            self.session
-                .services
-                .code_mode_service
-                .finish_cell_dispatch(&self.cell_id);
-        }
-    }
-}
 
 impl CodeModeService {
     pub(crate) fn record_cell_parent_call_id(&self, cell_id: &CellId, call_id: &str, source: Option<&str>) {
@@ -107,35 +44,6 @@ impl CodeModeService {
             .restore_terminal(cell_id);
     }
 
-    pub(crate) fn record_output_budget(&self, cell_id: &CellId, budget: Option<usize>, explicit: bool) {
-        let mut admission = self.lock_packets();
-        admission.restore_terminal(cell_id.as_str());
-        if let Some(metrics) = admission.cells.get_mut(cell_id.as_str())
-            && budget.is_some()
-        {
-            metrics.output_budget = budget;
-            metrics.output_budget_explicit = explicit;
-        }
-    }
-
-    /// Gives a `cell_recovery` read's `tokens` room beyond the cell's own
-    /// budget, up to the exec ceiling. Kept for the cell like a pragma.
-    pub(crate) fn raise_output_budget(&self, cell_id: &str, tokens: usize) {
-        if let Some(metrics) = self.lock_packets()
-            .cells
-            .get_mut(cell_id)
-        {
-            let base = metrics
-                .output_budget
-                .unwrap_or_default()
-                .max(codex_code_mode::DEFAULT_MAX_OUTPUT_TOKENS_PER_EXEC_CALL);
-            metrics.output_budget = Some(
-                base.saturating_add(tokens)
-                    .min(codex_code_mode::MAX_OUTPUT_TOKENS_PER_EXEC_CALL),
-            );
-        }
-    }
-
     /// Attributes a completed in-cell `read_tool_output` recovery to the
     /// cell's next delivered packet. A closed packet is not recreated.
     pub(crate) fn record_packet_tool_output_recovery(&self, cell_id: &str) {
@@ -146,11 +54,6 @@ impl CodeModeService {
             metrics.tool_output_recovery_count =
                 metrics.tool_output_recovery_count.saturating_add(1);
         }
-    }
-
-    pub(crate) fn output_budget(&self, cell_id: &str) -> Option<usize> {
-        let admission = self.lock_packets();
-        admission.metrics(cell_id).and_then(|metrics| metrics.output_budget)
     }
 
     pub(crate) fn cell_parent_call_id(&self, cell_id: &CellId) -> Option<String> {
@@ -201,36 +104,6 @@ impl CodeModeService {
                     closed.push(metrics.delivery_recovery);
                 }
             }
-        }
-    }
-
-    async fn flush_packet_retention(&self, cell_id: &CellId) {
-        // Snapshot without removing the tail: cancellation of a wait must not
-        // break ordering, and a live cell may enqueue more work during a yield.
-        let tail = self.lock_packets()
-            .metrics(cell_id.as_str())
-            .and_then(|metrics| metrics.retention_tail.clone());
-        if let Some(tail) = tail {
-            tail.await;
-        }
-    }
-
-    pub(super) async fn observe_packet_retention(
-        &self,
-        cell_id: &CellId,
-        terminating: bool,
-        cancellation: &tokio_util::sync::CancellationToken,
-    ) -> bool {
-        let flush = self.flush_packet_retention(cell_id);
-        tokio::pin!(flush);
-        tokio::select! {
-            biased;
-            _ = &mut flush => true,
-            _ = cancellation.cancelled() => false,
-            _ = async {
-                if terminating { tokio::time::sleep(std::time::Duration::from_millis(100)).await; }
-                else { std::future::pending::<()>().await; }
-            } => false,
         }
     }
 
@@ -364,5 +237,21 @@ impl CodeModeService {
             nested_calls_admitted: metrics.next_nested_ordinal,
             settled_no_effect_calls: metrics.settled_no_effect_calls,
         }
+    }
+}
+
+impl crate::tools::code_mode::CodeModeService {
+    /// An interrupted observer or an explicit yield does not release the
+    /// script's output cursor. Both live and sealed, unobserved packets retain
+    /// their parent identity until the dispatch lease closes.
+    pub(crate) fn reserves_command_collection(&self, turn_id: &str, parent: &str) -> bool {
+        // The process store already owns its scan. Never queue on packet
+        // admission or take bytes while observation custody is uncertain.
+        let packets = match self.packet_admission.try_lock() {
+            Ok(packets) => packets,
+            Err(std::sync::TryLockError::WouldBlock) => return true,
+            Err(std::sync::TryLockError::Poisoned(error)) => error.into_inner(),
+        };
+        packets.turn_cells(turn_id).any(|cell| cell.parent_call_id.as_deref() == Some(parent))
     }
 }

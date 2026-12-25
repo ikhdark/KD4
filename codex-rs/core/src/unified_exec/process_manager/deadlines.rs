@@ -1,0 +1,49 @@
+//! Owns the instants by which a call must stop observing or hand back a failure.
+
+use codex_code_mode::command_outcome::NESTED_POLL_MARGIN;
+use codex_code_mode::command_outcome::OUTPUT_FINALIZATION_RESERVE;
+use tokio::time::Duration;
+use tokio::time::Instant;
+
+use crate::unified_exec::UnifiedExecProcessManager;
+
+// Failure confirmation can take longer than a foreground tool can wait. The
+// session terminal tracker keeps that work owned after a structured handback.
+const FAILURE_HANDBACK_GRACE: Duration = Duration::from_secs(2);
+
+/// Latest instant this call may still be observing output, given the runtime
+/// wrapper's hard deadline. `None` when no wrapper bounds the call.
+///
+/// Never earlier than `now`: an already-exhausted budget yields immediately
+/// rather than producing a deadline in the past that reads as an error.
+pub(crate) fn nested_poll_bound(nested_deadline: Option<std::time::Instant>) -> Option<Instant> {
+    let nested_deadline = Instant::from_std(nested_deadline?);
+    let now = Instant::now();
+    Some(
+        nested_deadline
+            .checked_sub(NESTED_POLL_MARGIN)
+            .unwrap_or(now)
+            .max(now),
+    )
+}
+
+pub(super) fn output_observation_bound(finalization_bound: Option<Instant>) -> Option<Instant> {
+    finalization_bound.map(|bound| {
+        let now = Instant::now();
+        bound.checked_sub(OUTPUT_FINALIZATION_RESERVE).unwrap_or(now).max(now)
+    })
+}
+
+pub(super) fn failure_handback_bound(nested_deadline: Option<std::time::Instant>) -> Instant {
+    let local = Instant::now() + FAILURE_HANDBACK_GRACE;
+    nested_poll_bound(nested_deadline).map_or(local, |bound| bound.min(local))
+}
+
+impl UnifiedExecProcessManager {
+    /// A passive wait must not re-enter during the finalization reserve:
+    /// the next observation would already be out of time.
+    pub(crate) fn nested_output_wait_exhausted(deadline: Option<std::time::Instant>) -> bool {
+        output_observation_bound(nested_poll_bound(deadline))
+            .is_some_and(|bound| Instant::now() >= bound)
+    }
+}

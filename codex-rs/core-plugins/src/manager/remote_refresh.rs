@@ -1,3 +1,5 @@
+//! The refresh queue for the account's installed remote plugins.
+
 use super::PluginsConfigInput;
 use super::PluginsManager;
 use super::remote_plugin_service_config;
@@ -46,7 +48,7 @@ struct ActiveInstalledPluginsRefresh {
 }
 
 #[derive(PartialEq, Eq)]
-struct RemoteRefreshAuthority {
+pub(super) struct RemoteRefreshAuthority {
     base_url: String,
     auth_mode: Option<AuthMode>,
     account_id: Option<String>,
@@ -57,7 +59,7 @@ struct RemoteRefreshAuthority {
 }
 
 impl RemoteRefreshAuthority {
-    fn new(config: &RemotePluginServiceConfig, auth: Option<&CodexAuth>, generation: u64) -> Self {
+    pub(super) fn new(config: &RemotePluginServiceConfig, auth: Option<&CodexAuth>, generation: u64) -> Self {
         Self {
             base_url: config.chatgpt_base_url.clone(),
             auth_mode: auth.map(CodexAuth::auth_mode),
@@ -68,19 +70,6 @@ impl RemoteRefreshAuthority {
             generation,
         }
     }
-}
-
-struct GlobalRemoteCatalogCacheRefreshRequest {
-    service_config: RemotePluginServiceConfig,
-    auth: Option<CodexAuth>,
-    generation: u64,
-}
-
-#[derive(Default)]
-pub(super) struct GlobalRemoteCatalogCacheRefreshState {
-    requested: Option<GlobalRemoteCatalogCacheRefreshRequest>,
-    active: Option<RemoteRefreshAuthority>,
-    in_flight: bool,
 }
 
 impl PluginsManager {
@@ -153,29 +142,6 @@ impl PluginsManager {
             },
             /*only_if_missing*/ true,
         )
-    }
-
-    pub async fn cached_global_remote_discoverable_plugins_for_config(
-        &self,
-        config: &PluginsConfigInput,
-        auth: Option<&CodexAuth>,
-    ) -> Vec<crate::remote::RemoteDiscoverablePlugin> {
-        let Some(auth) = auth else {
-            return Vec::new();
-        };
-        let Some(account_id) = auth.get_account_id() else {
-            return Vec::new();
-        };
-        if account_id.is_empty() {
-            return Vec::new();
-        }
-
-        crate::remote::cached_global_remote_discoverable_plugins(
-            self.codex_home.as_path(),
-            &remote_plugin_service_config(config),
-            auth,
-        )
-        .await
     }
 
     pub fn maybe_start_remote_installed_plugins_cache_refresh_after_mutation(
@@ -287,18 +253,6 @@ impl PluginsManager {
         );
     }
 
-    pub(super) fn maybe_start_global_remote_catalog_cache_refresh(
-        self: &Arc<Self>,
-        config: &PluginsConfigInput,
-        auth: Option<CodexAuth>,
-    ) {
-        self.schedule_global_remote_catalog_cache_refresh(GlobalRemoteCatalogCacheRefreshRequest {
-            service_config: remote_plugin_service_config(config),
-            auth,
-            generation: self.remote_installed_plugins_cache_generation.load(Ordering::Acquire),
-        });
-    }
-
     fn schedule_remote_installed_plugins_cache_refresh(
         self: &Arc<Self>,
         request: RemoteInstalledPluginsCacheRefreshRequest,
@@ -391,39 +345,6 @@ impl PluginsManager {
         Some(receiver)
     }
 
-    fn schedule_global_remote_catalog_cache_refresh(
-        self: &Arc<Self>,
-        request: GlobalRemoteCatalogCacheRefreshRequest,
-    ) {
-        let should_spawn = {
-            let mut state = match self.global_remote_catalog_cache_refresh_state.write() {
-                Ok(state) => state,
-                Err(err) => err.into_inner(),
-            };
-            let authority = RemoteRefreshAuthority::new(
-                &request.service_config, request.auth.as_ref(), request.generation,
-            );
-            if state.requested.is_none() && state.active.as_ref() == Some(&authority) {
-                return;
-            }
-            state.requested = Some(request);
-            if state.in_flight {
-                false
-            } else {
-                state.in_flight = true;
-                true
-            }
-        };
-        if !should_spawn {
-            return;
-        }
-
-        let manager = Arc::clone(self);
-        tokio::spawn(async move {
-            manager.run_global_remote_catalog_cache_refresh_loop().await;
-        });
-    }
-
     async fn run_remote_installed_plugins_cache_refresh_loop(self: Arc<Self>) {
         loop {
             let (request, ticket) = {
@@ -488,48 +409,4 @@ impl PluginsManager {
         }
     }
 
-    async fn run_global_remote_catalog_cache_refresh_loop(self: Arc<Self>) {
-        loop {
-            let request = {
-                let mut state = match self.global_remote_catalog_cache_refresh_state.write() {
-                    Ok(state) => state,
-                    Err(err) => err.into_inner(),
-                };
-                match state.requested.take() {
-                    Some(request) => {
-                        state.active = Some(RemoteRefreshAuthority::new(
-                            &request.service_config, request.auth.as_ref(), request.generation,
-                        ));
-                        request
-                    }
-                    None => {
-                        state.active = None;
-                        state.in_flight = false;
-                        return;
-                    }
-                }
-            };
-
-            match crate::remote::refresh_global_remote_plugin_catalog(
-                self.codex_home.as_path(),
-                &request.service_config,
-                request.auth.as_ref(),
-            )
-            .await
-            {
-                Ok(()) => {}
-                Err(
-                    RemotePluginCatalogError::AuthRequired
-                   ,
-                ) => {}
-                Err(err) => {
-                    warn!(
-                        target: "codex_core_plugins::manager",
-                        error = %err,
-                        "failed to refresh cached global remote plugin catalog"
-                    );
-                }
-            }
-        }
-    }
 }

@@ -3,33 +3,31 @@
 //! This crate defines the feature registry plus the logic used to resolve an
 //! effective feature set from config-like inputs.
 
-use schemars::JsonSchema;
-use serde::Deserialize;
-use serde::Serialize;
-use std::collections::BTreeMap;
-
-/// Minimum configurable ceiling for background write_stdin waits.
-pub const MIN_EMPTY_YIELD_TIME_MS: u64 = 5_000;
-/// Default maximum background terminal wait.
-pub const DEFAULT_MAX_BACKGROUND_TERMINAL_TIMEOUT_MS: u64 = 300_000;
-
-/// Minimum supported per-session thread cap for multi-agent v2.
-pub const MULTI_AGENT_V2_MIN_CONCURRENT_THREADS_PER_SESSION: usize = 1;
-/// Default per-session thread cap for multi-agent v2, including the root agent.
-pub const MULTI_AGENT_V2_DEFAULT_MAX_CONCURRENT_THREADS_PER_SESSION: usize = 5;
-/// Minimum supported wait timeout for multi-agent tools.
-pub const MULTI_AGENT_MIN_WAIT_TIMEOUT_MS: i64 = 60_000;
-/// Maximum supported wait timeout for multi-agent tools.
-pub const MULTI_AGENT_MAX_WAIT_TIMEOUT_MS: i64 = 60 * 60 * 1000;
-/// Default wait timeout for multi-agent tools.
-pub const MULTI_AGENT_DEFAULT_WAIT_TIMEOUT_MS: i64 = MULTI_AGENT_MIN_WAIT_TIMEOUT_MS;
-
+mod background_terminal_limits;
+mod effective_features;
 mod feature_configs;
+mod features_toml;
 mod warnings;
 
 pub use feature_configs::MultiAgentV2ConfigToml;
 pub use warnings::unknown_features_warning_event_with_origins;
 pub use warnings::unstable_features_warning_event;
+pub use background_terminal_limits::DEFAULT_MAX_BACKGROUND_TERMINAL_TIMEOUT_MS;
+pub use background_terminal_limits::MIN_EMPTY_YIELD_TIME_MS;
+pub use effective_features::Features;
+pub use feature_configs::MULTI_AGENT_DEFAULT_WAIT_TIMEOUT_MS;
+pub use feature_configs::MULTI_AGENT_MAX_WAIT_TIMEOUT_MS;
+pub use feature_configs::MULTI_AGENT_MIN_WAIT_TIMEOUT_MS;
+pub use feature_configs::MULTI_AGENT_V2_DEFAULT_MAX_CONCURRENT_THREADS_PER_SESSION;
+pub use feature_configs::MULTI_AGENT_V2_MIN_CONCURRENT_THREADS_PER_SESSION;
+pub use features_toml::FeaturesToml;
+pub use features_toml::MULTI_AGENT_V2_CONFIG_KEY;
+use features_toml::FeatureEntry;
+use features_toml::classify_feature_entry;
+use features_toml::removed_network_proxy_compatibility;
+
+// Child modules log under this module's path, so existing log filters keep matching.
+const LOG_TARGET: &str = module_path!();
 
 /// High-level lifecycle stage for a feature.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -133,93 +131,6 @@ impl Feature {
     }
 }
 
-/// Holds the effective set of enabled features.
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct Features {
-    enabled: u128,
-}
-
-impl Features {
-    /// Starts with built-in defaults.
-    pub fn with_defaults() -> Self {
-        let mut features = Self::default();
-        for spec in FEATURES {
-            if spec.default_enabled {
-                features.enable(spec.id);
-            }
-        }
-        features
-    }
-
-    pub fn enabled(&self, f: Feature) -> bool {
-        self.enabled & (1_u128 << f as u32) != 0
-    }
-
-    pub fn enable(&mut self, f: Feature) -> &mut Self {
-        self.enabled |= 1_u128 << f as u32;
-        self
-    }
-
-    pub fn disable(&mut self, f: Feature) -> &mut Self {
-        self.enabled &= !(1_u128 << f as u32);
-        self
-    }
-
-    pub fn set_enabled(&mut self, f: Feature, enabled: bool) -> &mut Self {
-        if enabled {
-            self.enable(f)
-        } else {
-            self.disable(f)
-        }
-    }
-
-    /// Emit non-default public feature states without selecting a telemetry transport.
-    pub fn emit_metrics(&self, mut emit: impl FnMut(&'static str, bool)) {
-        for feature in FEATURES {
-            if matches!(feature.stage, Stage::Internal) {
-                continue;
-            }
-            let enabled = self.enabled(feature.id);
-            if enabled != feature.default_enabled {
-                emit(feature.key, enabled);
-            }
-        }
-    }
-
-    /// Profiles and overrides are merged by the config loader before feature resolution.
-    pub fn from_toml(config: Option<&FeaturesToml>) -> Self {
-        let mut features = Self::with_defaults();
-        for (key, enabled) in config.into_iter().flat_map(FeaturesToml::iter_entries) {
-            match canonical_feature_for_key(key) {
-                Some(feature) if matches!(feature.stage(), Stage::Internal) => {
-                    tracing::warn!("internal feature key cannot be set in user config: {key}");
-                }
-                Some(feature) => {
-                    features.set_enabled(feature, enabled);
-                }
-                None => {
-                    tracing::warn!("unknown feature key in config: {key}");
-                }
-            }
-        }
-        features
-    }
-
-    pub fn enabled_features(&self) -> Vec<Feature> {
-        let mut enabled = Vec::with_capacity(self.enabled.count_ones() as usize);
-        enabled.extend(
-            FEATURES
-                .iter()
-                .map(|spec| spec.id)
-                .filter(|feature| self.enabled(*feature)),
-        );
-        // Registry presentation order differs from Feature's derived Ord. Preserve
-        // the ordering callers received from the previous BTreeSet representation.
-        enabled.sort_unstable();
-        enabled
-    }
-}
-
 /// Returns the feature registered for a canonical key, including internal-only keys.
 ///
 /// Use [`user_settable_feature_for_key`] when validating user configuration.
@@ -256,97 +167,6 @@ pub fn user_settable_features() -> impl Iterator<Item = &'static FeatureSpec> {
 /// Returns `true` if the provided string matches a known feature toggle key.
 pub fn is_known_feature_key(key: &str) -> bool {
     user_settable_feature_for_key(key).is_some()
-}
-
-/// Configuration key for operational multi-agent settings, not a feature toggle.
-pub const MULTI_AGENT_V2_CONFIG_KEY: &str = "multi_agent_v2";
-
-/// Deserializable features table for TOML.
-#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, JsonSchema)]
-pub struct FeaturesToml {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub multi_agent_v2: Option<MultiAgentV2ConfigToml>,
-    /// Boolean feature toggles keyed by canonical feature name.
-    #[serde(flatten, deserialize_with = "deserialize_feature_entries")]
-    entries: BTreeMap<String, bool>,
-}
-
-// A removed compatibility setting is accepted only when it requests no enforcement.
-fn removed_network_proxy_compatibility(key: &str, value: &toml::Value) -> Option<bool> {
-    (key == "network_proxy").then(|| value.as_bool() == Some(false))
-}
-
-enum FeatureEntry {
-    Toggle(bool),
-    IgnoredCompatibility,
-    UnknownTable,
-    InvalidRemovedNetworkProxy,
-    InvalidToggle,
-}
-
-fn classify_feature_entry(key: &str, value: &toml::Value) -> FeatureEntry {
-    match removed_network_proxy_compatibility(key, value) {
-        Some(true) => return FeatureEntry::IgnoredCompatibility,
-        Some(false) => return FeatureEntry::InvalidRemovedNetworkProxy,
-        None => {}
-    }
-    match value {
-        toml::Value::Boolean(enabled) => FeatureEntry::Toggle(*enabled),
-        toml::Value::Table(_) if canonical_feature_for_key(key).is_none() => {
-            FeatureEntry::UnknownTable
-        }
-        _ => FeatureEntry::InvalidToggle,
-    }
-}
-
-fn deserialize_feature_entries<'de, D>(deserializer: D) -> Result<BTreeMap<String, bool>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    let values = BTreeMap::<String, toml::Value>::deserialize(deserializer)?;
-    let mut entries = BTreeMap::new();
-    for (key, value) in values {
-        match classify_feature_entry(&key, &value) {
-            FeatureEntry::Toggle(enabled) => {
-                entries.insert(key, enabled);
-            }
-            FeatureEntry::IgnoredCompatibility => {}
-            FeatureEntry::UnknownTable => {
-                // Newer clients can send structured settings for features this
-                // runtime does not implement. Ignore them like unknown toggles.
-                tracing::warn!("unknown feature key in config: {key}");
-            }
-            FeatureEntry::InvalidRemovedNetworkProxy => {
-                return Err(serde::de::Error::custom(
-                    "network_proxy was removed; refusing to run without the requested network enforcement",
-                ));
-            }
-            FeatureEntry::InvalidToggle => {
-                return Err(serde::de::Error::custom(format!(
-                    "feature `{key}` must be a boolean"
-                )));
-            }
-        }
-    }
-    Ok(entries)
-}
-
-impl FeaturesToml {
-    /// Keep only values that the current registry can resolve.
-    pub fn retain_supported_entries(&mut self) {
-        self.entries
-            .retain(|key, _| feature_requirement_for_key(key).is_some());
-    }
-
-    pub fn iter_entries(&self) -> impl Iterator<Item = (&str, bool)> {
-        self.entries.iter().map(|(key, enabled)| (key.as_str(), *enabled))
-    }
-
-    pub fn materialize_resolved_enabled(&mut self, features: &Features) {
-        self.entries = user_settable_features()
-            .map(|spec| (spec.key.to_string(), features.enabled(spec.id)))
-            .collect();
-    }
 }
 
 /// Single, easy-to-read registry of all feature definitions.

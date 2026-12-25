@@ -2,7 +2,6 @@
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::fs::File;
-use std::io::Write;
 use std::path::Path;
 use std::path::PathBuf;
 
@@ -29,20 +28,7 @@ use crate::retention::locks::{
 use crate::snapshot::authentication::{
     load_logical_metadata_with_snapshot, load_validated_logical_snapshot,
 };
-
-pub(super) fn create_new_protection_marker(marker: &Path, contents: &[u8]) -> std::io::Result<()> {
-    let mut file = std::fs::OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .open(marker)?;
-    if let Err(err) = file.write_all(contents).and_then(|()| file.sync_all()) {
-        drop(file);
-        let _ = std::fs::remove_file(marker);
-        return Err(err);
-    }
-    Ok(())
-}
-
+use crate::protection_marker::create_new_protection_marker;
 
 #[derive(Debug)]
 pub(super) enum ArtifactVerificationError {
@@ -398,4 +384,23 @@ pub async fn prune_active_tool_history_artifact_protection(
         }
         result
     }).await.map_err(|error| format!("active tool-history protection pruning worker failed: {error}"))?
+}
+
+/// Protects an artifact only after confinement, size, and digest checks succeed.
+pub async fn protect_active_tool_history_artifact(
+    codex_home: &Path,
+    thread_id: &str,
+    artifact_id: &str,
+    expected_bytes: u64,
+    expected_sha256: &str,
+) -> Result<(), String> {
+    protect_active_tool_history_artifacts(
+        codex_home,
+        thread_id,
+        BTreeMap::from([(
+            artifact_id.to_string(),
+            (expected_bytes, expected_sha256.to_string()),
+        )]),
+    )
+    .await
 }

@@ -1,8 +1,4 @@
 use super::ContextManager;
-use super::PreparedAppendSource;
-use super::PreparedHistoryCacheEntry;
-use super::PreparedHistoryPolicy;
-use super::PreparedHistoryProjection;
 use codex_protocol::models::ContentItem;
 use codex_protocol::models::FunctionCallOutputBody;
 use codex_protocol::models::FunctionCallOutputContentItem;
@@ -15,6 +11,9 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
 use std::sync::OnceLock;
+use crate::context::PromptProvenanceSidecar;
+use crate::tool_history::ToolHistorySubstitution;
+use std::sync::Weak;
 
 const PREPARED_HISTORY_HASH_DOMAIN: &[u8] = b"codex.pending-turn.prepared-history.v8";
 
@@ -384,4 +383,44 @@ impl ContextManager {
         });
         Some(preserved_policy)
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PreparedHistoryPolicy {
+    pub(super) version: u16,
+    pub(super) supports_images: bool,
+    pub(super) stable_context_target: StableContextTarget,
+    pub(super) pressure_reasoning_retirement: bool,
+}
+
+// Cache the prepared projection without pinning the canonical transcript or ledger.
+#[derive(Clone, Debug)]
+pub(super) struct PreparedHistoryProjection {
+    pub(super) items: PreparedPromptItems,
+    pub(super) fallback_items: PreparedPromptItems,
+    pub(super) unreplaced_items: PreparedPromptItems,
+    pub(super) unreplaced_fallback_items: PreparedPromptItems,
+    pub(super) tool_history_substitutions: Arc<[ToolHistorySubstitution]>,
+    pub(super) fallback_tool_history_substitutions: Arc<[ToolHistorySubstitution]>,
+    pub(super) stable_context_manifest: StableContextManifest,
+    pub(super) prompt_provenance: PromptProvenanceSidecar,
+    pub(super) fingerprint: Option<PreparedHistoryFingerprint>,
+    pub(super) omitted_restored_user_images: bool,
+    pub(super) policy: PreparedHistoryPolicy,
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct PreparedHistoryCacheEntry {
+    pub(super) source_items: Weak<Vec<ResponseItem>>,
+    pub(super) projection_revision: u64,
+    pub(super) prepared: PreparedHistoryProjection,
+    pub(super) append_safe: bool,
+    pub(super) pending_source_items: Option<Weak<Vec<ResponseItem>>>,
+    pub(super) pending_append: Option<PendingPreparedAppend>,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum PreparedAppendSource {
+    Prepared,
+    Pending,
 }

@@ -1,9 +1,4 @@
 use super::ConfiguredMarketplacePlugin;
-use super::PluginDetail;
-use super::PluginDetailsUnavailableReason;
-use super::PluginHookSummary;
-use super::PluginReadOutcome;
-use super::PluginReadRequest;
 use super::PluginsConfigInput;
 use super::PluginsManager;
 use crate::app_mcp_routing::projected_mcp_server_names;
@@ -30,6 +25,13 @@ use std::collections::HashMap;
 use std::collections::HashSet;
 use std::fs::File;
 use std::path::Path;
+use codex_plugin::AppConnectorId;
+use codex_plugin::PluginCapabilitySummary;
+use codex_plugin::prompt_safe_plugin_description;
+use codex_protocol::protocol::HookEventName;
+use codex_utils_absolute_path::AbsolutePathBuf;
+use crate::manifest::PluginManifestInterface;
+use crate::marketplace::MarketplacePluginPolicy;
 
 impl PluginsManager {
     fn restriction_product_matches(&self, products: Option<&[Product]>) -> bool {
@@ -414,4 +416,59 @@ pub(crate) fn remote_plugin_install_required_description(
     format!(
         "This is {source_kind}. Install it to view more detailed information. The source of the plugin is {source_description}."
     )
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PluginReadRequest {
+    pub plugin_name: String,
+    pub marketplace_path: AbsolutePathBuf,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct PluginReadOutcome {
+    pub marketplace_name: String,
+    pub marketplace_path: Option<AbsolutePathBuf>,
+    pub plugin: PluginDetail,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct PluginDetail {
+    pub id: String,
+    pub name: String,
+    pub local_version: Option<String>,
+    pub description: Option<String>,
+    pub source: MarketplacePluginSource,
+    pub policy: MarketplacePluginPolicy,
+    pub interface: Option<PluginManifestInterface>,
+    pub keywords: Vec<String>,
+    pub installed: bool,
+    pub enabled: bool,
+    pub hooks: Vec<PluginHookSummary>,
+    pub apps: Vec<AppConnectorId>,
+    pub app_category_by_id: HashMap<String, String>,
+    pub mcp_server_names: Vec<String>,
+    pub details_unavailable_reason: Option<PluginDetailsUnavailableReason>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct PluginHookSummary {
+    pub key: String,
+    pub event_name: HookEventName,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PluginDetailsUnavailableReason {
+    InstallRequiredForRemoteSource,
+}
+
+impl From<PluginDetail> for PluginCapabilitySummary {
+    fn from(value: PluginDetail) -> Self {
+        Self {
+            config_name: value.id,
+            display_name: value.name,
+            description: prompt_safe_plugin_description(value.description.as_deref()),
+            mcp_server_names: value.mcp_server_names,
+            app_connector_ids: value.apps,
+        }
+    }
 }

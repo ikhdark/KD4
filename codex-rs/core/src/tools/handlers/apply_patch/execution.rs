@@ -1,3 +1,5 @@
+//! Owns an admitted patch until its effects are settled.
+
 use std::future::Future;
 use std::sync::Arc;
 use crate::FunctionCallError;
@@ -13,9 +15,9 @@ use crate::tools::runtimes::apply_patch::ApplyPatchRuntime;
 use crate::tools::runtimes::apply_patch::ApplyPatchRuntimeOutput;
 use crate::tools::sandboxing::ToolCtx;
 use crate::tools::sandboxing::ToolError;
-use codex_apply_patch::ApplyPatchAction;
 
 use crate::tools::handlers::workspace;
+use crate::tools::handlers::apply_patch::literal_review::javascript_literal_note;
 
 // Keep the Send contract at the concrete approval/runtime boundary, before
 // the returned future is captured by the terminal task's cancellation poller.
@@ -32,57 +34,6 @@ fn orchestrate_patch<'a>(
         tool_ctx.turn.as_ref(),
         tool_ctx.turn.approval_policy.value(),
     )
-}
-
-// Counted edits can target a few bytes inside multi-megabyte bundles. Inspect
-// the verified literals, not a truncated display diff or a later filesystem read.
-fn javascript_literal_note(
-    action: &ApplyPatchAction,
-    delta: &codex_apply_patch::AppliedPatchDelta,
-) -> Option<serde_json::Value> {
-    let [change] = delta.changes() else {
-        return None;
-    };
-    let extension = change.path.extension()?.to_str()?;
-    if !delta.is_exact()
-        || change.write_receipt.is_none()
-        || !["js", "mjs", "cjs"]
-            .iter()
-            .any(|ext| extension.eq_ignore_ascii_case(ext))
-    {
-        return None;
-    }
-    let chunks = action.single_site_literals(change.path_uri())?;
-    let (chunk, offset) = review_literals(chunks)?;
-    Some(serde_json::json!({
-        "kind": "javascript_fragment_syntax", "advisory": true,
-        "path": change.path, "chunk": chunk, "replacement_byte": offset,
-        "message": format!("Check a possible extra closing delimiter in codex-replace chunk {chunk} at UTF-8 byte {offset} (zero-based). Only the isolated replacement was parsed as a JavaScript expression, not the file."),
-    }))
-}
-
-fn review_literals<'a>(
-    chunks: impl Iterator<Item = (usize, &'a str, &'a str)>,
-) -> Option<(usize, usize)> {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(8);
-    let mut budget = 65536usize;
-    for (index, removed, added) in chunks.take(64) {
-        if std::time::Instant::now() >= deadline {
-            break;
-        }
-        budget = budget.checked_sub(removed.len() + added.len())?;
-        if removed.len().max(added.len()) > 8192 {
-            continue;
-        }
-        let old: String = serde_json::from_str(removed).ok()?;
-        let new: String = serde_json::from_str(added).ok()?;
-        if let Some(pos) = codex_tool_artifacts::source::code_sections::javascript_extra_closer(
-            &old, &new, deadline,
-        ) {
-            return Some((index, pos));
-        }
-    }
-    None
 }
 
 // An admitted patch owns its filesystem operations, mutation evidence and diff

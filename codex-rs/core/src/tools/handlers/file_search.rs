@@ -15,8 +15,14 @@ use crate::tools::handlers::{parse_arguments, wait_for_tool_environment};
 use crate::tools::registry::{CoreToolRuntime, ToolExecutor};
 
 mod arguments;
+mod capture;
+mod launch_proof;
 
 use arguments::Arguments;
+pub(crate) use launch_proof::cancelled_before_launch;
+use capture::CaptureFailure;
+use capture::retain_capture;
+use launch_proof::SearchLaunch;
 
 pub(crate) struct FileSearchHandler;
 
@@ -25,38 +31,7 @@ const MAX_STREAM_BYTES: usize = 8 * 1024 * 1024;
 const TIMEOUT_REASON: &str = "file search timed out";
 const SEARCH_BACKEND: &str = "native_file_search";
 
-#[derive(serde::Serialize)]
-#[serde(rename_all = "snake_case")]
-enum CaptureFailure {
-    ExactCaptureOverflow,
-    CleanupFailed,
-    Timeout,
-    CollectionFailed,
-}
-
-#[derive(serde::Serialize)]
-#[serde(rename_all = "snake_case")]
-enum CaptureRetention {
-    Unavailable,
-    Retained,
-}
-
-#[derive(serde::Serialize)]
-#[serde(rename_all = "snake_case")]
-enum SearchLaunch {
-    NotAttempted,
-    Launched,
-}
-
 impl FileSearchHandler {
-    pub(crate) fn cancelled_before_launch_for(failure: &ToolFailure, call_id: &str) -> bool {
-        failure.code == ToolFailureCode::Cancelled
-            && failure.details.as_ref().is_some_and(|details| {
-                details["file_search_launch"] == json!(SearchLaunch::NotAttempted)
-                    && details["call_id"].as_str() == Some(call_id)
-            })
-    }
-
     // Admission and dispatch must agree. Only a local publisher build pins a
     // flat bundle helper. Never trust PATH, a runtime variable or a loose receipt.
     pub(crate) fn bundled_rg() -> std::io::Result<(std::path::PathBuf, std::fs::File)> {
@@ -408,53 +383,6 @@ impl ToolExecutor<ToolInvocation> for FileSearchHandler {
             Ok(boxed_tool_output(output))
         })
     }
-}
-
-/// Retain exact bytes, including a possible split UTF-8/JSON record, through the
-/// existing artifact owner. A complete retained prefix is not a complete search.
-async fn retain_capture(invocation: &ToolInvocation, stream: &str, bytes: Vec<u8>) -> serde_json::Value {
-    let canonical = codex_tools::CanonicalToolResult::bytes(bytes);
-    let artifact = crate::tools::command_output_artifact::create_canonical_output_artifact(
-        invocation.step_context.turn.config.codex_home.as_path(),
-        &invocation.session.thread_id.to_string(),
-        &canonical,
-    ).await;
-    let mut receipt = json!({"stream":stream,"captured_bytes":canonical.exact_bytes,
-        "canonical_sha256":canonical.sha256,"capture_complete":false,
-        "retention_status":CaptureRetention::Unavailable});
-    if let Some(id) = artifact.artifact_id().filter(|_| artifact.complete) {
-        match invocation.session.try_register_tool_artifact_origin(
-            id.clone(), invocation.call_id.clone(), canonical.exact_bytes, canonical.sha256.clone(),
-        ).await {
-            Ok(()) => {
-                receipt["retention_status"] = json!(CaptureRetention::Retained);
-                receipt["artifact_id"] = json!(id);
-                receipt["recovery"] = json!({"tool":"read_tool_output","arguments":{
-                    "artifact_id":id,"selectors":[{"kind":"bytes","start":0,
-                        "end":canonical.exact_bytes.min(4096)}]}});
-            }
-            Err(error) => receipt["error"] = json!(error.to_string()),
-        }
-    } else {
-        receipt["error"] = json!(artifact.error);
-    }
-    receipt
-}
-
-pub(crate) fn cancelled_before_launch(
-    invocation: &ToolInvocation,
-    handler_entered: bool,
-) -> FunctionCallError {
-    let mut failure = ToolFailure::no_effects(
-        ToolFailureCode::Cancelled,
-        "file search cancelled before launching ripgrep",
-    );
-    failure.details = Some(json!({
-        "call_id": invocation.call_id,
-        "file_search_launch": SearchLaunch::NotAttempted,
-        "handler_entered": handler_entered,
-    }));
-    FunctionCallError::structured(failure)
 }
 
 impl CoreToolRuntime for FileSearchHandler {

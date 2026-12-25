@@ -4,8 +4,7 @@ use std::ffi::OsStr;
 use std::io;
 use std::path::Path;
 use std::path::PathBuf;
-
-use super::COMPRESSED_SUFFIX;
+use super::path;
 
 /// Parses a rollout file name, returning its plain `.jsonl` name when valid.
 pub(crate) fn parse_rollout_file_name(name: &str) -> Option<&str> {
@@ -94,4 +93,70 @@ fn select_compressed_path(
         Ok(false) => plain_error.map_or(Ok(None), Err),
         Err(error) => Err(plain_error.unwrap_or(error)),
     }
+}
+
+pub(super) const COMPRESSED_SUFFIX: &str = ".zst";
+
+/// Returns the modified time for the existing plain or compressed rollout file.
+pub(crate) async fn file_modified_time(path: &Path) -> io::Result<Option<time::OffsetDateTime>> {
+    let Some(path) = path::existing_rollout_path(path).await else {
+        return Ok(None);
+    };
+    let meta = tokio::fs::metadata(path).await?;
+    let modified = meta.modified().ok();
+    Ok(modified.map(time::OffsetDateTime::from))
+}
+
+/// A discovered rollout file, represented by exactly one physical path.
+///
+/// This keeps directory walkers from reimplementing the plain/compressed
+/// precedence rules. The physical path may point at either `.jsonl` or
+/// `.jsonl.zst`, while `plain_file_name` is always the canonical `.jsonl`
+/// filename used for timestamp and id parsing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RolloutFile {
+    path: PathBuf,
+    plain_file_name: String,
+}
+
+impl RolloutFile {
+    /// Creates a logical rollout file from a physical path found during discovery.
+    ///
+    /// Returns `None` for non-rollout names and for compressed siblings hidden by
+    /// an existing plain `.jsonl` file, without blocking the executor.
+    pub(crate) async fn from_path_async(path: PathBuf) -> Option<Self> {
+        let file_name = path.file_name().and_then(OsStr::to_str)?;
+        let plain_file_name = parse_rollout_file_name(file_name)?.to_string();
+        if path::is_compressed_rollout_path(&path)
+            && tokio::fs::try_exists(plain_rollout_path(&path))
+                .await
+                .unwrap_or(false)
+        {
+            return None;
+        }
+        Some(Self {
+            path,
+            plain_file_name,
+        })
+    }
+
+    /// Returns the canonical `.jsonl` filename for timestamp and id parsing.
+    pub(crate) fn plain_file_name(&self) -> &str {
+        self.plain_file_name.as_str()
+    }
+
+    /// Returns whether the physical path is the compressed representation.
+    pub(crate) fn is_compressed(&self) -> bool {
+        path::is_compressed_rollout_path(self.path.as_path())
+    }
+
+    /// Consumes the entry and returns the physical path that should be read.
+    pub(crate) fn into_path(self) -> PathBuf {
+        self.path
+    }
+}
+
+/// Blocking counterpart of [`existing_rollout_path`] for scans already off the executor.
+pub(crate) fn existing_rollout_path_blocking(path: &Path) -> Option<PathBuf> {
+    path::try_existing_rollout_path_blocking(path).ok().flatten()
 }

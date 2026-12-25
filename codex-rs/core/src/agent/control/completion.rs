@@ -5,18 +5,13 @@
 //! loss). A follow-up cannot overwrite the terminal result being awaited.
 
 use super::AgentControl;
-use crate::agent::status::append_receipt_list;
-use crate::agent::status::append_receipt_next_action;
-use crate::session::turn_execution::WaitOwnerAdapter;
 use crate::tools::context::encoded_size_at_most;
 use codex_agent_task_store::AgentReceipt;
 use codex_agent_task_store::AgentStatusClaim;
 use codex_agent_task_store::AgentTaskBinding;
 use codex_agent_task_store::AssignmentId;
-use codex_agent_task_store::Attempt;
 use codex_agent_task_store::AttemptId;
 use codex_agent_task_store::AttemptState;
-use codex_agent_task_store::CriterionStatus;
 use codex_agent_task_store::StoreError;
 use codex_agent_task_store::StoreResult;
 use codex_protocol::AgentPath;
@@ -34,122 +29,11 @@ use std::collections::HashMap;
 use std::collections::HashSet;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
+use crate::agent::attempt_result::INLINE_RECEIPT_BYTES;
+use crate::agent::attempt_result::receipt_matches_binding;
 
 const ATTEMPT_READS_IN_FLIGHT: usize = 8;
 const ATTEMPT_READS_BUFFERED: usize = 64;
-// Share one budget across the selected set, never a partial receipt.
-const INLINE_RECEIPT_BYTES: usize = 12 * 1024;
-
-/// The parent-facing result of a sealed receipt. The receipt is the hand-off:
-/// every audited worker spent one more request only restating it in prose.
-pub(crate) fn receipt_handoff(receipt: &AgentReceipt) -> String {
-    let mut text = format!(
-        "Receipt sealed with status {}. {}",
-        receipt.status.as_str(),
-        receipt.summary.trim()
-    );
-    let open = receipt
-        .criterion_results
-        .iter()
-        .filter(|result| result.status != CriterionStatus::Passed)
-        .map(|result| format!("{} {}", result.criterion_id, result.status.as_str()))
-        .collect::<Vec<_>>();
-    append_receipt_list(&mut text, "\nCriteria not passed: ", open.iter().map(String::as_str));
-    append_receipt_list(
-        &mut text,
-        "\nChanged: ",
-        receipt.declared_changes.iter().map(|change| change.path.as_str()),
-    );
-    append_receipt_list(&mut text, "\nBlockers: ", receipt.blockers.iter().map(String::as_str));
-    append_receipt_list(&mut text, "\nRisks: ", receipt.risks.iter().map(String::as_str));
-    append_receipt_next_action(&mut text, receipt.next_action.as_deref());
-    text
-}
-
-/// The same exact-attempt snapshot for agent_task/get and automatic handoff.
-/// Neither path asserts current gate state or workspace freshness.
-#[derive(Debug, serde::Deserialize, Serialize)]
-pub(crate) struct AgentAttemptResult {
-    attempt: Attempt,
-    receipt: Option<AgentReceipt>,
-    acceptance: Acceptance,
-    // Only automatic delivery has an observed terminal event. Never change
-    // the serialized, exact-attempt agent_task/get contract.
-    #[serde(skip)]
-    pub(crate) projected_from: Option<codex_protocol::protocol::AgentStatus>,
-}
-
-fn receipt_matches_binding(receipt: &AgentReceipt, binding: &AgentTaskBinding) -> bool {
-    receipt.assignment_id == binding.assignment_id && receipt.attempt_id == binding.attempt_id
-}
-
-impl AgentAttemptResult {
-    pub(crate) fn new(attempt: Attempt, receipt: Option<AgentReceipt>) -> Self {
-        Self { attempt, receipt, projected_from: None, acceptance: Acceptance::NotEvaluated }
-    }
-
-    pub(crate) fn is_generated_report(&self, status: &codex_protocol::protocol::AgentStatus) -> bool {
-        use codex_protocol::protocol::AgentStatus;
-        let message = match status {
-            AgentStatus::Completed(Some(message)) => message,
-            AgentStatus::CompletedWithSurface {
-                last_agent_message: Some(message),
-                surfaced_result,
-            } if surfaced_result.adapter == WaitOwnerAdapter::AgentReceipt.as_str() => message,
-            _ => return false,
-        };
-        self.receipt.as_ref().is_some_and(|receipt| receipt_handoff(receipt) == *message)
-    }
-
-    fn sealed_receipt(&self) -> Option<&AgentReceipt> {
-        let receipt = self.receipt.as_ref()?;
-        (self.attempt.assignment_id == receipt.assignment_id
-            && self.attempt.attempt_id == receipt.attempt_id
-            && self.attempt.sealed_at == Some(receipt.sealed_at))
-            .then_some(receipt)
-    }
-
-    pub(crate) fn inline(&self, binding: &AgentTaskBinding) -> Option<String> {
-        if !receipt_matches_binding(self.sealed_receipt()?, binding) {
-            return None;
-        }
-        let mut bytes = vec![0; INLINE_RECEIPT_BYTES];
-        let mut space = bytes.as_mut_slice();
-        serde_json::to_writer(&mut space, self).ok()?;
-        let used = INLINE_RECEIPT_BYTES - space.len();
-        bytes.truncate(used);
-        String::from_utf8(bytes).ok()
-    }
-
-    pub(crate) fn bound_verdict(&self, binding: &AgentTaskBinding) -> Option<Value> {
-        if !receipt_matches_binding(self.sealed_receipt()?, binding) {
-            return None;
-        }
-        self.verdict()
-    }
-
-    /// A projection is never a receipt. Keep the verdict separate from the
-    /// exact agent_task/get shape, including when the attempt was amended.
-    pub(crate) fn verdict(&self) -> Option<Value> {
-        let receipt = self.sealed_receipt()?;
-        let criteria = receipt.criterion_results.iter().map(|row| json!({
-            "criterion_id": row.criterion_id,
-            "status": row.status,
-            "evidence_kind": row.evidence_ref.as_ref().map(|citation| citation.kind),
-            "has_narrative": row.evidence.is_some(),
-        })).collect::<Vec<_>>();
-        Some(json!({
-            "state": self.attempt.state,
-            "status": receipt.status,
-            "sealed_at": receipt.sealed_at,
-            "summary": receipt.summary,
-            "criterion_results": criteria,
-            "blockers": receipt.blockers,
-            "risks": receipt.risks,
-            "next_action": receipt.next_action,
-        }))
-    }
-}
 
 pub(crate) const COMPLETE_ATTEMPT: &str =
     "Complete sealed attempt (agent_task/get snapshot; not acceptance). Reuse without refetching:";

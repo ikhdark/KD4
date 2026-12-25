@@ -8,7 +8,7 @@ use serde_json::Value;
 use sha2::Digest;
 use sha2::Sha256;
 
-use crate::tools::context::RequiredToolTerminal;
+use crate::tools::parallel::required_terminal::RequiredToolTerminal;
 
 use super::TurnExecutionControl;
 

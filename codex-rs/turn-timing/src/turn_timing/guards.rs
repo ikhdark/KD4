@@ -3,11 +3,11 @@ use std::sync::Arc;
 use codex_api::ResponseEvent;
 
 use super::legacy::LegacyPhase;
-use super::{
-    ClientCriticalPhaseTiming, GuardKind, InteractiveWaitKind, MAX_MODEL_REQUEST_TIMINGS,
-    TurnLocalPhase, TurnPreparationPhaseGuard, TurnTimingGuard, TurnTimingState,
-    TurnTimingStateInner, add_saturating,
-};
+use super::ClientCriticalPhaseTiming;
+use super::MAX_MODEL_REQUEST_TIMINGS;
+use super::TurnTimingState;
+use super::TurnTimingStateInner;
+use super::add_saturating;
 
 impl Drop for TurnPreparationPhaseGuard<'_> {
     fn drop(&mut self) {
@@ -426,4 +426,61 @@ impl TurnTimingStateInner {
     fn decrement_local_activity(&mut self, phase: TurnLocalPhase) -> bool {
         decrement(self.local_activity_counter(phase))
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum GuardKind {
+    LegacySampling,
+    LegacyToolBlocking,
+    ModelRequestWait,
+    ModelStreamWait,
+    ModelStreamProcessing,
+    ToolExecution(Option<u32>),
+    InteractiveWait(InteractiveWaitKind),
+    RetryBackoff,
+    StandaloneWork,
+    Local(TurnLocalPhase),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InteractiveWaitKind {
+    Approval,
+    Permission,
+    UserInput,
+    McpElicitation,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TurnLocalPhase {
+    Preparation,
+    Planning,
+    HistorySnapshot,
+    Normalization,
+    PromptConstruction,
+    RequestTransformation,
+    Compaction,
+    Persistence,
+    Serialization,
+    RouterBuild,
+    StartupPrewarmWait,
+    ExecutorReadinessWait,
+    TransportReadiness,
+}
+
+#[must_use]
+pub struct TurnTimingGuard {
+    timing: Arc<TurnTimingState>,
+    kind: GuardKind,
+    active: bool,
+}
+
+/// Temporarily attributes a non-preparation phase outside the request-preparation lane.
+/// Dropping the guard restores preparation only when it was active before the operation.
+#[must_use]
+pub struct TurnPreparationPhaseGuard<'a> {
+    timing: Arc<TurnTimingState>,
+    preparation: &'a mut Option<TurnTimingGuard>,
+    phase: TurnLocalPhase,
+    phase_guard: Option<TurnTimingGuard>,
+    resume_preparation: bool,
 }

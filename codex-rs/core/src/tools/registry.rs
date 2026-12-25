@@ -14,6 +14,16 @@ pub(crate) use preflight::{rejection_message, schema_compile_error};
 mod result;
 mod runtime;
 mod schema_diagnostics;
+mod handler_entry;
+mod invocation_identity;
+mod phase_timing;
+mod terminal_accounting;
+mod provider_read_offer;
+mod output_measurement;
+mod settled_history;
+mod cancelled_result;
+mod unavailable_delivery;
+mod host_notice;
 
 use crate::FunctionCallError;
 use crate::agent::task_capabilities::TypedToolClass;
@@ -23,7 +33,6 @@ use crate::hook_runtime::prepare_additional_context_items;
 use crate::hook_runtime::record_additional_contexts;
 use crate::hook_runtime::run_post_tool_use_hooks;
 use crate::sandbox_tags::permission_profile_policy_tag;
-use crate::session::turn_context::TurnContext;
 use crate::tools::context::FunctionToolOutput;
 use crate::tools::context::ToolCallSource;
 use crate::tools::context::ToolDispatchState;
@@ -35,31 +44,23 @@ use crate::tools::handlers::ParsedFunctionArguments;
 use crate::tools::handlers::with_parsed_function_arguments;
 use crate::tools::lifecycle::notify_tool_finish;
 use crate::tools::lifecycle::notify_tool_start;
-use crate::tools::tool_dispatch_trace::mark_tool_handler_entry;
-use crate::tools::tool_dispatch_trace::mark_tool_handler_exit;
 use crate::tools::tool_dispatch_trace::record_history_persistence;
-use crate::tools::tool_dispatch_trace::record_output_projection;
-use crate::tools::tool_dispatch_trace::record_post_tool_hook;
-use crate::tools::tool_dispatch_trace::record_pre_tool_hook;
-use codex_config::schema::canonicalize as canonicalize_json;
 use codex_extension_api::ToolCallOutcome;
 use codex_hooks::PostToolUseOutcome;
-use codex_otel::TOOL_LIFECYCLE_PHASE_DURATION_METRIC;
 use codex_protocol::models::FunctionCallOutputContentItem;
 use codex_protocol::models::ResponseItem;
 use codex_tools::ToolName;
 use codex_tools::ToolOutputOutcome;
 use codex_tools::ToolSpec;
-use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 use std::time::Instant;
 
 use feedback::apply_post_tool_use_outcome;
-pub(crate) use feedback::model_delivery_unavailable_receipt;
+pub(crate) use crate::tools::registry::unavailable_delivery::model_delivery_unavailable_receipt;
 use feedback::PostToolUseFeedbackOutput;
-use feedback::UnavailableModelProjectionOutput;
+use crate::tools::registry::unavailable_delivery::UnavailableModelProjectionOutput;
 use output_projection::admission_tracking_enabled;
 pub(crate) use output_projection::precomputed_projection_source_dependencies;
 use output_projection::projection_admission_required;
@@ -68,10 +69,10 @@ pub(crate) use output_projection::with_precomputed_projection_source_dependencie
 pub(crate) use output_projection::ModelToolProjection;
 use output_projection::prepare_model_projection;
 use output_projection::project_model_output;
-pub(crate) use result::install_synthetic_terminal_projection;
-pub(crate) use result::ProviderReadOffer;
-pub(crate) use result::record_synthetic_terminal_attempt;
-pub(crate) use result::record_tool_result_measurement;
+pub(crate) use crate::tools::registry::cancelled_result::install_synthetic_terminal_projection;
+pub(crate) use crate::tools::registry::provider_read_offer::ProviderReadOffer;
+pub(crate) use crate::tools::registry::cancelled_result::record_synthetic_terminal_attempt;
+pub(crate) use crate::tools::registry::output_measurement::record_tool_result_measurement;
 pub(crate) use runtime::CoreToolRuntime;
 pub(crate) use runtime::NativeOperationRoute;
 pub(crate) use runtime::PostToolUsePayload;
@@ -85,72 +86,19 @@ pub(crate) use schema_diagnostics::argument_schema_diagnostic;
 pub(crate) use schema_diagnostics::bounded_preflight_diagnostic;
 use schema_diagnostics::is_validator_indeterminate;
 
-#[derive(serde::Deserialize, serde::Serialize)]
-#[serde(rename_all = "snake_case")]
-pub(super) enum ToolUnavailableReason {
-    ToolNotRegistered,
-    NetworkPolicyAmendment,
-}
-
-#[derive(Clone, Copy)]
-enum LifecyclePhase {
-    NotifyStart,
-    PreHooks,
-    Handler,
-    PostHooks,
-    AdditionalContext,
-    Projection,
-    NotifyFinish,
-}
-
-fn record_lifecycle_phase(invocation: &ToolInvocation, phase: LifecyclePhase, started: Instant) {
-    let tool_name = flat_tool_name(&invocation.tool_name);
-    let elapsed = started.elapsed();
-    let label = match phase {
-        LifecyclePhase::NotifyStart => "notify_start",
-        LifecyclePhase::PreHooks => "pre_hooks",
-        LifecyclePhase::Handler => "handler",
-        LifecyclePhase::PostHooks => "post_hooks",
-        LifecyclePhase::AdditionalContext => "additional_context",
-        LifecyclePhase::Projection => "projection",
-        LifecyclePhase::NotifyFinish => "notify_finish",
-    };
-    invocation
-        .step_context
-        .turn
-        .session_telemetry
-        .record_duration(
-            TOOL_LIFECYCLE_PHASE_DURATION_METRIC,
-            elapsed,
-            &[("phase", label), ("tool", tool_name.as_ref())],
-        );
-    match phase {
-        LifecyclePhase::PreHooks => record_pre_tool_hook(elapsed),
-        LifecyclePhase::PostHooks => record_post_tool_hook(elapsed),
-        LifecyclePhase::Projection => record_output_projection(elapsed),
-        LifecyclePhase::NotifyStart
-        | LifecyclePhase::Handler
-        | LifecyclePhase::AdditionalContext
-        | LifecyclePhase::NotifyFinish => {}
-    }
-}
-
 pub use codex_tools::ToolExecutor;
 pub use codex_tools::ToolExposure;
 
-pub(crate) struct AnyToolResult {
-    pub(crate) call_id: String,
-    pub(crate) payload: ToolPayload,
-    pub(crate) result: Box<dyn ToolOutput>,
-    pub(crate) model_projection: Option<ModelToolProjection>,
-    pub(crate) source_dependencies:
-        Option<std::collections::BTreeSet<crate::tool_history::SourceDependencyV1>>,
-    pub(crate) code_mode_feedback: Vec<FunctionCallOutputContentItem>,
-    pub(crate) operation_history: Option<Value>,
-    pub(crate) workspace_source_invalidated: bool,
-    pub(crate) provider_read_offer_eligible: bool,
-}
 pub(crate) use crate::tool_history::UNAVAILABLE_MODEL_PROJECTION;
+pub(crate) use invocation_identity::authorized_tool_invocation_sha256;
+pub(crate) use invocation_identity::canonical_tool_invocation_value;
+pub(crate) use result::AnyToolResult;
+pub(super) use catalog::ToolUnavailableReason;
+use handler_entry::handle_any_tool;
+use phase_timing::LifecyclePhase;
+use phase_timing::record_lifecycle_phase;
+use terminal_accounting::finish_projected_tool;
+use terminal_accounting::notify_tool_finish_if_unclaimed;
 
 pub struct ToolRegistry {
     tools: HashMap<ToolName, RegisteredTool>,
@@ -913,182 +861,5 @@ impl ToolRegistry {
                 }
             }
         }
-    }
-}
-
-async fn finish_projected_tool(
-    invocation: &ToolInvocation,
-    dispatch_state: &ToolDispatchState,
-    outcome: ToolCallOutcome,
-) -> bool {
-    // Required commits have settled. Claim completion before an observer
-    // can yield to cancellation; only the winner notifies and records timing.
-    if !dispatch_state.try_complete() {
-        return false;
-    }
-    let phase_started = Instant::now();
-    notify_tool_finish(invocation, outcome).await;
-    record_lifecycle_phase(invocation, LifecyclePhase::NotifyFinish, phase_started);
-    true
-}
-
-async fn notify_tool_finish_if_unclaimed(
-    invocation: &ToolInvocation,
-    dispatch_state: &ToolDispatchState,
-    error: &FunctionCallError,
-    outcome: ToolCallOutcome,
-) -> Result<bool, FunctionCallError> {
-    if let Err(accounting) =
-        crate::tools::lifecycle::notify_required_tool_finish(invocation, outcome).await
-    {
-        if dispatch_state.try_accounting_unconfirmed() {
-            let error = FunctionCallError::RespondToModel(format!("{error}\n\n{accounting}"));
-            notify_tool_finish(
-                invocation,
-                ToolCallOutcome::Failed {
-                    handler_executed: dispatch_state.handler_started(),
-                },
-            )
-            .await;
-            return Err(error);
-        }
-        return Ok(false);
-    }
-    // Claim terminal ownership before an observer can yield to cancellation.
-    if !dispatch_state.try_complete() {
-        return Ok(false);
-    }
-    notify_tool_finish(invocation, outcome).await;
-    Ok(true)
-}
-
-async fn handle_any_tool(
-    tool: &dyn CoreToolRuntime,
-    invocation: ToolInvocation,
-    dispatch_state: &ToolDispatchState,
-    attempt: &crate::tools::operation_history::OperationAttempt,
-) -> Result<AnyToolResult, FunctionCallError> {
-    if !tool.prepares_during_workspace_baseline() {
-        crate::tools::parallel::wait_for_workspace_baseline().await;
-    }
-    if !dispatch_state.try_start_handler(attempt) {
-        // The dispatch gate is shared with cancellation. If cancellation won
-        // before handler entry, this search could not have reached spawn.
-        if !dispatch_state.handler_started()
-            && tool.semantic_tool_name() == ToolName::plain("file_search")
-        {
-            return Err(crate::tools::handlers::file_search_cancelled_before_launch(
-                &invocation,
-                /*handler_entered*/ false,
-            ));
-        }
-        return Err(FunctionCallError::RespondToModel(
-            "tool cancelled before handler entry".into(),
-        ));
-    }
-    let tool_execution_timing_guard =
-        matches!(tool.tool_execution_timing(), ToolExecutionTiming::Handler).then(|| {
-            invocation
-                .step_context
-                .turn
-                .turn_timing_state
-                .begin_tool_execution()
-        });
-    invocation
-        .step_context
-        .turn
-        .turn_timing_state
-        .record_tool_handler_entry(invocation.tool_name.name.as_str());
-    mark_tool_handler_entry();
-    // Keep the reservation through the first poll: constructing an async
-    // handler future alone does not start its body.
-    let observer = invocation
-        .step_context
-        .turn
-        .turn_timing_state
-        .structural_observer(&invocation.call_id);
-    let mut handler = Box::pin(observer.scope(tool.handle(invocation.clone())));
-    let first_poll = std::future::poll_fn(|cx| {
-        let result = std::future::Future::poll(handler.as_mut(), cx);
-        crate::elicitation::settle_pending_dispatch();
-        std::task::Poll::Ready(result)
-    }).await;
-    let output = match first_poll {
-        std::task::Poll::Ready(output) => output,
-        std::task::Poll::Pending => handler.await,
-    };
-    mark_tool_handler_exit();
-    drop(tool_execution_timing_guard);
-    // Early argument failures must also settle capture before post-tool hooks.
-    crate::tools::parallel::wait_for_workspace_baseline().await;
-    Ok(AnyToolResult::new(invocation.call_id, invocation.payload, output?))
-}
-
-pub(crate) fn authorized_tool_invocation_sha256(
-    turn: &TurnContext,
-    payload: &ToolPayload,
-    parsed_function_arguments: Option<&ParsedFunctionArguments>,
-) -> Option<String> {
-    let invocation_hash = canonical_tool_invocation_sha256(payload, parsed_function_arguments)?;
-    serde_json::to_vec(&(
-        invocation_hash,
-        turn.cwd(),
-        turn.permission_profile(),
-        turn.approval_policy.get(),
-    ))
-    .ok()
-    .map(|bytes| crate::tool_history::sha256(&bytes))
-}
-
-pub(crate) fn canonical_tool_invocation_sha256(
-    payload: &ToolPayload,
-    parsed_function_arguments: Option<&ParsedFunctionArguments>,
-) -> Option<String> {
-    let value = canonical_tool_invocation_value(payload, parsed_function_arguments)?;
-    Some(crate::tool_history::sha256(&serde_json::to_vec(&value).ok()?))
-}
-
-pub(crate) fn canonical_tool_invocation_value(
-    payload: &ToolPayload,
-    parsed_function_arguments: Option<&ParsedFunctionArguments>,
-) -> Option<Value> {
-    let value = match payload {
-        ToolPayload::Function { arguments } => {
-            let parsed = match parsed_function_arguments {
-                Some(parsed) => parsed.value().ok().map(canonicalize_json),
-                None => serde_json::from_str::<Value>(arguments)
-                    .ok().map(|value| canonicalize_json(&value)),
-            };
-            match parsed {
-                Some(value) => serde_json::json!({"kind": "function", "arguments": value}),
-                None => serde_json::json!({"kind": "function_unparsed", "arguments": arguments}),
-            }
-        },
-        ToolPayload::ToolSearch { arguments } => serde_json::json!({
-            "kind": "tool_search",
-            "arguments": canonicalize_json(&serde_json::to_value(arguments).ok()?),
-        }),
-        ToolPayload::Custom { input } => serde_json::json!({
-            "kind": "custom",
-            // Freeform grammars own their text semantics. JSON-shaped text is
-            // not permission to equate distinct raw invocations for replay or
-            // failure resolution.
-            "input": input,
-        }),
-    };
-    Some(canonicalize_json(&value))
-}
-
-/// Names a regex match the validator could not finish. The vendor reports it
-/// as its whole result when the outcomes it tried disagree or exceed its
-/// search bound, so the value is neither accepted nor proved invalid.
-pub(crate) fn validator_indeterminate_reason(
-    error: &jsonschema::ValidationError<'_>,
-) -> Option<&'static str> {
-    use jsonschema::error::ValidationErrorKind;
-    match error.kind() {
-        ValidationErrorKind::BacktrackLimitExceeded { .. } => Some("backtrack_limit"),
-        ValidationErrorKind::RegexEngineFailure { .. } => Some("regex_engine_failure"),
-        _ => None,
     }
 }

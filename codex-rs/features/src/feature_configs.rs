@@ -63,4 +63,17 @@ fn integer_schema(minimum: i64, maximum: Option<i64>) -> Schema {
     })
 }
 
+/// Minimum supported per-session thread cap for multi-agent v2.
+pub const MULTI_AGENT_V2_MIN_CONCURRENT_THREADS_PER_SESSION: usize = 1;
 
+/// Default per-session thread cap for multi-agent v2, including the root agent.
+pub const MULTI_AGENT_V2_DEFAULT_MAX_CONCURRENT_THREADS_PER_SESSION: usize = 5;
+
+/// Minimum supported wait timeout for multi-agent tools.
+pub const MULTI_AGENT_MIN_WAIT_TIMEOUT_MS: i64 = 60_000;
+
+/// Maximum supported wait timeout for multi-agent tools.
+pub const MULTI_AGENT_MAX_WAIT_TIMEOUT_MS: i64 = 60 * 60 * 1000;
+
+/// Default wait timeout for multi-agent tools.
+pub const MULTI_AGENT_DEFAULT_WAIT_TIMEOUT_MS: i64 = MULTI_AGENT_MIN_WAIT_TIMEOUT_MS;

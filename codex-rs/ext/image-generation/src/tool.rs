@@ -1,19 +1,19 @@
+//! Running one image request from admission to published completion.
+
+mod failure;
+mod output;
 mod request;
+mod saved_image;
+mod validation;
 
 use std::future::Future;
 use std::future::poll_fn;
-use std::io;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::Poll;
 use std::time::Duration;
 
-use base64::Engine;
-use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use codex_conversation::context::extension_image_generation_output_hint;
-use codex_tool_artifacts::image_generation_artifact_path;
-use codex_exec_server::CreateDirectoryOptions;
-use codex_exec_server::ExecutorFileSystem;
 use codex_exec_server::LOCAL_FS;
 use codex_extension_api::ConversationHistoryRequirement;
 use codex_extension_api::FunctionCallError;
@@ -28,19 +28,8 @@ use codex_extension_items::ExtensionItem;
 use codex_extension_items::image_generation::ImageGenerationItem;
 use codex_extension_items::image_generation::ImageGenerationStatus;
 use codex_extension_items::image_generation::ImageGenerationUsage;
-use codex_protocol::models::DEFAULT_IMAGE_DETAIL;
-use codex_protocol::models::FunctionCallOutputBody;
-use codex_protocol::models::FunctionCallOutputContentItem;
-use codex_protocol::models::FunctionCallOutputPayload;
-use codex_protocol::models::ResponseInputItem;
 use codex_tools::ToolExposure;
 use codex_utils_absolute_path::AbsolutePathBuf;
-use codex_utils_image::MAX_PROMPT_IMAGE_SOURCE_BYTES;
-use codex_utils_image::PromptImageMode;
-use codex_utils_image::load_for_prompt_bytes;
-use codex_utils_path_uri::PathUri;
-use serde_json::Map;
-use serde_json::Value;
 
 use self::request::ImageRequest;
 use self::request::image_history_requirement;
@@ -50,13 +39,21 @@ use self::request::request_for_call_args;
 use crate::IMAGE_GEN_NAMESPACE;
 use crate::IMAGEGEN_TOOL_NAME;
 use crate::backend::CodexImagesBackend;
+use failure::ImageFailure;
+use output::GeneratedImageOutput;
+use output::generated_image_url;
+use saved_image::IMAGE_SAVE_TIMEOUT;
+use saved_image::persist_generated_image;
+use validation::validate_generated_image;
+
+// Child modules log under this module's path, so existing log filters keep matching.
+const LOG_TARGET: &str = module_path!();
 
 const IMAGE_MODEL: &str = "gpt-image-2";
 const REFERENCE_PREPARATION_TIMEOUT: Duration = Duration::from_secs(60);
 const IMAGE_EVENT_TIMEOUT: Duration = Duration::from_secs(15);
 const IMAGE_OPERATION_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 const IMAGE_VALIDATION_TIMEOUT: Duration = Duration::from_secs(30);
-const IMAGE_SAVE_TIMEOUT: Duration = Duration::from_secs(30);
 const DROPPED_IMAGE_COMPLETION_GRACE: Duration = Duration::from_secs(
     IMAGE_VALIDATION_TIMEOUT.as_secs() + IMAGE_SAVE_TIMEOUT.as_secs()
         + IMAGE_EVENT_TIMEOUT.as_secs() + 1,
@@ -494,164 +491,6 @@ async fn complete_image_generation(
     }))
 }
 
-/// Validate provider bytes even when persistence is disabled or fails.
-fn validate_generated_image(
-    mut result: String,
-    retain_save_bytes: bool,
-) -> Result<(String, Vec<u8>), (ImageFailure, String)> {
-    // Most provider results are already trimmed. Keep their original allocation.
-    result.truncate(result.trim_end().len());
-    let leading = result.len() - result.trim_start().len();
-    if leading != 0 {
-        drop(result.drain(..leading));
-    }
-    if result.len() > MAX_PROMPT_IMAGE_SOURCE_BYTES.div_ceil(3) * 4 {
-        return Err((
-            ImageFailure::IMAGE_TOO_LARGE,
-            ImageFailure::IMAGE_TOO_LARGE.message.to_string(),
-        ));
-    }
-    let bytes = BASE64_STANDARD.decode(&result).map_err(|error| {
-        (
-            ImageFailure::INVALID_BASE64,
-            format!("generated image contains invalid base64: {error}"),
-        )
-    })?;
-    if bytes.len() > MAX_PROMPT_IMAGE_SOURCE_BYTES {
-        return Err((
-            ImageFailure::IMAGE_TOO_LARGE,
-            ImageFailure::IMAGE_TOO_LARGE.message.to_string(),
-        ));
-    }
-    if !bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
-        return Err((
-            ImageFailure::NOT_PNG,
-            ImageFailure::NOT_PNG.message.to_string(),
-        ));
-    }
-    let image = load_for_prompt_bytes(
-        std::path::Path::new("generated.png"),
-        bytes,
-        PromptImageMode::Original,
-    )
-    .map_err(|error| {
-        (
-            ImageFailure::INVALID_PNG,
-            format!("generated image is not a valid PNG: {error}"),
-        )
-    })?;
-    let bytes = if retain_save_bytes { image.bytes.to_vec() } else { Vec::new() };
-    Ok((result, bytes))
-}
-
-/// Only fixed, bounded diagnostics cross into persisted/client-visible events.
-#[derive(Clone, Copy)]
-struct ImageFailure {
-    code: &'static str,
-    message: &'static str,
-    provider_completion_unknown: bool,
-}
-
-// Keep the persisted uncertainty flag and both client/model notices in sync.
-macro_rules! uncertain_provider_failure {
-    ($code:literal, $reason:literal) => {
-        uncertain_provider_failure!($code, $reason, "No replacement request was submitted automatically.")
-    };
-    ($code:literal, $reason:literal, $recovery:literal) => {
-        ImageFailure::new(
-            $code,
-            concat!($reason, "; provider completion is unknown if the request was dispatched. ", $recovery),
-            true,
-        )
-    };
-}
-
-impl ImageFailure {
-    const fn new(
-        code: &'static str,
-        message: &'static str,
-        provider_completion_unknown: bool,
-    ) -> Self {
-        Self {
-            code,
-            message,
-            provider_completion_unknown,
-        }
-    }
-
-    const CANCELLED_BEFORE_REQUEST: Self = Self::new(
-        "cancelled_before_provider",
-        "Image generation cancelled before starting the provider request.",
-        false,
-    );
-    const START_TIMEOUT: Self = Self::new(
-        "start_publication_timeout",
-        "Image start publication timed out; no provider request was sent.",
-        false,
-    );
-    const WAIT_CANCELLED: Self = uncertain_provider_failure!(
-        "provider_wait_cancelled",
-        "Image generation stopped waiting locally"
-    );
-    const PROVIDER_TIMEOUT: Self = uncertain_provider_failure!(
-        "provider_timeout",
-        "Image generation timed out after 15 minutes"
-    );
-    // Transport and body failures do not prove the provider stopped.
-    const PROVIDER_ERROR: Self = uncertain_provider_failure!(
-        "provider_error",
-        "The image provider operation failed locally",
-        "Do not regenerate automatically."
-    );
-    const NO_IMAGE_DATA: Self = Self::new(
-        "empty_provider_result",
-        "Image generation returned no image data.",
-        false,
-    );
-    const IMAGE_TOO_LARGE: Self = Self::new(
-        "provider_image_too_large",
-        "Generated image exceeds the image byte limit.",
-        false,
-    );
-    const INVALID_BASE64: Self = Self::new(
-        "invalid_provider_base64",
-        "Generated image contains invalid base64.",
-        false,
-    );
-    const NOT_PNG: Self = Self::new(
-        "provider_image_not_png",
-        "Generated image is not a PNG image.",
-        false,
-    );
-    const INVALID_PNG: Self = Self::new(
-        "invalid_provider_png",
-        "Generated image is not a valid PNG.",
-        false,
-    );
-    const VALIDATION_ERROR: Self = Self::new(
-        "image_validation_error",
-        "Local image validation could not finish.",
-        false,
-    );
-    const VALIDATION_TIMEOUT: Self = Self::new(
-        "image_validation_timeout",
-        "The provider returned an image, but local validation did not settle after 30 seconds.",
-        false,
-    );
-
-    fn model_error(self) -> FunctionCallError {
-        FunctionCallError::RespondToModel(self.message.to_string())
-    }
-
-    fn event_error(self) -> Value {
-        serde_json::json!({
-            "code": self.code,
-            "message": self.message,
-            "providerCompletionUnknown": self.provider_completion_unknown,
-        })
-    }
-}
-
 async fn emit_failed_result(
     call_id: &str,
     emitter: &dyn TurnItemEmitter,
@@ -669,130 +508,4 @@ async fn emit_failed_result(
         provider_usage,
     };
     let _ = publish_image_completion(emitter, item).await;
-}
-
-async fn persist_generated_image(
-    fs: &dyn ExecutorFileSystem,
-    save_root: Option<&AbsolutePathBuf>,
-    thread_id: &str,
-    call_id: &str,
-    bytes: Vec<u8>,
-) -> (Option<AbsolutePathBuf>, &'static str) {
-    match save_root {
-        Some(save_root) => {
-            match bounded_image_phase(
-                ImagePhase::Save,
-                IMAGE_SAVE_TIMEOUT,
-                save_image_generation_result(fs, save_root, thread_id, call_id, bytes),
-            )
-            .await
-            {
-                Ok(Ok(path)) => (
-                    Some(path),
-                    "The generated image was saved on the local filesystem. If the saved path is not readable, use conversation-image selection for subsequent edits.",
-                ),
-                Ok(Err(error)) => {
-                    let output_path = image_generation_artifact_path(save_root, thread_id, call_id);
-                    let output_dir = output_path.parent().unwrap_or_else(|| save_root.clone());
-                    tracing::warn!(
-                        call_id = %call_id,
-                        output_dir = %output_dir.display(),
-                        "failed to save generated image: {error}"
-                    );
-                    (
-                        None,
-                        "The image was generated successfully, but saving it on the Codex host failed. The returned image remains available; use conversation-image selection to edit it without regenerating it.",
-                    )
-                }
-                Err(_) => {
-                    tracing::warn!(%call_id, "generated image save did not settle before its deadline");
-                    (
-                        None,
-                        "The image was generated, but the host save did not settle; no saved path was confirmed. The returned image remains available.",
-                    )
-                }
-            }
-        }
-        None => (
-            None,
-            "The image was generated successfully. Local saving is not configured; the returned image remains available through conversation-image selection.",
-        ),
-    }
-}
-
-async fn save_image_generation_result(
-    fs: &dyn ExecutorFileSystem,
-    save_root: &AbsolutePathBuf,
-    session_id: &str,
-    call_id: &str,
-    bytes: Vec<u8>,
-) -> io::Result<AbsolutePathBuf> {
-    let path = image_generation_artifact_path(save_root, session_id, call_id);
-    if let Some(parent) = path.parent() {
-        fs.create_directory(
-            &PathUri::from_abs_path(&parent),
-            CreateDirectoryOptions { recursive: true },
-            /*sandbox*/ None,
-        )
-        .await?;
-    }
-    fs.write_file(&PathUri::from_abs_path(&path), bytes, /*sandbox*/ None)
-        .await?;
-    Ok(path)
-}
-
-fn generated_image_url(result: &str) -> String {
-    format!("data:image/png;base64,{result}")
-}
-
-struct GeneratedImageOutput {
-    result: Arc<String>,
-    output_hint: Option<String>,
-}
-
-impl ToolOutput for GeneratedImageOutput {
-    /// Avoids copying image bytes into tool-call telemetry.
-    fn log_preview(&self) -> String {
-        "[generated image]".to_string()
-    }
-
-    /// Reports a completed images request as successful tool execution.
-    fn success_for_logging(&self) -> bool {
-        true
-    }
-
-    /// Returns the object consumed by the code-mode `generatedImage()` helper.
-    fn code_mode_result(&self, _payload: &ToolPayload) -> Value {
-        let mut result = Map::from_iter([(
-            "image_url".to_string(),
-            Value::String(generated_image_url(&self.result)),
-        )]);
-        if let Some(output_hint) = &self.output_hint {
-            result.insert(
-                "output_hint".to_string(),
-                Value::String(output_hint.clone()),
-            );
-        }
-        Value::Object(result)
-    }
-
-    /// Returns generated bytes and persisted-artifact context for model follow-up.
-    fn to_response_item(&self, call_id: &str, _payload: &ToolPayload) -> ResponseInputItem {
-        let mut content = vec![FunctionCallOutputContentItem::InputImage {
-            image_url: generated_image_url(&self.result),
-            detail: Some(DEFAULT_IMAGE_DETAIL),
-        }];
-        if let Some(output_hint) = &self.output_hint {
-            content.push(FunctionCallOutputContentItem::InputText {
-                text: output_hint.clone(),
-            });
-        }
-        ResponseInputItem::FunctionCallOutput {
-            call_id: call_id.to_string(),
-            output: FunctionCallOutputPayload {
-                body: FunctionCallOutputBody::ContentItems(content),
-                success: Some(true),
-            },
-        }
-    }
 }

@@ -1,16 +1,17 @@
-mod command;
-mod remote_diff;
+//! Collecting Git identity metadata (HEAD, branch, origin and the repository's common and worktree directories) for a checkout.
 
-use std::collections::BTreeMap;
+mod command;
+mod default_branch;
+mod remote_diff;
+mod remote_url;
+mod remotes;
+mod repository_root;
+mod trust_root;
+
 use std::ffi::OsString;
 use std::path::Path;
 use std::path::PathBuf;
 
-use codex_file_system::ExecutorFileSystem;
-use codex_file_system::FindUpErrorPolicy;
-use codex_file_system::find_nearest_native_ancestor_with_markers;
-use codex_utils_absolute_path::AbsolutePathBuf;
-use codex_utils_path_uri::PathUri;
 use tokio::time::Duration as TokioDuration;
 use tokio::time::timeout;
 
@@ -20,49 +21,15 @@ use command::run_git_command_with_timeout;
 pub use codex_protocol::protocol::GitInfo;
 pub use remote_diff::GitDiffToRemote;
 pub use remote_diff::git_diff_to_remote_result;
-
-/// Return `true` if the project folder specified by the `Config` is inside a
-/// Git repository.
-///
-/// The check walks up the directory hierarchy looking for a `.git` file or
-/// directory (note `.git` can be a file that contains a `gitdir` entry). This
-/// approach does **not** require the `git` binary or the `git2` crate and is
-/// therefore fairly lightweight.
-///
-/// Linked worktrees are detected through their `.git` file and return the
-/// checkout root, not the main repository's root.
-pub fn get_git_repo_root(base_dir: &Path) -> Option<PathBuf> {
-    let base = if base_dir.is_dir() {
-        base_dir
-    } else {
-        base_dir.parent()?
-    };
-    find_ancestor_git_entry(base)
-}
-
-/// Return the repository root for `cwd` using the provided filesystem.
-///
-/// This mirrors [`get_git_repo_root`] for local paths, but works when `cwd`
-/// only exists inside a selected remote environment.
-pub async fn get_git_repo_root_with_fs(
-    fs: &dyn ExecutorFileSystem,
-    cwd: &AbsolutePathBuf,
-) -> Option<AbsolutePathBuf> {
-    let cwd_uri = PathUri::from_abs_path(cwd);
-    let base = match fs.get_metadata(&cwd_uri, /*sandbox*/ None).await {
-        Ok(metadata) if metadata.is_directory => cwd.clone(),
-        _ => cwd.parent()?,
-    };
-    find_nearest_native_ancestor_with_markers(
-        fs,
-        &base,
-        vec![".git".to_string()],
-        FindUpErrorPolicy::Ignore,
-        /*sandbox*/ None,
-    )
-    .await
-    .ok()?
-}
+pub use remote_url::canonicalize_git_remote_url;
+pub use remotes::get_git_remote_urls_assume_git_repo;
+pub use remotes::get_git_remote_urls_result;
+pub use repository_root::get_git_repo_root;
+pub use repository_root::get_git_repo_root_with_fs;
+pub use trust_root::resolve_root_git_project_for_trust;
+pub use trust_root::resolve_root_git_project_for_trust_from_checkout;
+use default_branch::get_default_branch;
+use remotes::get_git_remotes;
 
 /// Timeout for git commands to prevent freezing on large repositories
 const GIT_COMMAND_TIMEOUT: TokioDuration = TokioDuration::from_secs(5);
@@ -240,30 +207,6 @@ async fn unborn_branch_name(cwd: &Path, parse: fn(&str) -> &str) -> Option<Strin
         .then(|| branch.to_owned())
 }
 
-/// Collect fetch remotes in a multi-root-friendly format: {"origin": "https://..."},
-/// without checking whether `cwd` is in a git repo.
-pub async fn get_git_remote_urls_assume_git_repo(cwd: &Path) -> Option<BTreeMap<String, String>> {
-    get_git_remote_urls_result(cwd).await.ok().flatten()
-}
-
-/// Distinguishes a successful empty remote list from an unavailable observation.
-pub async fn get_git_remote_urls_result(
-    cwd: &Path,
-) -> std::io::Result<Option<BTreeMap<String, String>>> {
-    let output = run_git_command_with_timeout(&["remote", "-v"], cwd)
-        .await
-        .ok_or_else(|| std::io::Error::other("Git remote query failed or timed out"))?;
-    if !output.status.success() {
-        return Err(std::io::Error::other("Git remote query failed"));
-    }
-    let stdout = String::from_utf8(output.stdout).map_err(std::io::Error::other)?;
-    let remotes = parse_git_remote_urls(stdout.as_str());
-    if remotes.is_none() && !stdout.trim().is_empty() {
-        return Err(std::io::Error::other("invalid Git remote list"));
-    }
-    Ok(remotes)
-}
-
 /// Distinguishes an unborn HEAD from command, decoding, and timeout failures.
 pub async fn get_head_commit_hash_result(cwd: &Path) -> std::io::Result<Option<GitSha>> {
     let output = run_git_command_with_timeout(&["rev-parse", "--verify", "--quiet", "HEAD"], cwd)
@@ -287,222 +230,11 @@ pub async fn get_head_commit_hash_result(cwd: &Path) -> std::io::Result<Option<G
     Ok(Some(GitSha::new(hash)))
 }
 
-pub fn canonicalize_git_remote_url(url: &str) -> Option<String> {
-    let url = url.trim().trim_end_matches('/');
-    if url.is_empty() {
-        return None;
-    }
-
-    if let Some((scheme, rest)) = url.split_once("://") {
-        return canonicalize_git_url_like_remote(scheme, rest);
-    }
-
-    if let Some((host_part, path)) = parse_scp_like_remote(url) {
-        return canonicalize_git_remote_host_path(host_part, path, /*default_port*/ None);
-    }
-
-    let (host_part, path) = url.split_once('/')?;
-    canonicalize_git_remote_host_path(host_part, path, /*default_port*/ None)
-}
-
-fn canonicalize_git_url_like_remote(scheme: &str, rest: &str) -> Option<String> {
-    let default_port = match scheme {
-        "git" => Some("9418"),
-        "http" => Some("80"),
-        "https" => Some("443"),
-        "ssh" => Some("22"),
-        _ => return None,
-    };
-
-    let rest = rest
-        .find(['?', '#'])
-        .map_or(rest, |suffix_index| &rest[..suffix_index]);
-    let (host_part, path) = rest.split_once('/')?;
-    canonicalize_git_remote_host_path(host_part, path, default_port)
-}
-
-fn parse_scp_like_remote(remote: &str) -> Option<(&str, &str)> {
-    let head = remote.split('/').next()?;
-    let host = head.rsplit_once('@').map_or(head, |(_, host)| host);
-    let separator = if let Some(bracketed) = host.strip_prefix('[') {
-        let closing = bracketed.find(']')? + 1;
-        if host.as_bytes().get(closing + 1) != Some(&b':') {
-            return None;
-        }
-        head.len() - host.len() + closing + 1
-    } else {
-        head.find(':')?
-    };
-    let (host_part, path) = (&remote[..separator], &remote[separator + 1..]);
-    (!host_part.is_empty() && !path.is_empty()).then_some((host_part, path))
-}
-
-fn canonicalize_git_remote_host_path(
-    host_part: &str,
-    path: &str,
-    default_port: Option<&str>,
-) -> Option<String> {
-    let host = normalize_remote_host(
-        host_part
-            .rsplit_once('@')
-            .map_or(host_part, |(_, host)| host)
-            .trim()
-            .trim_end_matches('/'),
-        default_port,
-    );
-    if host.is_empty() {
-        return None;
-    }
-
-    let path = trim_git_suffix(path.trim().trim_matches('/'));
-    let components = path
-        .split('/')
-        .filter(|component| !component.is_empty())
-        .collect::<Vec<_>>();
-    let [owner, repo, ..] = components.as_slice() else {
-        return None;
-    };
-    if matches!((*owner, *repo), ("." | "..", _) | (_, "." | "..")) {
-        return None;
-    }
-    let path = components.join("/");
-
-    if host == "github.com" {
-        Some(format!("{host}/{}", path.to_ascii_lowercase()))
-    } else {
-        Some(format!("{host}/{path}"))
-    }
-}
-
-fn normalize_remote_host(host: &str, default_port: Option<&str>) -> String {
-    let host = host.to_ascii_lowercase();
-    if let Some(default_port) = default_port
-        && let Some((host_without_port, port)) = host.rsplit_once(':')
-        && port == default_port
-    {
-        return host_without_port.to_string();
-    }
-    host
-}
-
-fn trim_git_suffix(value: &str) -> &str {
-    value.strip_suffix(".git").unwrap_or(value)
-}
-
 pub async fn get_has_changes(cwd: &Path) -> Option<bool> {
     timeout(GIT_COMMAND_TIMEOUT, crate::status::has_changes(cwd.to_path_buf()))
         .await
         .ok()?
         .ok()
-}
-
-fn parse_git_remote_urls(stdout: &str) -> Option<BTreeMap<String, String>> {
-    let mut remotes = BTreeMap::new();
-    for line in stdout.lines() {
-        let line = if let Some((prefix, annotation)) = line.rsplit_once(") [")
-            && annotation.ends_with(']')
-        {
-            // Keep the direction's closing parenthesis for ordinary parsing.
-            &line[..prefix.len() + 1]
-        } else {
-            line
-        };
-        let Some(fetch_line) = line.strip_suffix(" (fetch)") else {
-            continue;
-        };
-
-        let Some((name, url_part)) = fetch_line
-            .split_once('\t')
-            .or_else(|| fetch_line.split_once(' '))
-        else {
-            continue;
-        };
-
-        let url = url_part.trim_start();
-        if !url.is_empty() {
-            remotes.insert(name.to_string(), url.to_string());
-        }
-    }
-
-    if remotes.is_empty() {
-        None
-    } else {
-        Some(remotes)
-    }
-}
-
-async fn get_git_remotes(cwd: &Path) -> Option<Vec<String>> {
-    let output = run_git_command_with_timeout(&["remote"], cwd).await?;
-    if !output.status.success() {
-        return None;
-    }
-    let mut remotes: Vec<String> = String::from_utf8(output.stdout)
-        .ok()?
-        .lines()
-        .map(str::to_string)
-        .collect();
-    if let Some(pos) = remotes.iter().position(|r| r == "origin") {
-        let origin = remotes.remove(pos);
-        remotes.insert(0, origin);
-    }
-    Some(remotes)
-}
-
-/// Attempt to determine the repository's default branch name.
-///
-/// Preference order:
-/// 1) The symbolic ref at `refs/remotes/<remote>/HEAD` for the first remote (origin prioritized)
-/// 2) Local fallback to existing `main` or `master` if present
-async fn get_default_branch(cwd: &Path, remotes: &[String]) -> Option<String> {
-    // Prefer the first remote (with origin prioritized)
-    for remote in remotes {
-        // Try symbolic-ref, which returns something like: refs/remotes/origin/main
-        if let Some(symref_output) = run_git_command_with_timeout(
-            &[
-                "symbolic-ref",
-                "--quiet",
-                &format!("refs/remotes/{remote}/HEAD"),
-            ],
-            cwd,
-        )
-        .await
-            && symref_output.status.success()
-            && let Ok(sym) = String::from_utf8(symref_output.stdout)
-        {
-            let trimmed = sym.trim();
-            if let Some(name) = trimmed.strip_prefix(&format!("refs/remotes/{remote}/"))
-                && !name.is_empty()
-                && name != "HEAD"
-            {
-                return Some(name.to_string());
-            }
-        }
-    }
-
-    // No remote-derived default; try common local defaults if they exist
-    get_default_branch_local(cwd).await
-}
-
-/// Attempt to determine the repository's default branch name from local branches.
-async fn get_default_branch_local(cwd: &Path) -> Option<String> {
-    for candidate in ["main", "master"] {
-        if let Some(verify) = run_git_command_with_timeout(
-            &[
-                "rev-parse",
-                "--verify",
-                "--quiet",
-                &format!("refs/heads/{candidate}"),
-            ],
-            cwd,
-        )
-        .await
-            && verify.status.success()
-        {
-            return Some(candidate.to_string());
-        }
-    }
-
-    None
 }
 
 fn os_string_from_git_bytes(bytes: &[u8]) -> Option<OsString> {
@@ -515,106 +247,4 @@ fn os_string_from_git_bytes(bytes: &[u8]) -> Option<OsString> {
     {
         str::from_utf8(bytes).ok().map(OsString::from)
     }
-}
-
-/// Resolve the path that should be used for trust checks. Similar to
-/// `[get_git_repo_root]`, but resolves to the root of the main
-/// repository. Handles worktrees via filesystem inspection without invoking
-/// the `git` executable.
-pub async fn resolve_root_git_project_for_trust(
-    fs: &dyn ExecutorFileSystem,
-    cwd: &AbsolutePathBuf,
-) -> Option<AbsolutePathBuf> {
-    let repo_root = get_git_repo_root_with_fs(fs, cwd).await?;
-    resolve_root_git_project_for_trust_from_checkout(fs, &repo_root).await
-}
-
-/// Resolve trust identity for a checkout root already discovered by the caller.
-/// This performs the same linked-worktree interpretation without walking cwd again.
-pub async fn resolve_root_git_project_for_trust_from_checkout(
-    fs: &dyn ExecutorFileSystem,
-    repo_root: &AbsolutePathBuf,
-) -> Option<AbsolutePathBuf> {
-    let dot_git = repo_root.join(".git");
-    let dot_git_uri = PathUri::from_abs_path(&dot_git);
-    if fs
-        .get_metadata(&dot_git_uri, /*sandbox*/ None)
-        .await
-        .ok()?
-        .is_directory
-    {
-        return Some(repo_root.clone());
-    }
-
-    let git_dir_s = fs
-        .read_file_text(&dot_git_uri, /*sandbox*/ None)
-        .await
-        .ok()?;
-    let git_dir_rel = git_dir_s.trim().strip_prefix("gitdir:")?.trim();
-    if git_dir_rel.is_empty() {
-        return None;
-    }
-
-    // Resolve pointer text using the selected target's native convention.
-    let git_dir_uri = PathUri::from_abs_path(repo_root).join(git_dir_rel).ok()?;
-    let worktrees_dir = git_dir_uri.parent()?;
-    if worktrees_dir.encoded_path().trim_end_matches('/').rsplit('/').next() != Some("worktrees") {
-        return None;
-    }
-
-    let common_uri = worktrees_dir.parent()?;
-    if common_uri.encoded_path().trim_end_matches('/').rsplit('/').next() != Some(".git") {
-        return None;
-    }
-    for directory in [&git_dir_uri, &common_uri] {
-        if !fs.get_metadata(directory, None).await.ok()?.is_directory {
-            return None;
-        }
-    }
-    // The path shape alone is not authority. Authenticate both the worktree
-    // backlink and its common directory on the selected filesystem.
-    let backlink = fs.read_file_text(&git_dir_uri.join("gitdir").ok()?, None).await.ok()?;
-    let backlink = git_dir_uri.join(backlink.trim()).ok()?;
-    if fs.canonicalize(&backlink, None).await.ok()?
-        != fs.canonicalize(&dot_git_uri, None).await.ok()?
-    {
-        return None;
-    }
-    // A symlink to another checkout's .git file has the same marker identity,
-    // but does not make this directory that worktree. Authenticate its parent
-    // separately, while still accepting aliases of the whole checkout.
-    let backlink_root = backlink.parent()?;
-    let checkout_root = PathUri::from_abs_path(repo_root);
-    if fs.canonicalize(&backlink_root, None).await.ok()?
-        != fs.canonicalize(&checkout_root, None).await.ok()?
-    {
-        return None;
-    }
-    let commondir = fs.read_file_text(&git_dir_uri.join("commondir").ok()?, None).await.ok()?;
-    let commondir = git_dir_uri.join(commondir.trim()).ok()?;
-    if fs.canonicalize(&commondir, None).await.ok()?
-        != fs.canonicalize(&common_uri, None).await.ok()?
-    {
-        return None;
-    }
-    common_uri.parent()?.to_abs_path().ok()
-}
-
-fn find_ancestor_git_entry(base_dir: &Path) -> Option<PathBuf> {
-    let mut dir = base_dir.to_path_buf();
-
-    loop {
-        let dot_git = dir.join(".git");
-        if dot_git.exists() {
-            return Some(dir);
-        }
-
-        // Pop one component (go up one directory). `pop` returns false when
-        // we have reached the filesystem root.
-        if !dir.pop() {
-            break;
-        }
-    }
-
-    None
 }

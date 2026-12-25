@@ -1,16 +1,12 @@
+//! Extracting the script of a PowerShell launch.
+
+mod native_executable;
+mod script_wrapping;
+
 use std::collections::HashMap;
-
-use std::ffi::OsStr;
-
-use std::fs;
-
-use std::path::Component;
 
 use std::path::Path;
 use std::path::PathBuf;
-
-use std::path::Prefix;
-
 
 pub use crate::command_safety::PowershellDirectArgvCandidate;
 
@@ -22,89 +18,23 @@ use crate::command_safety::try_parse_powershell_ast_analysis;
 use crate::command_safety::try_parse_powershell_ast_analysis_with_resolution;
 use crate::command_safety::try_parse_powershell_ast_commands;
 use crate::shell_detect::is_pwsh_executable;
-
-/// Prefixed command for powershell shell calls to request UTF-8 console output.
-pub const UTF8_OUTPUT_PREFIX: &str =
-    "try { [Console]::OutputEncoding=[System.Text.Encoding]::UTF8 } catch {}\n";
-
-fn has_powershell_preamble(trimmed: &str) -> bool {
-    // Using/parameter/advanced-script preambles have placement rules. When
-    // comments, attributes or a BOM hide the insertion point, leave the source
-    // intact rather than adding a statement or introducing a new scope.
-    let first_word = trimmed
-        .split(|ch: char| !ch.is_alphanumeric())
-        .next()
-        .unwrap_or_default();
-    trimmed.starts_with(['#', '[', '\u{feff}'])
-        || trimmed.starts_with("<#")
-        || [
-            "using",
-            "param",
-            "dynamicparam",
-            "begin",
-            "process",
-            "end",
-            "clean",
-        ]
-        .iter()
-        .any(|word| first_word.eq_ignore_ascii_case(word))
-}
-
-/// Do not place an executable statement before a position-sensitive script header.
-pub fn script_with_utf8_output(script: &str) -> std::borrow::Cow<'_, str> {
-    let trimmed = script.trim_start();
-    if has_powershell_preamble(trimmed) || trimmed.starts_with(UTF8_OUTPUT_PREFIX) {
-        script.into()
-    } else {
-        format!("{UTF8_OUTPUT_PREFIX}{script}").into()
-    }
-}
-
-pub fn prefix_powershell_script_with_utf8(command: &[String]) -> Vec<String> {
-    let Some(extracted) = extract_powershell_command_details(command) else {
-        return command.to_vec();
-    };
-
-    match script_with_utf8_output(extracted.script) {
-        std::borrow::Cow::Borrowed(_) => command.to_vec(),
-        std::borrow::Cow::Owned(script) => extracted.with_script(command, &script),
-    }
-}
-
-/// Clears a stale native exit code before the command runs.
-pub const NATIVE_EXIT_CODE_PROLOGUE: &str = "$global:LASTEXITCODE = $null\n";
-
-/// Reports the command's own native exit code. A command that failed without
-/// one (not found, cmdlet error) still exits 1, and success still exits 0.
-pub const NATIVE_EXIT_CODE_EPILOGUE: &str = "\n$codexCommandSucceeded = $?; $codexNativeExitCode = $global:LASTEXITCODE\nif (-not $codexCommandSucceeded) { if ($codexNativeExitCode -is [int] -and $codexNativeExitCode -ne 0) { exit $codexNativeExitCode }; exit 1 }";
-
-/// `pwsh -Command` reports every failing native exit code as 1. Keep the code of
-/// the script's last command. A position-sensitive header is left as written.
-pub fn script_with_native_exit_code(script: &str) -> std::borrow::Cow<'_, str> {
-    if has_powershell_preamble(script.trim_start()) {
-        script.into()
-    } else {
-        format!("{NATIVE_EXIT_CODE_PROLOGUE}{script}{NATIVE_EXIT_CODE_EPILOGUE}").into()
-    }
-}
-
-/// A reduced exit code hides codes such as a validation runner's 75 ("busy,
-/// pending"). When the original script is one plain command line ending the
-/// spawned script, keep that command's exit code.
-/// Apply only at launch, after approval and classification saw the original script.
-/// Returns `None` when the script does not qualify or does not end `command`.
-pub fn preserve_powershell_native_exit_code(
-    command: &[String],
-    original_script: &str,
-) -> Option<Vec<String>> {
-    if !is_plain_powershell_command_line(original_script) {
-        return None;
-    }
-    let extracted = extract_powershell_command_details(command)?;
-    let preamble = extracted.script.strip_suffix(original_script)?;
-    let script = format!("{preamble}{}", script_with_native_exit_code(original_script));
-    Some(extracted.with_script(command, &script))
-}
+pub use script_wrapping::NATIVE_EXIT_CODE_EPILOGUE;
+pub use script_wrapping::NATIVE_EXIT_CODE_PROLOGUE;
+pub use script_wrapping::UTF8_OUTPUT_PREFIX;
+pub use script_wrapping::prefix_powershell_script_with_utf8;
+pub use script_wrapping::preserve_powershell_native_exit_code;
+pub use script_wrapping::script_with_native_exit_code;
+pub use script_wrapping::script_with_utf8_output;
+pub(crate) use native_executable::trusted_native_executable;
+pub(crate) use native_executable::trusted_native_executable_matching;
+use native_executable::canonical_exe;
+use native_executable::env_value_ignore_ascii_case;
+use native_executable::native_executable_against_trusted;
+use native_executable::native_executable_against_trusted_with_search;
+use native_executable::resolve_direct_exe;
+use native_executable::same_windows_path;
+use native_executable::uses_legacy_windows_native_arguments;
+use script_wrapping::has_powershell_preamble;
 
 /// One command invocation of bare words and literal single-quoted strings: no
 /// expansion, grouping, operators, redirection, comments or statement breaks,
@@ -246,7 +176,6 @@ pub fn parse_powershell_command_into_plain_commands(
     let extracted = extract_powershell_command_details(command)?;
     try_parse_powershell_ast_commands(extracted.shell, extracted.script)
 }
-
 
 /// Inspect one literal native command, including canonical decimal integers.
 /// This proof is only for resource admission: it must not authorize direct
@@ -420,195 +349,3 @@ fn final_powershell_host_check(
         .is_some()
     })
 }
-
-fn env_value_ignore_ascii_case<'a>(
-    env: &'a HashMap<String, String>,
-    name: &str,
-) -> Option<&'a str> {
-    let mut values = env.iter().filter(|(key, _)| key.eq_ignore_ascii_case(name));
-    let (_, value) = values.next()?;
-    values.next().is_none().then_some(value.as_str())
-}
-
-fn resolve_direct_exe(command_name: &str, path: &str) -> Option<PathBuf> {
-    let command_path = Path::new(command_name);
-    if command_path.is_absolute() {
-        // A rooted local executable already has a stable execution identity. UNC paths are remote
-        // execution and deliberately remain in PowerShell.
-        let is_local_disk = command_path.components().next().is_some_and(|component| {
-            matches!(
-                component,
-                Component::Prefix(prefix)
-                    if matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_))
-            )
-        });
-        return is_local_disk.then(|| canonical_exe(command_path)).flatten();
-    }
-
-    if command_name.is_empty()
-        || command_name.contains(['/', '\\', ':', '*', '?', '[', ']'])
-        || matches!(command_name, "." | "..")
-    {
-        return None;
-    }
-
-    let executable_name = match command_path.extension().and_then(OsStr::to_str) {
-        None => format!("{command_name}.exe"),
-        Some(extension) if extension.eq_ignore_ascii_case("exe") => command_name.to_owned(),
-        Some(_) => return None,
-    };
-
-    for directory in std::env::split_paths(OsStr::new(path)) {
-        // Relative and empty PATH entries depend on cwd and Windows search behavior. Do not claim
-        // equivalence for them; PowerShell still handles the invocation.
-        if directory.as_os_str().is_empty() || !directory.is_absolute() {
-            return None;
-        }
-        let candidate = directory.join(&executable_name);
-        if candidate.is_file() {
-            return canonical_exe(&candidate);
-        }
-    }
-    None
-}
-
-/// Resolve a native utility against this launch's cwd/environment and compare it
-/// with the independently resolved host utility. Never cache this filesystem proof.
-/// Script wrappers and ambiguous search state cannot establish readonly authority.
-pub(crate) fn trusted_native_executable(
-    executable: &str,
-    cwd: &Path,
-    env: &HashMap<String, String>,
-) -> Option<PathBuf> {
-    let trusted = resolve_host_native_executable(executable)?;
-    native_executable_against_trusted(executable, cwd, env, &trusted)
-}
-
-pub(crate) fn trusted_native_executable_matching(
-    executable: &str,
-    cwd: &Path,
-    env: &HashMap<String, String>,
-    accepts_filename: impl FnOnce(&str) -> bool,
-) -> Option<PathBuf> {
-    let trusted = resolve_host_native_executable(executable)?;
-    if !accepts_filename(trusted.file_name()?.to_str()?) {
-        return None;
-    }
-    native_executable_against_trusted(executable, cwd, env, &trusted)
-}
-
-fn resolve_host_native_executable(executable: &str) -> Option<PathBuf> {
-    let filename = Path::new(executable).file_name()?.to_str()?;
-    let host_path = std::env::var("PATH").ok()?;
-    resolve_direct_exe(filename, &host_path)
-}
-
-fn native_executable_against_trusted(
-    executable: &str,
-    cwd: &Path,
-    env: &HashMap<String, String>,
-    trusted: &Path,
-) -> Option<PathBuf> {
-    let (path, pathext) = if Path::new(executable).is_absolute() {
-        (None, None)
-    } else {
-        (
-            env_value_ignore_ascii_case(env, "PATH"),
-            env_value_ignore_ascii_case(env, "PATHEXT"),
-        )
-    };
-    native_executable_against_trusted_with_search(executable, cwd, path, pathext, trusted)
-}
-
-fn native_executable_against_trusted_with_search(
-    executable: &str,
-    cwd: &Path,
-    path: Option<&str>,
-    pathext: Option<&str>,
-    trusted: &Path,
-) -> Option<PathBuf> {
-    let requested = Path::new(executable);
-    let filename = requested.file_name()?.to_str()?;
-    let path = if requested.is_absolute() { "" } else { path? };
-    let resolved = resolve_direct_exe(executable, path)?;
-    if !same_windows_path(trusted, &resolved) || !cwd.is_absolute() {
-        return None;
-    }
-    if !requested.is_absolute() {
-        // Native pipe and PTY launchers have different search details. Reject
-        // cwd/application-directory and script-extension shadows rather than
-        // assuming that PATH-only .exe resolution proves both launchers agree.
-        let stem = requested.file_stem()?.to_str()?;
-        let mut directories = vec![cwd.to_path_buf()];
-        directories.push(std::env::current_exe().ok()?.parent()?.to_path_buf());
-        for directory in directories {
-            let candidate = directory.join(stem).with_extension("exe");
-            if candidate.is_file()
-                && canonical_exe(&candidate)
-                    .is_none_or(|candidate| !same_windows_path(&candidate, trusted))
-            {
-                return None;
-            }
-        }
-        let pathext = pathext?;
-        for directory in std::env::split_paths(OsStr::new(path)) {
-            if directory.as_os_str().is_empty() || !directory.is_absolute() {
-                return None;
-            }
-            let candidate = directory.join(filename);
-            if candidate.is_file() {
-                return canonical_exe(&candidate)
-                    .filter(|candidate| same_windows_path(candidate, trusted));
-            }
-            if requested.extension().is_none() {
-                // Mirror the PTY extension search as well as the pipe launcher's
-                // .exe lookup. A script/custom extension winning either is opaque.
-                for extension in pathext.split(';') {
-                    let extension = extension.strip_prefix('.')?;
-                    if extension.is_empty() || !extension.bytes().all(|ch| ch.is_ascii_alphanumeric()) {
-                        return None;
-                    }
-                    let candidate = candidate.with_extension(extension);
-                    if candidate.is_file() {
-                        return canonical_exe(&candidate)
-                            .filter(|candidate| same_windows_path(candidate, trusted));
-                    }
-                }
-            }
-        }
-        return None;
-    }
-    Some(resolved)
-}
-
-fn canonical_exe(path: &Path) -> Option<PathBuf> {
-    let canonical = fs::canonicalize(path).ok()?;
-    (canonical.is_file()
-        && canonical
-            .extension()
-            .and_then(OsStr::to_str)
-            .is_some_and(|extension| extension.eq_ignore_ascii_case("exe")))
-    .then_some(canonical)
-}
-
-fn same_windows_path(left: &Path, right: &Path) -> bool {
-    // Callers supply canonical paths. Do not fold case (Windows directories can
-    // be case-sensitive) or use a lossy Unicode conversion in an identity proof.
-    left.as_os_str() == right.as_os_str()
-}
-
-fn uses_legacy_windows_native_arguments(path: &Path) -> bool {
-    path.file_name()
-        .and_then(OsStr::to_str)
-        .is_some_and(|name| {
-            matches!(
-                name.to_ascii_lowercase().as_str(),
-                "cmd.exe" | "cscript.exe" | "find.exe" | "sqlcmd.exe" | "wscript.exe"
-            )
-        })
-}
-
-
-
-
-

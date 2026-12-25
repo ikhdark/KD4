@@ -1,70 +1,23 @@
+//! The startup phase state machine, its diagnostics and frozen snapshot.
+
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::time::Instant;
 use std::time::SystemTime;
 use std::time::UNIX_EPOCH;
 
+mod connection_observation;
+mod phase_log;
 mod status;
 pub use status::{ExecutorStatus, PrewarmStatus};
+pub use connection_observation::ReleaseFacts;
+pub use connection_observation::StartupConnectionObservation;
+pub use phase_log::StartupPhaseLog;
 
 const STARTUP_TIMING_SCHEMA_VERSION: u16 = 3;
 const FIRST_TRANSPORT_BOUNDARY: &str = "first_client_transport_attempt_entry";
 
-/// Debug timeline of one startup-path operation: `RUST_LOG=codex_startup_phase=debug`.
-pub struct StartupPhaseLog {
-    scope: &'static str,
-    last: Instant,
-}
-
-impl StartupPhaseLog {
-    pub fn start(scope: &'static str) -> Self {
-        Self {
-            scope,
-            last: Instant::now(),
-        }
-    }
-
-    /// Records the time since the previous mark as `phase`.
-    pub fn mark(&mut self, phase: &'static str) {
-        let now = Instant::now();
-        tracing::debug!(
-            target: "codex_startup_phase",
-            scope = self.scope,
-            phase,
-            elapsed_us = now.duration_since(self.last).as_micros() as u64,
-        );
-        self.last = now;
-    }
-
-    /// Times one branch of a parallel join without moving the sequential mark.
-    pub async fn observe_branch<F: std::future::Future>(
-        &self,
-        branch: &'static str,
-        future: F,
-    ) -> F::Output {
-        let started = tracing::enabled!(target: "codex_startup_phase", tracing::Level::DEBUG)
-            .then(Instant::now);
-        let result = future.await;
-        if let Some(started) = started {
-            tracing::debug!(
-                target: "codex_startup_phase",
-                scope = self.scope,
-                branch,
-                elapsed_us = started.elapsed().as_micros() as u64,
-            );
-        }
-        result
-    }
-}
 const MAX_STARTUP_LIFECYCLE_EVENTS: u32 = 128;
-
-#[derive(Clone, Copy, Debug, serde::Serialize)]
-pub struct ReleaseFacts {
-    pub cause: &'static str,
-    pub age_ms: Option<u64>,
-    pub idle_ms: Option<u64>,
-    pub observed_responses: Option<u64>,
-}
 
 #[derive(Clone, Debug, serde::Serialize)]
 pub struct StartupLifecycleEvent {
@@ -110,48 +63,6 @@ impl StartupLifecycleEvent {
                 json
             },
             "startup transport lifecycle observation"
-        );
-    }
-}
-
-/// Travels with the actual transport, including transfer into the ordinary turn/cache.
-/// Release observes ownership, not a server close or proof the socket was still healthy.
-#[derive(Debug)]
-pub struct StartupConnectionObservation {
-    timing: Arc<StartupTimingState>,
-    connection_id: String,
-    owner_id: String,
-    release_reason: &'static str,
-    release: Option<ReleaseFacts>,
-}
-
-impl StartupConnectionObservation {
-    pub fn connection_id(&self) -> &str {
-        &self.connection_id
-    }
-
-    pub fn claimed(&self) {
-        self.timing.record_lifecycle(
-            "connection_claimed", Some(&self.connection_id), Some(&self.owner_id),
-            Some("adopted_by_ordinary_turn"), None,
-        );
-    }
-
-    pub fn release_with_facts(mut self, reason: &'static str, facts: ReleaseFacts) {
-        self.release = Some(facts);
-        self.release(reason);
-    }
-
-    pub fn release(mut self, reason: &'static str) {
-        self.release_reason = reason;
-    }
-}
-
-impl Drop for StartupConnectionObservation {
-    fn drop(&mut self) {
-        self.timing.record_lifecycle(
-            "connection_released", Some(&self.connection_id), Some(&self.owner_id),
-            Some(self.release_reason), self.release,
         );
     }
 }

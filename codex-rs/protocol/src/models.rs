@@ -1,17 +1,19 @@
-use std::io;
+//! ResponseItem with its item identity and metadata slots.
+
 use std::sync::Arc;
 
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde::Serialize;
-use serde::ser::SerializeMap;
-use serde::ser::Serializer;
 use ts_rs::TS;
 
 use crate::ResponseItemId;
 
+mod allow_prefix_text;
 mod input;
 mod permission_profiles;
+mod provider_projection;
+mod search_tool_call;
 mod tool_output;
 
 pub use input::{
@@ -34,6 +36,10 @@ pub use tool_output::{
     FunctionCallOutputBody, FunctionCallOutputContentItem, FunctionCallOutputPayload,
     function_call_output_content_items_to_text,
 };
+pub use allow_prefix_text::format_allow_prefixes;
+pub use crate::default_instructions::BaseInstructions;
+pub use provider_projection::ProviderItem;
+pub use search_tool_call::SearchToolCallParams;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, JsonSchema, TS)]
 #[serde(rename_all = "snake_case")]
@@ -368,120 +374,6 @@ impl ResponseItem {
         }
     }
 
-    /// Serialize the same provider bytes as a metadata-cleared clone, borrowing the
-    /// model-visible fields. Keep field order and omission rules aligned with
-    /// `ResponseItem` because prepared-history fingerprints include those bytes.
-    pub fn serialize_without_internal_chat_message_metadata_passthrough<S>(
-        &self,
-        serializer: S,
-    ) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        self.serialize_for_provider(serializer, /*include_metadata*/ false)
-    }
-
-    fn serialize_for_provider<S: Serializer>(
-        &self,
-        serializer: S,
-        include_metadata: bool,
-    ) -> Result<S::Ok, S::Error> {
-        let omit_metadata =
-            !include_metadata && self.internal_chat_message_metadata_passthrough().is_some();
-        let omit_content =
-            matches!(self, Self::Reasoning { content, .. } if omit_provider_content(content));
-        if !omit_metadata && !omit_content {
-            return self.serialize(serializer);
-        }
-
-        macro_rules! serialize_item {
-            ($tag:literal, $($field:ident $(if $include:expr)?),* $(,)?) => {{
-                let mut item = serializer.serialize_map(None)?;
-                item.serialize_entry("type", $tag)?;
-                $(
-                    $(if $include)? {
-                        item.serialize_entry(stringify!($field), $field)?;
-                    }
-                )*
-                item.end()
-            }};
-        }
-        // Explicit field patterns make additions to metadata-bearing variants
-        // require updating this normalized representation as well.
-        match self {
-            Self::Message { id, role, content, phase,
-                internal_chat_message_metadata_passthrough: _,
-            } => serialize_item!(
-                "message", id if id.is_some(), role, content, phase if phase.is_some(),
-            ),
-            Self::AgentMessage { id, author, recipient, content,
-                internal_chat_message_metadata_passthrough: _,
-            } => serialize_item!(
-                "agent_message", id if id.is_some(), author, recipient, content,
-            ),
-            Self::Reasoning { id, summary, content, encrypted_content,
-                internal_chat_message_metadata_passthrough,
-            } => serialize_item!(
-                "reasoning", id if id.is_some(), summary,
-                content if !omit_content, encrypted_content,
-                internal_chat_message_metadata_passthrough
-                    if include_metadata && internal_chat_message_metadata_passthrough.is_some(),
-            ),
-            Self::FunctionCall { id, name, namespace, arguments, call_id,
-                internal_chat_message_metadata_passthrough: _,
-            } => serialize_item!(
-                "function_call", id if id.is_some(), name, namespace if namespace.is_some(),
-                arguments, call_id,
-            ),
-            Self::ToolSearchCall { id, call_id, status, execution, arguments,
-                internal_chat_message_metadata_passthrough: _,
-            } => serialize_item!(
-                "tool_search_call", id if id.is_some(), call_id,
-                status if status.is_some(), execution, arguments,
-            ),
-            Self::FunctionCallOutput { id, call_id, output,
-                internal_chat_message_metadata_passthrough: _,
-            } => serialize_item!(
-                "function_call_output", id if id.is_some(), call_id, output,
-            ),
-            Self::CustomToolCall { id, status, call_id, name, namespace, input,
-                internal_chat_message_metadata_passthrough: _,
-            } => serialize_item!(
-                "custom_tool_call", id if id.is_some(), status if status.is_some(),
-                call_id, name, namespace if namespace.is_some(), input,
-            ),
-            Self::CustomToolCallOutput { id, call_id, name, output,
-                internal_chat_message_metadata_passthrough: _,
-            } => serialize_item!(
-                "custom_tool_call_output", id if id.is_some(), call_id,
-                name if name.is_some(), output,
-            ),
-            Self::ToolSearchOutput {
-                id, call_id, status, execution, tools, omitted_result_count,
-                internal_chat_message_metadata_passthrough: _,
-            } => serialize_item!(
-                "tool_search_output", id if id.is_some(), call_id, status,
-                execution, tools, omitted_result_count if omitted_result_count.is_some(),
-            ),
-            Self::ImageGenerationCall { id, status, revised_prompt, result, error,
-                internal_chat_message_metadata_passthrough: _,
-            } => serialize_item!(
-                "image_generation_call", id if id.is_some(), status,
-                revised_prompt if revised_prompt.is_some(), result if result.is_some(),
-                error if error.is_some(),
-            ),
-            Self::Compaction { id, encrypted_content,
-                internal_chat_message_metadata_passthrough: _,
-            } => serialize_item!(
-                "compaction", id if id.is_some(), encrypted_content,
-            ),
-            Self::ConfigurationUpdate { .. }
-            | Self::AdditionalTools { .. }
-            | Self::CompactionTrigger { .. }
-            | Self::Other => self.serialize(serializer),
-        }
-    }
-
     pub fn internal_chat_message_metadata_passthrough(
         &self,
     ) -> Option<&InternalChatMessageMetadataPassthrough> {
@@ -503,137 +395,6 @@ pub use crate::default_instructions::default_base_instructions_shared;
 pub use crate::default_instructions::default_base_policy_shared;
 pub use crate::default_instructions::embedded_base_policy_if_not_overridden;
 
-/// Base instructions for the model in a thread. Corresponds to the `instructions` field in the ResponsesAPI.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, JsonSchema, TS)]
-#[serde(rename = "base_instructions", rename_all = "snake_case")]
-pub struct BaseInstructions {
-    pub text: String,
-}
-
-impl Default for BaseInstructions {
-    fn default() -> Self {
-        Self {
-            text: default_base_instructions(),
-        }
-    }
-}
-
-const MAX_RENDERED_PREFIXES: usize = 100;
-const MAX_SCANNED_PREFIXES: usize = 4 * MAX_RENDERED_PREFIXES;
-const MAX_ALLOW_PREFIX_TEXT_BYTES: usize = 5000;
-const TRUNCATED_MARKER: &str = "...\n[Some commands were truncated]";
-
-pub fn format_allow_prefixes(prefixes: Vec<Vec<String>>) -> Option<String> {
-    let mut prefixes: Vec<_> = prefixes
-        .into_iter()
-        .map(|prefix| {
-            let bytes = prefix.iter().map(String::len).sum::<usize>();
-            (prefix.len(), bytes, prefix)
-        })
-        .collect();
-    prefixes.sort_unstable();
-    prefixes.dedup();
-
-    let (mut output, truncated) = render_allow_prefixes(&prefixes, MAX_ALLOW_PREFIX_TEXT_BYTES);
-    if truncated {
-        let prefix_budget = MAX_ALLOW_PREFIX_TEXT_BYTES - TRUNCATED_MARKER.len() - 1;
-        if output.len() > prefix_budget {
-            // Reserving space for the marker can make a previously fitting
-            // entry too large. Reconsider later candidates in that case.
-            (output, _) = render_allow_prefixes(&prefixes, prefix_budget);
-        }
-        if !output.is_empty() {
-            output.push(b'\n');
-        }
-        output.extend_from_slice(TRUNCATED_MARKER.as_bytes());
-    }
-    String::from_utf8(output).ok()
-}
-
-fn render_allow_prefixes(
-    prefixes: &[(usize, usize, Vec<String>)],
-    byte_budget: usize,
-) -> (Vec<u8>, bool) {
-    let mut output = Vec::new();
-    let mut rendered = 0;
-    let mut truncated = prefixes.len() > MAX_RENDERED_PREFIXES;
-    for (_, raw_bytes, prefix) in prefixes.iter().take(MAX_SCANNED_PREFIXES) {
-        let start = output.len();
-        // Include quotes, separators, brackets and list prefix before touching
-        // any argument. Escaping can expand this lower bound.
-        let separator = usize::from(!output.is_empty());
-        let minimum = raw_bytes
-            .saturating_add(prefix.len().saturating_mul(2))
-            .saturating_add(prefix.len().saturating_sub(1).saturating_mul(2))
-            .saturating_add(4 + separator);
-        if minimum > byte_budget - start {
-            truncated = true;
-            continue;
-        }
-        if separator != 0 {
-            output.push(b'\n');
-        }
-        if write_command_prefix(&mut PrefixDisplayWriter(&mut output, byte_budget), prefix).is_err()
-        {
-            output.truncate(start);
-            truncated = true;
-            continue;
-        }
-        rendered += 1;
-        if rendered == MAX_RENDERED_PREFIXES {
-            break;
-        }
-    }
-
-    (output, truncated)
-}
-
-struct PrefixDisplayWriter<'a>(&'a mut Vec<u8>, usize);
-
-impl io::Write for PrefixDisplayWriter<'_> {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        if buf.len() > self.1 - self.0.len() {
-            return Err(io::Error::other("approved prefix display limit exceeded"));
-        }
-        self.0.extend_from_slice(buf);
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
-
-fn write_command_prefix(mut out: impl io::Write, prefix: &[String]) -> io::Result<()> {
-    out.write_all(b"- [")?;
-    for (index, token) in prefix.iter().enumerate() {
-        if index != 0 {
-            out.write_all(b", ")?;
-        }
-        serde_json::to_writer(&mut out, token).map_err(io::Error::other)?;
-    }
-    out.write_all(b"]")
-}
-
-/// Provider-only projection. Keep legacy text-only reasoning out of model
-/// requests while retaining the accepted items for local history and replay.
-pub struct ProviderItem<'a>(pub &'a ResponseItem);
-
-impl Serialize for ProviderItem<'_> {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        self.0.serialize_for_provider(serializer, /*include_metadata*/ true)
-    }
-}
-
-fn omit_provider_content(content: &Option<Vec<ReasoningItemContent>>) -> bool {
-    match content {
-        Some(content) => !content
-            .iter()
-            .any(|c| matches!(c, ReasoningItemContent::ReasoningText { .. })),
-        None => false,
-    }
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, JsonSchema, TS)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ReasoningItemReasoningSummary {
@@ -645,36 +406,6 @@ pub enum ReasoningItemReasoningSummary {
 pub enum ReasoningItemContent {
     ReasoningText { text: String },
     Text { text: String },
-}
-
-#[derive(Serialize, Debug, Clone, PartialEq, JsonSchema, TS)]
-#[serde(deny_unknown_fields)]
-pub struct SearchToolCallParams {
-    pub query: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub limit: Option<usize>,
-}
-
-impl<'de> Deserialize<'de> for SearchToolCallParams {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        #[derive(Deserialize)]
-        #[serde(deny_unknown_fields)]
-        struct Params {
-            query: String,
-            #[serde(default)]
-            limit: Option<usize>,
-        }
-        let params = Params::deserialize(deserializer).map_err(|error| {
-            serde::de::Error::custom(format!(
-                "{error}. tool_search accepts only query and limit; to restrict a provider, put source:<canonical namespace> in query."
-            ))
-        })?;
-        Ok(Self {
-            query: params.query,
-            limit: params.limit,
-        })
-    }
 }
 
 // (Moved event mapping logic into codex-core to avoid coupling protocol to UI-facing events.)
