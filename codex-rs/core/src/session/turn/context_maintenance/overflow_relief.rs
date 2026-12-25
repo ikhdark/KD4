@@ -19,7 +19,7 @@ use crate::session::turn::LOG_TARGET;
 use crate::session::turn::generation_budget;
 use crate::session::turn::generation_budget::LogicalGenerationAdmission;
 use crate::session::turn::generation_budget::LogicalGenerationBudget;
-use crate::session::turn::generation_budget::admit_regular_follow_up;
+use crate::session::turn::generation_budget::admit_follow_up;
 use crate::session::turn::generation_budget::observe_context_pressure_event;
 use crate::session::turn::held_delivery::BlockedNativeDelivery;
 use crate::session::turn::loop_state::TurnLoopState;
@@ -103,10 +103,11 @@ pub(in crate::session::turn) async fn relieve_refused_request(
     if admission_refusal.is_some() {
         logical_generation_budget.release_undispatched(generation_budget_admission);
     }
-    if !admit_regular_follow_up(
+    if !admit_follow_up(
         sess.as_ref(),
         turn_context.as_ref(),
         logical_generation_budget,
+        /*terminal_requested*/ false,
         &mut state.generation_budget_error_reported,
     )
     .await
@@ -202,10 +203,11 @@ pub(in crate::session::turn) async fn relieve_refused_checkpoint(
     refusal: CodexErr,
     cancellation_token: &CancellationToken,
 ) -> CodexResult<RefusedRequestRelief> {
-    if !admit_regular_follow_up(
+    if !admit_follow_up(
         sess.as_ref(),
         turn_context.as_ref(),
         logical_generation_budget,
+        /*terminal_requested*/ false,
         &mut state.generation_budget_error_reported,
     )
     .await

@@ -266,13 +266,14 @@ pub(super) async fn report_logical_generation_budget_exhausted(
     .await;
 }
 
-pub(super) async fn admit_regular_follow_up(
+pub(super) async fn admit_follow_up(
     sess: &Session,
     turn_context: &TurnContext,
     budget: &LogicalGenerationBudget,
+    terminal_requested: bool,
     exhaustion_reported: &mut bool,
 ) -> bool {
-    if *exhaustion_reported || !budget.can_admit(/*terminal_requested*/ false) {
+    if *exhaustion_reported || !budget.can_admit(terminal_requested) {
         report_logical_generation_budget_exhausted(sess, turn_context, exhaustion_reported).await;
         false
     } else {

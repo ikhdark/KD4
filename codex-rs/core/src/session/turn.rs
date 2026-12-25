@@ -797,6 +797,7 @@ pub(crate) fn run_turn<'a>(
                             &turn_execution,
                             &turn_diff_tracker,
                             logical_generation_budget,
+                            authored_receipt_sealed,
                             &settled_state,
                         ))
                         .await?

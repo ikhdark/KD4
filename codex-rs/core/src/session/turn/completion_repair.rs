@@ -19,7 +19,7 @@ use crate::turn_timing::ContinuationCause;
 use super::answer_delivery::MISSING_ANSWER_REPAIR_DIRECTIVE;
 use super::completion::CompletionStopHookReport;
 use super::generation_budget::LogicalGenerationBudget;
-use super::generation_budget::admit_regular_follow_up;
+use super::generation_budget::admit_follow_up;
 use super::loop_state::TurnLoopState;
 use super::request_context::record_developer_steering;
 
@@ -180,13 +180,7 @@ pub(super) async fn repair_missing_answer(
         && !state.generation_budget_error_reported
     {
         if !state.output_state.missing_answer_repair_attempted
-            && admit_regular_follow_up(
-                sess.as_ref(),
-                turn_context.as_ref(),
-                logical_generation_budget,
-                &mut state.generation_budget_error_reported,
-            )
-            .await
+            && logical_generation_budget.can_admit(/*terminal_requested*/ true)
         {
             state.output_state.missing_answer_repair_attempted = true;
             let repair_revision = turn_diff_tracker.lock().await.current_mutation_revision();
@@ -208,16 +202,12 @@ pub(super) async fn repair_missing_answer(
             request_repair_generation(state, Some(repair));
             return Ok(MissingAnswerRepair::Repair);
         }
-        // A budget refusal was just reported as the terminal
-        // cause; no repair was attempted to report on.
-        if !state.generation_budget_error_reported {
-            emit_status_affecting_turn_error(
-                sess.as_ref(),
-                turn_context.as_ref(),
-                "no_final_answer",
-                "The model stopped without delivering a final answer after the bounded answer-repair attempt.",
-            ).await;
-        }
+        emit_status_affecting_turn_error(
+            sess.as_ref(),
+            turn_context.as_ref(),
+            "no_final_answer",
+            "The model stopped without delivering a final answer after the bounded answer-repair attempt.",
+        ).await;
         return Ok(MissingAnswerRepair::Rejected(rejected_completion_result(state.defer_pending_input)));
     }
     Ok(MissingAnswerRepair::Proceed)
@@ -241,6 +231,7 @@ pub(super) async fn repair_after_stop_hook(
     turn_execution: &TurnExecutionControl,
     turn_diff_tracker: &SharedTurnDiffTracker,
     logical_generation_budget: &LogicalGenerationBudget,
+    authored_receipt_sealed: impl Fn() -> bool,
     settled_state: &SamplingRequestSettledState,
 ) -> CodexResult<StopHookRepair> {
     if let Some(hook_prompt_message) =
@@ -293,10 +284,12 @@ pub(super) async fn repair_after_stop_hook(
             return Ok(StopHookRepair::Rejected(rejected_completion_result(state.defer_pending_input)));
         }
         state.seen_stop_repairs.push(repair);
-        if admit_regular_follow_up(
+        if admit_follow_up(
             sess.as_ref(),
             turn_context.as_ref(),
             logical_generation_budget,
+            // A sealed receipt turns the next request into a terminal one.
+            /*terminal_requested*/ authored_receipt_sealed(),
             &mut state.generation_budget_error_reported,
         )
         .await
