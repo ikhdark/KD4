@@ -35,6 +35,7 @@ mod worker_instructions;
 mod working_directory;
 
 const SPAWN_TRACE_TARGET: &str = module_path!();
+const MISSING_RETAINED_DISPATCH: &str = "missing retained dispatch";
 
 use admission::AdmissionTarget;
 use admission::AdmittedSpawn;
@@ -251,7 +252,7 @@ async fn spawn_agent_with_coverage(
             worker_startup_preflight(&session, &turn, &config, &launch_environment, &cancellation_token)
                 .await
                 .map_err(|error| CodexErr::InvalidRequest(error.to_string()))?;
-        coverage.as_ref().ok_or_else(|| CodexErr::Fatal("missing retained dispatch".into()))?
+        coverage.as_ref().ok_or_else(|| CodexErr::Fatal(MISSING_RETAINED_DISPATCH.into()))?
             .bind_spawn(binding.assignment_id).await
             .map_err(|error| CodexErr::InvalidRequest(format!("cannot persist spawn coverage: {error}")))?;
         await_spawn_or_cancel(
@@ -266,7 +267,7 @@ async fn spawn_agent_with_coverage(
                         binding,
                         options,
                         consumed_typed_spawn,
-                        coverage.take().ok_or_else(|| CodexErr::Fatal("missing retained dispatch".into()))?,
+                        coverage.take().ok_or_else(|| CodexErr::Fatal(MISSING_RETAINED_DISPATCH.into()))?,
                     ),
             ),
         )

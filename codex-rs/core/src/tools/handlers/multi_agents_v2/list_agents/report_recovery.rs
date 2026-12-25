@@ -14,6 +14,8 @@ use super::super::*;
 // Bound repeated report bodies while keeping membership and structural status inline.
 const INLINE_AGENT_REPORT_BUDGET_BYTES: usize = 32 * 1024;
 
+const FULL_ERROR_LOCATION: &str = "Full error in completed_report_recovery";
+
 impl ListAgentsResult {
     pub(super) fn reports_exceed_inline_budget(&self, omit_completed: bool) -> bool {
         let mut budget = ReportBudget(INLINE_AGENT_REPORT_BUDGET_BYTES);
@@ -46,7 +48,7 @@ impl ListAgentsResult {
                 Some(AgentStatus::Completed(_)) => ListedAgentStatus::StatusOnly(CompletedAgentStatus::Completed),
                 Some(AgentStatus::CompletedWithSurface { .. }) => ListedAgentStatus::StatusOnly(CompletedAgentStatus::CompletedWithSurface),
                 Some(AgentStatus::Errored(_)) if include_failures => {
-                    ListedAgentStatus::Full(Arc::new(AgentStatus::Errored("Full error in completed_report_recovery".into())))
+                    ListedAgentStatus::Full(Arc::new(AgentStatus::Errored(FULL_ERROR_LOCATION.into())))
                 }
                 Some(AgentStatus::Stopped { stop_cause, .. }) if include_failures => {
                     ListedAgentStatus::Full(Arc::new(AgentStatus::Stopped {

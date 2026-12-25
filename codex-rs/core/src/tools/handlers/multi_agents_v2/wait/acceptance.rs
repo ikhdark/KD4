@@ -16,6 +16,8 @@ use super::result::WaitAgentResult;
 use super::result::WaitDelta;
 
 const CRITERIA_OBSERVED: &str = "Selected criteria observed; the task itself may be unfinished.";
+const UNRELATED_ACCEPTANCE_TARGET: &str =
+    "acceptance targets must name current caller, descendant or declared dependency attempts";
 
 pub(super) async fn wait_for_acceptance(
     open: &mut OpenWait<'_>,
@@ -46,8 +48,7 @@ pub(super) async fn wait_for_acceptance(
             && (is_self_or_descendant(&binding.agent_path, caller.as_str())
                 || dependencies.contains(&binding.assignment_id)))
         {
-            return Err(FunctionCallError::RespondToModel(
-                "acceptance targets must name current caller, descendant or declared dependency attempts".into()).into());
+            return Err(FunctionCallError::RespondToModel(UNRELATED_ACCEPTANCE_TARGET.into()).into());
         }
     }
     let store = store.as_ref().ok_or_else(||

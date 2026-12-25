@@ -4,6 +4,7 @@ use codex_protocol::ThreadId;
 use codex_protocol::error::CodexErr;
 
 use crate::FunctionCallError;
+use crate::agent::control::THREAD_MANAGER_DROPPED;
 
 const AGENT_CAPACITY_RECOVERY: &str =
     "Capacity refusal is not evidence that the target's task or result is missing. \
@@ -11,17 +12,22 @@ const AGENT_CAPACITY_RECOVERY: &str =
      completion or capacity change before one targeted retry. Use queue-only send_message only \
      for information when no new turn is needed; it does not start work.";
 
+fn collab_failure(operation: &str, err: CodexErr) -> String {
+    format!("collab {operation} failed: {err}")
+}
+
 fn collab_error(operation: &str, err: CodexErr) -> FunctionCallError {
     match err {
         err @ CodexErr::AgentLimitReached { .. } => FunctionCallError::RespondToModel(format!(
-            "collab {operation} failed: {err}. {AGENT_CAPACITY_RECOVERY}"
+            "{}. {AGENT_CAPACITY_RECOVERY}",
+            collab_failure(operation, err),
         )),
-        CodexErr::UnsupportedOperation(message) if message == "thread manager dropped" => {
+        CodexErr::UnsupportedOperation(message) if message == THREAD_MANAGER_DROPPED => {
             FunctionCallError::RespondToModel("collab manager unavailable".to_string())
         }
         // The control layer's own text carries the retry or ownership guidance.
         CodexErr::UnsupportedOperation(message) => FunctionCallError::RespondToModel(message),
-        err => FunctionCallError::RespondToModel(format!("collab {operation} failed: {err}")),
+        err => FunctionCallError::RespondToModel(collab_failure(operation, err)),
     }
 }
 

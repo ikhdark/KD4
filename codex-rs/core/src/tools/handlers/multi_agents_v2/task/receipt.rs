@@ -31,6 +31,21 @@ use super::projection::canonical_task_json;
 use super::projection::receipt_projection_json_pointers;
 use super::super::*;
 
+const UNLISTED_CHANGES_RISK: &str =
+    "Files changed by this attempt may be missing: neither the worker nor a complete host record lists them.";
+const RECONCILE_CRITERION: &str =
+    "Reconcile the failed criterion with the current assignment. For a passed evidence-bound criterion, cite applicable owned evidence by its recorded call ID before resubmitting.";
+const RECONCILE_DRAFT: &str =
+    "Reconcile the draft with the current assignment and its exact observed scoped delta. Correct the draft or report a real blocker before resubmitting.";
+const INSPECT_RECEIPT_SCOPE: &str =
+    "Inspect the reported scope or manifest limit. If the assigned scope cannot be sealed within that limit, report the blocker instead of retrying unchanged or omitting changes.";
+const CITE_RECORDED_CALL: &str =
+    "Cite evidence_ref.call_id exactly as returned in the call's criterion_evidence.";
+const CITE_EXACT_CALL: &str =
+    "Use the exact call ID returned in the successful owned call's criterion_evidence.";
+const CITE_ENDED_CALL: &str =
+    "Use evidence from a successful owned call with a recorded end epoch.";
+
 pub(super) async fn handle_submit_agent_receipt(
     invocation: ToolInvocation,
 ) -> Result<Box<dyn ToolOutput>, FunctionCallError> {
@@ -124,7 +139,7 @@ pub(super) async fn handle_submit_agent_receipt(
         && draft.declared_changes.is_empty()
         && !task.assignment.write_scope.is_empty()
     {
-        draft.risks.push("Files changed by this attempt may be missing: neither the worker nor a complete host record lists them.".into());
+        draft.risks.push(UNLISTED_CHANGES_RISK.into());
     }
     let receipt = store
         .submit_agent_receipt(binding.attempt_id, draft)
@@ -192,15 +207,15 @@ fn receipt_store_error(error: StoreError) -> FunctionCallError {
     let (reason, correction) = match &error {
         StoreError::CriterionResultsInvalid(_) => (
             "receipt_criteria",
-            "Reconcile the failed criterion with the current assignment. For a passed evidence-bound criterion, cite applicable owned evidence by its recorded call ID before resubmitting.",
+            RECONCILE_CRITERION,
         ),
         StoreError::InvalidAssignment(_) => (
             "receipt_assignment",
-            "Reconcile the draft with the current assignment and its exact observed scoped delta. Correct the draft or report a real blocker before resubmitting.",
+            RECONCILE_DRAFT,
         ),
         StoreError::InvalidScope(_) => (
             "receipt_scope",
-            "Inspect the reported scope or manifest limit. If the assigned scope cannot be sealed within that limit, report the blocker instead of retrying unchanged or omitting changes.",
+            INSPECT_RECEIPT_SCOPE,
         ),
         _ => return task_store_error(SUBMIT_AGENT_RECEIPT_TOOL, error),
     };
@@ -371,10 +386,10 @@ impl ReceiptEvidenceRefArgs {
                     return Err(receipt_validation_refusal(
                         "receipt_evidence_reference",
                         format!(
-                            "{} is not a recorded validation or source-inspection call of the bound attempt {attempt_id}. Cite evidence_ref.call_id exactly as returned in the call's criterion_evidence.",
+                            "{} is not a recorded validation or source-inspection call of the bound attempt {attempt_id}. {CITE_RECORDED_CALL}",
                             self.call_id,
                         ),
-                        "Use the exact call ID returned in the successful owned call's criterion_evidence.",
+                        CITE_EXACT_CALL,
                     ));
                 };
                 call.evidence.end_epoch.ok_or_else(|| {
@@ -384,7 +399,7 @@ impl ReceiptEvidenceRefArgs {
                             "validation call {} has no recorded end epoch in the bound attempt",
                             self.call_id,
                         ),
-                        "Use evidence from a successful owned call with a recorded end epoch.",
+                        CITE_ENDED_CALL,
                     )
                 })?
             }

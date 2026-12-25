@@ -17,6 +17,7 @@ use crate::tools::handlers::argument_refusal;
 use super::admission_metrics::emit_admission_rejection_metric;
 use super::arguments::TypedAssignmentArgs;
 use super::launch::await_spawn_read_only;
+use super::refusals::spawn_error_text;
 
 /// Durable admission normalizes the assignment again, but only after capacity
 /// reservation and task-store work. Run the same read-only normalization
@@ -64,7 +65,7 @@ pub(super) async fn refuse_correctable_assignment(
         } else {
             "spawn_agent_assignment"
         };
-        return Err(argument_refusal(format!("agent_control/spawn: {error}"), kind));
+        return Err(argument_refusal(spawn_error_text(error), kind));
     }
     Ok(())
 }

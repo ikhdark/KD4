@@ -11,6 +11,15 @@ use codex_protocol::agent_execution_guidance as guidance;
 
 use crate::tools::handlers::multi_agents_v2::schema::RECEIPT_TEMPLATE_STATUSES;
 
+const RECEIPT_EVIDENCE_PLACEHOLDER: &str = "<actual result or locator>";
+const RECEIPT_ARGUMENTS: &str = "Base agent_task/submit_receipt arguments for the contract admitted at spawn; \
+    when submitting, use these directly, without printing its description first (replace each placeholder; \
+    a correction may add criterion IDs but never removes the original IDs; \
+    the host lists every file you patched, so add declared_changes ([{path, summary}]) only for a file whose change needs explaining; \
+    add blockers, risks or next_action only when they exist; \
+    omit validation_call_ids for auto-citation of unambiguous passing inspections on completed or needs_main receipts and current executions on completed receipts only; \
+    for other passing native criteria or ambiguous evidence supply criterion_results[].evidence_ref with call_id):";
+
 // Keep receipt instructions in child configuration, not the canonical capsule.
 // Select access guidance and its matching receipt example together.
 pub(in crate::tools::handlers::multi_agents_v2::spawn) fn append_worker_instructions(
@@ -45,7 +54,7 @@ pub(in crate::tools::handlers::multi_agents_v2::spawn) fn append_worker_instruct
             serde_json::json!({
                 "criterion_id": criterion.id,
                 "status": criterion_status,
-                "evidence": "<actual result or locator>",
+                "evidence": RECEIPT_EVIDENCE_PLACEHOLDER,
             })
         })
         .collect::<Vec<_>>();
@@ -54,15 +63,7 @@ pub(in crate::tools::handlers::multi_agents_v2::spawn) fn append_worker_instruct
         "summary": "<outcome>",
         "criterion_results": results,
     });
-    instructions.push_str(&format!(
-        "\n\nBase agent_task/submit_receipt arguments for the contract admitted at spawn; \
-         when submitting, use these directly, without printing its description first (replace each placeholder; \
-         a correction may add criterion IDs but never removes the original IDs; \
-         the host lists every file you patched, so add declared_changes ([{{path, summary}}]) only for a file whose change needs explaining; \
-         add blockers, risks or next_action only when they exist; \
-         omit validation_call_ids for auto-citation of unambiguous passing inspections on completed or needs_main receipts and current executions on completed receipts only; \
-         for other passing native criteria or ambiguous evidence supply criterion_results[].evidence_ref with call_id):\n{arguments}"
-    ));
+    instructions.push_str(&format!("\n\n{RECEIPT_ARGUMENTS}\n{arguments}"));
 }
 
 fn is_json_file(scope: &RepoScope) -> bool {

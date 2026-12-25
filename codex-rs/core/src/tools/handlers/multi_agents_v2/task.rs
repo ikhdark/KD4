@@ -138,6 +138,10 @@ fn require_typed_store(
     })
 }
 
+fn task_store_unavailable(tool_name: &str) -> FunctionCallError {
+    FunctionCallError::RespondToModel(format!("{tool_name}: task store is unavailable"))
+}
+
 fn parse_assignment_id(
     tool_name: &'static str,
     value: &str,

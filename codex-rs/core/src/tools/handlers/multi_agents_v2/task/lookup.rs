@@ -19,6 +19,7 @@ use super::projection::task_projection;
 use super::projection::task_projection_json_pointers;
 use super::super::*;
 use super::task_store_error;
+use super::task_store_unavailable;
 
 pub(super) async fn load_authorized_task(
     coordinator: &crate::agent::task_coordinator::AgentTaskCoordinator,
@@ -59,8 +60,7 @@ pub(super) async fn handle_get_agent_task(
             .map_err(|error| task_store_error(GET_AGENT_TASK_TOOL, error))?;
         coordinator.get_agent_task_authorization(assignment_id).await
             .map_err(|error| task_store_error(GET_AGENT_TASK_TOOL, error))?;
-        let store = coordinator.store().ok_or_else(|| FunctionCallError::RespondToModel(
-            "get_agent_task: task store is unavailable".into()))?;
+        let store = coordinator.store().ok_or_else(|| task_store_unavailable(GET_AGENT_TASK_TOOL))?;
         let (attempt, receipt) = store.get_agent_attempt(assignment_id, attempt_id).await
             .map_err(|error| assignment_refusal(GET_AGENT_TASK_TOOL, "get_agent_task_lookup", error))?;
         return Ok(boxed_tool_output(AgentAttemptResult::new(attempt, receipt)));

@@ -5,6 +5,11 @@ use codex_agent_task_store::StoreError;
 
 use super::super::*;
 
+const ABANDONMENT_UNCONFIRMED: &str = "Assignment abandonment could not be confirmed.";
+const ABANDONMENT_COMMITTED: &str = "Assignment abandonment committed.";
+const DELEGATION_UNAVAILABLE: &str =
+    "Report that delegation was unavailable. Continue locally only if the user's requirements permit solo work; required delegation remains an unmet obligation. Do not claim subagents were used or automatically replay the spawn.";
+
 /// A session or environment capability refusal raised before the first
 /// spawn effect. Different arguments cannot make the spawn available.
 pub(super) fn pre_effect_capability_refusal(message: impl Into<String>) -> FunctionCallError {
@@ -49,9 +54,9 @@ pub(super) fn prelaunch_capsule_failure(
     };
     let (assignment_cleanup, cleanup_message) = match cleanup {
         CapsuleCleanup::AbandonmentUnconfirmed =>
-            ("unconfirmed", "Assignment abandonment could not be confirmed."),
+            ("unconfirmed", ABANDONMENT_UNCONFIRMED),
         CapsuleCleanup::BindingUnconfirmed | CapsuleCleanup::Removed | CapsuleCleanup::AlreadyAbsent =>
-            ("abandoned", "Assignment abandonment committed."),
+            ("abandoned", ABANDONMENT_COMMITTED),
     };
     let detail = typed_task_store_error_message(error);
     let mut failure = ToolFailure::new(
@@ -79,15 +84,19 @@ pub(super) fn typed_task_store_error(error: StoreError) -> FunctionCallError {
     FunctionCallError::RespondToModel(typed_task_store_error_message(error))
 }
 
+pub(super) fn spawn_error_text(error: impl std::fmt::Display) -> String {
+    format!("agent_control/spawn: {error}")
+}
+
 fn typed_task_store_error_message(error: StoreError) -> String {
     if let Some(detail) = task_store_failure_detail("spawn_agent", &error) {
         // Name the next action once: a vague failure cost a generation per
         // retry and per re-planned batch of spawns in the audited sessions.
         format!(
-            "agent_control/spawn: no new agent was returned: {detail}. Report that delegation was unavailable. Continue locally only if the user's requirements permit solo work; required delegation remains an unmet obligation. Do not claim subagents were used or automatically replay the spawn."
+            "agent_control/spawn: no new agent was returned: {detail}. {DELEGATION_UNAVAILABLE}"
         )
     } else {
-        format!("agent_control/spawn: {error}")
+        spawn_error_text(error)
     }
 }
 

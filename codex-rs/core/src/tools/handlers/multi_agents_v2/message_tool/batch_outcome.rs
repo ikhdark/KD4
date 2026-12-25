@@ -8,6 +8,11 @@ use super::FailedAdmission;
 use super::MessageDeliveryFailure;
 use super::super::*;
 
+const BATCH_RETRY: &str =
+    "Do not resend accepted recipients. Recover uncertain admissions through their original owner; retry only otherwise authorized, confirmed no-effect refusals.";
+const BATCH_UNACKNOWLEDGED: &str =
+    "One or more recipients were not acknowledged; inspect per-recipient admissions.";
+
 #[derive(Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(super) enum RecipientStatus {
@@ -64,13 +69,13 @@ pub(super) fn batch_message_output(
         "status": status,
         "accepted_targets": accepted, "failed_targets": failed,
         "uncertain_targets": uncertain, "recipients": outcomes,
-        "retry": "Do not resend accepted recipients. Recover uncertain admissions through their original owner; retry only otherwise authorized, confirmed no-effect refusals.",
+        "retry": BATCH_RETRY,
     });
     let success = matches!(status, BatchStatus::Success);
     if !success {
         let mut failure = ToolFailure::new(
             ToolFailureCode::Failed,
-            "One or more recipients were not acknowledged; inspect per-recipient admissions.",
+            BATCH_UNACKNOWLEDGED,
         ).with_completed_execution();
         failure.effects = if effects_unknown {
             ToolEffectsState::Unknown

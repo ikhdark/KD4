@@ -18,6 +18,15 @@ use serde_json::Value as JsonValue;
 use serde_json::json;
 use tokio::time::Instant;
 
+const RECEIPT_BATCH_NOTE: &str = " The first outcome with receipt_available but no inline receipt has receipt_batch_recovery for all omitted sealed receipts. \
+    Match by assignment_id and attempt_id; \
+    result_recovery remains the individual fallback.";
+const DEFERRED_RESULT_WAKE: &str = "A deferred MCP result is waiting in your next response.";
+const DURABLE_PROGRESS_WAKE: &str = "Durable typed-task progress is available.";
+const MAINTENANCE_WAKE: &str = "Wait maintenance produced a state change.";
+const STEERED_WAKE: &str = "Wait interrupted by new input.";
+const BOUNDARY_WAKE: &str = "Wait maintenance boundary elapsed.";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum DeltaReceiver {
     Assignment(AssignmentId),
@@ -187,9 +196,7 @@ impl WaitAgentResult {
         if let Some(recovery) = recovery
             && completion.attach_batch_recovery(recovery)
         {
-            message.push_str(" The first outcome with receipt_available but no inline receipt has receipt_batch_recovery for all omitted sealed receipts. \
-                              Match by assignment_id and attempt_id; \
-                              result_recovery remains the individual fallback.");
+            message.push_str(RECEIPT_BATCH_NOTE);
         }
         Self {
             message,
@@ -217,13 +224,11 @@ impl WaitAgentResult {
     ) -> Self {
         let mut message = match outcome {
             WaitOutcome::MailboxActivity => MAILBOX_WAKE_MESSAGE,
-            WaitOutcome::DeferredCompletion => {
-                "A deferred MCP result is waiting in your next response."
-            }
-            WaitOutcome::DurableActivity => "Durable typed-task progress is available.",
-            WaitOutcome::MaintenanceActivity => "Wait maintenance produced a state change.",
-            WaitOutcome::Steered => "Wait interrupted by new input.",
-            WaitOutcome::BoundaryElapsed => "Wait maintenance boundary elapsed.",
+            WaitOutcome::DeferredCompletion => DEFERRED_RESULT_WAKE,
+            WaitOutcome::DurableActivity => DURABLE_PROGRESS_WAKE,
+            WaitOutcome::MaintenanceActivity => MAINTENANCE_WAKE,
+            WaitOutcome::Steered => STEERED_WAKE,
+            WaitOutcome::BoundaryElapsed => BOUNDARY_WAKE,
             WaitOutcome::TimedOut => "Wait timed out.",
         }
         .to_string();

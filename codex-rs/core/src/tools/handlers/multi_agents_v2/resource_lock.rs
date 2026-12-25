@@ -20,6 +20,10 @@ const WAIT: &str = concat!(
     "True waits for a release until the call deadline, or 30 seconds without one; cancelled and timed_out give no ownership. ",
     "Never wait while holding a resource the owner needs.",
 );
+const LOCK_TOKEN: &str =
+    "Per-acquisition UUID returned by acquire/list. Required to fence delayed release/recovery.";
+const INVALID_LOCK_RESOURCE: &str =
+    "resource must be 1..256 UTF-8 bytes without surrounding whitespace or control characters";
 
 pub(crate) struct Handler;
 
@@ -66,7 +70,7 @@ impl ToolExecutor<ToolInvocation> for Handler {
                 required.push("resource".into());
             }
             if matches!(operation, "release" | "recover") {
-                properties.insert("token".into(), JsonSchema::string(Some("Per-acquisition UUID returned by acquire/list. Required to fence delayed release/recovery.".into())));
+                properties.insert("token".into(), JsonSchema::string(Some(LOCK_TOKEN.into())));
                 required.push("token".into());
             }
             if operation == "acquire" {
@@ -100,7 +104,7 @@ impl ToolExecutor<ToolInvocation> for Handler {
                     || resource.trim() != resource
                     || resource.chars().any(char::is_control)
                 {
-                    Err(FunctionCallError::RespondToModel("resource must be 1..256 UTF-8 bytes without surrounding whitespace or control characters".into()))
+                    Err(FunctionCallError::RespondToModel(INVALID_LOCK_RESOURCE.into()))
                 } else {
                     Ok(())
                 }

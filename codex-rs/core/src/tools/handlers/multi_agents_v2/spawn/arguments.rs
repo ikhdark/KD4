@@ -12,6 +12,9 @@ use codex_agent_task_store::RepoScope;
 
 use super::super::*;
 
+const RELATIVE_CWD_REFUSAL: &str =
+    "agent_control/spawn: cwd must be an absolute local directory; assignment scopes remain repository-relative";
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct SpawnAgentArgs {
@@ -24,7 +27,7 @@ pub(super) struct SpawnAgentArgs {
 impl SpawnAgentArgs {
     pub(super) fn validate_generic(&self) -> Result<(), FunctionCallError> {
         if self.cwd.as_deref().is_some_and(|cwd| !Path::new(cwd).is_absolute()) {
-            return Err(argument_refusal("agent_control/spawn: cwd must be an absolute local directory; assignment scopes remain repository-relative", "spawn_agent_cwd"));
+            return Err(argument_refusal(RELATIVE_CWD_REFUSAL, "spawn_agent_cwd"));
         }
         Ok(())
     }

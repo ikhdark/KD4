@@ -29,10 +29,14 @@ use super::capsule::construct_and_attach_task_capsule;
 use super::capsule::model_capsule_payload;
 use super::launch::await_spawn_read_only;
 use super::launch::spawn_cancelled;
+use super::refusals::spawn_error_text;
 use super::refusals::typed_task_store_error;
 use super::reservation::SpawnReservation;
 use super::rollback::AdmittedLaunchGuard;
 use super::rollback::roll_back_capsule;
+
+const DEPENDENCY_REFUSAL_NEXT_ACTION: &str =
+    "No downstream assignment or child was admitted. Reconcile the prerequisite's current accepted receipt before requesting fresh admission; existing permissions and admission checks still apply. Store initialization or residency housekeeping may have occurred.";
 
 /// Where a worker is admitted and under which identity.
 pub(super) struct AdmissionTarget<'a> {
@@ -133,16 +137,13 @@ pub(super) async fn admit_assignment(
             if matches!(&error, StoreError::DependencyBlocked { .. }) {
                 let mut failure = codex_protocol::tool_failure::ToolFailure::new(
                     codex_protocol::tool_failure::ToolFailureCode::Failed,
-                    format!("agent_control/spawn: {}", task_store_error_detail("spawn_agent", error)),
+                    spawn_error_text(task_store_error_detail("spawn_agent", error)),
                 )
                 .with_completed_execution();
                 failure.dispatch_state = Some(
                     codex_protocol::tool_failure::ToolDispatchState::NotAdmitted,
                 );
-                failure.safe_next_actions = vec![
-                    "No downstream assignment or child was admitted. Reconcile the prerequisite's current accepted receipt before requesting fresh admission; existing permissions and admission checks still apply. Store initialization or residency housekeeping may have occurred."
-                        .to_string(),
-                ];
+                failure.safe_next_actions = vec![DEPENDENCY_REFUSAL_NEXT_ACTION.to_string()];
                 return Err(FunctionCallError::structured(failure));
             }
             return Err(typed_task_store_error(error));

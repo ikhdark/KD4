@@ -43,8 +43,10 @@ pub(super) fn object_schema<const N: usize>(
 pub(crate) fn function_arguments(payload: ToolPayload) -> Result<String, FunctionCallError> {
     match payload {
         ToolPayload::Function { arguments } => Ok(arguments),
-        _ => Err(FunctionCallError::RespondToModel(
-            "collab handler received unsupported payload".to_string(),
-        )),
+        _ => Err(unsupported_payload()),
     }
+}
+
+pub(super) fn unsupported_payload() -> FunctionCallError {
+    FunctionCallError::RespondToModel("collab handler received unsupported payload".to_string())
 }

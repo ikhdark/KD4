@@ -18,6 +18,9 @@ use super::admission_metrics::SpawnLifecycle;
 use super::admission_metrics::SpawnReservationObservation;
 use super::admission_metrics::TypedSpawnReservationMetric;
 
+const CAPACITY_REFUSAL_NEXT_ACTION: &str =
+    "No assignment or child was admitted. Continue independent work or wait for a real capacity change before requesting fresh admission; existing checks still apply.";
+
 /// Reserved capacity, and the metric that reports its release unless a worker
 /// keeps it.
 pub(super) struct SpawnReservation {
@@ -66,9 +69,7 @@ pub(super) async fn reserve_spawn(
                     let mut failure = ToolFailure::new(ToolFailureCode::Failed, message)
                         .with_completed_execution();
                     failure.dispatch_state = Some(ToolDispatchState::NotAdmitted);
-                    failure.safe_next_actions = vec![
-                        "No assignment or child was admitted. Continue independent work or wait for a real capacity change before requesting fresh admission; existing checks still apply.".to_string(),
-                    ];
+                    failure.safe_next_actions = vec![CAPACITY_REFUSAL_NEXT_ACTION.to_string()];
                     FunctionCallError::structured(failure)
                 }
                 other => other,

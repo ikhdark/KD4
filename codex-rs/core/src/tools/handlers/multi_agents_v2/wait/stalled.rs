@@ -15,6 +15,9 @@ use codex_agent_task_store::NonproductiveRecovery;
 use std::sync::Arc;
 use std::time::Duration;
 
+const STALLED_NUDGE: &str =
+    "Coordination nudge: no durable progress has been observed. Continue the assigned work if possible; if blocked, seal a receipt naming the blocker before your final report. Do not send progress messages or restart a stale validation loop.";
+
 pub(super) async fn nudge_stalled_assignments(
     session: &Arc<crate::session::session::Session>,
     turn: &crate::session::turn_context::TurnContext,
@@ -256,8 +259,7 @@ fn stalled_assignment_nudge(author: AgentPath, recipient: AgentPath) -> InterAge
     communication_from_plaintext_message(
         author,
         recipient,
-        "Coordination nudge: no durable progress has been observed. Continue the assigned work if possible; if blocked, seal a receipt naming the blocker before your final report. Do not send progress messages or restart a stale validation loop."
-            .to_string(),
+        STALLED_NUDGE.to_string(),
     )
 }
 

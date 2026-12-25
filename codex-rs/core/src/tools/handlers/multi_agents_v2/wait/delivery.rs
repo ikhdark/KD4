@@ -13,6 +13,9 @@ use super::open_wait::OpenWait;
 use super::result::WaitAgentResult;
 use super::result::decode_previous_delivery;
 
+const CONCURRENT_CURSOR_CONSUMER: &str =
+    "agent_team/wait concurrent consumer advanced the cursor; call agent_team/wait again to recover its retained delivery";
+
 /// Finish every fallible hydration before acknowledgment. Retain the
 /// exact prepared result before atomically publishing its cursor and
 /// recovery receipt. A lost/interrupted response remains addressable
@@ -100,7 +103,7 @@ pub(super) async fn publish_delivery(
         "wait_agent delivery commit owner failed: {error}"
     )))??;
     if !published {
-        return Err(FunctionCallError::RespondToModel("agent_team/wait concurrent consumer advanced the cursor; call agent_team/wait again to recover its retained delivery".to_string()).into());
+        return Err(FunctionCallError::RespondToModel(CONCURRENT_CURSOR_CONSUMER.to_string()).into());
     }
     Ok(true)
 }

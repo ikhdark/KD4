@@ -6,6 +6,19 @@ use super::record_result_consumption;
 use super::reports_fit;
 use super::super::*;
 
+const DUPLICATE_REPORT: &str = "duplicate report reference; no occurrence counts were combined";
+const REPORT_UNAVAILABLE: &str =
+    "selected immutable finding report is unavailable; selection was not silently omitted";
+const OCCURRENCE_OVERFLOW: &str =
+    "reported occurrence count overflow; original reports remain retained";
+const VERIFICATION_CANDIDATE_REASON: &str =
+    "matching defect/trigger/remedy but distinct locations, repository/workspace, source identities, evidence or limitations; verify every occurrence separately";
+const OCCURRENCE_COUNT_SEMANTICS: &str =
+    "sum of original reported counts, not unique physical defects";
+const GROUPED_REPORT_VERSION: &str = "Exact immutable partial-result version, starting at 1.";
+const GROUPED_REPORTS: &str =
+    "Nonempty exact immutable worker report selections; none may be omitted on failure.";
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct FindingReportRef {
@@ -37,14 +50,14 @@ pub(super) async fn group(invocation: ToolInvocation) -> Result<Box<dyn ToolOutp
     let mut reports = Vec::new();
     for reference in args.results {
         if !seen.insert((reference.assignment_id, reference.attempt_id, reference.version)) {
-            return Err(FunctionCallError::RespondToModel("duplicate report reference; no occurrence counts were combined".into()));
+            return Err(FunctionCallError::RespondToModel(DUPLICATE_REPORT.into()));
         }
         let task = load_authorized_task(coordinator, &invocation.step_context.turn,
             reference.assignment_id, 0, GROUP_TOOL).await?;
         let result = store.get_agent_partial_result(task.assignment.root_session_id,
             reference.assignment_id, Some(reference.attempt_id), Some(reference.version)).await
             .map_err(|error| task_store_error(GROUP_TOOL, error))?
-            .ok_or_else(|| FunctionCallError::RespondToModel("selected immutable finding report is unavailable; selection was not silently omitted".into()))?;
+            .ok_or_else(|| FunctionCallError::RespondToModel(REPORT_UNAVAILABLE.into()))?;
         reports.push(result);
     }
     // Equality is deliberately conservative. Similar prose, common paths, or a
@@ -81,7 +94,7 @@ pub(super) async fn group(invocation: ToolInvocation) -> Result<Box<dyn ToolOutp
             };
             let count = groups[index]["reported_occurrence_count"].as_u64().unwrap_or(0)
                 .checked_add(finding.occurrence_count).ok_or_else(||
-                    FunctionCallError::RespondToModel("reported occurrence count overflow; original reports remain retained".into()))?;
+                    FunctionCallError::RespondToModel(OCCURRENCE_OVERFLOW.into()))?;
             groups[index]["reported_occurrence_count"] = json!(count);
             groups[index]["members"].as_array_mut().ok_or_else(||
                 FunctionCallError::RespondToModel("invalid finding group".into()))?
@@ -89,12 +102,12 @@ pub(super) async fn group(invocation: ToolInvocation) -> Result<Box<dyn ToolOutp
         }
     }
     let verification_candidates = candidates.into_values().filter(|indices| indices.len() > 1)
-        .map(|indices| json!({"groups":indices, "reason":"matching defect/trigger/remedy but distinct locations, repository/workspace, source identities, evidence or limitations; verify every occurrence separately"}))
+        .map(|indices| json!({"groups":indices, "reason":VERIFICATION_CANDIDATE_REASON}))
         .collect::<Vec<_>>();
     let output = codex_tools::JsonToolOutput::new(json!({
         "reports":reports, "groups":groups, "verification_candidates":verification_candidates,
         "acceptance":Acceptance::NotEvaluated, "discards_reports":false,
-        "count_semantics":"sum of original reported counts, not unique physical defects",
+        "count_semantics":OCCURRENCE_COUNT_SEMANTICS,
     }));
     // Retention is not acquisition. Leave wakes pending for reports that do not fit.
     if !reports_fit(&output, &invocation).await {
@@ -130,7 +143,7 @@ pub(super) fn group_spec() -> ToolSpec {
         object_schema([("results", JsonSchema::array(object_schema([
             ("assignment_id", assignment_id_schema()),
             ("attempt_id", JsonSchema::string(None)),
-            ("version", JsonSchema::integer(Some("Exact immutable partial-result version, starting at 1.".into()))),
-        ], &["assignment_id", "attempt_id", "version"]), Some("Nonempty exact immutable worker report selections; none may be omitted on failure.".into())))], &["results"]),
+            ("version", JsonSchema::integer(Some(GROUPED_REPORT_VERSION.into()))),
+        ], &["assignment_id", "attempt_id", "version"]), Some(GROUPED_REPORTS.into())))], &["results"]),
     )
 }

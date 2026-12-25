@@ -12,6 +12,11 @@ use super::open_wait::OpenWait;
 use super::result::WaitAgentResult;
 use super::result::WaitDelta;
 
+const PREREQUISITES_ACCEPTED: &str =
+    "Declared prerequisites are authoritatively accepted at this observation; revalidate authority before consuming them.";
+const PREREQUISITES_BLOCKED: &str =
+    "Dependency readiness is invalid: recover the returned blockers before consuming prerequisites.";
+
 pub(super) async fn wait_for_dependencies(
     open: &mut OpenWait<'_>,
     dependency_cursor: Option<&str>,
@@ -28,9 +33,9 @@ pub(super) async fn wait_for_dependencies(
         .map_err(|error| task_store_context_error("wait_agent", "dependency authority observation failed", error))?;
     Ok(WaitAgentResult {
         message: if readiness.ready {
-            "Declared prerequisites are authoritatively accepted at this observation; revalidate authority before consuming them."
+            PREREQUISITES_ACCEPTED
         } else {
-            "Dependency readiness is invalid: recover the returned blockers before consuming prerequisites."
+            PREREQUISITES_BLOCKED
         }.into(),
         typed_deltas: vec![WaitDelta::new(json!({"dependency_readiness": readiness}), None)],
         ..Default::default()

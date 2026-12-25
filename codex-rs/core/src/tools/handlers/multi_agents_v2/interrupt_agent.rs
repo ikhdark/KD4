@@ -4,6 +4,9 @@ use codex_protocol::error::CodexErr;
 use codex_tools::ToolSpec;
 use std::sync::Arc;
 
+const SELF_INTERRUPT_REFUSAL: &str =
+    "an agent cannot interrupt itself; return your result and let the parent interrupt you if needed";
+
 pub(crate) struct Handler;
 
 impl ToolExecutor<ToolInvocation> for Handler {
@@ -53,10 +56,7 @@ async fn handle_interrupt_agent(
         ));
     }
     if agent_id == session.thread_id {
-        return Err(FunctionCallError::RespondToModel(
-            "an agent cannot interrupt itself; return your result and let the parent interrupt you if needed"
-                .to_string(),
-        ));
+        return Err(FunctionCallError::RespondToModel(SELF_INTERRUPT_REFUSAL.to_string()));
     }
     let receiver_agent_path = super::target::require_agent_path(receiver_agent.agent_path.clone())?;
     let status = session.services.agent_control.get_status(agent_id).await;

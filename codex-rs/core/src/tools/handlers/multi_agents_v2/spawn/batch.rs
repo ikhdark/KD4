@@ -8,6 +8,17 @@ use codex_tools::JsonToolOutput;
 use futures::StreamExt;
 use std::collections::HashSet;
 
+const POSITIONAL_SPAWN_REFUSAL: &str =
+    "Supply each spawn and its contract records as JSON objects, not positional arrays.";
+const SPAWN_ENVELOPE_REFUSAL: &str =
+    "Supply only a nonempty assignments array or one single-spawn argument object.";
+const HOOKED_BATCH_REFUSAL: &str =
+    "Spawn hooks require one direct call per assignment. No worker was launched.";
+const REPEATED_TASK_NAME: &str =
+    "Repeated task_name in this batch; only the first occurrence is eligible.";
+const BATCH_FAILURE: &str =
+    "Inspect results in input order. Never replay the batch or relaunch successes.";
+
 fn decode_spawn(input: &JsonValue) -> Result<SpawnAgentArgs, FunctionCallError> {
     // Serde accepts positional sequences for named structs, including nested
     // scope and evidence records. Keep the ordinary decoder's field diagnostics
@@ -29,7 +40,7 @@ fn decode_spawn(input: &JsonValue) -> Result<SpawnAgentArgs, FunctionCallError> 
             .any(|row| row.is_array() || rows(&row["scopes"]).any(JsonValue::is_array))
     {
         return Err(argument_refusal(
-            "Supply each spawn and its contract records as JSON objects, not positional arrays.",
+            POSITIONAL_SPAWN_REFUSAL,
             "spawn_agent_arguments",
         ));
     }
@@ -47,9 +58,7 @@ pub(super) fn single_hook_name(payload: &ToolPayload) -> Option<HookToolName> {
 pub(super) async fn dispatch(
     invocation: ToolInvocation,
 ) -> Result<Box<dyn ToolOutput>, FunctionCallError> {
-    let parsed = ParsedFunctionArguments::from_payload(&invocation.payload).ok_or_else(|| {
-        FunctionCallError::RespondToModel("collab handler received unsupported payload".into())
-    })?;
+    let parsed = ParsedFunctionArguments::from_payload(&invocation.payload).ok_or_else(schema::unsupported_payload)?;
     let input = parsed.checked_value().map_err(|error| FunctionCallError::structured(error.clone()))?;
     let Some(items) = input.get("assignments") else {
         let args = decode_spawn(input)?;
@@ -59,7 +68,7 @@ pub(super) async fn dispatch(
         !items.is_empty() && input.as_object().is_some_and(|fields| fields.len() == 1)
     }) else {
         return Err(argument_refusal(
-            "Supply only a nonempty assignments array or one single-spawn argument object.",
+            SPAWN_ENVELOPE_REFUSAL,
             "spawn_agent_batch",
         ));
     };
@@ -73,7 +82,7 @@ pub(super) async fn dispatch(
         || !hooks.plan_post_tool_use(name.name(), name.matcher_aliases()).is_empty()
     {
         return Err(argument_refusal(
-            "Spawn hooks require one direct call per assignment. No worker was launched.",
+            HOOKED_BATCH_REFUSAL,
             "spawn_agent_batch_hooks",
         ));
     }
@@ -83,7 +92,7 @@ pub(super) async fn dispatch(
         let args = decode_spawn(item)?;
         if !names.insert(args.task_name.clone()) {
             return Err(argument_refusal(
-                "Repeated task_name in this batch; only the first occurrence is eligible.",
+                REPEATED_TASK_NAME,
                 "spawn_agent_task_name",
             ));
         }
@@ -133,7 +142,7 @@ fn batch_output(results: Vec<Outcome>) -> Box<dyn ToolOutput> {
     if !success {
         let mut failure = ToolFailure::new(
             ToolFailureCode::Failed,
-            "Inspect results in input order. Never replay the batch or relaunch successes.",
+            BATCH_FAILURE,
         ).with_completed_execution();
         failure.effects = if failures.iter().any(|f| f.effects == ToolEffectsState::Unknown) {
             ToolEffectsState::Unknown

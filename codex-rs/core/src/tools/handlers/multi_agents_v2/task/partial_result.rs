@@ -18,6 +18,37 @@ use status_reconstruction::status_recovery_error;
 const PUBLISH_TOOL: &str = "publish_agent_partial_result";
 const GET_TOOL: &str = "get_agent_partial_result";
 const GROUP_TOOL: &str = "group_agent_findings";
+const PUBLISH_PARTIAL_RESULT: &str = "Publish immutable, versioned PROVISIONAL evidence for your active bound attempt without ending the assignment. \
+    Supply expected_version=0 initially, then the last worker publication version for this attempt, never a host checkpoint; \
+    conflicting publications are rejected and an identical immediate retry is idempotent. \
+    Copy actual intermediate evidence into result.evidence (not merely a worker-private artifact pointer), preserve source identities/hashes and limitations. \
+    Source declarations are not host-verified acquisition or freshness proof. \
+    The full result JSON is limited to 64 KiB. \
+    Publication produces a task wake observation, not ancestor progress mail, accepted deliverables, a sealed receipt or terminal completion. \
+    The parent retrieves it through agent_task/partial_result and independently evaluates it; \
+    final receipt/completion workflows are unchanged.";
+const PUBLISH_EXPECTED_VERSION: &str =
+    "Latest worker version for this attempt, or 0 before the first worker publication even if host checkpoints exist.";
+const PARTIAL_SUMMARY: &str = "Nonempty intermediate-result summary.";
+const PARTIAL_EVIDENCE: &str =
+    "Nonempty self-contained evidence copied into shared task storage. Private references alone are insufficient.";
+const PARTIAL_SOURCE_IDENTITY: &str = "Exact source path/revision or immutable evidence identity.";
+const PARTIAL_SOURCE_HASH: &str = "64 hexadecimal digits identifying the reported source bytes.";
+const PARTIAL_SOURCES: &str = "1-128 worker-declared source identities; retain original hashes.";
+const PARTIAL_LIMITATIONS: &str =
+    "Explicit limitations and unverified portions; use [] only when none are known.";
+const FINDING_ID: &str = "Original finding ID; unique within this report.";
+const FINDING_LOCATIONS: &str = "All original locations; nonempty.";
+const FINDING_OCCURRENCES: &str =
+    "Positive original reported count; never infer unique-defect count.";
+const FINDING_EVIDENCE: &str =
+    "All distinct original evidence, not only a representative; nonempty.";
+const PARTIAL_FINDINGS: &str =
+    "Optional structured findings for lossless agent_task/group_findings. Uncertain overlap must retain separate occurrences.";
+const PARTIAL_ATTEMPT_ID: &str =
+    "Optional exact producer attempt; omitted selects the current attempt.";
+const PARTIAL_VERSION: &str =
+    "Optional exact version (>=1); omitted prefers the latest worker publication over host checkpoints.";
 
 pub(crate) struct PublishAgentPartialResultHandler;
 pub(crate) struct GetAgentPartialResultHandler;
@@ -141,9 +172,7 @@ async fn publish(invocation: ToolInvocation) -> Result<Box<dyn ToolOutput>, Func
         })?;
     // The store checks active/current ownership and team identity atomically
     // with publication. Never retarget a stale binding to a correction attempt.
-    let store = coordinator.store().ok_or_else(|| {
-        FunctionCallError::RespondToModel(format!("{PUBLISH_TOOL}: task store is unavailable"))
-    })?;
+    let store = coordinator.store().ok_or_else(|| task_store_unavailable(PUBLISH_TOOL))?;
     let result = store
         .publish_agent_partial_result(
             binding.root_session_id,
@@ -177,9 +206,7 @@ async fn get(invocation: ToolInvocation) -> Result<Box<dyn ToolOutput>, Function
     if args.reconstruct_statuses && (attempt_id.is_none() || args.version != Some(2)) {
         return Err(status_recovery_error("supply an exact attempt_id and version 2"));
     }
-    let store = coordinator.store().ok_or_else(|| {
-        FunctionCallError::RespondToModel(format!("{GET_TOOL}: task store is unavailable"))
-    })?;
+    let store = coordinator.store().ok_or_else(|| task_store_unavailable(GET_TOOL))?;
     let root = task.assignment.root_session_id;
     let result = store
         .get_agent_partial_result(root.clone(), assignment_id, attempt_id, args.version)
@@ -254,34 +281,26 @@ async fn record_result_consumption(
 fn publish_spec() -> ToolSpec {
     function_spec(
         PUBLISH_TOOL,
-        "Publish immutable, versioned PROVISIONAL evidence for your active bound attempt without ending the assignment. \
-         Supply expected_version=0 initially, then the last worker publication version for this attempt, never a host checkpoint; \
-         conflicting publications are rejected and an identical immediate retry is idempotent. \
-         Copy actual intermediate evidence into result.evidence (not merely a worker-private artifact pointer), preserve source identities/hashes and limitations. \
-         Source declarations are not host-verified acquisition or freshness proof. \
-         The full result JSON is limited to 64 KiB. \
-         Publication produces a task wake observation, not ancestor progress mail, accepted deliverables, a sealed receipt or terminal completion. \
-         The parent retrieves it through agent_task/partial_result and independently evaluates it; \
-         final receipt/completion workflows are unchanged.",
+        PUBLISH_PARTIAL_RESULT,
         object_schema([
-            ("expected_version", JsonSchema::integer(Some("Latest worker version for this attempt, or 0 before the first worker publication even if host checkpoints exist.".into()))),
+            ("expected_version", JsonSchema::integer(Some(PUBLISH_EXPECTED_VERSION.into()))),
             ("result", object_schema([
-                ("summary", JsonSchema::string(Some("Nonempty intermediate-result summary.".into()))),
-                ("evidence", JsonSchema::string(Some("Nonempty self-contained evidence copied into shared task storage. Private references alone are insufficient.".into()))),
+                ("summary", JsonSchema::string(Some(PARTIAL_SUMMARY.into()))),
+                ("evidence", JsonSchema::string(Some(PARTIAL_EVIDENCE.into()))),
                 ("sources", JsonSchema::array(object_schema([
-                    ("identity", JsonSchema::string(Some("Exact source path/revision or immutable evidence identity.".into()))),
-                    ("sha256", JsonSchema::string(Some("64 hexadecimal digits identifying the reported source bytes.".into()))),
-                ], &["identity", "sha256"]), Some("1-128 worker-declared source identities; retain original hashes.".into()))),
-                ("limitations", string_array_schema("Explicit limitations and unverified portions; use [] only when none are known.")),
+                    ("identity", JsonSchema::string(Some(PARTIAL_SOURCE_IDENTITY.into()))),
+                    ("sha256", JsonSchema::string(Some(PARTIAL_SOURCE_HASH.into()))),
+                ], &["identity", "sha256"]), Some(PARTIAL_SOURCES.into()))),
+                ("limitations", string_array_schema(PARTIAL_LIMITATIONS)),
                 ("findings", JsonSchema::array(object_schema([
-                    ("id", JsonSchema::string(Some("Original finding ID; unique within this report.".into()))),
+                    ("id", JsonSchema::string(Some(FINDING_ID.into()))),
                     ("defect", JsonSchema::string(None)),
                     ("trigger", JsonSchema::string(None)),
                     ("remedy", JsonSchema::string(None)),
-                    ("locations", string_array_schema("All original locations; nonempty.")),
-                    ("occurrence_count", JsonSchema::integer(Some("Positive original reported count; never infer unique-defect count.".into()))),
-                    ("evidence", string_array_schema("All distinct original evidence, not only a representative; nonempty.")),
-                ], &["id", "defect", "trigger", "remedy", "locations", "occurrence_count", "evidence"]), Some("Optional structured findings for lossless agent_task/group_findings. Uncertain overlap must retain separate occurrences.".into()))),
+                    ("locations", string_array_schema(FINDING_LOCATIONS)),
+                    ("occurrence_count", JsonSchema::integer(Some(FINDING_OCCURRENCES.into()))),
+                    ("evidence", string_array_schema(FINDING_EVIDENCE)),
+                ], &["id", "defect", "trigger", "remedy", "locations", "occurrence_count", "evidence"]), Some(PARTIAL_FINDINGS.into()))),
             ], &["summary", "evidence", "sources", "limitations"])),
         ], &["expected_version", "result"]),
     )
@@ -305,8 +324,8 @@ fn get_spec() -> ToolSpec {
         GET_PARTIAL_RESULT,
         object_schema([
             ("assignment_id", assignment_id_schema()),
-            ("attempt_id", JsonSchema::string(Some("Optional exact producer attempt; omitted selects the current attempt.".into()))),
-            ("version", JsonSchema::integer(Some("Optional exact version (>=1); omitted prefers the latest worker publication over host checkpoints.".into()))),
+            ("attempt_id", JsonSchema::string(Some(PARTIAL_ATTEMPT_ID.into()))),
+            ("version", JsonSchema::integer(Some(PARTIAL_VERSION.into()))),
             ("reconstruct_statuses", JsonSchema::boolean(Some(RECONSTRUCT_STATUSES.into()))),
         ], &["assignment_id"]),
     )

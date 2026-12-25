@@ -27,6 +27,19 @@ pub(crate) use ancestor_policy::ancestor_refusal;
 use ancestor_policy::ancestor_message_refusal;
 use batch_outcome::batch_message_output;
 
+const ONE_RECIPIENT_FORM: &str =
+    "Provide exactly one of `target` (or its alias `task_name`) or a non-empty `targets` list.";
+const FOLLOWUP_UNBOUND: &str =
+    "follow-up requires the target's exact bound assignment and attempt; no worker was woken";
+const FOLLOWUP_WITHOUT_ACTIVE_ATTEMPT: &str =
+    "has no active bound attempt; recover its task and receipt with agent_task/get. An eligible correction requires agent_control/amend and the resulting attempt_id; new work requires a new assignment";
+
+fn conflicting_recipients(target: &str, task_name: &str) -> String {
+    format!(
+        "`target` ({target}) and `task_name` ({task_name}) name different recipients; supply one."
+    )
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum MessageDeliveryMode {
     QueueOnly,
@@ -54,9 +67,7 @@ impl SendMessageArgs {
     fn single_target(&self) -> Result<Option<String>, FunctionCallError> {
         match (self.target.as_deref(), self.task_name.as_deref()) {
             (Some(target), Some(task_name)) if target != task_name => {
-                Err(FunctionCallError::RespondToModel(format!(
-                    "`target` ({target}) and `task_name` ({task_name}) name different recipients; supply one."
-                )))
+                Err(FunctionCallError::RespondToModel(conflicting_recipients(target, task_name)))
             }
             (Some(target), _) => Ok(Some(target.to_string())),
             (None, Some(task_name)) => Ok(Some(task_name.to_string())),
@@ -153,10 +164,7 @@ impl SendMessageHandler {
                 .await;
                 Ok(batch_message_output(deliveries))
             }
-            _ => Err(FunctionCallError::RespondToModel(
-                "Provide exactly one of `target` (or its alias `task_name`) or a non-empty `targets` list."
-                    .to_string(),
-            )),
+            _ => Err(FunctionCallError::RespondToModel(ONE_RECIPIENT_FORM.to_string())),
         }
     }
 }
@@ -358,7 +366,7 @@ async fn handle_message_string_tool(
         if !is_bound {
             return Err(message_refusal(
                 ToolFailureCode::StaleInput,
-                "follow-up requires the target's exact bound assignment and attempt; no worker was woken",
+                FOLLOWUP_UNBOUND,
             ).into());
         }
         // Read durable state before waking or loading the child. Mailbox
@@ -383,7 +391,7 @@ async fn handle_message_string_tool(
             return Err(message_refusal(
                 ToolFailureCode::StaleInput,
                 format!(
-                    "typed assignment {} has no active bound attempt; recover its task and receipt with agent_task/get. An eligible correction requires agent_control/amend and the resulting attempt_id; new work requires a new assignment",
+                    "typed assignment {} {FOLLOWUP_WITHOUT_ACTIVE_ATTEMPT}",
                     attempt.assignment_id
                 ),
             ).into());

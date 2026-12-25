@@ -22,6 +22,10 @@ const MAX_PREDETERMINED_JSON_POINTERS: usize = 64;
 const AMENDMENT: &str = "/task/current_attempt/amendment";
 const DEPENDENCY_BLOCKERS: &str = "/task/dependency_blockers";
 const CRITERION_ASSESSMENTS: &str = "/task/criterion_assessments";
+const DEPENDENCY_PROVENANCE_POLICY: &str =
+    "pin_at_admission; current durable authority checked separately; not a filesystem-freshness claim";
+const CRITERION_ASSESSMENT_SCOPE: &str =
+    "Explicit policies only: source acquisition, exact historical execution, or source- and binary-bound native checks. Counts are criteria, not distinct inputs or semantic coverage.";
 
 // Keep inline proof selection and the recovery pointers for omitted
 // references on the same limits. Task reads give blockers higher priority.
@@ -245,7 +249,7 @@ pub(super) fn task_projection(result: &GetAgentTaskResult) -> JsonValue {
         "attempt_state": task.current_attempt.state,
         "delegation_coverage": task.delegation_coverage,
         "dependency_provenance": {
-            "policy": "pin_at_admission; current durable authority checked separately; not a filesystem-freshness claim",
+            "policy": DEPENDENCY_PROVENANCE_POLICY,
             "captured": task.dependency_admissions.len(),
             "recovery_json_pointer": "/task/dependency_admissions",
             "current_blockers": task.dependency_blockers.len(),
@@ -265,7 +269,7 @@ pub(super) fn task_projection(result: &GetAgentTaskResult) -> JsonValue {
             "acceptance_criteria": unresolved_criteria,
         },
         "criterion_assessments": {
-            "scope": "Explicit policies only: source acquisition, exact historical execution, or source- and binary-bound native checks. Counts are criteria, not distinct inputs or semantic coverage.",
+            "scope": CRITERION_ASSESSMENT_SCOPE,
             "satisfied": task.criterion_assessments.iter().filter(|assessment| assessment.satisfied).count(),
             "unsatisfied": task.criterion_assessments.iter().filter(|assessment| !assessment.satisfied).count(),
             "recovery_json_pointer": CRITERION_ASSESSMENTS,

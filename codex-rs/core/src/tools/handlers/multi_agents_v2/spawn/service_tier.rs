@@ -7,6 +7,9 @@ use crate::config::Config;
 use crate::session::session::Session;
 use crate::tools::handlers::argument_refusal;
 
+const CHILD_MODEL_UNRESOLVED: &str =
+    "spawn_agent could not resolve the child model for service tier validation";
+
 /// An explicit `default` is a valid choice for every model: it selects the
 /// default tier rather than inheriting one.
 fn spawn_service_tier_is_supported(
@@ -30,9 +33,7 @@ pub(crate) async fn apply_spawn_agent_service_tier(
     };
 
     let model = config.model.clone().ok_or_else(|| {
-        FunctionCallError::RespondToModel(
-            "spawn_agent could not resolve the child model for service tier validation".to_string(),
-        )
+        FunctionCallError::RespondToModel(CHILD_MODEL_UNRESOLVED.to_string())
     })?;
     let models_manager = &session.services.models_manager;
     let model_info = models_manager
@@ -43,7 +44,7 @@ pub(crate) async fn apply_spawn_agent_service_tier(
         )
         .await
         .map_err(|error| FunctionCallError::RespondToModel(format!(
-            "spawn_agent could not resolve the child model for service tier validation: {error}"
+            "{CHILD_MODEL_UNRESOLVED}: {error}"
         )))?;
 
     if !spawn_service_tier_is_supported(&model_info, requested_service_tier) {

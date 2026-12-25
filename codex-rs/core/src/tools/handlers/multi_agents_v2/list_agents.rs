@@ -12,6 +12,8 @@ use serde_json::json;
 use std::sync::Arc;
 use report_recovery::retain_agent_reports;
 
+const REPORTS_REMAIN_INLINE: &str = "Report retention failed; full reports remain inline";
+
 pub(crate) struct Handler;
 
 impl ToolExecutor<ToolInvocation> for Handler {
@@ -161,7 +163,7 @@ impl Handler {
                         // An unprotected or incomplete recovery must not hide
                         // the producer's only complete report.
                         result.task_text_recovery =
-                            Some(format!("Report retention failed; full reports remain inline: {error}"));
+                            Some(format!("{REPORTS_REMAIN_INLINE}: {error}"));
                     }
                 }
             }

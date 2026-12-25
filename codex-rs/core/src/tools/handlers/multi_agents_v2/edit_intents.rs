@@ -2,6 +2,7 @@
 //! but no longer offered: every worker spent a request on it before patching,
 //! while patches check the current source themselves.
 use super::*;
+use crate::agent::task_coordinator::TASK_STORE_UNAVAILABLE;
 use crate::agent_communication::{AgentCommunicationContext, AgentCommunicationKind};
 use codex_agent_task_store::{AssignmentId, AttemptId, EditIntentRequest, TaskActor};
 use codex_protocol::ThreadId;
@@ -10,6 +11,28 @@ use codex_tools::{JsonSchema, ToolSpec};
 
 const TOOL: &str = "declare_edit_intents";
 const REFUSAL_KIND: &str = "edit_intent_validation";
+const INTENT_PATH: &str = "Repository-relative declared edit path, not authority to edit.";
+const INTENT_BASE_REVISION: &str =
+    "Omit for the active attempt's dispatch state, including a file that did not exist yet. Supply an exact source hash or immutable revision for another base or a path outside the dispatch scopes.";
+const DECLARE_EDIT_INTENTS: &str = "Replace advisory edit intentions for an active assignment/attempt. \
+    Declare exact paths and optional inclusive line regions (omit for whole file) before editing. \
+    Omitted bases use that attempt’s dispatch state; explicit revisions are declarations, not verified. \
+    use intents:[] to retire them. \
+    Overlapping active declarations identify competing assignments and notify reachable peers. \
+    Different bases have incomparable regions and warn conservatively. \
+    Terminal/superseded attempts are excluded. \
+    Declarations are not locks, freshness checks, scope grants or overwrite permission; \
+    revalidate actual edit guards before publication.";
+const INTENT_ASSIGNMENT_ID: &str =
+    "A worker omits it for its own assignment; the root must name it.";
+const INTENT_ATTEMPT_ID: &str = "A worker omits it for its own attempt; the root must name it.";
+
+fn overlap_notice(assignment_id: AssignmentId, attempt_id: AttemptId, warnings: &str) -> String {
+    format!(
+        "Advisory edit-intent overlap with assignment {assignment_id}, attempt {attempt_id}: {warnings}. {}; reconcile current bytes before publishing.",
+        codex_agent_task_store::EditIntentWarning::AUTHORITY_NOTICE,
+    )
+}
 
 pub(crate) struct Handler;
 
@@ -25,27 +48,19 @@ impl ToolExecutor<ToolInvocation> for Handler {
         let region = schema::object_schema([("start", line()), ("end", line())], &["start", "end"]);
         let intent = schema::object_schema(
             [
-                ("path", JsonSchema::string(Some("Repository-relative declared edit path, not authority to edit.".into()))),
-                ("base_revision", JsonSchema::string(Some("Omit for the active attempt's dispatch state, including a file that did not exist yet. Supply an exact source hash or immutable revision for another base or a path outside the dispatch scopes.".into()))),
+                ("path", JsonSchema::string(Some(INTENT_PATH.into()))),
+                ("base_revision", JsonSchema::string(Some(INTENT_BASE_REVISION.into()))),
                 ("region", region),
             ],
             &["path"],
         );
         schema::function_spec(
             TOOL,
-            "Replace advisory edit intentions for an active assignment/attempt. \
-             Declare exact paths and optional inclusive line regions (omit for whole file) before editing. \
-             Omitted bases use that attempt’s dispatch state; explicit revisions are declarations, not verified. \
-             use intents:[] to retire them. \
-             Overlapping active declarations identify competing assignments and notify reachable peers. \
-             Different bases have incomparable regions and warn conservatively. \
-             Terminal/superseded attempts are excluded. \
-             Declarations are not locks, freshness checks, scope grants or overwrite permission; \
-             revalidate actual edit guards before publication.",
+            DECLARE_EDIT_INTENTS,
             schema::object_schema(
                 [
-                    ("assignment_id", JsonSchema::string(Some("A worker omits it for its own assignment; the root must name it.".into()))),
-                    ("expected_attempt_id", JsonSchema::string(Some("A worker omits it for its own attempt; the root must name it.".into()))),
+                    ("assignment_id", JsonSchema::string(Some(INTENT_ASSIGNMENT_ID.into()))),
+                    ("expected_attempt_id", JsonSchema::string(Some(INTENT_ATTEMPT_ID.into()))),
                     ("intents", JsonSchema { max_items: Some(128), ..JsonSchema::array(intent, None) }),
                 ],
                 &["intents"],
@@ -99,7 +114,7 @@ impl ToolExecutor<ToolInvocation> for Handler {
                 ));
             };
             let store = coordinator.store().ok_or_else(|| {
-                FunctionCallError::RespondToModel("task store unavailable".into())
+                FunctionCallError::RespondToModel(TASK_STORE_UNAVAILABLE.into())
             })?;
             let warnings = store
                 .declare_edit_intent_requests(actor, assignment_id, attempt_id, args.intents)
@@ -143,8 +158,7 @@ impl ToolExecutor<ToolInvocation> for Handler {
                     control.ensure_agent_in_tree(thread_id).await.map_err(|e| e.to_string())?;
                     let text = advisory_text.get_or_init(|| {
                         let warnings = serde_json::to_string(&warnings).map_err(|e| e.to_string())?;
-                        Ok::<_, String>(format!("Advisory edit-intent overlap with assignment {}, attempt {}: {}. {}; reconcile current bytes before publishing.",
-                            assignment_id, attempt_id, warnings, codex_agent_task_store::EditIntentWarning::AUTHORITY_NOTICE))
+                        Ok::<_, String>(overlap_notice(assignment_id, attempt_id, &warnings))
                     }).clone()?;
                     let mut communication = communication_from_plaintext_message(author.clone(), recipient, text);
                     communication.trigger_turn = false;
