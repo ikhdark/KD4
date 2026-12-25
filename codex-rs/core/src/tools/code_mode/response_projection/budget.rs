@@ -1,3 +1,5 @@
+//! Owns fitting a cell packet into its token budget.
+
 use codex_code_mode::OutputAttribution as NativeOutputAttribution;
 use codex_protocol::models::FunctionCallOutputContentItem;
 use codex_utils_output_truncation::OutputOutcome;
@@ -7,10 +9,185 @@ use serde_json::Value as JsonValue;
 
 use super::code_mode_text_content;
 use super::code_mode_text_content_iter;
+use super::repeated_results::RepeatedResults;
+use crate::tools::code_mode::command_control::command_control_receipts;
+use crate::tools::code_mode::output_budget::CELL_RECOVERY_NOTICE_RESERVE_TOKENS;
+use crate::turn_timing::BudgetDecision;
 
 type ProjectedPacket = (Vec<FunctionCallOutputContentItem>, bool, Vec<(usize, usize)>);
 
-pub(super) fn fit_code_mode_controls(
+/// What surrounds the discretionary text and must survive any cut.
+pub(super) struct PacketFrame<'a> {
+    pub(super) canonical_content_items: &'a [FunctionCallOutputContentItem],
+    pub(super) attribution: &'a [Option<NativeOutputAttribution>],
+    pub(super) diagnostic_index: Option<usize>,
+    /// The saved artifact's line offset and line count, if it is all text.
+    pub(super) source_lines: Option<(usize, usize)>,
+    pub(super) status_item: Option<&'a FunctionCallOutputContentItem>,
+    pub(super) output_loss_item: Option<&'a FunctionCallOutputContentItem>,
+    pub(super) command_states: &'a [JsonValue],
+    pub(super) completed_cleanly: bool,
+}
+
+pub(super) struct PacketLimits {
+    pub(super) requested_tokens: usize,
+    pub(super) hard_limit: usize,
+    pub(super) whole_limit: Option<usize>,
+}
+
+impl PacketLimits {
+    pub(super) fn packet_token_limit(&self) -> usize {
+        self.requested_tokens.min(self.hard_limit)
+    }
+}
+
+pub(super) struct FittedPacket {
+    pub(super) content_items: Vec<FunctionCallOutputContentItem>,
+    pub(super) visible_output_truncated: bool,
+    pub(super) omitted_lines: Vec<(usize, usize)>,
+    pub(super) command_controls: Vec<FunctionCallOutputContentItem>,
+    pub(super) budget: BudgetDecision,
+}
+
+pub(super) fn fit_packet(
+    content_items: Vec<FunctionCallOutputContentItem>,
+    frame: PacketFrame<'_>,
+    limits: &PacketLimits,
+    outcome: OutputOutcome,
+    mut repeated: RepeatedResults,
+    helper_evidence_kept: bool,
+) -> FittedPacket {
+    let PacketFrame {
+        canonical_content_items, attribution, diagnostic_index, source_lines,
+        status_item, output_loss_item, command_states, completed_cleanly,
+    } = frame;
+    let &PacketLimits { requested_tokens, hard_limit, whole_limit } = limits;
+    let truncate = |items, budget, hard, whole| truncate_code_mode_result_at_lines(
+        items, Some(budget), outcome, hard,
+        (diagnostic_index, source_lines), whole, attribution,
+    );
+    let missing_controls = |items: &[FunctionCallOutputContentItem]| {
+        if command_states.is_empty() {
+            return Vec::new();
+        }
+        command_control_receipts(command_states, &code_mode_text_content(items), completed_cleanly)
+    };
+    let packet_token_limit = limits.packet_token_limit();
+    let fit = |items: Vec<FunctionCallOutputContentItem>, limit: usize, hard: usize, whole: Option<usize>, has_recovery: bool| {
+        let initial_controls = missing_controls(&items);
+        if has_recovery || status_item.is_some() || output_loss_item.is_some() {
+            // The final admission notice is attached after rendering. Charge
+            // status, loss and command controls before fitting discretionary
+            // text into the remaining space; never cut an owned handle.
+            fit_code_mode_controls(items, status_item, output_loss_item,
+                limit.min(hard), initial_controls, truncate, missing_controls)
+        } else if command_states.is_empty() {
+            (truncate(items, limit, hard, whole), Vec::new())
+        } else if initial_controls.is_empty() {
+            let candidate = truncate(items.clone(), limit, hard, whole);
+            let missing = missing_controls(&candidate.0);
+            if missing.is_empty() {
+                (candidate, missing)
+            } else {
+                fit_code_mode_controls(items, status_item, output_loss_item,
+                    limit, missing, truncate, missing_controls)
+            }
+        } else {
+            fit_code_mode_controls(items, status_item, output_loss_item,
+                limit, initial_controls, truncate, missing_controls)
+        }
+    };
+    let mut reserve = 0;
+    let mut fit_with_recovery = |items| {
+        let limit = packet_token_limit.saturating_sub(CELL_RECOVERY_NOTICE_RESERVE_TOKENS);
+        reserve = packet_token_limit - limit;
+        fit(items, limit, limit, Some(limit), true)
+    };
+    let fits_by_bytes = command_states.is_empty()
+        && status_item.is_none() && output_loss_item.is_none()
+        && packet_token_limit > 0
+        && content_items.iter().try_fold(0usize, |size, item| {
+            let bytes = match item {
+                FunctionCallOutputContentItem::InputText { text } => text.len().saturating_add(1),
+                _ => 0,
+            };
+            let size = size.saturating_add(bytes);
+            (size <= packet_token_limit).then_some(size)
+        }).is_some();
+    // Compare text at the fit boundary, without re-tokenizing large results.
+    let text_bytes = |items: &[FunctionCallOutputContentItem]| {
+        items.iter().filter_map(|item| match item {
+            FunctionCallOutputContentItem::InputText { text } => Some(text.len()),
+            _ => None,
+        }).reduce(|a, b| a.saturating_add(1).saturating_add(b)).unwrap_or(0)
+    };
+    let demand_bytes = text_bytes(&content_items);
+    // Don't force a recovery call solely to accommodate a duplicate. Admit
+    // the shorter rendering only as a whole, including all lifecycle controls.
+    // On overflow the original indices and line offsets still drive clipping.
+    let recovery_reserve = if helper_evidence_kept {
+        CELL_RECOVERY_NOTICE_RESERVE_TOKENS
+    } else {
+        0
+    };
+    let compact_limit = packet_token_limit.saturating_sub(recovery_reserve);
+    repeated.shift_past_diagnostic(diagnostic_index);
+    let whole = (repeated.covers_any() && compact_limit > 0).then(|| {
+        let mut body = content_items.clone();
+        repeated.remove_covered(&mut body, canonical_content_items);
+        let controls = missing_controls(&body);
+        let text = code_mode_text_content_iter(
+            status_item.into_iter().chain(output_loss_item).chain(&body).chain(&controls),
+        );
+        (codex_utils_output_truncation::model_token_count_capped(&text, compact_limit)
+            <= compact_limit).then_some((body, controls))
+    }).flatten();
+    let compact_fit = whole.is_some();
+    let ((mut content_items, visible_output_truncated, omitted_lines), command_controls) =
+        if let Some((body, controls)) = whole {
+            reserve = recovery_reserve;
+            ((body, false, Vec::new()), controls)
+        } else if helper_evidence_kept {
+            fit_with_recovery(content_items)
+        } else if fits_by_bytes {
+            ((content_items, false, Vec::new()), Vec::new())
+        } else {
+            // Preserve the existing whole-fit allowance before reserving
+            // space for a notice that is needed only on the clipped path.
+            let candidate = fit(content_items.clone(), requested_tokens, hard_limit, whole_limit, false);
+            if (candidate.0).1 { fit_with_recovery(content_items) } else { candidate }
+        };
+    // When clipped, keep command previews and remove a read diagnostic
+    // only if both exact items survived, without confusing a user print
+    // with an identically formatted host diagnostic.
+    if visible_output_truncated {
+        repeated.remove_printed_reads(&mut content_items);
+    } else if !compact_fit {
+        // The existing whole-packet soft allowance may have admitted it.
+        repeated.remove_covered(&mut content_items, canonical_content_items);
+    }
+    let budget = BudgetDecision {
+        owner: "tools.code_mode",
+        unit: "tokens",
+        budget_id: "cell_output_packet",
+        // The renderer can admit a fitting whole packet above this soft target.
+        kind: "soft",
+        default_limit: i64::try_from(codex_code_mode::DEFAULT_MAX_OUTPUT_TOKENS_PER_EXEC_CALL).ok(),
+        effective: i64::try_from(packet_token_limit).ok(),
+        hard_limit: i64::try_from(hard_limit).ok(),
+        reserve: i64::try_from(reserve).ok(),
+        demand_bytes: Some(demand_bytes),
+        consumed_bytes: Some(text_bytes(&content_items)),
+        hit: Some(visible_output_truncated),
+        truncated: Some(visible_output_truncated || helper_evidence_kept),
+        omitted: (!visible_output_truncated || !omitted_lines.is_empty()).then_some(omitted_lines.len()),
+        omitted_unit: Some("line_ranges"),
+        ..Default::default()
+    };
+    FittedPacket { content_items, visible_output_truncated, omitted_lines, command_controls, budget }
+}
+
+fn fit_code_mode_controls(
     items: Vec<FunctionCallOutputContentItem>,
     status: Option<&FunctionCallOutputContentItem>,
     output_loss: Option<&FunctionCallOutputContentItem>,
@@ -71,7 +248,7 @@ pub(super) fn omitted_line_selector(mut ranges: Vec<(usize, usize)>) -> Option<J
     Some(selector)
 }
 
-pub(super) fn truncate_code_mode_result_at_lines(
+fn truncate_code_mode_result_at_lines(
     items: Vec<FunctionCallOutputContentItem>,
     max_output_tokens: Option<usize>,
     outcome: OutputOutcome,

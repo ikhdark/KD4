@@ -15,9 +15,6 @@ use crate::tools::context::FunctionToolOutput;
 use crate::tools::parallel::required_terminal::RequiredToolTerminalCause;
 
 use super::CodeModeNestedTerminal;
-use super::command_control::command_control_receipts;
-use super::nested_results::nested_result_already_emitted;
-use super::nested_results::nested_result_content_items;
 use super::response_adapter::into_function_call_output_content_items;
 use super::runtime_response::retained_results::RetainedResults;
 
@@ -26,14 +23,22 @@ use crate::turn_timing::BudgetDecision;
 mod budget;
 mod failure_guidance;
 mod helper_failure;
+mod repeated_results;
+mod store_commit;
 mod truncation_marker;
 
-use budget::fit_code_mode_controls;
-use budget::truncate_code_mode_result_at_lines;
+use budget::FittedPacket;
+use budget::PacketFrame;
+use budget::PacketLimits;
+use budget::fit_packet;
 pub(super) use helper_failure::helper_failure_receipt;
-use failure_guidance::NestedEffects;
+use failure_guidance::FailedCell;
+use failure_guidance::append_failure_guidance;
+use failure_guidance::next_step_after_failure;
 use helper_failure::address_helper_evidence;
 use helper_failure::extract_helper_evidence;
+use repeated_results::append_nested_results;
+use store_commit::store_commit_receipt;
 use truncation_marker::mark_truncation;
 
 pub(super) fn merge_code_mode_signal(mut output: FunctionToolOutput, signal: JsonValue) -> FunctionToolOutput {
@@ -164,76 +169,16 @@ pub(super) fn format_runtime_response(
     let (helper_failure, helper_evidence) =
         extract_helper_evidence(&mut content_items, &mut attribution, &mut script_error);
 
-    // Read only the runtime's error envelope, never script-printed output.
-    // Reuse the existing nested-result ledger rather than maintaining another
-    // effect journal. A returned result proves observation, not rollback.
-    let store_commit_failure = script_error
-        .as_deref()
-        .and_then(|error| serde_json::from_str::<JsonValue>(error).ok())
-        .filter(|receipt| {
-            receipt.get("kind").and_then(JsonValue::as_str)
-                == Some("code_mode_store_commit_failure")
-                && receipt.get("version").and_then(JsonValue::as_u64) == Some(1)
-        })
-        .map(|mut receipt| {
-            receipt["automatic_replay_allowed"] = JsonValue::Bool(false);
-            receipt["observed_nested_call_ids"] = serde_json::json!(
-                nested_results
-                    .iter()
-                    .map(|result| &result.call_id)
-                    .collect::<Vec<_>>()
-            );
-            // Retention is bounded: absent IDs are unknown, not unexecuted.
-            receipt["nested_effect_inventory_complete"] = JsonValue::Bool(false);
-            receipt
-        });
+    let store_commit_failure = store_commit_receipt(script_error.as_deref(), &nested_results);
     let canonical_nested = nested_results
         .iter()
         .map(|result| FunctionCallOutputContentItem::InputText {
             text: serde_json::to_string(result).unwrap_or_default(),
         })
         .collect::<Vec<_>>();
-    // An uncaught nested rejection is rethrown as the script error, which
-    // already carries its complete message; the retained copy only repeats it.
-    // So does a copy of a result the script printed before it failed.
-    let emitted = if nested_results.is_empty() {
-        String::new()
-    } else {
-        code_mode_text_content(&content_items)
-    };
-    let nested_results = nested_results
-        .into_iter()
-        .filter(|result| !result.failed || reported_failure != Some(result.ordinal))
-        // Structured outlines require the complete delivered projection below;
-        // their bounded diagnostic prefix cannot establish result identity.
-        .filter(|result| result.printed_read_projection.is_some()
-            || (result.failed && result.output_truncated && result.output_fingerprints.is_empty())
-            || !nested_result_already_emitted(result, &emitted))
-        .collect::<Vec<_>>();
-    // Only the host's diagnostic is redundant. A script can print the same
-    // JSON itself, so keep its item and remember the host position separately.
-    let printed_read_duplicates = nested_results.iter().enumerate().filter_map(|(offset, result)| {
-        let projection = result.printed_read_projection.as_ref()?;
-        if !content_items.iter().any(|item| matches!(item,
-            FunctionCallOutputContentItem::InputText { text } if text == projection))
-        {
-            return None;
-        }
-        let item = nested_result_content_items(vec![result.clone()], &nested_presentations)
-            .into_iter().next()?;
-        match item {
-            FunctionCallOutputContentItem::InputText { text } => {
-                Some((content_items.len() + offset, projection.clone(), text))
-            }
-            _ => None,
-        }
-    }).collect::<Vec<_>>();
-    let mut covered_indices = nested_results.iter().enumerate()
-        .filter(|(_, result)| covered_commands.contains(&result.ordinal))
-        .map(|(index, _)| content_items.len() + index)
-        .chain(printed_read_duplicates.iter().map(|(index, _, _)| *index))
-        .collect::<Vec<_>>();
-    content_items.extend(nested_result_content_items(nested_results, &nested_presentations));
+    let repeated = append_nested_results(
+        &mut content_items, nested_results, &nested_presentations, reported_failure, &covered_commands,
+    );
     let feedback_start = content_items.len();
     content_items.extend(post_tool_use_feedback);
     let mut diagnostic = required_terminal.as_ref().map(|terminal| {
@@ -244,42 +189,19 @@ pub(super) fn format_runtime_response(
         };
         format!("Required nested tool outcome: {}", terminal.message)
     });
-    // A failed host observation cannot prove the absence of nested effects.
-    // Store-commit failures keep their own, more restrictive recovery receipt.
-    let failed_before_any_call = !execution_unknown
-        && no_nested_calls
-        && script_error.is_some()
-        && store_commit_failure.is_none();
-    let without_nested_effects = observed_terminal_result
-        && !no_nested_calls
-        && all_nested_calls_without_effects
-        && store_commit_failure.is_none();
-    let cell_failure_recovery = (!success).then(|| {
-        if failed_before_any_call {
-            (serde_json::json!({
-                "nested_effects": NestedEffects::None,
-                "next_action": "correct_script_then_resubmit_only_intended_work",
-            }), "No nested calls started. Correct the script and resubmit only the intended work.")
-        } else if without_nested_effects {
-            (serde_json::json!({
-                "nested_effects": NestedEffects::None,
-                "next_action": "address_failure_and_continue_only_needed_work",
-            }), "Nested calls had no external effects. Address the reported failure only if needed; reuse successful results.")
-        } else {
-            use crate::session::resume_inventory;
-            let mut recovery = serde_json::json!({
-                "nested_effects": NestedEffects::Possible,
-                "retry_safe": false,
-                "next_action": "inspect_retained_results_and_resume_only_unresolved_work",
-                "inspect": resume_inventory::inspection(serde_json::json!({"parent_cell_id": continuation_owner_key})),
-            });
-            resume_inventory::include_session_inspections(&mut recovery, command_states.iter()
-                .filter(|state| super::command_owns_work(state))
-                .filter_map(|state| u32::try_from(state["session_id"].as_u64()?).ok())
-                .chain(process_handles.iter().map(|&(id, _)| id)));
-            (recovery, "Inspect retained results and live handles. Resume only unresolved or failed work; preserve successes and never replay the cell.")
-        }
-    });
+    let cell_failure_recovery = (!success).then(|| next_step_after_failure(
+        FailedCell {
+            execution_unknown,
+            observed_terminal_result,
+            script_failed: script_error.is_some(),
+            store_commit_failed: store_commit_failure.is_some(),
+            no_nested_calls,
+            all_nested_calls_without_effects,
+        },
+        &continuation_owner_key,
+        command_states,
+        process_handles,
+    ));
     if let Some(error_text) = script_error {
         let script_error = format!("Script error:\n{error_text}");
         match &mut diagnostic {
@@ -291,14 +213,7 @@ pub(super) fn format_runtime_response(
         }
     }
     if let Some((recovery, guidance)) = &cell_failure_recovery {
-        let diagnostic = diagnostic.get_or_insert_with(String::new);
-        if !diagnostic.is_empty() {
-            diagnostic.push_str("\n\n");
-        }
-        diagnostic.push_str(guidance);
-        diagnostic.push_str(" Failure grants no benchmark rerun or scope expansion. Honor the latest user pause or stop.");
-        // Keep the same actionable control in the canonical cell output.
-        diagnostic.push_str(&format!("\n{{\"cell_failure_recovery\":{recovery}}}"));
+        append_failure_guidance(&mut diagnostic, recovery, guidance);
     }
     let diagnostic_index = diagnostic.map(|text| {
         // A projected command prefix addresses bytes from the start of
@@ -352,153 +267,34 @@ pub(super) fn format_runtime_response(
     let status_item = (yielded || !success).then(|| FunctionCallOutputContentItem::InputText {
         text: script_status.clone(),
     });
-    let whole_limit = recovery_whole_limit.filter(|_| success && !yielded);
-    let truncate = |items, budget, hard, whole| truncate_code_mode_result_at_lines(
-        items, Some(budget), outcome, hard,
-        (diagnostic_index, canonical_text_only.then_some((line_offset, total_lines))), whole, &attribution,
+    let limits = PacketLimits {
+        requested_tokens,
+        hard_limit,
+        whole_limit: recovery_whole_limit.filter(|_| success && !yielded),
+    };
+    let FittedPacket {
+        mut content_items,
+        visible_output_truncated,
+        omitted_lines,
+        command_controls,
+        mut budget,
+    } = fit_packet(
+        content_items,
+        PacketFrame {
+            canonical_content_items: &canonical_content_items,
+            attribution: &attribution,
+            diagnostic_index,
+            source_lines: canonical_text_only.then_some((line_offset, total_lines)),
+            status_item: status_item.as_ref(),
+            output_loss_item: output_loss_item.as_ref(),
+            command_states,
+            completed_cleanly,
+        },
+        &limits,
+        outcome,
+        repeated,
+        helper_recovery_selector.is_some(),
     );
-    let missing_controls = |items: &[FunctionCallOutputContentItem]| {
-        if command_states.is_empty() {
-            return Vec::new();
-        }
-        command_control_receipts(command_states, &code_mode_text_content(items), completed_cleanly)
-    };
-    let packet_token_limit = requested_tokens.min(hard_limit);
-    let fit = |items: Vec<FunctionCallOutputContentItem>, limit: usize, hard: usize, whole: Option<usize>, has_recovery: bool| {
-        let initial_controls = missing_controls(&items);
-        if has_recovery || status_item.is_some() || output_loss_item.is_some() {
-            // The final admission notice is attached after rendering. Charge
-            // status, loss and command controls before fitting discretionary
-            // text into the remaining space; never cut an owned handle.
-            fit_code_mode_controls(items, status_item.as_ref(), output_loss_item.as_ref(),
-                limit.min(hard), initial_controls, truncate, missing_controls)
-        } else if command_states.is_empty() {
-            (truncate(items, limit, hard, whole), Vec::new())
-        } else if initial_controls.is_empty() {
-            let candidate = truncate(items.clone(), limit, hard, whole);
-            let missing = missing_controls(&candidate.0);
-            if missing.is_empty() {
-                (candidate, missing)
-            } else {
-                fit_code_mode_controls(items, status_item.as_ref(), output_loss_item.as_ref(),
-                    limit, missing, truncate, missing_controls)
-            }
-        } else {
-            fit_code_mode_controls(items, status_item.as_ref(), output_loss_item.as_ref(),
-                limit, initial_controls, truncate, missing_controls)
-        }
-    };
-    use super::CELL_RECOVERY_NOTICE_RESERVE_TOKENS;
-    let mut reserve = 0;
-    let mut fit_with_recovery = |items| {
-        let limit = packet_token_limit.saturating_sub(CELL_RECOVERY_NOTICE_RESERVE_TOKENS);
-        reserve = packet_token_limit - limit;
-        fit(items, limit, limit, Some(limit), true)
-    };
-    let fits_by_bytes = command_states.is_empty()
-        && status_item.is_none() && output_loss_item.is_none()
-        && packet_token_limit > 0
-        && content_items.iter().try_fold(0usize, |size, item| {
-            let bytes = match item {
-                FunctionCallOutputContentItem::InputText { text } => text.len().saturating_add(1),
-                _ => 0,
-            };
-            let size = size.saturating_add(bytes);
-            (size <= packet_token_limit).then_some(size)
-        }).is_some();
-    // Compare text at the fit boundary, without re-tokenizing large results.
-    let text_bytes = |items: &[FunctionCallOutputContentItem]| {
-        items.iter().filter_map(|item| match item {
-            FunctionCallOutputContentItem::InputText { text } => Some(text.len()),
-            _ => None,
-        }).reduce(|a, b| a.saturating_add(1).saturating_add(b)).unwrap_or(0)
-    };
-    let demand_bytes = text_bytes(&content_items);
-    // Don't force a recovery call solely to accommodate a duplicate. Admit
-    // the shorter rendering only as a whole, including all lifecycle controls.
-    // On overflow the original indices and line offsets still drive clipping.
-    let recovery_reserve = if helper_recovery_selector.is_some() {
-        CELL_RECOVERY_NOTICE_RESERVE_TOKENS
-    } else {
-        0
-    };
-    let compact_limit = packet_token_limit.saturating_sub(recovery_reserve);
-    if !covered_indices.is_empty() {
-        for index in &mut covered_indices {
-            *index += usize::from(diagnostic_index.is_some_and(|d| d <= *index));
-        }
-        covered_indices.sort_unstable();
-        covered_indices.dedup();
-    }
-    let remove_covered = |body: &mut Vec<FunctionCallOutputContentItem>| {
-        for &index in covered_indices.iter().rev() {
-            if body.get(index).is_some_and(|item| canonical_content_items.get(index) == Some(item)) {
-                body.remove(index);
-            }
-        }
-    };
-    let whole = (!covered_indices.is_empty() && compact_limit > 0).then(|| {
-        let mut body = content_items.clone();
-        remove_covered(&mut body);
-        let controls = missing_controls(&body);
-        let text = code_mode_text_content_iter(
-            status_item.iter().chain(&output_loss_item).chain(&body).chain(&controls),
-        );
-        (codex_utils_output_truncation::model_token_count_capped(&text, compact_limit)
-            <= compact_limit).then_some((body, controls))
-    }).flatten();
-    let compact_fit = whole.is_some();
-    let ((mut content_items, visible_output_truncated, omitted_lines), command_controls) =
-        if let Some((body, controls)) = whole {
-            reserve = recovery_reserve;
-            ((body, false, Vec::new()), controls)
-        } else if helper_recovery_selector.is_some() {
-            fit_with_recovery(content_items)
-        } else if fits_by_bytes {
-            ((content_items, false, Vec::new()), Vec::new())
-        } else {
-            // Preserve the existing whole-fit allowance before reserving
-            // space for a notice that is needed only on the clipped path.
-            let candidate = fit(content_items.clone(), requested_tokens, hard_limit, whole_limit, false);
-            if (candidate.0).1 { fit_with_recovery(content_items) } else { candidate }
-        };
-    // When clipped, keep command previews and remove a read diagnostic
-    // only if both exact items survived, without confusing a user print
-    // with an identically formatted host diagnostic.
-    if visible_output_truncated {
-        for (_, projection, diagnostic) in printed_read_duplicates {
-            if projection != diagnostic
-                && content_items.iter().any(|item| matches!(item,
-                    FunctionCallOutputContentItem::InputText { text } if text == &projection))
-                && let Some(index) = content_items.iter().rposition(|item| matches!(item,
-                    FunctionCallOutputContentItem::InputText { text } if text == &diagnostic))
-                && !emitted.contains(&diagnostic)
-            {
-                content_items.remove(index);
-            }
-        }
-    } else if !compact_fit {
-        // The existing whole-packet soft allowance may have admitted it.
-        remove_covered(&mut content_items);
-    }
-    let mut budget = BudgetDecision {
-        owner: "tools.code_mode",
-        unit: "tokens",
-        budget_id: "cell_output_packet",
-        // The renderer can admit a fitting whole packet above this soft target.
-        kind: "soft",
-        default_limit: i64::try_from(codex_code_mode::DEFAULT_MAX_OUTPUT_TOKENS_PER_EXEC_CALL).ok(),
-        effective: i64::try_from(packet_token_limit).ok(),
-        hard_limit: i64::try_from(hard_limit).ok(),
-        reserve: i64::try_from(reserve).ok(),
-        demand_bytes: Some(demand_bytes),
-        consumed_bytes: Some(text_bytes(&content_items)),
-        hit: Some(visible_output_truncated),
-        truncated: Some(visible_output_truncated || helper_recovery_selector.is_some()),
-        omitted: (!visible_output_truncated || !omitted_lines.is_empty()).then_some(omitted_lines.len()),
-        omitted_unit: Some("line_ranges"),
-        ..Default::default()
-    };
     let semantic_evidence = serde_json::json!({
         "status": &script_status,
         "content_items": &content_items,
@@ -555,7 +351,7 @@ pub(super) fn format_runtime_response(
     mark_truncation(
         helper_recovery_selector,
         canonical_text_only,
-        packet_token_limit,
+        limits.packet_token_limit(),
         visible_output_truncated,
         omitted_lines,
         &mut output,
