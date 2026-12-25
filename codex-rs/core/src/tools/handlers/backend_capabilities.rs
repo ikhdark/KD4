@@ -22,9 +22,9 @@ use crate::tools::handlers::parse_arguments;
 use crate::tools::handlers::wait_for_tool_environment;
 use crate::tools::registry::CoreToolRuntime;
 use crate::tools::registry::ToolExecutor;
-pub(crate) use configuration_identity::configuration_identity;
+pub(crate) use configuration_identity::EffectiveSettings;
+pub(crate) use configuration_identity::effective_configuration;
 pub(crate) use configuration_identity::effective_snapshot;
-pub(crate) use configuration_identity::shell_environment_policy_identity;
 pub(crate) use configuration_identity::turn_configuration;
 
 pub(crate) struct BackendCapabilitiesHandler;

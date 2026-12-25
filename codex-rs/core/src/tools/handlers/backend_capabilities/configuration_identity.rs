@@ -53,7 +53,7 @@ pub(crate) async fn effective_snapshot(
     }
 }
 
-pub(crate) fn configuration_identity(value: &impl serde::Serialize) -> Result<String, FunctionCallError> {
+fn configuration_identity(value: &impl serde::Serialize) -> Result<String, FunctionCallError> {
     let mut value = serde_json::to_value(value)
         .map_err(|error| FunctionCallError::RespondToModel(error.to_string()))?;
     // Provider headers/query parameters use HashMaps. Their insertion order is
@@ -64,23 +64,61 @@ pub(crate) fn configuration_identity(value: &impl serde::Serialize) -> Result<St
     Ok(format!("v1:{}", hex::encode(sha2::Sha256::digest(bytes))))
 }
 
-pub(crate) fn turn_configuration(turn: &crate::session::turn_context::TurnContext) -> Result<serde_json::Value, FunctionCallError> {
-    Ok(json!({
-        "model": turn.model_info.slug,
-        "input_modalities": turn.model_info.input_modalities,
-        "reasoning_effort": turn.request_reasoning_effort(),
-        "service_tier": turn.config.service_tier,
-        "developer_instructions_revision": configuration_identity(&turn.developer_instructions)?,
-        "base_override_revision": configuration_identity(&turn.config.base_instructions)?,
-        "approval_policy": turn.approval_policy.value(),
-        "validation_mode": turn.validation_mode,
-        "allow_login_shell": turn.config.permissions.allow_login_shell,
-        "shell_environment_policy_revision": shell_environment_policy_identity(&turn.config.permissions.shell_environment_policy)?,
-        "permission_semantics": "restrictions_only_not_a_grant",
-    }))
+/// What a worker or turn would run with, where it can differ from its config.
+pub(crate) struct EffectiveSettings<'a> {
+    pub(crate) model: &'a str,
+    pub(crate) input_modalities: &'a [codex_protocol::openai_models::InputModality],
+    pub(crate) reasoning_effort: Option<codex_protocol::openai_models::ReasoningEffort>,
+    /// Only a worker preflight reports the tier it would send now.
+    pub(crate) service_tier_at_preflight: Option<Option<String>>,
+    pub(crate) developer_instructions: &'a Option<String>,
+    pub(crate) approval_policy: codex_protocol::protocol::AskForApproval,
+    pub(crate) validation_mode: codex_protocol::validation::ValidationMode,
 }
 
-pub(crate) fn shell_environment_policy_identity(
+/// The keys of an effective configuration. A new key belongs here, so that
+/// discovery and worker startup keep hashing the same facts.
+pub(crate) fn effective_configuration(
+    config: &crate::config::Config,
+    settings: EffectiveSettings<'_>,
+) -> Result<serde_json::Value, FunctionCallError> {
+    let EffectiveSettings {
+        model, input_modalities, reasoning_effort, service_tier_at_preflight,
+        developer_instructions, approval_policy, validation_mode,
+    } = settings;
+    let mut configuration = json!({
+        "model": model,
+        "input_modalities": input_modalities,
+        "reasoning_effort": reasoning_effort,
+        "service_tier": config.service_tier,
+    });
+    if let Some(tier) = service_tier_at_preflight {
+        configuration["service_tier_at_preflight"] = json!(tier);
+    }
+    configuration["developer_instructions_revision"] = configuration_identity(developer_instructions)?.into();
+    configuration["base_override_revision"] = configuration_identity(&config.base_instructions)?.into();
+    configuration["approval_policy"] = json!(approval_policy);
+    configuration["validation_mode"] = json!(validation_mode);
+    configuration["allow_login_shell"] = config.permissions.allow_login_shell.into();
+    configuration["shell_environment_policy_revision"] =
+        shell_environment_policy_identity(&config.permissions.shell_environment_policy)?.into();
+    configuration["permission_semantics"] = "restrictions_only_not_a_grant".into();
+    Ok(configuration)
+}
+
+pub(crate) fn turn_configuration(turn: &crate::session::turn_context::TurnContext) -> Result<serde_json::Value, FunctionCallError> {
+    effective_configuration(&turn.config, EffectiveSettings {
+        model: &turn.model_info.slug,
+        input_modalities: &turn.model_info.input_modalities,
+        reasoning_effort: turn.request_reasoning_effort(),
+        service_tier_at_preflight: None,
+        developer_instructions: &turn.developer_instructions,
+        approval_policy: turn.approval_policy.value(),
+        validation_mode: turn.validation_mode,
+    })
+}
+
+fn shell_environment_policy_identity(
     policy: &codex_protocol::config_types::ShellEnvironmentPolicy,
 ) -> Result<String, FunctionCallError> {
     // Compiled wildcard patterns are not serializable. Hash their public

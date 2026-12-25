@@ -6,6 +6,8 @@ use crate::FunctionCallError;
 use crate::config::Config;
 use crate::session::session::Session;
 use crate::session::turn_context::TurnContext;
+use crate::tools::handlers::backend_capabilities::EffectiveSettings;
+use crate::tools::handlers::backend_capabilities::effective_configuration;
 
 pub(crate) async fn worker_startup_preflight(
     session: &Session,
@@ -56,19 +58,15 @@ pub(crate) async fn worker_startup_preflight(
     let tier_at_preflight = info.service_tier_for_request(selected_tier);
     crate::tools::handlers::backend_capabilities::effective_snapshot(
         environment, &cwd, sandbox,
-        serde_json::json!({
-            "model": model,
-            "input_modalities": info.input_modalities,
-            "reasoning_effort": effort, "service_tier": config.service_tier,
-            "service_tier_at_preflight": tier_at_preflight,
-            "developer_instructions_revision": crate::tools::handlers::backend_capabilities::configuration_identity(&config.developer_instructions)?,
-            "base_override_revision": crate::tools::handlers::backend_capabilities::configuration_identity(&config.base_instructions)?,
-            "approval_policy": config.permissions.approval_policy.value(),
-            "validation_mode": config.validation_mode,
-            "allow_login_shell": config.permissions.allow_login_shell,
-            "shell_environment_policy_revision": crate::tools::handlers::backend_capabilities::shell_environment_policy_identity(&config.permissions.shell_environment_policy)?,
-            "permission_semantics": "restrictions_only_not_a_grant",
-        }),
+        effective_configuration(config, EffectiveSettings {
+            model,
+            input_modalities: &info.input_modalities,
+            reasoning_effort: effort,
+            service_tier_at_preflight: Some(tier_at_preflight),
+            developer_instructions: &config.developer_instructions,
+            approval_policy: config.permissions.approval_policy.value(),
+            validation_mode: config.validation_mode,
+        })?,
         codex_exec_server::CapabilityQuery::default(), true, cancellation,
     ).await
 }
