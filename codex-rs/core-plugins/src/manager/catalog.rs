@@ -10,6 +10,7 @@ use crate::marketplace::MarketplaceListError;
 use crate::marketplace::MarketplaceListOutcome;
 use crate::marketplace::MarketplaceListingMode;
 use crate::marketplace::MarketplacePluginSource;
+use crate::marketplace::git::is_full_git_sha;
 use crate::marketplace::home_dir;
 use crate::marketplace::list_configured_marketplaces_with_home;
 use crate::marketplace::plugin_interface_with_marketplace_category;
@@ -467,7 +468,7 @@ impl CuratedCatalogListing {
         // The export bootstrap can record the non-unique "export-backup" label.
         // Only a commit ID can safely identify content across requests.
         let revision = read_curated_plugins_sha(codex_home)
-            .filter(|sha| matches!(sha.len(), 40 | 64) && sha.bytes().all(|b| b.is_ascii_hexdigit()))
+            .filter(|sha| is_full_git_sha(sha))
             .map(Arc::<str>::from);
         Some(Arc::new(CuratedToolSuggestSnapshot {
             _lease: lease,

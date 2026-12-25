@@ -216,7 +216,7 @@ fn git_worktree_revision(destination: &Path, timeout: Duration) -> Result<String
     }
 }
 
-fn is_full_git_sha(value: &str) -> bool {
+pub(crate) fn is_full_git_sha(value: &str) -> bool {
     matches!(value.len(), 40 | 64) && value.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 

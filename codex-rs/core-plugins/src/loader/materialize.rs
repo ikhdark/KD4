@@ -1,4 +1,5 @@
 use crate::marketplace::MarketplacePluginSource;
+use crate::marketplace::git::is_full_git_sha;
 use crate::npm_source::materialize_npm_plugin_source;
 use crate::npm_source::npm_remote_plugin_integrity;
 use crate::plugin_source::plugin_source_exit_error;
@@ -125,7 +126,7 @@ fn observe_marketplace_plugin_source_revision(
     match source {
         MarketplacePluginSource::Git { url, ref_name, sha, .. } => {
             let revision = if let Some(sha) = sha.as_deref() {
-                is_full_git_plugin_revision(sha).then(|| sha.to_ascii_lowercase())?
+                is_full_git_sha(sha).then(|| sha.to_ascii_lowercase())?
             } else {
                 git_plugin_remote_revision(url, ref_name.as_deref())?
             };
@@ -291,7 +292,7 @@ fn clone_git_plugin_source(
     // full clone would have selected a tag with the same short name.
     if target.is_none()
         || target == Some("HEAD")
-        || sha.is_some_and(is_full_git_plugin_revision)
+        || sha.is_some_and(is_full_git_sha)
         || target.is_some_and(|target| target.starts_with("refs/heads/"))
     {
         let shallow_checkout = staging_root.join("shallow");
@@ -332,7 +333,7 @@ fn checkout_git_plugin_source(
     let revision;
     if shallow {
         args.extend(["--depth=1", "--no-local"]);
-        if let Some(target) = target.filter(|target| is_full_git_plugin_revision(target)) {
+        if let Some(target) = target.filter(|target| is_full_git_sha(target)) {
             revision = format!("--revision={target}");
             args.push(&revision);
         } else if let Some(branch) = target.and_then(|target| target.strip_prefix("refs/heads/")) {
@@ -362,11 +363,7 @@ fn checkout_git_plugin_source(
 
 fn parse_git_plugin_revision(output: &[u8]) -> Option<String> {
     let value = std::str::from_utf8(output).ok()?.trim();
-    is_full_git_plugin_revision(value).then(|| value.to_ascii_lowercase())
-}
-
-fn is_full_git_plugin_revision(value: &str) -> bool {
-    matches!(value.len(), 40 | 64) && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+    is_full_git_sha(value).then(|| value.to_ascii_lowercase())
 }
 
 enum GitPluginCommandError {
