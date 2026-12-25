@@ -51,27 +51,56 @@ async fn finish_projected_tool(
     true
 }
 
+enum RequiredAccounting {
+    Confirmed,
+    /// This dispatch reported the call as failed for lack of a confirmation.
+    Unconfirmed(FunctionCallError),
+    /// Another owner elected the terminal state first.
+    ClaimedElsewhere,
+}
+
+async fn settle_required_accounting(
+    invocation: &ToolInvocation,
+    dispatch_state: &ToolDispatchState,
+    outcome: ToolCallOutcome,
+    handler_executed: impl FnOnce() -> bool,
+) -> RequiredAccounting {
+    let Err(accounting) =
+        crate::tools::lifecycle::notify_required_tool_finish(invocation, outcome).await
+    else {
+        return RequiredAccounting::Confirmed;
+    };
+    if !dispatch_state.try_accounting_unconfirmed() {
+        return RequiredAccounting::ClaimedElsewhere;
+    }
+    notify_tool_finish(
+        invocation,
+        ToolCallOutcome::Failed { handler_executed: handler_executed() },
+    )
+    .await;
+    RequiredAccounting::Unconfirmed(accounting)
+}
+
+fn with_unconfirmed_accounting(error: &FunctionCallError, accounting: &FunctionCallError) -> FunctionCallError {
+    FunctionCallError::RespondToModel(format!("{error}\n\n{accounting}"))
+}
+
 pub(super) async fn notify_tool_finish_if_unclaimed(
     invocation: &ToolInvocation,
     dispatch_state: &ToolDispatchState,
     error: &FunctionCallError,
     outcome: ToolCallOutcome,
 ) -> Result<bool, FunctionCallError> {
-    if let Err(accounting) =
-        crate::tools::lifecycle::notify_required_tool_finish(invocation, outcome).await
+    match settle_required_accounting(
+        invocation, dispatch_state, outcome, || dispatch_state.handler_started(),
+    )
+    .await
     {
-        if dispatch_state.try_accounting_unconfirmed() {
-            let error = FunctionCallError::RespondToModel(format!("{error}\n\n{accounting}"));
-            notify_tool_finish(
-                invocation,
-                ToolCallOutcome::Failed {
-                    handler_executed: dispatch_state.handler_started(),
-                },
-            )
-            .await;
-            return Err(error);
+        RequiredAccounting::Confirmed => {}
+        RequiredAccounting::Unconfirmed(accounting) => {
+            return Err(with_unconfirmed_accounting(error, &accounting));
         }
-        return Ok(false);
+        RequiredAccounting::ClaimedElsewhere => return Ok(false),
     }
     // Claim terminal ownership before an observer can yield to cancellation.
     if !dispatch_state.try_complete() {
@@ -87,13 +116,9 @@ pub(super) async fn settle_completed(
     lifecycle_outcome: ToolCallOutcome,
     mut result: AnyToolResult,
 ) -> AnyToolResult {
-    if let Err(error) = crate::tools::lifecycle::notify_required_tool_finish(
-        invocation,
-        lifecycle_outcome,
-    )
-    .await
-    {
-        if dispatch_state.try_accounting_unconfirmed() {
+    match settle_required_accounting(invocation, dispatch_state, lifecycle_outcome, || true).await {
+        RequiredAccounting::Confirmed => {}
+        RequiredAccounting::Unconfirmed(error) => {
             let message = error.to_string();
             result
                 .code_mode_feedback
@@ -109,17 +134,11 @@ pub(super) async fn settle_completed(
                 context_error: None,
                 accounting_error: Some(message),
             });
-            notify_tool_finish(
-                invocation,
-                ToolCallOutcome::Failed {
-                    handler_executed: true,
-                },
-            )
-            .await;
+            return result;
         }
-        // Cancellation may have elected its own terminal state;
-        // either way, keep the handler's typed result in custody.
-        return result;
+        // Cancellation elected its own terminal state; keep the handler's
+        // typed result in custody.
+        RequiredAccounting::ClaimedElsewhere => return result,
     }
     finish_projected_tool(invocation, dispatch_state, lifecycle_outcome).await;
     result
@@ -131,19 +150,12 @@ pub(super) async fn settle_terminal(
     lifecycle_outcome: ToolCallOutcome,
     err: FunctionCallError,
 ) -> Result<AnyToolResult, FunctionCallError> {
-    if let Err(accounting) = crate::tools::lifecycle::notify_required_tool_finish(
-        &invocation,
-        lifecycle_outcome,
-    )
-    .await
-    {
-        if dispatch_state.try_accounting_unconfirmed() {
-            let error =
-                FunctionCallError::RespondToModel(format!("{err}\n\n{accounting}"));
-            notify_tool_finish(&invocation, lifecycle_outcome).await;
-            return Err(error);
+    match settle_required_accounting(&invocation, &dispatch_state, lifecycle_outcome, || true).await {
+        RequiredAccounting::Confirmed => {}
+        RequiredAccounting::Unconfirmed(accounting) => {
+            return Err(with_unconfirmed_accounting(&err, &accounting));
         }
-        return Err(err);
+        RequiredAccounting::ClaimedElsewhere => return Err(err),
     }
     if finish_projected_tool(&invocation, &dispatch_state, lifecycle_outcome).await
         || dispatch_state.is_aborted()
