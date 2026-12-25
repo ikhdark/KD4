@@ -46,6 +46,7 @@ use crate::config::permission_selection::merge_managed_permission_profiles;
 use crate::config::permission_selection::resolve_default_permissions;
 use crate::config::active_project::locate_active_project;
 use crate::config::approval_policy::decide_approval_policy;
+use crate::config_lock::ConfigLockFlags;
 
 fn apply_requirement_constrained_value<T>(
     field_name: &'static str,
@@ -385,6 +386,11 @@ impl Config {
         let mcp_servers = constrain_mcp_servers(cfg.mcp_servers.clone(), mcp_servers.as_ref())
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("{e}")))?;
 
+        let config_lock_settings = cfg
+            .debug
+            .as_ref()
+            .and_then(|debug| debug.config_lockfile.as_ref());
+        let config_lock_flags = ConfigLockFlags::resolve(config_lock_settings);
         let otel = otel::resolve_config(cfg.otel.unwrap_or_default(), &mut startup_warnings);
         let config = Self {
             model,
@@ -434,23 +440,12 @@ impl Config {
             codex_home,
             sqlite_home,
             log_dir,
-            config_lock_export_dir: cfg
-                .debug
-                .as_ref()
-                .and_then(|debug| debug.config_lockfile.as_ref())
+            config_lock_export_dir: config_lock_settings
                 .and_then(|config_lock| config_lock.export_dir.clone()),
-            config_lock_allow_codex_version_mismatch: cfg
-                .debug
-                .as_ref()
-                .and_then(|debug| debug.config_lockfile.as_ref())
-                .and_then(|config_lock| config_lock.allow_codex_version_mismatch)
-                .unwrap_or(false),
-            config_lock_save_fields_resolved_from_model_catalog: cfg
-                .debug
-                .as_ref()
-                .and_then(|debug| debug.config_lockfile.as_ref())
-                .and_then(|config_lock| config_lock.save_fields_resolved_from_model_catalog)
-                .unwrap_or(true),
+            config_lock_allow_codex_version_mismatch: config_lock_flags
+                .allow_codex_version_mismatch,
+            config_lock_save_fields_resolved_from_model_catalog: config_lock_flags
+                .save_fields_resolved_from_model_catalog,
             config_lock_toml: None,
             config_lock_user_config_file: None,
             config_layer_stack: Arc::new(config_layer_stack),

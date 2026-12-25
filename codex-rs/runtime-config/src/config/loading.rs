@@ -22,6 +22,7 @@ use super::ConfigLoadOptions;
 use super::LoaderOverrides;
 use super::PermissionProfileSnapshot;
 use super::find_codex_home_async;
+use crate::config_lock::ConfigLockFlags;
 use crate::config_lock::config_without_lock_controls;
 use crate::config_lock::lock_layer_from_config;
 use crate::config_lock::read_config_lock_from_path;
@@ -184,12 +185,10 @@ impl ConfigBuilder {
         if let Some(config_lock_load_path) =
             config_lock_settings.and_then(|config_lock| config_lock.load_path.as_ref())
         {
-            let allow_codex_version_mismatch = config_lock_settings
-                .and_then(|config_lock| config_lock.allow_codex_version_mismatch)
-                .unwrap_or(false);
-            let save_fields_resolved_from_model_catalog = config_lock_settings
-                .and_then(|config_lock| config_lock.save_fields_resolved_from_model_catalog)
-                .unwrap_or(true);
+            let ConfigLockFlags {
+                allow_codex_version_mismatch,
+                save_fields_resolved_from_model_catalog,
+            } = ConfigLockFlags::resolve(config_lock_settings);
             let lockfile_toml = read_config_lock_from_path(config_lock_load_path).await?;
             let expected_lock_config = lockfile_toml.clone();
             let lock_layer = lock_layer_from_config(config_lock_load_path, &lockfile_toml)?;

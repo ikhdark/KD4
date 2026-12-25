@@ -4,6 +4,7 @@ use codex_config::ConfigLayerEntry;
 use codex_config::ConfigLayerSource;
 use codex_config::config_toml::ConfigLockfileToml;
 use codex_config::config_toml::ConfigToml;
+use codex_config::config_toml::DebugConfigLockToml;
 use codex_utils_absolute_path::AbsolutePathBuf;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -13,6 +14,25 @@ pub(crate) const CONFIG_LOCK_VERSION: u32 = 1;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ConfigLockReplayOptions {
     pub allow_codex_version_mismatch: bool,
+}
+
+/// The `debug.config_lockfile` flags with their defaults applied.
+pub(crate) struct ConfigLockFlags {
+    pub(crate) allow_codex_version_mismatch: bool,
+    pub(crate) save_fields_resolved_from_model_catalog: bool,
+}
+
+impl ConfigLockFlags {
+    pub(crate) fn resolve(settings: Option<&DebugConfigLockToml>) -> Self {
+        Self {
+            allow_codex_version_mismatch: settings
+                .and_then(|config_lock| config_lock.allow_codex_version_mismatch)
+                .unwrap_or(false),
+            save_fields_resolved_from_model_catalog: settings
+                .and_then(|config_lock| config_lock.save_fields_resolved_from_model_catalog)
+                .unwrap_or(true),
+        }
+    }
 }
 
 pub(crate) async fn read_config_lock_from_path(
