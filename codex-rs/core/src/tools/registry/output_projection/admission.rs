@@ -62,9 +62,6 @@ pub(in crate::tools::registry) async fn prepare_model_projection(
     invocation: &ToolInvocation,
     result: &mut AnyToolResult,
     parsed_function_arguments: Option<&ParsedFunctionArguments>,
-    source_dependencies_override: Option<
-        &std::collections::BTreeSet<crate::tool_history::SourceDependencyV1>,
-    >,
     force_inline_carrier: bool,
     track_for_admission: bool,
 ) -> Option<ModelProjectionInput> {
@@ -253,7 +250,6 @@ pub(in crate::tools::registry) async fn prepare_model_projection(
     let source_dependencies = resolve_dependencies(
         invocation,
         parsed_function_arguments,
-        source_dependencies_override,
     )
     .await;
     let original_output_sha256 = crate::tool_history::sha256(original_output_text.as_bytes());

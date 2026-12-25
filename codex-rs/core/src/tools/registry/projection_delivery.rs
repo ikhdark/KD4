@@ -1,9 +1,7 @@
 //! Owns installing the model projection of a settled result.
 
-use std::collections::BTreeSet;
 use std::time::Instant;
 
-use crate::tool_history::SourceDependencyV1;
 use crate::tool_history::UNAVAILABLE_MODEL_PROJECTION;
 use crate::tools::context::FunctionToolOutput;
 use crate::tools::context::ToolInvocation;
@@ -24,7 +22,6 @@ pub(super) async fn deliver_model_projection(
     invocation: &ToolInvocation,
     mut result: AnyToolResult,
     parsed_function_arguments: Option<&ParsedFunctionArguments>,
-    rewritten_source_dependencies: Option<BTreeSet<SourceDependencyV1>>,
     post_tool_workspace_mutated: bool,
 ) -> AnyToolResult {
     result.workspace_source_invalidated |= post_tool_workspace_mutated;
@@ -58,7 +55,6 @@ pub(super) async fn deliver_model_projection(
         invocation,
         &mut result,
         parsed_function_arguments,
-        rewritten_source_dependencies.as_ref(),
         force_inline_carrier,
         projection_admission_required,
     )
@@ -110,6 +106,6 @@ pub(super) async fn deliver_model_projection(
             record_history_persistence(phase_started.elapsed());
         }
     }
-    result.install_model_projection(model_projection, rewritten_source_dependencies);
+    result.install_model_projection(model_projection);
     result
 }

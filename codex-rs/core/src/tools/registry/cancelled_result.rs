@@ -123,7 +123,6 @@ pub(crate) async fn install_synthetic_terminal_projection(
         invocation,
         result,
         parsed_function_arguments.as_ref(),
-        /*source_dependencies_override*/ None,
         /*force_inline_carrier*/ false,
         /*track_for_admission*/ false,
     )
@@ -136,5 +135,5 @@ pub(crate) async fn install_synthetic_terminal_projection(
     if let Some(projection) = &model_projection {
         projection.record_facts(invocation, provider_visible).await;
     }
-    result.install_model_projection(model_projection, /*source_dependencies_override*/ None);
+    result.install_model_projection(model_projection);
 }

@@ -33,16 +33,10 @@ impl AnyToolResult {
     pub(super) fn install_model_projection(
         &mut self,
         model_projection: Option<ModelToolProjection>,
-        source_dependencies_override: Option<
-            std::collections::BTreeSet<crate::tool_history::SourceDependencyV1>,
-        >,
     ) {
-        self.source_dependencies = source_dependencies_override
-            .or_else(|| {
-                model_projection
-                    .as_ref()
-                    .map(|projection| projection.source_dependencies.clone())
-            })
+        self.source_dependencies = model_projection
+            .as_ref()
+            .map(|projection| projection.source_dependencies.clone())
             .or_else(precomputed_projection_source_dependencies);
         self.model_projection = model_projection;
     }

@@ -159,7 +159,7 @@ impl ToolRegistry {
         result
     }
 
-    pub(super) async fn capture_operation_attempt(
+    async fn capture_operation_attempt(
         &self, invocation: &ToolInvocation,
     ) -> crate::tools::operation_history::OperationAttempt {
         let registered = self.tools.get(&invocation.tool_name);
@@ -196,7 +196,6 @@ impl ToolRegistry {
         let tool_name = invocation.tool_name.clone();
         let parsed_function_arguments =
             ParsedFunctionArguments::from_payload(&invocation.payload);
-        let mut rewritten_source_dependencies = None;
         let tool_name_flat = flat_tool_name(&tool_name);
         let call_id_owned = invocation.call_id.clone();
         let otel = invocation.step_context.turn.session_telemetry.clone();
@@ -275,15 +274,11 @@ impl ToolRegistry {
         // count of calls whose payload was accepted.
         record_lifecycle_phase(&invocation, LifecyclePhase::NotifyStart, Instant::now());
 
-        let hook_rewrote_input = self
-            .reanalyze_rewritten_input(
-                &invocation,
-                &hook_input_notice,
-                attempt,
-                &parsed_function_arguments,
-                &mut rewritten_source_dependencies,
-            )
-            .await;
+        let hook_rewrote_input = hook_input_notice.is_some();
+        if hook_rewrote_input {
+            // The workspace may have moved since the first capture.
+            *attempt = self.capture_operation_attempt(&invocation).await;
+        }
         // Recorded after PreToolUse hooks so a hook sees only earlier dispatches.
         invocation
             .step_context
@@ -390,7 +385,6 @@ impl ToolRegistry {
                     &invocation,
                     result,
                     parsed_function_arguments.as_ref(),
-                    rewritten_source_dependencies,
                     post_tool_workspace_mutated,
                 )
                 .await;

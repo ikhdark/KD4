@@ -40,24 +40,12 @@ pub(crate) fn precomputed_projection_source_dependencies()
 
 pub(super) async fn resolve_projection_source_dependencies<F>(
     turn_timing_state: &Arc<TurnTimingState>,
-    authoritative_override: Option<
-        std::collections::BTreeSet<crate::tool_history::SourceDependencyV1>,
-    >,
     precomputed: Option<std::collections::BTreeSet<crate::tool_history::SourceDependencyV1>>,
     fallback: F,
 ) -> std::collections::BTreeSet<crate::tool_history::SourceDependencyV1>
 where
     F: FnOnce() -> std::collections::BTreeSet<crate::tool_history::SourceDependencyV1>,
 {
-    if let Some(source_dependencies) = authoritative_override {
-        // A PreToolUse rewrite invalidates analysis of the original payload.
-        // Count the final-payload analysis as fallback work even though it was
-        // performed immediately after rebuilding the invocation.
-        turn_timing_state
-            .record_projection_source_dependencies_fallback_async()
-            .await;
-        return source_dependencies;
-    }
     match precomputed {
         Some(source_dependencies) => {
             turn_timing_state
@@ -77,9 +65,6 @@ where
 pub(super) async fn resolve_dependencies(
     invocation: &ToolInvocation,
     parsed_function_arguments: Option<&ParsedFunctionArguments>,
-    source_dependencies_override: Option<
-        &std::collections::BTreeSet<codex_conversation::tool_history::SourceDependencyV1>,
-    >,
 ) -> std::collections::BTreeSet<codex_conversation::tool_history::SourceDependencyV1> {
     let native_cwd = crate::tools::parallel::native_workspace_analysis_cwd(
         &invocation.step_context, &invocation.payload,
@@ -87,7 +72,6 @@ pub(super) async fn resolve_dependencies(
     
     resolve_projection_source_dependencies(
         &invocation.step_context.turn.turn_timing_state,
-        source_dependencies_override.cloned(),
         precomputed_projection_source_dependencies(),
         || {
             crate::tool_history::source_dependencies_for_tool_call_with_parsed_arguments(
