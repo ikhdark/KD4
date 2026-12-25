@@ -442,6 +442,15 @@ impl CodexThread {
         self.codex.thread_config_snapshot().await
     }
 
+    /// The effort to tell a client for these settings, where `reasoning_effort` holds only what
+    /// was configured.
+    pub async fn selected_reasoning_effort(
+        &self,
+        settings: &ThreadConfigSnapshot,
+    ) -> Option<ReasoningEffort> {
+        self.codex.session.selected_reasoning_effort(settings).await
+    }
+
     /// Compares an explicit resume hint without copying instructions into every settings snapshot.
     pub async fn base_instructions_match(&self, requested: &str) -> bool {
         self.codex.session.get_base_instructions().await.text == requested

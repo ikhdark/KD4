@@ -223,6 +223,7 @@ pub(in crate::request_processors) async fn handle_pending_thread_resume_request(
     // reads history, before this connection joins the subscriber set.
     let config_snapshot = conversation.config_snapshot().await;
     crate::request_processors::thread_processor::apply_live_subagent_model(&mut thread, &config_snapshot);
+    let reasoning_effort = conversation.selected_reasoning_effort(&config_snapshot).await;
     let cwd = config_snapshot.cwd().clone();
     thread.cwd.clone_from(&cwd);
     let ThreadConfigSnapshot {
@@ -232,7 +233,6 @@ pub(in crate::request_processors) async fn handle_pending_thread_resume_request(
         permission_profile,
         active_permission_profile,
         workspace_roots,
-        reasoning_effort,
         originator,
         ..
     } = config_snapshot;

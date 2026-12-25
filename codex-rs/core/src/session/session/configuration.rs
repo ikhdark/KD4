@@ -176,6 +176,19 @@ impl SessionConfiguration {
             .then(|| effort.clone())
     }
 
+    /// The effort clients are told. It echoes the picker selection, not Ultra's internal
+    /// sampling effort. Preserve the legacy fallback for unsupported settings.
+    pub(in crate::session) fn selected_effort(
+        info: &ModelInfo,
+        configured: Option<&ReasoningEffortConfig>,
+    ) -> Option<ReasoningEffortConfig> {
+        match configured.or(info.default_reasoning_level.as_ref()) {
+            Some(effort) if info.supported_reasoning_levels.iter()
+                .any(|level| &level.effort == effort) => Some(effort.clone()),
+            _ => crate::client::request_effort_for_model(info, configured.cloned()),
+        }
+    }
+
     pub(in crate::session) async fn resolve_model_switch(
         &self,
         models_manager: &SharedModelsManager,

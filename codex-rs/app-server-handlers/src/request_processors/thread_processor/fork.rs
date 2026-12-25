@@ -307,12 +307,10 @@ impl ThreadRequestProcessor {
                     return Err(err);
                 }
             };
-        let config_snapshot = forked_thread.config_snapshot().await;
         if let Some(name) = source_thread_name {
             set_thread_name_from_title(&mut thread, name);
         }
         thread.session_id = session_configured.session_id.to_string();
-        thread.thread_source = config_snapshot.thread_source.clone();
 
         match self
             .ensure_conversation_listener(thread_id, request_id.connection_id, false)
@@ -339,6 +337,10 @@ impl ThreadRequestProcessor {
             }
         }
 
+        // Later changes reach this client as notifications.
+        let config_snapshot = forked_thread.config_snapshot().await;
+        let reasoning_effort = forked_thread.selected_reasoning_effort(&config_snapshot).await;
+        thread.thread_source = config_snapshot.thread_source.clone();
         self.thread_watch_manager
             .upsert_thread_silently(&thread)
             .await;
@@ -349,6 +351,7 @@ impl ThreadRequestProcessor {
                 .await,
             /*has_in_progress_turn*/ false,
         );
+        let cwd = config_snapshot.cwd().clone();
         let active_permission_profile =
             thread_response_active_permission_profile(config_snapshot.active_permission_profile);
         let permission_profile = config_snapshot.permission_profile.clone();
@@ -357,18 +360,18 @@ impl ThreadRequestProcessor {
         let notif = thread_started_notification(&mut thread);
         let response = ThreadForkResponse {
             thread,
-            model: session_configured.model,
+            model: config_snapshot.model,
             model_provider: OPENAI_PROVIDER_ID.to_string(),
-            service_tier: session_configured.service_tier,
-            cwd: session_configured.cwd,
+            service_tier: config_snapshot.service_tier,
+            cwd,
             runtime_workspace_roots: config_snapshot.workspace_roots,
             instruction_sources,
-            approval_policy: session_configured.approval_policy.into(),
+            approval_policy: config_snapshot.approval_policy.into(),
             approvals_reviewer: codex_app_server_protocol_types::ApprovalsReviewer::User,
             sandbox: None,
             permission_profile,
             active_permission_profile,
-            reasoning_effort: session_configured.reasoning_effort,
+            reasoning_effort,
         };
 
         // A project-bearing fork publishes both from its source and under its

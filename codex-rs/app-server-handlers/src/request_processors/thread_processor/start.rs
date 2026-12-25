@@ -418,6 +418,7 @@ impl ThreadRequestProcessor {
                 otel.name = "app_server.thread_start.config_snapshot",
             ))
             .await;
+        let reasoning_effort = thread.selected_reasoning_effort(&config_snapshot).await;
         let mut thread = build_thread_from_snapshot(
             thread_id,
             session_configured.session_id.to_string(),
@@ -468,7 +469,7 @@ impl ThreadRequestProcessor {
             sandbox: None,
             permission_profile,
             active_permission_profile,
-            reasoning_effort: config_snapshot.reasoning_effort,
+            reasoning_effort,
         };
         let _publication_delivery = project_permit.map(|permit| {
             listener_task_context

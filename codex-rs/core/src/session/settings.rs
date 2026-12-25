@@ -222,6 +222,19 @@ impl Session {
         state.session_configuration.thread_config_snapshot()
     }
 
+    /// The effort a turn with these settings uses, which is the default of the model when none
+    /// is configured. The configured one when the model catalog is not at hand.
+    pub(crate) async fn selected_reasoning_effort(
+        &self,
+        settings: &ThreadConfigSnapshot,
+    ) -> Option<ReasoningEffortConfig> {
+        let configured = settings.reasoning_effort.as_ref();
+        match self.services.models_manager.installed_model_info(&settings.model).await {
+            Some(info) => SessionConfiguration::selected_effort(&info, configured),
+            None => configured.cloned(),
+        }
+    }
+
     pub(crate) async fn user_instructions(&self) -> Option<codex_extension_api::UserInstructions> {
         self.services.agents_md_manager.user_instructions()
     }

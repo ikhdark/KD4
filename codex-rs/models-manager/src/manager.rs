@@ -340,6 +340,16 @@ impl OpenAiModelsManager {
         .await?
     }
 
+    /// What the installed catalog says about a model, without revalidating it. For telling a
+    /// client about a loaded thread; a request needs `get_model_info`.
+    pub async fn installed_model_info(&self, model: &str) -> Option<ModelInfo> {
+        let state = self.state.read().await;
+        if !self.cache_manager.identity_is_current(&state.active_cache_identity) {
+            return None;
+        }
+        state.select_model_info(model).ok().cloned()
+    }
+
     pub async fn get_model_info(
         &self,
         model: &str,

@@ -132,6 +132,8 @@ impl ThreadRequestProcessor {
         );
         self.thread_watch_manager.upsert_thread(&thread).await;
         let config_snapshot = codex_thread.config_snapshot().await;
+        let reasoning_effort = codex_thread.selected_reasoning_effort(&config_snapshot).await;
+        let cwd = config_snapshot.cwd().clone();
         let active_permission_profile = thread_response_active_permission_profile(
             config_snapshot.active_permission_profile,
         );
@@ -152,18 +154,18 @@ impl ThreadRequestProcessor {
         let thread_originator = config_snapshot.originator.clone();
         let response = ThreadResumeResponse {
             thread,
-            model: session_configured.model,
+            model: config_snapshot.model,
             model_provider: OPENAI_PROVIDER_ID.to_string(),
-            service_tier: session_configured.service_tier,
-            cwd: session_configured.cwd,
+            service_tier: config_snapshot.service_tier,
+            cwd,
             runtime_workspace_roots: config_snapshot.workspace_roots,
             instruction_sources,
-            approval_policy: session_configured.approval_policy.into(),
+            approval_policy: config_snapshot.approval_policy.into(),
             approvals_reviewer: codex_app_server_protocol_types::ApprovalsReviewer::User,
             sandbox: None,
             permission_profile,
             active_permission_profile,
-            reasoning_effort: session_configured.reasoning_effort,
+            reasoning_effort,
             initial_turns_page: initial_turns_page.map(omit_initial_turn_timing),
         };
 

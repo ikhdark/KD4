@@ -166,18 +166,10 @@ impl Codex {
         let config = Arc::new(config);
         let base_instructions = model_info.base_instructions.clone();
 
-        // Resume and fork echo the picker selection, not Ultra's internal
-        // sampling effort. Preserve the legacy fallback for unsupported settings.
-        let selected = config.model_reasoning_effort.as_ref()
-            .or(model_info.default_reasoning_level.as_ref());
-        let session_reasoning_effort = match selected {
-            Some(effort) if model_info.supported_reasoning_levels.iter()
-                .any(|level| &level.effort == effort) => Some(effort.clone()),
-            _ => crate::client::request_effort_for_model(
-                &model_info,
-                config.model_reasoning_effort.clone(),
-            ),
-        };
+        let session_reasoning_effort = SessionConfiguration::selected_effort(
+            &model_info,
+            config.model_reasoning_effort.as_ref(),
+        );
         let fast_mode_enabled = config.features.enabled(Feature::FastMode);
         let initial_service_tier_warning = unsupported_service_tier_warning(
             config.service_tier.as_deref(),
