@@ -13,13 +13,13 @@ use crate::facts::TurnRequestFact;
 use crate::reducer::analytics_review_request;
 use crate::reducer::analytics_tool_item;
 use crate::reducer::tracked_tool_item_id;
-use codex_app_server_protocol::ClientRequest;
-use codex_app_server_protocol::ClientResponsePayload;
-use codex_app_server_protocol::InitializeParams;
-use codex_app_server_protocol::RequestId;
-use codex_app_server_protocol::ServerNotification;
-use codex_app_server_protocol::ServerRequest;
-use codex_app_server_protocol::ThreadItem;
+use codex_app_server_protocol_types::ClientRequest;
+use codex_app_server_protocol_types::ClientResponsePayload;
+use codex_app_server_protocol_types::InitializeParams;
+use codex_app_server_protocol_types::RequestId;
+use codex_app_server_protocol_types::ServerNotification;
+use codex_app_server_protocol_types::ServerRequest;
+use codex_app_server_protocol_types::ThreadItem;
 use codex_protocol::request_permissions::RequestPermissionsResponse;
 
 impl AnalyticsEventsClient {

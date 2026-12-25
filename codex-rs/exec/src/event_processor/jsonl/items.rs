@@ -1,13 +1,13 @@
 //! Map protocol items to JSONL records and preserve their identities across replay.
 
-use codex_app_server_protocol::CollabAgentTool;
-use codex_app_server_protocol::CollabAgentToolCallStatus;
-use codex_app_server_protocol::CommandExecutionStatus;
-use codex_app_server_protocol::McpToolCallStatus;
-use codex_app_server_protocol::PatchApplyStatus;
-use codex_app_server_protocol::PatchChangeKind;
-use codex_app_server_protocol::ThreadItem;
-use codex_app_server_protocol::WebSearchAction as AppServerWebSearchAction;
+use codex_app_server_protocol_types::CollabAgentTool;
+use codex_app_server_protocol_types::CollabAgentToolCallStatus;
+use codex_app_server_protocol_types::CommandExecutionStatus;
+use codex_app_server_protocol_types::McpToolCallStatus;
+use codex_app_server_protocol_types::PatchApplyStatus;
+use codex_app_server_protocol_types::PatchChangeKind;
+use codex_app_server_protocol_types::ThreadItem;
+use codex_app_server_protocol_types::WebSearchAction as AppServerWebSearchAction;
 
 use super::EventProcessorWithJsonOutput;
 use super::SettledItem;
@@ -236,25 +236,25 @@ impl EventProcessorWithJsonOutput {
                                 CollabAgentState {
                                     stop_cause: state.stop_cause,
                                     status: match state.status {
-                                        codex_app_server_protocol::CollabAgentStatus::PendingInit => {
+                                        codex_app_server_protocol_types::CollabAgentStatus::PendingInit => {
                                             CollabAgentStatus::PendingInit
                                         }
-                                        codex_app_server_protocol::CollabAgentStatus::Running => {
+                                        codex_app_server_protocol_types::CollabAgentStatus::Running => {
                                             CollabAgentStatus::Running
                                         }
-                                        codex_app_server_protocol::CollabAgentStatus::Interrupted => {
+                                        codex_app_server_protocol_types::CollabAgentStatus::Interrupted => {
                                             CollabAgentStatus::Interrupted
                                         }
-                                        codex_app_server_protocol::CollabAgentStatus::Completed => {
+                                        codex_app_server_protocol_types::CollabAgentStatus::Completed => {
                                             CollabAgentStatus::Completed
                                         }
-                                        codex_app_server_protocol::CollabAgentStatus::Errored => {
+                                        codex_app_server_protocol_types::CollabAgentStatus::Errored => {
                                             CollabAgentStatus::Errored
                                         }
-                                        codex_app_server_protocol::CollabAgentStatus::Shutdown => {
+                                        codex_app_server_protocol_types::CollabAgentStatus::Shutdown => {
                                             CollabAgentStatus::Shutdown
                                         }
-                                        codex_app_server_protocol::CollabAgentStatus::NotFound => {
+                                        codex_app_server_protocol_types::CollabAgentStatus::NotFound => {
                                             CollabAgentStatus::NotFound
                                         }
                                     },

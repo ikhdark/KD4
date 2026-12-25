@@ -4,8 +4,8 @@ use std::io;
 use std::path::Component;
 use std::path::Path;
 
-use codex_app_server_protocol::PluginAuthPolicy;
-use codex_app_server_protocol::PluginInstallPolicy;
+use codex_app_server_protocol_types::PluginAuthPolicy;
+use codex_app_server_protocol_types::PluginInstallPolicy;
 use codex_file_system::write_atomically;
 use codex_plugin::validate_plugin_segment;
 use codex_utils_absolute_path::AbsolutePathBuf;

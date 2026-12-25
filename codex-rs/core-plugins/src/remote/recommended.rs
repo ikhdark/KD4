@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::collections::HashSet;
 use std::time::Duration;
 
-use codex_app_server_protocol::PluginInstallPolicy;
+use codex_app_server_protocol_types::PluginInstallPolicy;
 use codex_login::CodexAuth;
 use codex_plugin::PluginId;
 use serde::Deserialize;

@@ -57,7 +57,7 @@ pub(crate) fn remote_installed_plugins_seed_entries(
             name: plugin.name.clone(),
             id: plugin.id.clone(),
             enabled: plugin.enabled
-                && plugin.availability == codex_app_server_protocol::PluginAvailability::Available,
+                && plugin.availability == codex_app_server_protocol_types::PluginAvailability::Available,
         })
         .collect()
 }

@@ -1,7 +1,7 @@
 //! Owns which starter prompts of a plugin are accepted.
 
-use codex_app_server_protocol::PLUGIN_STARTER_PROMPT_MAX_COUNT;
-use codex_app_server_protocol::PLUGIN_STARTER_PROMPT_MAX_LENGTH;
+use codex_app_server_protocol_types::PLUGIN_STARTER_PROMPT_MAX_COUNT;
+use codex_app_server_protocol_types::PLUGIN_STARTER_PROMPT_MAX_LENGTH;
 use serde::Deserialize;
 
 const MAX_DEFAULT_PROMPT_COUNT: usize = PLUGIN_STARTER_PROMPT_MAX_COUNT as usize;

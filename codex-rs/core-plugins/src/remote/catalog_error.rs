@@ -2,8 +2,8 @@
 
 use std::path::PathBuf;
 
-use codex_app_server_protocol::PluginRemoteErrorData;
-use codex_app_server_protocol::PluginRemoteErrorReason;
+use codex_app_server_protocol_types::PluginRemoteErrorData;
+use codex_app_server_protocol_types::PluginRemoteErrorReason;
 use codex_http_client::RouteAwareRequestError;
 
 use super::MAX_REMOTE_PLUGIN_LIST_BYTES;

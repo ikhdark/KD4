@@ -7,11 +7,11 @@ mod turn_steer;
 
 use crate::events::AppServerRpcTransport;
 use crate::events::CodexRuntimeMetadata;
-use codex_app_server_protocol::ClientResponsePayload;
-use codex_app_server_protocol::InitializeParams;
-use codex_app_server_protocol::RequestId;
-use codex_app_server_protocol::ServerNotification;
-use codex_app_server_protocol::ServerResponse;
+use codex_app_server_protocol_types::ClientResponsePayload;
+use codex_app_server_protocol_types::InitializeParams;
+use codex_app_server_protocol_types::RequestId;
+use codex_app_server_protocol_types::ServerNotification;
+use codex_app_server_protocol_types::ServerResponse;
 use codex_protocol::config_types::Personality;
 use codex_protocol::config_types::ReasoningSummary;
 use codex_protocol::config_types::ServiceTier;
@@ -246,8 +246,8 @@ pub(crate) enum AnalyticsNotification {
     TurnCompleted {
         thread_id: String,
         turn_id: String,
-        status: codex_app_server_protocol::TurnStatus,
-        error: Option<codex_app_server_protocol::CodexErrorInfo>,
+        status: codex_app_server_protocol_types::TurnStatus,
+        error: Option<codex_app_server_protocol_types::CodexErrorInfo>,
         started_at: Option<i64>,
         completed_at: Option<i64>,
         duration_ms: Option<i64>,

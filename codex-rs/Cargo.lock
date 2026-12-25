@@ -756,7 +756,7 @@ dependencies = [
 name = "codex-analytics"
 version = "0.0.0"
 dependencies = [
- "codex-app-server-protocol",
+ "codex-app-server-protocol-types",
  "codex-git-utils",
  "codex-http-client",
  "codex-login",
@@ -947,17 +947,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "codex-app-server-protocol"
-version = "0.0.0"
-dependencies = [
- "anyhow",
- "clap",
- "codex-app-server-protocol-projection",
- "codex-app-server-protocol-schema",
- "codex-app-server-protocol-types",
-]
-
-[[package]]
 name = "codex-app-server-protocol-projection"
 version = "0.0.0"
 dependencies = [
@@ -974,6 +963,7 @@ name = "codex-app-server-protocol-schema"
 version = "0.0.0"
 dependencies = [
  "anyhow",
+ "clap",
  "codex-app-server-protocol-types",
  "codex-protocol",
  "codex-utils-pty",
@@ -1205,7 +1195,8 @@ dependencies = [
  "clap_complete",
  "codex-api",
  "codex-app-server",
- "codex-app-server-protocol",
+ "codex-app-server-protocol-schema",
+ "codex-app-server-protocol-types",
  "codex-arg0",
  "codex-backend-client",
  "codex-chatgpt",
@@ -1495,7 +1486,8 @@ dependencies = [
  "codex-agent-graph-store",
  "codex-agent-task-store",
  "codex-analytics",
- "codex-app-server-protocol",
+ "codex-app-server-protocol-projection",
+ "codex-app-server-protocol-types",
  "codex-apply-patch",
  "codex-async-utils",
  "codex-code-mode",
@@ -1589,7 +1581,7 @@ dependencies = [
  "base64 0.23.1",
  "chrono",
  "codex-analytics",
- "codex-app-server-protocol",
+ "codex-app-server-protocol-types",
  "codex-config",
  "codex-connectors",
  "codex-exec-server",
@@ -1632,7 +1624,7 @@ dependencies = [
  "anyhow",
  "clap",
  "codex-app-server",
- "codex-app-server-protocol",
+ "codex-app-server-protocol-types",
  "codex-arg0",
  "codex-cloud-config",
  "codex-config",
@@ -2343,7 +2335,8 @@ name = "codex-thread-store"
 version = "0.0.0"
 dependencies = [
  "chrono",
- "codex-app-server-protocol",
+ "codex-app-server-protocol-projection",
+ "codex-app-server-protocol-types",
  "codex-git-utils",
  "codex-install-context",
  "codex-model-provider-info",

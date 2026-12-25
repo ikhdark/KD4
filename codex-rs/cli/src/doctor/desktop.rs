@@ -3,9 +3,9 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use codex_app_server_protocol::DESKTOP_CLIENT_NAME;
-use codex_app_server_protocol::DESKTOP_RUNTIME_RECEIPT_RELATIVE_PATH;
-use codex_app_server_protocol::DesktopRuntimeReceipt;
+use codex_app_server_protocol_types::DESKTOP_CLIENT_NAME;
+use codex_app_server_protocol_types::DESKTOP_RUNTIME_RECEIPT_RELATIVE_PATH;
+use codex_app_server_protocol_types::DesktopRuntimeReceipt;
 use serde::Deserialize;
 
 use super::CheckStatus;

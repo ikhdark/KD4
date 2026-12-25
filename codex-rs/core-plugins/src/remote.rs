@@ -1,11 +1,11 @@
 //! The domain types of the remote plugin service and its shared client configuration.
 
-use codex_app_server_protocol::JSONRPCErrorError;
-use codex_app_server_protocol::PluginAuthPolicy;
-use codex_app_server_protocol::PluginAvailability;
-use codex_app_server_protocol::PluginInstallPolicy;
-use codex_app_server_protocol::PluginInstallPolicySource;
-use codex_app_server_protocol::PluginInterface;
+use codex_app_server_protocol_types::JSONRPCErrorError;
+use codex_app_server_protocol_types::PluginAuthPolicy;
+use codex_app_server_protocol_types::PluginAvailability;
+use codex_app_server_protocol_types::PluginInstallPolicy;
+use codex_app_server_protocol_types::PluginInstallPolicySource;
+use codex_app_server_protocol_types::PluginInterface;
 use codex_http_client::ClientRouteClass;
 use codex_http_client::HttpClientFactory;
 use codex_http_client::RouteAwareClientPool;

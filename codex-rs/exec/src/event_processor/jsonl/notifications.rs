@@ -1,8 +1,8 @@
 //! Translate server notifications into the same ordered events for collection and streaming.
 
-use codex_app_server_protocol::ServerNotification;
-use codex_app_server_protocol::ThreadItem;
-use codex_app_server_protocol::TurnStatus;
+use codex_app_server_protocol_types::ServerNotification;
+use codex_app_server_protocol_types::ThreadItem;
+use codex_app_server_protocol_types::TurnStatus;
 
 use super::EventProcessorWithJsonOutput;
 use super::RunningTodoList;
@@ -31,7 +31,7 @@ fn message_with_details(message: String, details: Option<String>) -> String {
 }
 
 impl EventProcessorWithJsonOutput {
-    fn map_turn_error(error: codex_app_server_protocol::TurnError) -> ThreadErrorEvent {
+    fn map_turn_error(error: codex_app_server_protocol_types::TurnError) -> ThreadErrorEvent {
         ThreadErrorEvent {
             message: message_with_details(error.message, error.additional_details),
             ..Default::default()

@@ -4,9 +4,9 @@ use std::collections::VecDeque;
 
 use codex_app_server::in_process::InProcessClientHandle;
 use codex_app_server::in_process::InProcessServerEvent;
-use codex_app_server_protocol::ClientRequest;
-use codex_app_server_protocol::ThreadResumeResponse;
-use codex_app_server_protocol::ThreadStartResponse;
+use codex_app_server_protocol_types::ClientRequest;
+use codex_app_server_protocol_types::ThreadResumeResponse;
+use codex_app_server_protocol_types::ThreadStartResponse;
 use codex_core::StateDbHandle;
 use codex_core::config::Config;
 use codex_protocol::protocol::SessionConfiguredEvent;

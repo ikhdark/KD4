@@ -27,7 +27,8 @@ clap = { workspace = true, features = ["derive"] }
 codex-analytics = { workspace = true }
 codex-agent-graph-store = { workspace = true }
 codex-agent-task-store = { workspace = true }
-codex-app-server-protocol = { workspace = true }
+codex-app-server-protocol-projection = { workspace = true }
+codex-app-server-protocol-types = { workspace = true }
 codex-apply-patch = { workspace = true }
 codex-async-utils = { workspace = true }
 codex-code-mode = { workspace = true }

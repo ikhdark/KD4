@@ -1,6 +1,6 @@
 //! Defines the tool item analytics payloads.
 
-use codex_app_server_protocol::CommandExecutionSource;
+use codex_app_server_protocol_types::CommandExecutionSource;
 use codex_protocol::protocol::ThreadSource;
 use serde::Serialize;
 

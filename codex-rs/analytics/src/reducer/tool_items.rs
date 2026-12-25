@@ -29,19 +29,19 @@ use crate::events::WebSearchActionKind;
 use crate::option_i64_to_u64;
 use crate::serialize_enum_as_string;
 use crate::usize_to_u64;
-use codex_app_server_protocol::CollabAgentStatus;
-use codex_app_server_protocol::CollabAgentTool;
-use codex_app_server_protocol::CollabAgentToolCallStatus;
-use codex_app_server_protocol::CommandAction;
-use codex_app_server_protocol::CommandExecutionSource;
-use codex_app_server_protocol::CommandExecutionStatus;
-use codex_app_server_protocol::DynamicToolCallOutputContentItem;
-use codex_app_server_protocol::DynamicToolCallStatus;
-use codex_app_server_protocol::McpToolCallStatus;
-use codex_app_server_protocol::PatchApplyStatus;
-use codex_app_server_protocol::PatchChangeKind;
-use codex_app_server_protocol::ThreadItem;
-use codex_app_server_protocol::WebSearchAction;
+use codex_app_server_protocol_types::CollabAgentStatus;
+use codex_app_server_protocol_types::CollabAgentTool;
+use codex_app_server_protocol_types::CollabAgentToolCallStatus;
+use codex_app_server_protocol_types::CommandAction;
+use codex_app_server_protocol_types::CommandExecutionSource;
+use codex_app_server_protocol_types::CommandExecutionStatus;
+use codex_app_server_protocol_types::DynamicToolCallOutputContentItem;
+use codex_app_server_protocol_types::DynamicToolCallStatus;
+use codex_app_server_protocol_types::McpToolCallStatus;
+use codex_app_server_protocol_types::PatchApplyStatus;
+use codex_app_server_protocol_types::PatchChangeKind;
+use codex_app_server_protocol_types::ThreadItem;
+use codex_app_server_protocol_types::WebSearchAction;
 use codex_protocol::protocol::AskForApproval;
 
 pub(crate) fn tracked_tool_item_id(item: &ThreadItem) -> Option<&str> {
@@ -492,7 +492,7 @@ struct FileChangeCounts {
     move_: u64,
 }
 
-fn file_change_counts(changes: &[codex_app_server_protocol::FileUpdateChange]) -> FileChangeCounts {
+fn file_change_counts(changes: &[codex_app_server_protocol_types::FileUpdateChange]) -> FileChangeCounts {
     let mut counts = FileChangeCounts::default();
     for change in changes {
         match &change.kind {

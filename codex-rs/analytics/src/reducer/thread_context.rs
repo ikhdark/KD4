@@ -21,7 +21,7 @@ use crate::events::subagent_source_name;
 use crate::events::subagent_thread_started_event_request;
 use crate::facts::SubAgentThreadStartedInput;
 use crate::facts::ThreadInitializationMode;
-use codex_app_server_protocol::InitializeParams;
+use codex_app_server_protocol_types::InitializeParams;
 use codex_protocol::protocol::SessionSource;
 use codex_protocol::protocol::ThreadSource;
 
@@ -254,7 +254,7 @@ impl AnalyticsReducer {
     pub(super) fn emit_thread_initialized(
         &mut self,
         connection_id: u64,
-        thread: codex_app_server_protocol::Thread,
+        thread: codex_app_server_protocol_types::Thread,
         model: String,
         initialization_mode: ThreadInitializationMode,
         thread_originator: Option<String>,

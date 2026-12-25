@@ -5,10 +5,10 @@ mod server_requests;
 
 use codex_app_server::in_process::InProcessClientHandle;
 use codex_app_server::in_process::InProcessServerEvent;
-use codex_app_server_protocol::ClientRequest;
-use codex_app_server_protocol::RequestId;
-use codex_app_server_protocol::ThreadUnsubscribeParams;
-use codex_app_server_protocol::ThreadUnsubscribeResponse;
+use codex_app_server_protocol_types::ClientRequest;
+use codex_app_server_protocol_types::RequestId;
+use codex_app_server_protocol_types::ThreadUnsubscribeParams;
+use codex_app_server_protocol_types::ThreadUnsubscribeResponse;
 
 pub(super) use notifications::lagged_event_warning_message;
 pub(super) use notifications::prepare_server_notification;

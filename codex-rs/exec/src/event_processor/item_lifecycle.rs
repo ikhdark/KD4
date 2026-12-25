@@ -1,7 +1,7 @@
 //! Owns classifying a thread item as running or settled.
 
-use codex_app_server_protocol::DynamicToolCallStatus;
-use codex_app_server_protocol::ThreadItem;
+use codex_app_server_protocol_types::DynamicToolCallStatus;
+use codex_app_server_protocol_types::ThreadItem;
 
 use crate::exec_events::CodeModeCellStatus;
 
@@ -38,10 +38,10 @@ pub(crate) fn item_is_in_progress(item: &ThreadItem) -> bool {
 }
 
 pub(crate) fn item_lifecycle(item: &ThreadItem) -> ItemLifecycle {
-    use codex_app_server_protocol::CollabAgentToolCallStatus;
-    use codex_app_server_protocol::CommandExecutionStatus;
-    use codex_app_server_protocol::McpToolCallStatus;
-    use codex_app_server_protocol::PatchApplyStatus;
+    use codex_app_server_protocol_types::CollabAgentToolCallStatus;
+    use codex_app_server_protocol_types::CommandExecutionStatus;
+    use codex_app_server_protocol_types::McpToolCallStatus;
+    use codex_app_server_protocol_types::PatchApplyStatus;
 
     let pending = match item {
         ThreadItem::CommandExecution { status, .. } => {
@@ -50,7 +50,7 @@ pub(crate) fn item_lifecycle(item: &ThreadItem) -> ItemLifecycle {
         ThreadItem::FileChange { status, .. } => *status == PatchApplyStatus::InProgress,
         ThreadItem::McpToolCall { status, .. } => *status == McpToolCallStatus::InProgress,
         ThreadItem::ContextCompaction { status, .. } => {
-            *status == codex_app_server_protocol::ContextCompactionStatus::InProgress
+            *status == codex_app_server_protocol_types::ContextCompactionStatus::InProgress
         }
         ThreadItem::WebSearch(item) => item.is_in_progress(),
         ThreadItem::CollabAgentToolCall { status, .. } => {

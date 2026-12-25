@@ -12,10 +12,10 @@ use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
 use std::time::Instant;
 
-use codex_app_server_protocol::ThreadHistoryBuilder;
-use codex_app_server_protocol::ThreadHistoryChangeSet;
-use codex_app_server_protocol::ThreadHistoryTurnChange;
-use codex_app_server_protocol::ThreadItem;
+use codex_app_server_protocol_projection::ThreadHistoryBuilder;
+use codex_app_server_protocol_projection::ThreadHistoryChangeSet;
+use codex_app_server_protocol_projection::ThreadHistoryTurnChange;
+use codex_app_server_protocol_types::ThreadItem;
 use codex_protocol::protocol::RolloutItem;
 use codex_rollout::is_persisted_rollout_item;
 use codex_rollout::persisted_rollout_items;

@@ -1,6 +1,6 @@
 //! Owns how the first and second interrupt bound every later wait of a session.
 
-use codex_app_server_protocol::TurnInterruptResponse;
+use codex_app_server_protocol_types::TurnInterruptResponse;
 use tokio::sync::mpsc;
 use tracing::Instrument;
 use tracing::warn;

@@ -20,12 +20,12 @@ use crate::events::Reviewer;
 use crate::events::ToolItemFailureKind;
 use crate::events::TrackEventRequest;
 use crate::option_i64_to_u64;
-use codex_app_server_protocol::CommandExecutionApprovalDecision;
-use codex_app_server_protocol::FileChangeApprovalDecision;
-use codex_app_server_protocol::NetworkPolicyRuleAction;
-use codex_app_server_protocol::RequestId;
-use codex_app_server_protocol::ServerRequest;
-use codex_app_server_protocol::ServerResponse;
+use codex_app_server_protocol_types::CommandExecutionApprovalDecision;
+use codex_app_server_protocol_types::FileChangeApprovalDecision;
+use codex_app_server_protocol_types::NetworkPolicyRuleAction;
+use codex_app_server_protocol_types::RequestId;
+use codex_app_server_protocol_types::ServerRequest;
+use codex_app_server_protocol_types::ServerResponse;
 use codex_protocol::request_permissions::PermissionGrantScope as CorePermissionGrantScope;
 use codex_protocol::request_permissions::RequestPermissionsResponse as CoreRequestPermissionsResponse;
 

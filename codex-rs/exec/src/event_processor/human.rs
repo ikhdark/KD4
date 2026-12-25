@@ -4,10 +4,10 @@ use std::collections::VecDeque;
 use std::io::IsTerminal;
 use std::path::PathBuf;
 
-use codex_app_server_protocol::ServerNotification;
-use codex_app_server_protocol::ThreadItem;
-use codex_app_server_protocol::ThreadTokenUsage;
-use codex_app_server_protocol::TurnStatus;
+use codex_app_server_protocol_types::ServerNotification;
+use codex_app_server_protocol_types::ThreadItem;
+use codex_app_server_protocol_types::ThreadTokenUsage;
+use codex_app_server_protocol_types::TurnStatus;
 use codex_core::config::Config;
 use codex_protocol::protocol::FinalOutput;
 use codex_protocol::protocol::SessionConfiguredEvent;
@@ -360,13 +360,13 @@ impl EventProcessor for EventProcessorWithHumanOutput {
                 }
                 for step in notification.plan {
                     match step.status {
-                        codex_app_server_protocol::TurnPlanStepStatus::Completed => {
+                        codex_app_server_protocol_types::TurnPlanStepStatus::Completed => {
                             stderrln!(self, "  {} {}", "✓".style(self.green), step.step);
                         }
-                        codex_app_server_protocol::TurnPlanStepStatus::InProgress => {
+                        codex_app_server_protocol_types::TurnPlanStepStatus::InProgress => {
                             stderrln!(self, "  {} {}", "→".style(self.cyan), step.step);
                         }
-                        codex_app_server_protocol::TurnPlanStepStatus::Pending => {
+                        codex_app_server_protocol_types::TurnPlanStepStatus::Pending => {
                             stderrln!(self,
                                 "  {} {}",
                                 "•".style(self.dimmed),

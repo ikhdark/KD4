@@ -16,7 +16,7 @@ use crate::events::ToolItemTerminalStatus;
 use crate::facts::AnalyticsNotification;
 use crate::facts::TurnStatus;
 use crate::option_i64_to_u64;
-use codex_app_server_protocol::ServerNotification;
+use codex_app_server_protocol_types::ServerNotification;
 use std::time::Duration;
 use tokio::time::Instant;
 
@@ -252,9 +252,9 @@ impl AnalyticsReducer {
 }
 
 fn analytics_turn_status(
-    status: codex_app_server_protocol::TurnStatus,
+    status: codex_app_server_protocol_types::TurnStatus,
 ) -> (Option<TurnStatus>, Option<ToolItemTerminalStatus>) {
-    use codex_app_server_protocol::TurnStatus as ProtocolStatus;
+    use codex_app_server_protocol_types::TurnStatus as ProtocolStatus;
 
     match status {
         ProtocolStatus::Completed => (Some(TurnStatus::Completed), None),

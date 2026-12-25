@@ -16,9 +16,9 @@ use crate::facts::ThreadInitializationMode;
 use crate::facts::TurnSteerRejectionReason;
 use crate::facts::TurnSteerResult;
 use crate::now_unix_seconds;
-use codex_app_server_protocol::ClientResponse;
-use codex_app_server_protocol::RequestId;
-use codex_app_server_protocol::TurnSteerResponse;
+use codex_app_server_protocol_types::ClientResponse;
+use codex_app_server_protocol_types::RequestId;
+use codex_app_server_protocol_types::TurnSteerResponse;
 use tokio::time::Instant;
 
 impl AnalyticsReducer {

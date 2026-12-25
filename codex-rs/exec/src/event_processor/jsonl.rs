@@ -7,9 +7,9 @@ use std::path::PathBuf;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 
-use codex_app_server_protocol::ServerNotification;
-use codex_app_server_protocol::ThreadTokenUsage;
-use codex_app_server_protocol::TurnTiming;
+use codex_app_server_protocol_types::ServerNotification;
+use codex_app_server_protocol_types::ThreadTokenUsage;
+use codex_app_server_protocol_types::TurnTiming;
 use codex_core::config::Config;
 use codex_protocol::protocol::SessionConfiguredEvent;
 
@@ -185,11 +185,11 @@ impl EventProcessorWithJsonOutput {
         })
     }
 
-    pub fn map_todo_items(plan: &[codex_app_server_protocol::TurnPlanStep]) -> Vec<TodoItem> {
+    pub fn map_todo_items(plan: &[codex_app_server_protocol_types::TurnPlanStep]) -> Vec<TodoItem> {
         plan.iter()
             .map(|step| TodoItem {
                 text: step.step.clone(),
-                completed: step.status == codex_app_server_protocol::TurnPlanStepStatus::Completed,
+                completed: step.status == codex_app_server_protocol_types::TurnPlanStepStatus::Completed,
             })
             .collect()
     }

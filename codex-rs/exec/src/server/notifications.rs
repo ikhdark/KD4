@@ -1,8 +1,8 @@
 //! Owns which server notifications belong to the running turn.
 
-use codex_app_server_protocol::ServerNotification;
-use codex_app_server_protocol::ThreadItem as AppServerThreadItem;
-use codex_app_server_protocol::TurnCompletedNotification;
+use codex_app_server_protocol_types::ServerNotification;
+use codex_app_server_protocol_types::ThreadItem as AppServerThreadItem;
+use codex_app_server_protocol_types::TurnCompletedNotification;
 use tracing::warn;
 
 use crate::event_processor;
@@ -104,7 +104,7 @@ pub(crate) async fn prepare_server_notification(
         Ok(items) => payload.turn.items = items,
         Err(error) => {
             let message = format!("failed to recover completed turn output: {error}");
-            if payload.turn.status == codex_app_server_protocol::TurnStatus::Completed
+            if payload.turn.status == codex_app_server_protocol_types::TurnStatus::Completed
                 && event_processor::authoritative_final_message(payload).is_none()
                 && !streamed_final_message_seen
             {

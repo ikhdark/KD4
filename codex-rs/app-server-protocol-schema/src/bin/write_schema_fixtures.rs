@@ -1,7 +1,13 @@
+//! Owns the command that regenerates the checked-in app-server schema folder.
+
 use anyhow::Context;
 use anyhow::Result;
 use clap::Parser;
 use std::path::PathBuf;
+
+/// The schema folder in this repository; the Python SDK generator reads it there.
+const CHECKED_IN_SCHEMA_ROOT: &str =
+    concat!(env!("CARGO_MANIFEST_DIR"), "/../app-server-protocol/schema");
 
 #[derive(Parser, Debug)]
 #[command(
@@ -27,12 +33,12 @@ fn main() -> Result<()> {
 
     let schema_root = args
         .schema_root
-        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("schema"));
+        .unwrap_or_else(|| PathBuf::from(CHECKED_IN_SCHEMA_ROOT));
 
-    codex_app_server_protocol::write_schema_fixtures_with_options(
+    codex_app_server_protocol_schema::write_schema_fixtures_with_options(
         &schema_root,
         args.prettier.as_deref(),
-        codex_app_server_protocol::SchemaFixtureOptions {
+        codex_app_server_protocol_schema::SchemaFixtureOptions {
             experimental_api: args.experimental,
         },
     )

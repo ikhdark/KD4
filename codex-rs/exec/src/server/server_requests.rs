@@ -1,11 +1,11 @@
 //! Owns how exec answers requests from the server when no user is present.
 
 use codex_app_server::in_process::InProcessClientHandle;
-use codex_app_server_protocol::JSONRPCErrorError;
-use codex_app_server_protocol::McpServerElicitationAction;
-use codex_app_server_protocol::McpServerElicitationRequestResponse;
-use codex_app_server_protocol::RequestId;
-use codex_app_server_protocol::ServerRequest;
+use codex_app_server_protocol_types::JSONRPCErrorError;
+use codex_app_server_protocol_types::McpServerElicitationAction;
+use codex_app_server_protocol_types::McpServerElicitationRequestResponse;
+use codex_app_server_protocol_types::RequestId;
+use codex_app_server_protocol_types::ServerRequest;
 use serde_json::Value;
 use tracing::warn;
 

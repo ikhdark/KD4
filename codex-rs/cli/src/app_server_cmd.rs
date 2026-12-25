@@ -175,24 +175,24 @@ pub(super) async fn run(
             codex_stdio_to_uds::run(socket_path.as_path()).await?;
         }
         Some(AppServerSubcommand::GenerateTs(gen_cli)) => {
-            let options = codex_app_server_protocol::GenerateTsOptions {
+            let options = codex_app_server_protocol_schema::GenerateTsOptions {
                 experimental_api: gen_cli.experimental,
                 ..Default::default()
             };
-            codex_app_server_protocol::generate_ts_with_options(
+            codex_app_server_protocol_schema::generate_ts_with_options(
                 &gen_cli.out_dir,
                 gen_cli.prettier.as_deref(),
                 options,
             )?;
         }
         Some(AppServerSubcommand::GenerateJsonSchema(gen_cli)) => {
-            codex_app_server_protocol::generate_json_with_experimental(
+            codex_app_server_protocol_schema::generate_json_with_experimental(
                 &gen_cli.out_dir,
                 gen_cli.experimental,
             )?;
         }
         Some(AppServerSubcommand::GenerateInternalJsonSchema(gen_cli)) => {
-            codex_app_server_protocol::generate_internal_json_schema(&gen_cli.out_dir)?;
+            codex_app_server_protocol_schema::generate_internal_json_schema(&gen_cli.out_dir)?;
         }
     }
     Ok(())

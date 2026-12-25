@@ -2,12 +2,12 @@
 
 use std::collections::HashMap;
 
-use codex_app_server_protocol::Thread as AppServerThread;
-use codex_app_server_protocol::ThreadResumeParams;
-use codex_app_server_protocol::ThreadResumeResponse;
-use codex_app_server_protocol::ThreadSource;
-use codex_app_server_protocol::ThreadStartParams;
-use codex_app_server_protocol::ThreadStartResponse;
+use codex_app_server_protocol_types::Thread as AppServerThread;
+use codex_app_server_protocol_types::ThreadResumeParams;
+use codex_app_server_protocol_types::ThreadResumeResponse;
+use codex_app_server_protocol_types::ThreadSource;
+use codex_app_server_protocol_types::ThreadStartParams;
+use codex_app_server_protocol_types::ThreadStartResponse;
 use codex_core::config::Config;
 use codex_protocol::SessionId;
 use codex_protocol::ThreadId;

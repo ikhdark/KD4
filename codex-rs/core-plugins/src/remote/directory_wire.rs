@@ -2,10 +2,10 @@
 
 use std::collections::HashSet;
 
-use codex_app_server_protocol::PluginAuthPolicy;
-use codex_app_server_protocol::PluginAvailability;
-use codex_app_server_protocol::PluginInstallPolicy;
-use codex_app_server_protocol::PluginInstallPolicySource;
+use codex_app_server_protocol_types::PluginAuthPolicy;
+use codex_app_server_protocol_types::PluginAvailability;
+use codex_app_server_protocol_types::PluginInstallPolicy;
+use codex_app_server_protocol_types::PluginInstallPolicySource;
 use serde::Deserialize;
 use serde::Serialize;
 use serde_json::Value as JsonValue;

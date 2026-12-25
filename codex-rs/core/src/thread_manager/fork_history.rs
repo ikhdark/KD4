@@ -6,7 +6,7 @@
 use crate::rollout::truncation;
 use crate::tasks::InterruptedTurnHistoryMarker;
 use crate::tasks::interrupted_turn_history_marker;
-use codex_app_server_protocol::ThreadHistoryBuilder;
+use codex_app_server_protocol_projection::ThreadHistoryBuilder;
 use codex_protocol::items::AgentMessageContent;
 use codex_protocol::items::TurnItem;
 use codex_protocol::models::MessagePhase;

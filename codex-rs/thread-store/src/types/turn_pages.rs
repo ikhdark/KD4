@@ -69,7 +69,7 @@ pub struct StoredTurn {
     /// In-process projection snapshot, avoiding an encode/decode of identical API types.
     /// Serialized metadata remains supported for stores without a typed projection.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub materialized_turn: Option<codex_app_server_protocol::Turn>,
+    pub materialized_turn: Option<codex_app_server_protocol_types::Turn>,
     /// Semantic turn creation timestamp in milliseconds, when supplied by a projected durable
     /// store.
     pub turn_created_at_ms: Option<i64>,
@@ -125,7 +125,7 @@ pub struct StoredThreadItem {
     pub materialized_thread_item_json: Vec<u8>,
     /// Owned response snapshot; the cached projection retains its original item.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub materialized_thread_item: Option<codex_app_server_protocol::ThreadItem>,
+    pub materialized_thread_item: Option<codex_app_server_protocol_types::ThreadItem>,
 }
 
 /// A page of persisted items within a thread, optionally filtered to a turn.

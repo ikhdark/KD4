@@ -1,8 +1,8 @@
 //! Owns converting a directory record into the summary shown to clients.
 
-use codex_app_server_protocol::PLUGIN_STARTER_PROMPT_MAX_COUNT;
-use codex_app_server_protocol::PLUGIN_STARTER_PROMPT_MAX_LENGTH;
-use codex_app_server_protocol::PluginInterface;
+use codex_app_server_protocol_types::PLUGIN_STARTER_PROMPT_MAX_COUNT;
+use codex_app_server_protocol_types::PLUGIN_STARTER_PROMPT_MAX_LENGTH;
+use codex_app_server_protocol_types::PluginInterface;
 use codex_plugin::PluginId;
 
 use super::RemoteInstalledPlugin;

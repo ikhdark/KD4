@@ -4,11 +4,11 @@ use std::collections::VecDeque;
 
 use codex_app_server::in_process::InProcessClientHandle;
 use codex_app_server::in_process::InProcessServerEvent;
-use codex_app_server_protocol::ClientRequest;
-use codex_app_server_protocol::ServerNotification;
-use codex_app_server_protocol::TurnInterruptParams;
-use codex_app_server_protocol::TurnInterruptResponse;
-use codex_app_server_protocol::TurnStatus;
+use codex_app_server_protocol_types::ClientRequest;
+use codex_app_server_protocol_types::ServerNotification;
+use codex_app_server_protocol_types::TurnInterruptParams;
+use codex_app_server_protocol_types::TurnInterruptResponse;
+use codex_app_server_protocol_types::TurnStatus;
 use tracing::info;
 use tracing::warn;
 

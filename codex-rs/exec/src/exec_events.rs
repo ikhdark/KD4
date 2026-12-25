@@ -53,8 +53,8 @@ pub struct TurnCompletedEvent {
     /// None means no accounting snapshot was received, not measured zero.
     pub usage: Option<Usage>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub surfaced_result: Option<codex_app_server_protocol::SurfacedToolResult>,
-    pub timing: Option<codex_app_server_protocol::TurnTiming>,
+    pub surfaced_result: Option<codex_app_server_protocol_types::SurfacedToolResult>,
+    pub timing: Option<codex_app_server_protocol_types::TurnTiming>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, TS)]
@@ -65,7 +65,7 @@ pub struct TurnFailedEvent {
     #[serde(default)]
     pub usage: Option<Usage>,
     #[serde(default)]
-    pub timing: Option<codex_app_server_protocol::TurnTiming>,
+    pub timing: Option<codex_app_server_protocol_types::TurnTiming>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq, TS)]
@@ -170,7 +170,7 @@ pub enum ThreadItemDetails {
     Reasoning(ReasoningItem),
     /// Marks context compaction. The enclosing event distinguishes start from completion.
     ContextCompaction {
-        status: codex_app_server_protocol::ContextCompactionStatus,
+        status: codex_app_server_protocol_types::ContextCompactionStatus,
     },
     /// Tracks a command executed by the agent. The item starts when the command is
     /// spawned, and completes when the process exits with an exit code.
@@ -333,8 +333,8 @@ pub struct CodeModeToolCallItem {
     pub parent_cell_id: String,
     pub runtime_tool_call_id: String,
     pub tool: String,
-    pub status: codex_app_server_protocol::DynamicToolCallStatus,
-    pub content_items: Option<Vec<codex_app_server_protocol::DynamicToolCallOutputContentItem>>,
+    pub status: codex_app_server_protocol_types::DynamicToolCallStatus,
+    pub content_items: Option<Vec<codex_app_server_protocol_types::DynamicToolCallOutputContentItem>>,
     pub success: Option<bool>,
     pub error: Option<String>,
     pub duration_ms: Option<i64>,

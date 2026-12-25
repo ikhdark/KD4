@@ -1,6 +1,6 @@
 //! Owns choosing the final message of a turn from streamed and recovered evidence.
 
-use codex_app_server_protocol::ThreadItem;
+use codex_app_server_protocol_types::ThreadItem;
 
 /// Bounded selector for streamed and recovered items. Only the best eligible
 /// message is retained; narration and interrupted prefixes are not answers.
@@ -74,7 +74,7 @@ pub(crate) fn final_message_candidate(item: &ThreadItem) -> Option<(&str, u8)> {
 
 /// Some(None) is an authoritative no-final receipt, not missing evidence.
 pub(crate) fn authoritative_final_message(
-    notification: &codex_app_server_protocol::TurnCompletedNotification,
+    notification: &codex_app_server_protocol_types::TurnCompletedNotification,
 ) -> Option<Option<&str>> {
     if let Some(result) = notification
         .surfaced_result

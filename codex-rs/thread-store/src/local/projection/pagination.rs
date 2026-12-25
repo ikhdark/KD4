@@ -1,9 +1,9 @@
 use std::sync::Arc;
 
-use codex_app_server_protocol::ThreadItem;
-use codex_app_server_protocol::Turn;
-use codex_app_server_protocol::TurnItemsView;
-use codex_app_server_protocol::TurnStatus;
+use codex_app_server_protocol_types::ThreadItem;
+use codex_app_server_protocol_types::Turn;
+use codex_app_server_protocol_types::TurnItemsView;
+use codex_app_server_protocol_types::TurnStatus;
 use codex_protocol::ThreadId;
 use codex_protocol::protocol::SortDirection;
 use tokio::sync::OwnedSemaphorePermit;
@@ -377,7 +377,7 @@ fn require_positive_page_size(page_size: usize) -> ThreadStoreResult<()> {
 }
 
 fn summary_items(items: &[ProjectedItem]) -> Vec<ThreadItem> {
-    let (user, agent) = codex_app_server_protocol::turn_summary_item_indices(items, |entry| &entry.item);
+    let (user, agent) = codex_app_server_protocol_projection::turn_summary_item_indices(items, |entry| &entry.item);
     user.into_iter().chain(agent).map(|index| items[index].item.clone()).collect()
 }
 

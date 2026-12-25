@@ -1,10 +1,10 @@
 //! Render live item prefixes and reconcile them with completed or recovered items.
 
-use codex_app_server_protocol::CommandExecutionStatus;
-use codex_app_server_protocol::ContextCompactionStatus;
-use codex_app_server_protocol::McpToolCallStatus;
-use codex_app_server_protocol::PatchApplyStatus;
-use codex_app_server_protocol::ThreadItem;
+use codex_app_server_protocol_types::CommandExecutionStatus;
+use codex_app_server_protocol_types::ContextCompactionStatus;
+use codex_app_server_protocol_types::McpToolCallStatus;
+use codex_app_server_protocol_types::PatchApplyStatus;
+use codex_app_server_protocol_types::ThreadItem;
 use owo_colors::OwoColorize;
 
 use super::EventProcessorWithHumanOutput;

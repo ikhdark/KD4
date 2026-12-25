@@ -1,11 +1,11 @@
 //! Owns the startup handshake with the embedded server: what exec asks for and
 //! which startup warnings it passes on.
 
-use codex_app_server_protocol::ClientInfo;
-use codex_app_server_protocol::ConfigWarningNotification;
-use codex_app_server_protocol::InitializeCapabilities;
-use codex_app_server_protocol::InitializeParams;
-use codex_app_server_protocol::ServerRuntimeWarning;
+use codex_app_server_protocol_types::ClientInfo;
+use codex_app_server_protocol_types::ConfigWarningNotification;
+use codex_app_server_protocol_types::InitializeCapabilities;
+use codex_app_server_protocol_types::InitializeParams;
+use codex_app_server_protocol_types::ServerRuntimeWarning;
 use codex_core::config::Config;
 use serde_json::Value;
 

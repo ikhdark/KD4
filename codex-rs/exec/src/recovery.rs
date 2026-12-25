@@ -1,18 +1,18 @@
 use std::collections::HashSet;
 
 use codex_app_server::in_process::InProcessClientSender;
-use codex_app_server_protocol::ClientRequest;
-use codex_app_server_protocol::ServerNotification;
-use codex_app_server_protocol::SortDirection;
-use codex_app_server_protocol::Thread as AppServerThread;
-use codex_app_server_protocol::ThreadItem;
-use codex_app_server_protocol::ThreadReadParams;
-use codex_app_server_protocol::ThreadReadResponse;
-use codex_app_server_protocol::ThreadTurnsListParams;
-use codex_app_server_protocol::ThreadTurnsListResponse;
-use codex_app_server_protocol::TurnCompletedNotification;
-use codex_app_server_protocol::TurnItemsView;
-use codex_app_server_protocol::TurnStatus;
+use codex_app_server_protocol_types::ClientRequest;
+use codex_app_server_protocol_types::ServerNotification;
+use codex_app_server_protocol_types::SortDirection;
+use codex_app_server_protocol_types::Thread as AppServerThread;
+use codex_app_server_protocol_types::ThreadItem;
+use codex_app_server_protocol_types::ThreadReadParams;
+use codex_app_server_protocol_types::ThreadReadResponse;
+use codex_app_server_protocol_types::ThreadTurnsListParams;
+use codex_app_server_protocol_types::ThreadTurnsListResponse;
+use codex_app_server_protocol_types::TurnCompletedNotification;
+use codex_app_server_protocol_types::TurnItemsView;
+use codex_app_server_protocol_types::TurnStatus;
 use uuid::Uuid;
 
 use crate::event_processor::ItemLifecycle;

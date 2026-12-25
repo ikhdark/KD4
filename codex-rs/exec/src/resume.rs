@@ -1,13 +1,13 @@
 use std::path::Path;
 
 use codex_app_server::in_process::InProcessClientHandle;
-use codex_app_server_protocol::ClientRequest;
-use codex_app_server_protocol::RequestId;
-use codex_app_server_protocol::Thread as AppServerThread;
-use codex_app_server_protocol::ThreadListParams;
-use codex_app_server_protocol::ThreadListResponse;
-use codex_app_server_protocol::ThreadSortKey;
-use codex_app_server_protocol::ThreadSourceKind;
+use codex_app_server_protocol_types::ClientRequest;
+use codex_app_server_protocol_types::RequestId;
+use codex_app_server_protocol_types::Thread as AppServerThread;
+use codex_app_server_protocol_types::ThreadListParams;
+use codex_app_server_protocol_types::ThreadListResponse;
+use codex_app_server_protocol_types::ThreadSortKey;
+use codex_app_server_protocol_types::ThreadSourceKind;
 use codex_core::StateDbHandle;
 use codex_core::config::Config;
 use codex_utils_absolute_path as path_utils;

@@ -1,8 +1,8 @@
 //! Helpers for truncating rollouts by persisted turns or user-message boundaries.
 //! Canonical turns own all their inputs, including steering.
 
-use codex_app_server_protocol::TurnStatus;
-use codex_app_server_protocol::build_turns_from_rollout_items;
+use codex_app_server_protocol_types::TurnStatus;
+use codex_app_server_protocol_projection::build_turns_from_rollout_items;
 use codex_protocol::error::CodexErr;
 use codex_protocol::error::Result as CodexResult;
 use codex_protocol::models::ResponseItem;

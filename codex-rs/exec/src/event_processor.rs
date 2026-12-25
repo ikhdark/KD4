@@ -12,7 +12,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
-use codex_app_server_protocol::ServerNotification;
+use codex_app_server_protocol_types::ServerNotification;
 use codex_core::config::Config;
 use codex_file_system::BoundOutput;
 use codex_protocol::protocol::SessionConfiguredEvent;

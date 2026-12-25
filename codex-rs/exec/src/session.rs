@@ -8,9 +8,9 @@ mod turn_events;
 
 use codex_app_server::in_process::DEFAULT_IN_PROCESS_CHANNEL_CAPACITY;
 use codex_app_server::in_process::InProcessStartArgs;
-use codex_app_server_protocol::ClientRequest;
-use codex_app_server_protocol::TurnStartParams;
-use codex_app_server_protocol::TurnStartResponse;
+use codex_app_server_protocol_types::ClientRequest;
+use codex_app_server_protocol_types::TurnStartParams;
+use codex_app_server_protocol_types::TurnStartResponse;
 use codex_config::thread_config_loader_for_endpoint;
 use codex_exec_server::EnvironmentManager;
 use codex_exec_server::ExecServerRuntimePaths;
