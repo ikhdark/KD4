@@ -184,7 +184,7 @@ impl AgentControl {
             .upsert_thread_spawn_edge(
                 parent,
                 new_thread.thread_id,
-                codex_agent_graph_store::ThreadSpawnEdgeStatus::Open,
+                codex_state::DirectionalThreadSpawnEdgeStatus::Open,
             )
             .await
         {

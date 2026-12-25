@@ -1,7 +1,6 @@
 [workspace]
 members = [
     "analytics",
-    "agent-graph-store",
     "agent-task-store",
     "backend-client",
     "async-utils",
@@ -108,7 +107,6 @@ license = "Apache-2.0"
 [workspace.dependencies]
 # Internal
 codex-analytics = { path = "analytics" }
-codex-agent-graph-store = { path = "agent-graph-store" }
 codex-agent-task-store = { path = "agent-task-store" }
 codex-api = { path = "codex-api" }
 codex-app-server = { path = "app-server" }

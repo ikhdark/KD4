@@ -47,17 +47,17 @@ impl AgentControl {
             .map(|(parent, child)| (child, parent)).collect::<HashMap<_, _>>();
         parents.extend(state.list_live_thread_spawn_edges().await.into_iter()
             .map(|(parent, child)| (child, parent)));
-        let live_edges = parents.into_iter().map(|(child, parent)| (parent, child)).collect();
+        let live_edges = parents.into_iter().map(|(child, parent)| (parent, child)).collect::<Vec<_>>();
         // Live edges can refine routing, but creation-turn authority comes only
         // from the durable open branch. A later follow-up can revoke that authority.
         let allowed = graph
-            .list_turn_owned_thread_spawn_descendants(parent, turn_id, Default::default())
+            .list_turn_owned_thread_spawn_descendants(parent, turn_id, &HashMap::new())
             .await
             .map_err(|error| CodexErr::Fatal(format!("failed to read turn-owned children: {error}")))?
             .into_iter()
             .collect::<HashSet<_>>();
         let edges = graph
-            .list_reconciled_thread_spawn_edges(parent, live_edges)
+            .list_reconciled_thread_spawn_edges(parent, &live_edges)
             .await
             .map_err(|error| CodexErr::Fatal(format!("failed to reconcile turn-owned children: {error}")))?;
         let mut children = HashMap::<ThreadId, Vec<ThreadId>>::new();
@@ -166,7 +166,7 @@ impl AgentControl {
             let open = graph
                 .list_thread_spawn_descendants(
                     branch_root,
-                    Some(codex_agent_graph_store::ThreadSpawnEdgeStatus::Open),
+                    Some(codex_state::DirectionalThreadSpawnEdgeStatus::Open),
                 )
                 .await
                 .map_err(|error| CodexErr::Fatal(error.to_string()))?

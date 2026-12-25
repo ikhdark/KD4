@@ -24,8 +24,6 @@ use crate::config::Config;
 use crate::mcp::McpManager;
 use crate::session::Codex;
 use crate::tasks::InterruptedTurnHistoryMarker;
-use codex_agent_graph_store::AgentGraphStore;
-use codex_agent_graph_store::LocalAgentGraphStore;
 use codex_analytics::AnalyticsEventsClient;
 use codex_code_mode::CodeModeSessionProvider;
 use codex_code_mode::ProcessOwnedCodeModeSessionProvider;
@@ -192,7 +190,7 @@ pub(crate) struct ThreadManagerState {
     extensions: Arc<ExtensionRegistry<Config>>,
     user_instructions_provider: Arc<dyn UserInstructionsProvider>,
     thread_store: Arc<LocalThreadStore>,
-    agent_graph_store: Option<Arc<dyn AgentGraphStore>>,
+    state_db: Option<StateDbHandle>,
     attestation_provider: Option<Arc<dyn AttestationProvider>>,
     session_source: SessionSource,
     installation_id: String,
@@ -228,15 +226,6 @@ pub(crate) async fn rollback_created_thread_persistence(
     }
 }
 
-/// Construct the default SQLite-backed agent graph store when local state is available.
-pub fn local_agent_graph_store_from_state_db(
-    state_db: Option<&StateDbHandle>,
-) -> Option<Arc<dyn AgentGraphStore>> {
-    state_db.map(|state_db| {
-        Arc::new(LocalAgentGraphStore::new(Arc::clone(state_db))) as Arc<dyn AgentGraphStore>
-    })
-}
-
 impl ThreadManager {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
@@ -248,7 +237,7 @@ impl ThreadManager {
         user_instructions_provider: Arc<dyn UserInstructionsProvider>,
         analytics_events_client: Option<AnalyticsEventsClient>,
         thread_store: Arc<LocalThreadStore>,
-        agent_graph_store: Option<Arc<dyn AgentGraphStore>>,
+        state_db: Option<StateDbHandle>,
         installation_id: String,
         attestation_provider: Option<Arc<dyn AttestationProvider>>,
     ) -> Self {
@@ -287,7 +276,7 @@ impl ThreadManager {
                 extensions,
                 user_instructions_provider,
                 thread_store,
-                agent_graph_store,
+                state_db,
                 attestation_provider,
                 auth_manager,
                 session_source,
@@ -471,8 +460,9 @@ impl ThreadManagerState {
         Ok(id)
     }
 
-    pub(crate) fn agent_graph_store(&self) -> Option<Arc<dyn AgentGraphStore>> {
-        self.agent_graph_store.clone()
+    /// The database that owns the agent graph.
+    pub(crate) fn state_db(&self) -> Option<StateDbHandle> {
+        self.state_db.clone()
     }
 
     pub(crate) async fn list_thread_ids(&self) -> Vec<ThreadId> {

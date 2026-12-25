@@ -131,7 +131,7 @@ impl AgentControl {
         Self::require_agent_graph(state)?
             .set_thread_spawn_edge_status(
                 agent_id,
-                codex_agent_graph_store::ThreadSpawnEdgeStatus::Closed,
+                codex_state::DirectionalThreadSpawnEdgeStatus::Closed,
             )
             .await
             .map_err(|err| CodexErr::Fatal(err.to_string()))

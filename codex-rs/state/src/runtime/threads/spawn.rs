@@ -1,3 +1,10 @@
+//! Owns the persisted parent/child topology of spawned threads.
+//!
+//! List methods return a stable order, so callers can merge the persisted graph with live
+//! in-memory state without nondeterministic output. An absent edge proves that there is no
+//! such child only while the thread index covers earlier rollouts: wait with
+//! `StateRuntime::await_thread_index`, or check `StateRuntime::thread_index_certified`.
+
 use crate::runtime::StateRuntime;
 use crate::thread_metadata_codec;
 use codex_protocol::ThreadId;
@@ -38,7 +45,10 @@ impl std::error::Error for ThreadSpawnEdgeWriteError {
 }
 
 impl StateRuntime {
-    /// Traverse current durable parents and live-only lineage in one read.
+    /// Reconcile live edges with current durable parent authority in one read, then return
+    /// the edges reachable from `root`. A durable incoming edge wins over a supplied edge
+    /// for the same child, including closed edges and edges with a future status. Legacy
+    /// cycles terminate.
     pub async fn list_reconciled_thread_spawn_edges(
         &self,
         root: ThreadId,
@@ -85,7 +95,8 @@ ORDER BY parent, child
 
     /// Walk durable subtree segments, expanding the in-memory overlay only for
     /// parents already reached. A single read transaction keeps durable parent
-    /// authority consistent across bounded-by-branch batched lookups.
+    /// authority consistent across bounded-by-branch batched lookups. The overlay
+    /// holds at most one incoming edge per child.
     pub async fn list_indexed_reconciled_thread_spawn_edges(
         &self,
         root: ThreadId,
@@ -156,6 +167,12 @@ WHERE NOT EXISTS (
     }
 
     /// Persist or replace the directional parent-child edge for a spawned thread.
+    ///
+    /// A child has at most one persisted parent, and persisted edges remain acyclic, also
+    /// under concurrent writes. Re-inserting a child updates its parent and status, unless
+    /// that would create a cycle. Such a request returns
+    /// [`ThreadSpawnEdgeWriteError::InvalidRequest`] and leaves existing relationships,
+    /// including their statuses, unchanged.
     pub async fn upsert_thread_spawn_edge(
         &self,
         parent_thread_id: ThreadId,
@@ -222,6 +239,9 @@ ON CONFLICT(child_thread_id) DO UPDATE SET
         Ok(result.rows_affected() == 1)
     }
 
+    /// List the identified turn's admitted child subtrees, traversing only open edges.
+    /// Accepted live follow-up ownership supersedes creation ownership only
+    /// while its parent still matches the current durable incoming edge.
     pub async fn list_turn_owned_thread_spawn_descendants(
         &self,
         parent: ThreadId,
@@ -259,6 +279,7 @@ SELECT child_thread_id FROM owned WHERE child_thread_id != ? ORDER BY child_thre
         child_thread_ids(rows)
     }
 
+    /// Retain a versioned instruction snapshot before admitting the child's first work.
     pub async fn retain_thread_spawn_instruction_snapshot(
         &self,
         parent: ThreadId,
@@ -283,6 +304,7 @@ SELECT child_thread_id FROM owned WHERE child_thread_id != ? ORDER BY child_thre
     }
 
     /// Update the persisted lifecycle status of a spawned thread's incoming edge.
+    /// A missing child is a successful no-op.
     pub async fn set_thread_spawn_edge_status(
         &self,
         child_thread_id: ThreadId,
@@ -296,7 +318,8 @@ SELECT child_thread_id FROM owned WHERE child_thread_id != ? ORDER BY child_thre
         Ok(())
     }
 
-    /// Check the child's current parent and lifecycle status using its unique incoming edge.
+    /// Check the child's current parent and lifecycle status using its unique incoming edge,
+    /// without a sibling inventory.
     pub async fn has_thread_spawn_child(
         &self,
         parent_thread_id: ThreadId,
@@ -314,49 +337,10 @@ SELECT child_thread_id FROM owned WHERE child_thread_id != ? ORDER BY child_thre
         Ok(exists != 0)
     }
 
-    /// List direct spawned children of `parent_thread_id` whose edge matches `status`.
-    pub async fn list_thread_spawn_children_with_status(
-        &self,
-        parent_thread_id: ThreadId,
-        status: crate::DirectionalThreadSpawnEdgeStatus,
-    ) -> anyhow::Result<Vec<ThreadId>> {
-        self.list_thread_spawn_children_matching(parent_thread_id, Some(status))
-            .await
-    }
-
-    /// List all direct spawned children of `parent_thread_id`.
+    /// List direct spawned children of `parent_thread_id`, only those whose edge has exactly
+    /// `status` if one is given. Without one, every edge counts, including one with a status
+    /// that a later build may add.
     pub async fn list_thread_spawn_children(
-        &self,
-        parent_thread_id: ThreadId,
-    ) -> anyhow::Result<Vec<ThreadId>> {
-        self.list_thread_spawn_children_matching(parent_thread_id, /*status*/ None)
-            .await
-    }
-
-    /// List spawned descendants of `root_thread_id` whose edges match `status`.
-    ///
-    /// Descendants are returned breadth-first by depth, then by thread id for stable ordering.
-    pub async fn list_thread_spawn_descendants_with_status(
-        &self,
-        root_thread_id: ThreadId,
-        status: crate::DirectionalThreadSpawnEdgeStatus,
-    ) -> anyhow::Result<Vec<ThreadId>> {
-        self.list_thread_spawn_descendants_matching(root_thread_id, Some(status))
-            .await
-    }
-
-    /// List all spawned descendants of `root_thread_id`.
-    ///
-    /// Descendants are returned breadth-first by depth, then by thread id for stable ordering.
-    pub async fn list_thread_spawn_descendants(
-        &self,
-        root_thread_id: ThreadId,
-    ) -> anyhow::Result<Vec<ThreadId>> {
-        self.list_thread_spawn_descendants_matching(root_thread_id, /*status*/ None)
-            .await
-    }
-
-    async fn list_thread_spawn_children_matching(
         &self,
         parent_thread_id: ThreadId,
         status: Option<crate::DirectionalThreadSpawnEdgeStatus>,
@@ -374,7 +358,12 @@ SELECT child_thread_id FROM owned WHERE child_thread_id != ? ORDER BY child_thre
         child_thread_ids(rows)
     }
 
-    async fn list_thread_spawn_descendants_matching(
+    /// List spawned descendants of `root_thread_id` breadth-first by depth, then by thread id.
+    ///
+    /// `status` applies to every traversed edge, not just to the returned descendants:
+    /// `Some(Open)` walks only open edges, so descendants under a closed edge are not included
+    /// even if their own incoming edge is open. `None` walks every persisted edge.
+    pub async fn list_thread_spawn_descendants(
         &self,
         root_thread_id: ThreadId,
         status: Option<crate::DirectionalThreadSpawnEdgeStatus>,

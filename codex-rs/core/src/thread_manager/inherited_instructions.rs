@@ -94,7 +94,7 @@ impl ThreadManagerState {
         }
 
         if let InitialHistory::Resumed(resumed) = initial_history
-            && let Some(graph) = self.agent_graph_store()
+            && let Some(graph) = self.state_db()
             && let Some(snapshot) = graph.thread_spawn_instruction_snapshot(resumed.conversation_id)
                 .await.map_err(|error| CodexErr::InvalidRequest(format!(
                     "child instruction recovery is blocked: failed to read inherited snapshot ({error})"

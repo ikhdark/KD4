@@ -32,10 +32,7 @@ impl AgentControl {
         // Historical gaps must not prevent recovery of an otherwise readable tree.
         // Check without waiting: resume must not stall on a certification that may never return.
         if !retry_unavailable
-            && !graph
-                .edge_coverage_certified()
-                .await
-                .map_err(|err| CodexErr::Fatal(err.to_string()))?
+            && !graph.thread_index_certified().await
         {
             tracing::warn!(target: "codex_core::agent::control",
                 %root_thread_id,
@@ -75,7 +72,7 @@ impl AgentControl {
                 graph
                     .list_thread_spawn_children(
                         parent,
-                        Some(codex_agent_graph_store::ThreadSpawnEdgeStatus::Open),
+                        Some(codex_state::DirectionalThreadSpawnEdgeStatus::Open),
                     )
                     .await
                     .map_err(|error| CodexErr::Fatal(error.to_string()))?
@@ -172,7 +169,7 @@ impl AgentControl {
                     .has_thread_spawn_child(
                         parent,
                         child,
-                        codex_agent_graph_store::ThreadSpawnEdgeStatus::Open,
+                        codex_state::DirectionalThreadSpawnEdgeStatus::Open,
                     )
                     .await
                     .map_err(|error| CodexErr::Fatal(error.to_string()))?
@@ -474,7 +471,7 @@ impl AgentControl {
             .has_thread_spawn_child(
                 parent,
                 thread_id,
-                codex_agent_graph_store::ThreadSpawnEdgeStatus::Open,
+                codex_state::DirectionalThreadSpawnEdgeStatus::Open,
             )
             .await
             .map_err(|error| CodexErr::Fatal(error.to_string()))?;

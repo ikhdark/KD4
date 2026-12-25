@@ -83,17 +83,13 @@ impl ThreadManager {
     pub async fn await_agent_subtree_removal_coverage(&self) -> CodexResult<()> {
         // Read-only restoration can use known edges, but destructive operations
         // must not orphan descendants missing from an incomplete index.
-        let store = self.state.agent_graph_store().ok_or_else(|| {
+        let store = self.state.state_db().ok_or_else(|| {
             CodexErr::InvalidRequest(
                 "descendant coverage is unavailable; archive or delete requires a durable index"
                     .to_string(),
             )
         })?;
-        if !store
-            .await_edge_coverage()
-            .await
-            .map_err(|err| CodexErr::Fatal(err.to_string()))?
-        {
+        if !store.await_thread_index().await {
             return Err(incomplete_edge_coverage());
         }
         Ok(())
@@ -116,17 +112,13 @@ impl ThreadManager {
         &self,
         root: ThreadId,
     ) -> CodexResult<(ThreadRemovalGuard, Vec<Vec<ThreadId>>)> {
-        let store = self.state.agent_graph_store().ok_or_else(|| {
+        let store = self.state.state_db().ok_or_else(|| {
             CodexErr::InvalidRequest(
                 "descendant coverage is unavailable; archive or delete requires a durable index"
                     .to_string(),
             )
         })?;
-        if !store
-            .edge_coverage_certified()
-            .await
-            .map_err(|err| CodexErr::Fatal(err.to_string()))?
-        {
+        if !store.thread_index_certified().await {
             return Err(incomplete_edge_coverage());
         }
         let mut guard = ThreadRemovalGuard {

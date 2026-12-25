@@ -120,12 +120,13 @@ impl ThreadManagerState {
         }
         let mut children = HashMap::<ThreadId, Vec<ThreadId>>::new();
         if use_durable_graph {
-            let store = self.agent_graph_store().ok_or_else(|| {
+            let store = self.state_db().ok_or_else(|| {
                 CodexErr::Fatal("durable agent graph backend unavailable".into())
             })?;
-            let edges = store.list_indexed_reconciled_thread_spawn_edges(
-                root, &graph.children, &extra_children,
-            )
+            let edges = store.list_indexed_reconciled_thread_spawn_edges(root, |parent| {
+                graph.children.get(&parent).into_iter().flatten()
+                    .chain(extra_children.get(&parent).into_iter().flatten()).copied().collect()
+            })
                 .await
                 .map_err(|err| CodexErr::Fatal(format!(
                     "failed to reconcile thread-spawn descendants: {err}"

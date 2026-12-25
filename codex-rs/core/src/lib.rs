@@ -103,7 +103,6 @@ pub use thread_manager::ThreadSettingsReconstruction;
 pub use thread_manager::ThreadShutdownReport;
 pub use thread_manager::build_models_manager;
 pub use thread_manager::interrupted_fork_history_for_display;
-pub use thread_manager::local_agent_graph_store_from_state_db;
 pub use thread_manager::local_thread_store;
 pub(crate) mod agents_md;
 mod agents_md_manager;

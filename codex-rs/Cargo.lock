@@ -718,17 +718,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "codex-agent-graph-store"
-version = "0.0.0"
-dependencies = [
- "anyhow",
- "codex-protocol",
- "codex-state",
- "serde",
- "thiserror 2.0.21",
-]
-
-[[package]]
 name = "codex-agent-task-store"
 version = "0.0.0"
 dependencies = [
@@ -1485,7 +1474,6 @@ dependencies = [
  "bm25",
  "chrono",
  "clap",
- "codex-agent-graph-store",
  "codex-agent-task-store",
  "codex-analytics",
  "codex-app-server-protocol-projection",

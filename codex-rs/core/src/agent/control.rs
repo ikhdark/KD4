@@ -446,9 +446,9 @@ impl AgentControl {
 
     fn require_agent_graph(
         state: &ThreadManagerState,
-    ) -> CodexResult<Arc<dyn codex_agent_graph_store::AgentGraphStore>> {
+    ) -> CodexResult<Arc<codex_state::StateRuntime>> {
         state
-            .agent_graph_store()
+            .state_db()
             .ok_or_else(|| CodexErr::Fatal("durable agent graph backend unavailable".into()))
     }
 
