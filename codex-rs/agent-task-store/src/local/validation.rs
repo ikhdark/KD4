@@ -155,19 +155,9 @@ impl LocalAgentTaskStore {
             let workspace_id =
                 assignment_workspace_id_tx(&mut transaction, attempt.assignment_id).await?;
             let progress_at = comparison_now();
-            sqlx::query(
-                "UPDATE workspace_actors
-                     SET last_progress_at = ?, nudge_sent_at = NULL, lease_expires_at = ?
-                     WHERE workspace_id = ? AND attempt_id = ? AND state <> ?",
+            record_actor_validation_tx(
+                &mut transaction, workspace_id, attempt.attempt_id, progress_at,
             )
-            .bind(encode(&progress_at)?)
-            .bind(encode(
-                &(progress_at + chrono::Duration::seconds(crate::DEFAULT_WORKSPACE_LEASE_SECONDS)),
-            )?)
-            .bind(workspace_id)
-            .bind(attempt.attempt_id.to_string())
-            .bind(WorkspaceActorState::Terminal.as_str())
-            .execute(&mut *transaction)
             .await?;
         }
         transaction.commit().await?;

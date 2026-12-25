@@ -3,7 +3,9 @@
 use chrono::Utc;
 
 use crate::AgentTaskBinding;
+use crate::Assignment;
 use crate::AssignmentId;
+use crate::Attempt;
 use crate::AttemptId;
 use crate::AttemptState;
 use crate::StoreResult;
@@ -93,7 +95,7 @@ pub(crate) async fn heartbeat_typed_workspace_actor_tx(
     lock_assignment_tx(transaction, binding.assignment_id).await?;
 
     let now = Utc::now();
-    let lease_expires_at = now + chrono::Duration::seconds(crate::DEFAULT_WORKSPACE_LEASE_SECONDS);
+    let lease_expires_at = lease_until(now);
     // Liveness alone renews the lease. Progress also restarts the nonproductive-recovery
     // clock and its one-nudge budget, like a meaningful observation, without a wake event.
     let progress_at = progress.then(|| encode(&now)).transpose()?;
@@ -163,6 +165,84 @@ pub(crate) async fn heartbeat_typed_workspace_actor_tx(
     Ok(updated.rows_affected() == 1)
 }
 
+/// Every observed piece of work leases the actor for the same time from that observation.
+fn lease_until(observed_at: chrono::DateTime<Utc>) -> chrono::DateTime<Utc> {
+    observed_at + chrono::Duration::seconds(crate::DEFAULT_WORKSPACE_LEASE_SECONDS)
+}
+
+pub(super) async fn admit_task_actor_tx(
+    transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    workspace_id: &str,
+    assignment: &Assignment,
+    attempt: &Attempt,
+) -> StoreResult<()> {
+    sqlx::query(
+        "INSERT INTO workspace_actors (
+                workspace_id, actor_id, root_session_id, kind, assignment_id, attempt_id,
+                state, last_progress_at, lease_expires_at
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+    )
+    .bind(workspace_id)
+    .bind(format!("attempt:{}", attempt.attempt_id))
+    .bind(&assignment.root_session_id)
+    .bind(encode(&crate::WorkspaceActorKind::Typed)?)
+    .bind(assignment.assignment_id.to_string())
+    .bind(attempt.attempt_id.to_string())
+    .bind(WorkspaceActorState::Active.as_str())
+    .bind(encode(&attempt.created_at)?)
+    .bind(encode(&lease_until(attempt.created_at))?)
+    .execute(&mut **transaction)
+    .await?;
+    Ok(())
+}
+
+/// Hand the actor of a sealed attempt to its correction attempt.
+pub(super) async fn move_actor_to_attempt_tx(
+    transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    previous: AttemptId,
+    next: &Attempt,
+) -> StoreResult<()> {
+    sqlx::query(
+        "UPDATE workspace_actors SET actor_id = ?, attempt_id = ?, state = ?,
+             last_progress_at = ?, lease_expires_at = ?, nudge_sent_at = NULL
+             WHERE assignment_id = ? AND attempt_id = ?",
+    )
+    .bind(format!("attempt:{}", next.attempt_id))
+    .bind(next.attempt_id.to_string())
+    .bind(WorkspaceActorState::Active.as_str())
+    .bind(encode(&next.created_at)?)
+    .bind(encode(&lease_until(next.created_at))?)
+    .bind(next.assignment_id.to_string())
+    .bind(previous.to_string())
+    .execute(&mut **transaction)
+    .await?;
+    Ok(())
+}
+
+/// A successful validation is progress. Unlike other progress it leaves the
+/// actor's state alone and never touches a terminal actor.
+pub(super) async fn record_actor_validation_tx(
+    transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    workspace_id: String,
+    attempt_id: AttemptId,
+    progress_at: chrono::DateTime<Utc>,
+) -> StoreResult<()> {
+    sqlx::query(
+        "UPDATE workspace_actors
+                     SET last_progress_at = ?, nudge_sent_at = NULL, lease_expires_at = ?
+                     WHERE workspace_id = ? AND attempt_id = ? AND state <> ?",
+    )
+    .bind(encode(&progress_at)?)
+    .bind(encode(&lease_until(progress_at))?)
+    .bind(workspace_id)
+    .bind(attempt_id.to_string())
+    .bind(WorkspaceActorState::Terminal.as_str())
+    .execute(&mut **transaction)
+    .await?;
+    Ok(())
+}
+
+/// The caller has established that this is the active current attempt.
 pub(super) async fn record_actor_progress_tx(
     transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     assignment_id: AssignmentId,
@@ -177,10 +257,7 @@ pub(super) async fn record_actor_progress_tx(
     )
     .bind(encode(&created_at)?)
     .bind(WorkspaceActorState::Active.as_str())
-    .bind(encode(
-        &(created_at
-            + chrono::Duration::seconds(crate::DEFAULT_WORKSPACE_LEASE_SECONDS)),
-    )?)
+    .bind(encode(&lease_until(created_at))?)
     .bind(workspace_id)
     .bind(attempt_id.to_string())
     .execute(&mut **transaction)

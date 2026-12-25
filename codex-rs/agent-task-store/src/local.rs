@@ -152,8 +152,11 @@ use persisted_values::parse_persisted_id;
 use source_writes::source_promotion_error;
 use source_writes::source_sensitive_write;
 use workspace_actors::WorkspaceActorState;
+use workspace_actors::admit_task_actor_tx;
 use workspace_actors::finish_task_actor;
+use workspace_actors::move_actor_to_attempt_tx;
 use workspace_actors::record_actor_progress_tx;
+use workspace_actors::record_actor_validation_tx;
 
 // Keep the original tracing filter target across the local store modules.
 const LOCAL_TRACE_TARGET: &str = module_path!();

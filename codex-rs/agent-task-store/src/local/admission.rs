@@ -147,26 +147,7 @@ impl LocalAgentTaskStore {
             .bind(encode(&attempt.created_at)?).bind(encode(&attempt.created_at)?)
             .bind(owner)
             .execute(&mut *transaction).await?;
-        sqlx::query(
-            "INSERT INTO workspace_actors (
-                workspace_id, actor_id, root_session_id, kind, assignment_id, attempt_id,
-                state, last_progress_at, lease_expires_at
-             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-        )
-        .bind(&repository.workspace_id)
-        .bind(format!("attempt:{}", attempt.attempt_id))
-        .bind(&assignment.root_session_id)
-        .bind(encode(&crate::WorkspaceActorKind::Typed)?)
-        .bind(assignment.assignment_id.to_string())
-        .bind(attempt.attempt_id.to_string())
-        .bind(WorkspaceActorState::Active.as_str())
-        .bind(encode(&attempt.created_at)?)
-        .bind(encode(
-            &(attempt.created_at
-                + chrono::Duration::seconds(crate::DEFAULT_WORKSPACE_LEASE_SECONDS)),
-        )?)
-        .execute(&mut *transaction)
-        .await?;
+        admit_task_actor_tx(&mut transaction, &repository.workspace_id, &assignment, &attempt).await?;
         append_observation_tx(
             &mut transaction,
             &assignment,
