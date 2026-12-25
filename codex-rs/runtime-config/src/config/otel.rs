@@ -1,24 +1,21 @@
 use std::collections::BTreeMap;
 use std::fmt::Display;
 
-use codex_config::types::DEFAULT_OTEL_ENVIRONMENT;
 use codex_config::types::OtelConfig;
 use codex_config::types::OtelConfigToml;
-use codex_config::types::OtelExporterKind;
 
 pub(crate) fn resolve_config(
     config: OtelConfigToml,
     startup_warnings: &mut Vec<String>,
 ) -> OtelConfig {
-    let log_user_prompt = config.log_user_prompt.unwrap_or(false);
-    let environment = config
-        .environment
-        .unwrap_or_else(|| DEFAULT_OTEL_ENVIRONMENT.to_string());
-    let exporter = config.exporter.unwrap_or(OtelExporterKind::None);
+    let defaults = OtelConfig::default();
+    let log_user_prompt = config.log_user_prompt.unwrap_or(defaults.log_user_prompt);
+    let environment = config.environment.unwrap_or(defaults.environment);
+    let exporter = config.exporter.unwrap_or(defaults.exporter);
     // OTLP HTTP endpoints are signal-specific in our config, so enabling log
     // export must not implicitly send spans to a /v1/logs endpoint.
-    let trace_exporter = config.trace_exporter.unwrap_or(OtelExporterKind::None);
-    let metrics_exporter = config.metrics_exporter.unwrap_or(OtelExporterKind::Statsig);
+    let trace_exporter = config.trace_exporter.unwrap_or(defaults.trace_exporter);
+    let metrics_exporter = config.metrics_exporter.unwrap_or(defaults.metrics_exporter);
     // Provider initialization installs process-global OTEL state. Sanitize
     // user-editable trace metadata here so malformed config is reported as a
     // startup warning instead of making startup fail.
