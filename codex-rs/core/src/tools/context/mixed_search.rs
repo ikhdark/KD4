@@ -229,12 +229,8 @@ impl BoundSearch {
 fn git_eol_warnings_only(stderr: &[u8]) -> bool {
     stderr.ends_with(b"\n") && std::str::from_utf8(stderr).is_ok_and(|text| {
         text.lines().all(|line| {
-            let Some(body) = line.strip_prefix("warning: in the working copy of '") else {
-                return false;
-            };
-            body.strip_suffix("', LF will be replaced by CRLF the next time Git touches it")
-                .or_else(|| body.strip_suffix("', CRLF will be replaced by LF the next time Git touches it"))
-                .is_some_and(|path| !path.is_empty() && !path.chars().any(char::is_control))
+            codex_protocol::git_eol_warning::split_warning(line)
+                .is_some_and(|(path, _)| !path.chars().any(char::is_control))
         })
     })
 }

@@ -6,6 +6,7 @@ use std::time::Duration;
 use codex_code_mode::command_outcome::CommandExit;
 use codex_code_mode::command_outcome::CommandOutcome;
 use codex_code_mode::command_outcome::CommandResult;
+use codex_code_mode::command_outcome::ENVIRONMENT_CRASH_PREFIX;
 use codex_code_mode::command_outcome::ExecObservationReason;
 use codex_code_mode::command_outcome::ExecShutdownStatus;
 use codex_code_mode::command_outcome::ExecutionState;
@@ -182,7 +183,7 @@ pub(crate) fn windows_abnormal_exit_notice(exit_code: i32) -> Option<String> {
         _ => return None,
     };
     Some(format!(
-        "environment_crash: exit code {exit_code} is Windows status 0x{status:08X} {name} ({meaning}): the process crashed rather than reporting a failure."
+        "{ENVIRONMENT_CRASH_PREFIX}exit code {exit_code} is Windows status 0x{status:08X} {name} ({meaning}): the process crashed rather than reporting a failure."
     ))
 }
 

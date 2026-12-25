@@ -13,8 +13,7 @@ pub(in crate::tools::parallel) fn required_tool_terminal(
     signal: Option<&serde_json::Value>,
 ) -> Option<RequiredToolTerminal> {
     let cause = required_tool_terminal_cause(outcome_context, signal)?;
-    let label = cause.label();
-    let message = format!("required tool `{}` {label}", call.tool_name);
+    let message = required_tool_message(call, cause);
     // A cell stopped by a nested tool names that tool and its reason. The cell's
     // own name would tell the recipient nothing about what actually blocked it.
     let message = match signal
@@ -29,6 +28,10 @@ pub(in crate::tools::parallel) fn required_tool_terminal(
         cause,
         message,
     })
+}
+
+pub(in crate::tools::parallel) fn required_tool_message(call: &ToolCall, cause: RequiredToolTerminalCause) -> String {
+    format!("required tool `{}` {}", call.tool_name, cause.label())
 }
 
 pub(crate) fn required_tool_terminal_cause(

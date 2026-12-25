@@ -90,8 +90,8 @@ pub(in crate::tools::code_mode) fn unique_reported_native_failure(results: &[Cod
 }
 
 pub(in crate::tools::code_mode) fn script_error_body(error: &str) -> Option<&str> {
-    error.strip_prefix("Error: ")
-        .or_else(|| error.strip_prefix("Unhandled promise rejection: Error: "))
+    error.strip_prefix(codex_code_mode::UNHANDLED_REJECTION).unwrap_or(error)
+        .strip_prefix("Error: ")
 }
 
 /// Match the complete display identity, not a lossy bounded excerpt. Reuse
@@ -147,7 +147,7 @@ pub(in crate::tools::code_mode) fn nested_result_already_emitted(result: &CodeMo
     const MIN_PAYLOAD_BYTES: usize = 32;
     let matches_output = |output: &str| {
         let payload = match output
-            .strip_prefix("exit_code: ")
+            .strip_prefix(super::preview::EXIT_CODE_LINE)
             .and_then(|rest| rest.split_once('\n'))
         {
             Some((_, output)) => output,

@@ -3,6 +3,7 @@
 use std::time::Duration;
 
 use codex_code_mode::RuntimeResponse;
+use codex_code_mode::SCRIPT_RUNNING;
 use codex_protocol::models::FunctionCallOutputContentItem;
 use codex_tools::ToolOutputOutcome;
 use codex_tools::ToolOutputSkipDisposition;
@@ -371,10 +372,10 @@ fn format_script_status(response: &RuntimeResponse, execution_unknown: bool) -> 
     }
     match response {
         RuntimeResponse::Yielded { cell_id, .. } => {
-            format!("Script running with cell ID {cell_id}")
+            format!("{SCRIPT_RUNNING} {cell_id}")
         }
         RuntimeResponse::ExplicitYield { cell_id, .. } => {
-            format!("Script running with cell ID {cell_id} after explicit yield")
+            format!("{SCRIPT_RUNNING} {cell_id} after explicit yield")
         }
         RuntimeResponse::Terminated { cell_id, .. } => {
             format!("Script terminated with cell ID {cell_id}")

@@ -13,6 +13,7 @@ use crate::tools::parallel::completion::ToolCallCompletion;
 use crate::tools::parallel::direct_evidence::DirectEvidence;
 use crate::tools::parallel::required_terminal::RequiredToolTerminal;
 use crate::tools::parallel::required_terminal::required_tool_error_terminal_cause;
+use crate::tools::parallel::required_terminal::required_tool_message;
 use crate::tools::parallel::required_terminal::required_tool_terminal;
 use crate::tools::registry::AnyToolResult;
 use crate::tools::router::ToolCall;
@@ -145,11 +146,7 @@ impl ReturnedDirectCall<'_> {
             required_terminal: terminal_cause.map(|cause| RequiredToolTerminal {
                 call_id: self.call.call_id.clone(),
                 cause,
-                message: format!(
-                    "required tool `{}` {}: {terminal_reason}",
-                    self.call.tool_name,
-                    cause.label(),
-                ),
+                message: format!("{}: {terminal_reason}", required_tool_message(&self.call, cause)),
             }),
         }
     }

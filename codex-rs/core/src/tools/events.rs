@@ -33,6 +33,7 @@ pub(crate) use command::parse_command_for_path_uri;
 use patch::TurnDiffTrackerUpdate;
 use patch::emit_patch_end;
 use patch::tracker_update_for_known_delta;
+use crate::tools::orchestrator::REJECTED_BY_USER;
 
 const EXECUTION_OUTCOME_FOLLOWS: &str = "The tool's execution outcome follows.";
 const OUTCOME_IN_COMPLETION_EVENT: &str = "The tool outcome was recorded in the completion event.";
@@ -421,9 +422,9 @@ impl ToolEmitter {
         let refusal = |mut failure: Box<codex_protocol::tool_failure::ToolFailure>| {
             let denied = failure.code == codex_protocol::tool_failure::ToolFailureCode::PermissionDenied;
             let display = match (failure.message.as_str(), self) {
-                ("rejected by user", Self::UnifiedExec { .. }) =>
+                (REJECTED_BY_USER, Self::UnifiedExec { .. }) =>
                     "exec command rejected by user".to_string(),
-                ("rejected by user", Self::ApplyPatch { .. }) => "patch rejected by user".to_string(),
+                (REJECTED_BY_USER, Self::ApplyPatch { .. }) => "patch rejected by user".to_string(),
                 _ => std::mem::take(&mut failure.message),
             };
             failure.message = self.bound_error_message(display);

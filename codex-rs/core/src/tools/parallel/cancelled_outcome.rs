@@ -174,7 +174,7 @@ impl ToolCallRuntime {
     }
 
     fn abort_message(call: &ToolCall, secs: f32) -> String {
-        Self::abort_message_with_reason(call, secs, "aborted by user")
+        Self::abort_message_with_reason(call, secs, codex_code_mode::ABORTED_BY_USER)
     }
 
     fn abort_message_with_reason(call: &ToolCall, secs: f32, reason: &str) -> String {

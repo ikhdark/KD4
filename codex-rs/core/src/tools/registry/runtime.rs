@@ -16,6 +16,10 @@ use std::time::Duration;
 
 use super::ToolExecutor;
 
+pub(crate) fn rewritten_arguments_not_serialized(tool_name: &str, error: &serde_json::Error) -> FunctionCallError {
+    FunctionCallError::RespondToModel(format!("failed to serialize rewritten {tool_name} arguments: {error}"))
+}
+
 pub(crate) type ToolTelemetryTags = Vec<(&'static str, String)>;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -320,10 +324,7 @@ pub(crate) trait CoreToolRuntime: ToolExecutor<ToolInvocation> {
         };
 
         let arguments = serde_json::to_string(&updated_input).map_err(|err| {
-            FunctionCallError::RespondToModel(format!(
-                "failed to serialize rewritten {} arguments: {err}",
-                flat_tool_name(&invocation.tool_name)
-            ))
+            rewritten_arguments_not_serialized(&flat_tool_name(&invocation.tool_name), &err)
         })?;
         Ok(ToolInvocation {
             payload: ToolPayload::Function { arguments },

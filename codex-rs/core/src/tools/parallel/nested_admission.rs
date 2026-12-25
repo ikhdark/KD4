@@ -50,7 +50,7 @@ impl ToolCallRuntime {
 
     pub(crate) fn resolve_tool_call(&self, call: ToolCall) -> Result<ResolvedToolCall, FunctionCallError> {
         self.step_context.tool_router().ok_or_else(|| {
-            FunctionCallError::Fatal("step tool router was not finalized before tool execution".into())
+            FunctionCallError::Fatal(super::ROUTER_NOT_FINALIZED.into())
         })?.resolve_tool_call(call)
     }
 

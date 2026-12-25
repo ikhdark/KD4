@@ -26,6 +26,7 @@ use crate::tools::registry::phase_timing::record_lifecycle_phase;
 
 const CONTEXT_PUBLICATION_FAILED: &str =
     "Stop continuation. Its effects remain applied; do not repeat the tool. Durable context recovery is unavailable.";
+const POST_TOOL_FEEDBACK: &str = "PostToolUse feedback: ";
 const REJECTED_WITHOUT_REASON: &str = "The PostToolUse hook rejected the result without a reason.";
 const POST_TOOL_REJECTION: &str =
     "PostToolUse rejected this result after the tool completed. Its effects have not been undone; do not repeat the operation merely because of this rejection. Resolve the hook's objection:";
@@ -203,7 +204,7 @@ impl ToolOutput for PostToolUseFeedbackOutput {
                 metadata.fragments.extend(feedback.spillable_text.iter().map(|text| {
                     codex_tools::ToolOutputProjectionFragment::new(
                         codex_tools::ToolOutputProjectionFragmentKind::ErrorOrDiagnostic,
-                        format!("PostToolUse feedback: {text}"),
+                        format!("{POST_TOOL_FEEDBACK}{text}"),
                     )
                 }));
             }
@@ -225,7 +226,8 @@ impl ToolOutput for PostToolUseFeedbackOutput {
                 FunctionCallOutputBody::Text(text) => {
                     for item in &self.model_visible.body {
                         if let FunctionCallOutputContentItem::InputText { text: feedback } = item {
-                            text.push_str("\n\nPostToolUse feedback: ");
+                            text.push_str("\n\n");
+                            text.push_str(POST_TOOL_FEEDBACK);
                             text.push_str(feedback);
                         }
                     }
