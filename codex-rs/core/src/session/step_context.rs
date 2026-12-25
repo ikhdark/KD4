@@ -9,6 +9,7 @@ use crate::session::McpRuntimeSnapshot;
 use crate::session::Session;
 use crate::session::turn_context::TurnContext;
 use crate::tools::router::ToolRouter;
+use codex_conversation::context::world_state::NestedAgentsMdState;
 use codex_exec_server::ResolvedSelectedCapabilityRoot;
 use codex_mcp::ToolInfo;
 use codex_protocol::error::CodexErr;
@@ -74,6 +75,8 @@ pub(crate) struct StepContext {
     pub(crate) agents_md_stable_context: Option<RepositoryStableContextBundle>,
     /// Whether project instructions were completely reread for this step or use unverified fallback state.
     pub(crate) agents_md_freshness: AgentsMdFreshness,
+    /// Instructions below the covered directories, observed with the same refresh.
+    pub(crate) nested_agents_md: Arc<NestedAgentsMdState>,
 }
 
 impl StepContext {
@@ -109,6 +112,7 @@ impl StepContext {
             loaded_agents_md,
             agents_md_stable_context,
             agents_md_freshness,
+            nested_agents_md: Arc::default(),
         }
     }
 
@@ -267,6 +271,7 @@ impl Session {
             agents_md_observation.freshness,
         );
         step_context.user_intent_epoch = user_intent_epoch;
+        step_context.nested_agents_md = self.services.agents_md_manager.nested();
         step_context.plan_sampling_revision =
             Some(self.services.plan_store.sampling_revision().await);
         Ok(Arc::new(step_context))

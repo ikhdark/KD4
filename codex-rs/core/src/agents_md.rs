@@ -20,10 +20,12 @@ mod stable_context;
 mod loading;
 mod accepted_sources;
 mod discovery;
+mod nested;
 mod omission_recovery;
 
 pub(crate) use crate::agents_md::discovery::discover_project_instructions_with_markers;
 pub(crate) use loading::load_project_instructions_with_fallback;
+pub(crate) use nested::NestedGuidance;
 
 use budget::aggregate_project_doc_omission_notice;
 use budget::project_doc_rendered_max_bytes;

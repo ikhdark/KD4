@@ -1,7 +1,10 @@
 //! Owns an admitted patch until its effects are settled.
 
 use std::future::Future;
+use std::path::Path;
 use std::sync::Arc;
+use codex_apply_patch::AppliedPatchChange;
+use codex_apply_patch::AppliedPatchFileChange;
 use crate::FunctionCallError;
 use crate::tools::context::ApplyPatchToolOutput;
 use crate::tools::context::SharedTurnDiffTracker;
@@ -18,6 +21,15 @@ use crate::tools::sandboxing::ToolError;
 
 use crate::tools::handlers::workspace;
 use crate::tools::handlers::apply_patch::literal_review::javascript_literal_note;
+
+/// The file a change leaves behind and, for a move, the one it came from.
+fn edited_paths(change: &AppliedPatchChange) -> impl Iterator<Item = &Path> {
+    let destination = match &change.change {
+        AppliedPatchFileChange::Update { move_path, .. } => move_path.as_deref(),
+        AppliedPatchFileChange::Add { .. } | AppliedPatchFileChange::Delete { .. } => None,
+    };
+    destination.into_iter().chain(std::iter::once(change.path.as_path()))
+}
 
 // Keep the Send contract at the concrete approval/runtime boundary, before
 // the returned future is captured by the terminal task's cancellation poller.
@@ -178,6 +190,11 @@ pub(in crate::tools::handlers) async fn run_owned_patch(
             && tool_ctx.turn.file_system_sandbox_policy().has_full_disk_read_access()
             && tool_ctx.turn.file_system_sandbox_policy().has_full_disk_write_access()
             && codex_sandboxing::retrieval_fixture().is_none();
+        tool_ctx.session.services.agents_md_manager.note_edits(
+            &tool_ctx.turn.config,
+            req.turn_environment.native_cwd(),
+            runtime.committed_delta().changes().iter().flat_map(edited_paths),
+        );
         let home = tool_ctx.turn.config.codex_home.as_path();
         let owner = tool_ctx.session.thread_id.to_string();
         if local_ledger {

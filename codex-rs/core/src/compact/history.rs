@@ -238,6 +238,7 @@ pub(crate) fn task_compaction_items(items: &[ResponseItem]) -> Vec<ResponseItem>
                 if text.starts_with(COMPACTION_PLAN_OPEN)
                     // Stripped startup envelopes include the AGENTS.md body these diffs apply to.
                     || crate::context::world_state::AgentsMdState::is_update_text(text)
+                    || crate::context::world_state::NestedAgentsMdState::is_delivery_text(text)
                     || is_artifact_pin_text(text)))
             });
             content.reverse();

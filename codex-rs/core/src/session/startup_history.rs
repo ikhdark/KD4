@@ -1,4 +1,6 @@
 use super::*;
+use crate::context::world_state::NestedAgentsMdState;
+use crate::context::world_state::WorldStateSection;
 use crate::rollout::instruction_turns::PriorUserTurnTracker;
 
 pub(super) async fn thread_title_from_thread_store(live_thread: &LiveThread) -> Option<String> {
@@ -460,6 +462,11 @@ impl Session {
                 )
                 .await;
         }
+        self.services.agents_md_manager.restore_nested(
+            world_state_baseline.as_ref().and_then(|snapshot| {
+                snapshot.section(<NestedAgentsMdState as WorldStateSection>::ID)
+            }),
+        );
         {
             let mut state = self.state.lock().await;
             state.additional_context = additional_context;

@@ -119,6 +119,12 @@ impl ToolExecutor<ToolInvocation> for ReadFileHandler {
             if invocation.cancellation_token.is_cancelled() {
                 return Err(read_cancelled());
             }
+            if !origin.from_fixture && origin.git_source.is_none() {
+                invocation.session.services.agents_md_manager.note_read(
+                    &turn.config, &invocation.step_context.environments,
+                    &origin.environment_id, &origin.resolved_path,
+                );
+            }
             let explicit_selection = args.selectors.is_some();
             // Attached reports are read for their text. Their markup, scripts
             // and styles otherwise fill each page and are replayed by every

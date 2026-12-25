@@ -65,6 +65,15 @@ pub(super) async fn deliver(
             == Some(codex_tool_artifacts::ToolOutputSelectorStatus::Ok)));
     let coverage = codex_verification::read::coverage(&output, valid_rows, primary);
     let success = coverage.delivered();
+    if success
+        && let Some(uri) = output["canonical_uri"].as_str()
+        && let Ok(path) = PathUri::parse(uri)
+    {
+        invocation.session.services.agents_md_manager.note_read(
+            &invocation.step_context.turn.config, &invocation.step_context.environments,
+            environment_id, &path.inferred_native_path_string(),
+        );
+    }
     let result = JsonToolOutput::with_success(output.clone(), Some(success))
         .with_code_mode_failure_as_data()
         .with_model_value(output.clone());

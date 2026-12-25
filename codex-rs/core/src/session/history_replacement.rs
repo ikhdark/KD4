@@ -295,6 +295,7 @@ impl Session {
                 let mut state = session.state.lock().await;
                 super::rollout_persistence::checkpoint_coverage::install(&session, &items, false);
                 state.replace_history(items, None);
+                session.services.agents_md_manager.context_replaced();
                 match basis {
                     ReplacementBasis::SettledPrefix => {
                         compact::ahead::installed(&session, source_history, state.clone_history());

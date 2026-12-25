@@ -1,5 +1,6 @@
 use crate::agents_md::AgentsMdFreshness;
 use crate::agents_md::LoadedAgentsMd;
+use crate::agents_md::NestedGuidance;
 use crate::agents_md::RepositoryStableContextBundle;
 use crate::agents_md::discover_project_instructions_with_markers;
 use crate::agents_md::effective_project_root_markers;
@@ -9,6 +10,7 @@ use crate::config::Config;
 use crate::environment_selection::ThreadEnvironments;
 use crate::environment_selection::TurnEnvironmentSnapshot;
 use codex_config::ConfigLayerStack;
+use codex_conversation::context::world_state::NestedAgentsMdState;
 use codex_extension_api::UserInstructions;
 use codex_utils_absolute_path::AbsolutePathBuf;
 use codex_utils_path_uri::PathUri;
@@ -18,11 +20,15 @@ use tokio::sync::Mutex;
 use tokio::sync::Semaphore;
 
 const REFRESH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+/// Shorter than the whole refresh: a stalled nested lookup is tried again at
+/// the next request and must not take the root instructions down with it.
+const NESTED_REFRESH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// Owns the inputs and cached result of AGENTS.md discovery for a session.
 pub(crate) struct AgentsMdManager {
     user_instructions: Option<UserInstructions>,
     omission_recovery: Option<crate::agents_md::ProjectDocOmissionRecovery>,
+    nested: NestedGuidance,
     refresh_gate: Semaphore,
     cache: Mutex<AgentsMdCache>,
     project_root_markers_cache: StdMutex<Option<ProjectRootMarkersCacheEntry>>,
@@ -162,6 +168,7 @@ impl AgentsMdManager {
     pub(crate) fn new(user_instructions: Option<UserInstructions>) -> Self {
         Self {
             omission_recovery: None,
+            nested: NestedGuidance::default(),
             user_instructions: nonempty_user_instructions(user_instructions),
             refresh_gate: Semaphore::new(1),
             cache: Mutex::new(AgentsMdCache::default()),
@@ -170,6 +177,7 @@ impl AgentsMdManager {
     }
 
     pub(crate) fn with_thread_id(mut self, thread_id: String) -> Self {
+        self.nested = NestedGuidance::with_thread_id(thread_id.clone());
         self.omission_recovery = Some(crate::agents_md::ProjectDocOmissionRecovery::new(thread_id));
         self
     }
@@ -368,12 +376,19 @@ impl AgentsMdManager {
             environments,
             project_root_markers.as_ref(),
         );
-        let discovery = discover_project_instructions_with_markers(
+        let mut discovery = discover_project_instructions_with_markers(
             Arc::clone(&config),
             environments,
             project_root_markers.as_ref(),
         )
         .await;
+        if let Some(scope) = discovery.nested_scope.take() {
+            let same_scope = self.cache.lock().await.key.as_ref() == Some(&key);
+            let nested = self.nested.refresh(config.as_ref(), &scope, same_scope);
+            if tokio::time::timeout(NESTED_REFRESH_TIMEOUT, nested).await.is_err() {
+                tracing::warn!("nested AGENTS.md lookup did not finish before the request");
+            }
+        }
         // Metadata is discovery evidence, not a content identity: editors can
         // preserve size and mtime. Reread instruction bytes at every sampling
         // boundary so same-scope edits, additions and removals become visible.
@@ -482,6 +497,55 @@ impl AgentsMdManager {
             return cache.unverified_recovery_observation(AgentsMdFreshness::CachedFallback);
         }
         cache.cached_observation(AgentsMdFreshness::CachedFallback)
+    }
+
+    pub(crate) fn nested(&self) -> Arc<NestedAgentsMdState> {
+        self.nested.current()
+    }
+
+    /// Note a file that read_file delivered from the session's environment.
+    pub(crate) fn note_read(
+        &self,
+        config: &Config,
+        environments: &TurnEnvironmentSnapshot,
+        environment_id: &str,
+        path: &str,
+    ) {
+        if config.project_doc_max_bytes > 0
+            && environments.primary().is_some_and(|primary| primary.environment_id == environment_id)
+            && let Ok(path) = AbsolutePathBuf::from_absolute_path_checked(path)
+        {
+            self.nested.note_read(&path);
+        }
+    }
+
+    /// Note the files that a patch changed, relative to the patch's directory.
+    pub(crate) fn note_edits<'a>(
+        &self,
+        config: &Config,
+        cwd: &AbsolutePathBuf,
+        paths: impl Iterator<Item = &'a std::path::Path>,
+    ) {
+        if config.project_doc_max_bytes > 0 {
+            for path in paths {
+                self.nested.note_edit(config, &cwd.join(path));
+            }
+        }
+    }
+
+    pub(crate) fn context_replaced(&self) {
+        self.nested.context_replaced();
+    }
+
+    /// The saved context names the nested directories it contains guidance for.
+    pub(crate) fn restore_nested(&self, snapshot: Option<&serde_json::Value>) {
+        self.nested.restore(
+            snapshot
+                .map(NestedAgentsMdState::given_directories)
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|path| AbsolutePathBuf::from_absolute_path_checked(path).ok()),
+        );
     }
 
     pub(crate) fn user_instructions(&self) -> Option<UserInstructions> {

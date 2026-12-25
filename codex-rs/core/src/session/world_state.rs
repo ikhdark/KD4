@@ -64,6 +64,9 @@ impl Session {
                     .or(recovered_agents)
             }),
         );
+        if !step_context.nested_agents_md.is_empty() {
+            world_state.add_section(step_context.nested_agents_md.as_ref().clone());
+        }
         if turn_context.config.include_environment_context {
             world_state.add_section(environment_state(turn_context, &step_context.environments));
             if !environment_subagents.is_empty()
