@@ -3,12 +3,12 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use codex_http_client::RouteAwareClientPool;
 use codex_login::CodexAuth;
 use tracing::warn;
 
 use super::local_paths;
 use super::super::*;
+use super::super::transport::fetch_created_workspace_plugins_with_client;
 
 pub async fn list_remote_plugin_shares(
     config: &RemotePluginServiceConfig,
@@ -17,7 +17,7 @@ pub async fn list_remote_plugin_shares(
 ) -> Result<Vec<RemotePluginShareSummary>, RemotePluginCatalogError> {
     let auth = ensure_chatgpt_auth(auth)?;
     let client = &config.http_clients;
-    let created_plugins = fetch_created_workspace_plugins(client, config, auth).await?;
+    let created_plugins = fetch_created_workspace_plugins_with_client(client, config, auth).await?;
     if created_plugins.is_empty() {
         return Ok(Vec::new());
     }
@@ -70,41 +70,4 @@ pub async fn list_remote_plugin_shares(
             })
         })
         .collect()
-}
-
-async fn fetch_created_workspace_plugins(
-    client: &RouteAwareClientPool,
-    config: &RemotePluginServiceConfig,
-    auth: &CodexAuth,
-) -> Result<Vec<RemotePluginDirectoryItem>, RemotePluginCatalogError> {
-    let mut plugins = Vec::new();
-    let mut page_token = None;
-    let mut seen_page_tokens = HashSet::new();
-    for _ in 0..MAX_REMOTE_PLUGIN_LIST_PAGES {
-        let response =
-            get_created_workspace_plugins_page(client, config, auth, page_token.as_deref()).await?;
-        plugins.extend(response.plugins);
-        page_token = response.pagination.checked_next_token(&mut seen_page_tokens)?;
-        if page_token.is_none() {
-            return Ok(plugins);
-        }
-    }
-    Err(RemotePluginCatalogError::UnexpectedResponse(format!(
-        "remote created workspace plugin listing exceeded {MAX_REMOTE_PLUGIN_LIST_PAGES} pages"
-    )))
-}
-
-async fn get_created_workspace_plugins_page(
-    client: &RouteAwareClientPool,
-    config: &RemotePluginServiceConfig,
-    auth: &CodexAuth,
-    page_token: Option<&str>,
-) -> Result<RemotePluginListResponse, RemotePluginCatalogError> {
-    let url = remote_plugin_service_url(config, &["ps", "plugins", "workspace", "created"])?;
-    let mut request = authenticated_request(client.get(&url), auth);
-    request = request.query(&[("limit", REMOTE_PLUGIN_LIST_PAGE_LIMIT)]);
-    if let Some(page_token) = page_token {
-        request = request.query(&[("pageToken", page_token)]);
-    }
-    send_and_decode(request, &url).await
 }

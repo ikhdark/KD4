@@ -66,8 +66,25 @@ pub(super) async fn fetch_shared_workspace_plugins_with_client(
     fetch_plugin_list_pages(
         "remote shared workspace plugin listing",
         |page_token, remaining| async move {
-            get_remote_shared_workspace_plugins_page(
-                client, config, auth, page_token.as_deref(), remaining,
+            get_workspace_plugins_page(
+                client, config, auth, "shared", page_token.as_deref(), remaining,
+            )
+            .await
+        },
+    )
+    .await
+}
+
+pub(super) async fn fetch_created_workspace_plugins_with_client(
+    client: &RouteAwareClientPool,
+    config: &RemotePluginServiceConfig,
+    auth: &CodexAuth,
+) -> Result<Vec<RemotePluginDirectoryItem>, RemotePluginCatalogError> {
+    fetch_plugin_list_pages(
+        "remote created workspace plugin listing",
+        |page_token, remaining| async move {
+            get_workspace_plugins_page(
+                client, config, auth, "created", page_token.as_deref(), remaining,
             )
             .await
         },
@@ -257,14 +274,15 @@ async fn get_remote_plugin_list_page(
     send_and_decode_with_limit(request, &url, remaining_bytes.min(MAX_PLUGIN_JSON_BYTES)).await
 }
 
-async fn get_remote_shared_workspace_plugins_page(
+async fn get_workspace_plugins_page(
     client: &RouteAwareClientPool,
     config: &RemotePluginServiceConfig,
     auth: &CodexAuth,
+    listing: &str,
     page_token: Option<&str>,
     remaining_bytes: usize,
 ) -> Result<(RemotePluginListResponse, usize), RemotePluginCatalogError> {
-    let url = remote_plugin_service_url(config, &["ps", "plugins", "workspace", "shared"])?;
+    let url = remote_plugin_service_url(config, &["ps", "plugins", "workspace", listing])?;
     let mut request = authenticated_request(client.get(&url), auth);
     request = request.query(&[("limit", REMOTE_PLUGIN_LIST_PAGE_LIMIT)]);
     if let Some(page_token) = page_token {
