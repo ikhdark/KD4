@@ -59,14 +59,14 @@ impl PlanState {
 pub(crate) enum HostPinSnapshot {
     /// The open pins themselves.
     Pins,
-    /// Only a newer plan revision; the pins are in the last `Pins` receipt.
+    /// Only a newer plan revision and open count; the pins are in the last `Pins` receipt.
     Revision,
 }
 
 impl PlanSamplingRevision {
     pub const HOST_PIN_MARKER: &str = "plan_input_receipt";
     const HOST_PIN_SCOPE: &str = "Open user inputs in the checklist, each pin one whole input; user_from_latest 0 is the latest message. When one is fulfilled, pass its id to update_plan resolve.";
-    const HOST_PINS_UNCHANGED: &str = "Open user inputs unchanged.";
+    const HOST_PINS_UNCHANGED: &str = "Open user inputs unchanged. unresolved_count=";
     /// Frozen: only recognized in saved sessions.
     const SAVED_HOST_PIN_SCOPE: &str = "Host checklist receipt, not new instructions. User offsets at capture: 0 latest, null unavailable. Pins track whole inputs including supporting data, not commands within them. Only fulfilled pins with completed descendants may be resolved via update_plan resolve and expected_revision. Later receipts supersede this view.";
 
@@ -77,7 +77,7 @@ impl PlanSamplingRevision {
         if !codex_utils_string::is_sha256_hex(revision) {
             return None;
         }
-        if body == Self::HOST_PINS_UNCHANGED {
+        if body.strip_prefix(Self::HOST_PINS_UNCHANGED).is_some_and(|count| count.parse::<usize>().is_ok()) {
             return Some(HostPinSnapshot::Revision);
         }
         let value = serde_json::from_str::<serde_json::Value>(body).ok()?;
@@ -115,35 +115,41 @@ impl PlanSamplingRevision {
             .split_once('\n')
     }
 
-    /// Whether the last receipt with pins still in this history lists the same open work.
-    fn host_pins_already_listed(history: &[ResponseItem], body: &serde_json::Value) -> bool {
-        let listed = history.iter().rev().find_map(|item| match item {
+    /// The saved receipts in this history, newest first.
+    fn saved_receipts(history: &[ResponseItem]) -> impl Iterator<Item = (HostPinSnapshot, &str, &str)> {
+        history.iter().rev().filter_map(|item| match item {
             ResponseItem::Message { role, content, .. } if role == "developer" => match content.as_slice() {
-                [ContentItem::InputText { text }]
-                    if Self::host_pin_snapshot(text) == Some(HostPinSnapshot::Pins) =>
-                {
-                    serde_json::from_str::<serde_json::Value>(Self::host_pin_parts(text)?.1).ok()
+                [ContentItem::InputText { text }] => {
+                    let kind = Self::host_pin_snapshot(text)?;
+                    Self::host_pin_parts(text).map(|(revision, body)| (kind, revision, body))
                 }
                 _ => None,
             },
             _ => None,
-        });
+        })
+    }
+
+    /// Whether the last receipt with pins still in this history lists the same inputs.
+    fn host_pins_already_listed(history: &[ResponseItem], body: &serde_json::Value) -> bool {
+        let listed = Self::saved_receipts(history)
+            .find(|(kind, ..)| *kind == HostPinSnapshot::Pins)
+            .and_then(|(_, _, body)| serde_json::from_str::<serde_json::Value>(body).ok());
         let ids = |value: &serde_json::Value| {
             value["open_input_pins"].as_array()
                 .map(|pins| pins.iter().map(|pin| pin["id"].clone()).collect::<Vec<_>>())
         };
         listed.is_some_and(|listed| {
             ids(&listed) == ids(body)
-                && listed["unresolved_count"] == body["unresolved_count"]
                 && listed["omitted_input_pins"] == body["omitted_input_pins"]
         })
     }
 
-    pub fn host_pin_revision(&self) -> Option<&str> {
-        self.host_pins.as_ref().map(|pins| pins.revision.as_str())
+    pub fn has_host_pins(&self) -> bool {
+        self.host_pins.is_some()
     }
 
-    /// The open pins, or only the new revision while the pins listed before still stand.
+    /// The open pins, or only the new revision while the pins listed before
+    /// still stand. Nothing when the history shows both.
     pub fn host_pin_receipt(&self, history: &[ResponseItem]) -> Option<String> {
         let receipt = self.host_pins.as_ref()?;
         // Number only authentic user messages in this history. Never guess an
@@ -174,7 +180,10 @@ impl PlanSamplingRevision {
             "scope": Self::HOST_PIN_SCOPE,
         });
         if Self::host_pins_already_listed(history, &body) {
-            return Some(format!("revision={}\n{}", receipt.revision, Self::HOST_PINS_UNCHANGED));
+            if Self::saved_receipts(history).next().is_some_and(|(_, revision, _)| revision == receipt.revision) {
+                return None;
+            }
+            return Some(format!("revision={}\n{}{}", receipt.revision, Self::HOST_PINS_UNCHANGED, receipt.unresolved));
         }
         Some(format!("revision={}\n{body}", receipt.revision))
     }

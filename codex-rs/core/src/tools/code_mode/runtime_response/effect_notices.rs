@@ -21,12 +21,16 @@ pub(super) fn push_call_transitions(
 ) {
     if !packet.nested_call_transitions.is_empty() {
         let mut transitions = serde_json::json!({"nested_call_transitions": packet.nested_call_transitions});
-        if observation_failed {
-            transitions["notice"] = CELL_UNKNOWN.into();
+        let notice = if observation_failed {
+            Some(CELL_UNKNOWN)
         } else if !terminal {
-            transitions["notice"] = CELL_RUNNING.into();
-        } else if !packet.nested_call_transitions.iter().all(no_effects) {
-            transitions["notice"] = CELL_ENDED.into();
+            Some(CELL_RUNNING)
+        } else {
+            (!packet.nested_call_transitions.iter().all(no_effects)).then_some(CELL_ENDED)
+        };
+        if let Some(notice) = notice {
+            transitions["retry_safe"] = false.into();
+            transitions["notice"] = notice.into();
         }
         post_tool_use_feedback.push(FunctionCallOutputContentItem::InputText {
             text: transitions.to_string(),

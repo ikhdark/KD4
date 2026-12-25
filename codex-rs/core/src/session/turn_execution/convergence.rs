@@ -90,11 +90,11 @@ impl TurnExecutionControl {
             if let Some(view) = nested_views.get(&outcome.ordinal) {
                 // A display proves only the visible observation, not that the
                 // acquired file ranges were delivered through this wrapper.
-                if let Some(view) = view {
-                    if self.budget_progress_evidence.insert(format!("source_view:{view}")) {
-                        progress.push(TurnTimingProgressKind::NewSourceEvidence);
-                        self.evidence_fingerprint.take();
-                    }
+                if let Some(view) = view
+                    && self.budget_progress_evidence.insert(format!("source_view:{view}"))
+                {
+                    progress.push(TurnTimingProgressKind::NewSourceEvidence);
+                    self.evidence_fingerprint.take();
                 }
                 continue;
             }

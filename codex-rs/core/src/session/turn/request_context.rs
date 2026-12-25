@@ -231,16 +231,11 @@ pub(super) async fn record_sampling_notices(
     // Host plan changes have no tool response. Use the same immutable
     // sampling fence as update_plan; the durable delta remains rollout-only.
     if let Some(plan) = sampled_plan
-        && let Some(revision) = plan.host_pin_revision()
+        && plan.has_host_pins()
     {
         let history = sess.clone_history().await;
         let marker = crate::plan_store::PlanSamplingRevision::HOST_PIN_MARKER;
-        let opening = format!("<{marker}>");
-        let already_visible = latest_context_notice(history.raw_items(), &opening)
-            .and_then(|notice| notice.lines().nth(1))
-            .and_then(|line| line.strip_prefix("revision=")) == Some(revision);
-        if !already_visible
-            && let Some(receipt) = plan.host_pin_receipt(history.raw_items())
+        if let Some(receipt) = plan.host_pin_receipt(history.raw_items())
             && let Some(item) = context_notice_item_if_changed(
                 history.raw_items(), marker, ContextNoticeUpdate::Upsert(&receipt),
             )

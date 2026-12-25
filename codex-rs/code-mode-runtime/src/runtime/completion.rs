@@ -251,7 +251,7 @@ pub(super) fn send_result(
                 key.strip_prefix(EDIT_DRAFT_PREFIX).is_some_and(|id| uuid::Uuid::parse_str(id).is_ok())
             }).collect::<Vec<_>>();
             drafts.sort_unstable();
-            let retired = drafts.len().checked_sub(MAX_EDIT_DRAFTS - 1).unwrap_or(0);
+            let retired = drafts.len().saturating_sub(MAX_EDIT_DRAFTS - 1);
             let retired = &drafts[..retired];
             let retired_bytes = retired.iter().map(|key| state.stored_values[*key].bytes).sum::<usize>();
             if state.stored_values.len() - retired.len() < MAX_SESSION_STORED_VALUES
