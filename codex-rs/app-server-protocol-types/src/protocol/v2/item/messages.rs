@@ -89,9 +89,8 @@ pub struct AgentMessageDeltaNotification {
     pub replayed: bool,
 }
 
-// The v2 wire contract exposes indexes as JavaScript numbers. Keep the
-// largest accepted index exactly distinguishable from adjacent integers.
-const MAX_REASONING_PART_INDEX: i64 = 9_007_199_254_740_991;
+// The v2 wire contract exposes indexes as JavaScript numbers.
+const MAX_REASONING_PART_INDEX: i64 = crate::rpc::MAX_JAVASCRIPT_SAFE_INTEGER;
 
 pub fn is_valid_reasoning_part_index(index: i64) -> bool {
     (0..=MAX_REASONING_PART_INDEX).contains(&index)

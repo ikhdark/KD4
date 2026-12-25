@@ -5,8 +5,7 @@ use serde::Deserialize;
 use serde::Serialize;
 use ts_rs::TS;
 
-// Keep timestamps exact in clients that parse JSON integers as JavaScript Numbers.
-const MAX_CLIENT_OUTPUT_TIMESTAMP_NS: u64 = (1_u64 << 53) - 1;
+const MAX_CLIENT_OUTPUT_TIMESTAMP_NS: u64 = crate::rpc::MAX_JAVASCRIPT_SAFE_INTEGER as u64;
 
 /// One frontend-owned output occurrence, measured entirely on its own clock.
 /// Timestamps are elapsed nanoseconds from a frontend monotonic origin (not

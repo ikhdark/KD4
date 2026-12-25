@@ -14,6 +14,7 @@ pub use overload::OVERLOADED_ERROR_CODE;
 pub use overload::OverloadErrorData;
 pub use overload::OverloadReason;
 pub use overload::overloaded_error;
+pub(crate) use request_id::MAX_JAVASCRIPT_SAFE_INTEGER;
 pub use request_id::RequestId;
 
 pub type Result = serde_json::Value;

@@ -1,4 +1,4 @@
-//! Owns request identifiers that JavaScript clients can represent exactly.
+//! Owns which integers JavaScript clients can represent exactly, and the request identifiers that keep to them.
 
 use std::fmt;
 
@@ -7,7 +7,9 @@ use serde::Deserialize;
 use serde::Serialize;
 use ts_rs::TS;
 
-const MAX_SAFE_INTEGER_REQUEST_ID: i64 = 9_007_199_254_740_991;
+/// The largest integer that a client parsing JSON numbers as JavaScript
+/// Numbers can still tell apart from its neighbors.
+pub(crate) const MAX_JAVASCRIPT_SAFE_INTEGER: i64 = (1 << 53) - 1;
 
 const INVALID_INTEGER_REQUEST_ID: &str =
     "numeric request IDs must be between -9007199254740991 and 9007199254740991; use a string ID outside this range";
@@ -33,7 +35,7 @@ pub enum RequestId {
 }
 
 fn request_id_integer_is_safe(value: i64) -> bool {
-    (-MAX_SAFE_INTEGER_REQUEST_ID..=MAX_SAFE_INTEGER_REQUEST_ID).contains(&value)
+    (-MAX_JAVASCRIPT_SAFE_INTEGER..=MAX_JAVASCRIPT_SAFE_INTEGER).contains(&value)
 }
 
 fn deserialize_request_id_integer<'de, D>(deserializer: D) -> std::result::Result<i64, D::Error>
@@ -66,8 +68,8 @@ fn request_id_integer_schema(
 ) -> schemars::schema::Schema {
     let mut schema = i64::json_schema(generator).into_object();
     let validation = schema.number.get_or_insert_with(Default::default);
-    validation.minimum = Some(-9_007_199_254_740_991.0);
-    validation.maximum = Some(9_007_199_254_740_991.0);
+    validation.minimum = Some(-MAX_JAVASCRIPT_SAFE_INTEGER as f64);
+    validation.maximum = Some(MAX_JAVASCRIPT_SAFE_INTEGER as f64);
     schema.into()
 }
 
