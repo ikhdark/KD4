@@ -14,6 +14,9 @@ pub(crate) use observation::{
 pub(crate) use compaction::is_process_inventory;
 pub(crate) use compaction::recorded_inventory;
 
+const ALREADY_RUNNING: &str = "The same command is already running:";
+const STARTED_ANYWAY: &str = "Yours was started as well.";
+
 pub(crate) const MAX_OBSERVATION_ERROR_CHARS: usize = 1024;
 
 pub(crate) fn observation_error(message: &str) -> String {
@@ -24,6 +27,19 @@ impl UnifiedExecProcessManager {
     pub(crate) async fn pending_launch_calls(&self) -> Vec<(String, String)> {
         self.process_store.lock().await.processes.values()
             .map(|entry| (entry.launch_turn_id.clone(), entry.parent_call_id.as_ref().unwrap_or(&entry.call_id).clone())).collect()
+    }
+
+    /// The identities that control the processes still alive.
+    pub(crate) async fn running_handles(&self) -> Vec<Value> {
+        let store = self.process_store.lock().await;
+        let mut running = store.processes.values()
+            .filter(|entry| !entry.process.has_exited())
+            .map(|entry| (entry.process_id, entry.process.incarnation(), &entry.call_id))
+            .collect::<Vec<_>>();
+        running.sort_by_key(|(id, _, _)| *id);
+        running.into_iter().map(|(id, incarnation, call_id)| serde_json::json!({
+            "session_id": id, "incarnation": incarnation, "call_id": call_id,
+        })).collect()
     }
 
     pub(crate) async fn list_processes(&self) -> Vec<BackgroundTerminalInfo> {
@@ -99,7 +115,7 @@ impl UnifiedExecProcessManager {
         }
         handles.sort_by_key(|handle| handle["session_id"].as_u64());
         Some(format!(
-            "Duplicate running-command advisory: before launch, the existing process owner observed matching executable/arguments, cwd and launch-environment fingerprint: {}. This is a point-in-time notice, not result equivalence or a control grant. The requested new command is not suppressed; intentional duplicates are allowed. Consult the originating exec_command or manage_process/interact receipt and its owner before launching further work; await an active initial call through its owner. Matching commands can consume different inputs and produce different results.",
+            "{ALREADY_RUNNING} {}. {STARTED_ANYWAY}",
             serde_json::json!({"matching_live_commands": handles})
         ))
     }

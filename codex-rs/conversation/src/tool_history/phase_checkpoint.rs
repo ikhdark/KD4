@@ -57,19 +57,12 @@ pub fn pressure_retirement_checkpoint(
         .iter()
         .map(|call_id| (call_id.clone(), serde_json::json!({"via": "call_id_lookup"})))
         .collect::<serde_json::Map<_, _>>();
-    let budget_rule = match trigger {
-        PressureRetirementTrigger::ModelSwitch => "Routine recoverable model-switch retirement is uncounted. The sampling budget notice reports the authoritative count.",
-        _ => "Routine recoverable retirement is uncounted. Only remote compaction spends a spawned agent context event; the sampling budget notice reports the authoritative count.",
-    };
     let payload = serde_json::json!({
         "source": PRESSURE_RETIREMENT_SOURCE,
         "trigger": trigger.as_str(),
         "lifecycle": lifecycle,
         "recovery_lookup": {"tool": "read_file", "path": crate::RESUME_STATE_LOCATOR,
-            "filter_field": "resume_filter.call_id", "key_source": "receipts object key",
-            "scope": "lookup keys, not independently authenticated artifact or semantic-review receipts"},
-        "note": "The runtime retired consumed tool results to exact recovery pins. Receipts below name call lookup keys, not artifact identities. Use their filtered resume-state route; missing durable evidence remains explicitly unresolved. Retirement is not semantic review or task completion.",
-        "budget_rule": budget_rule,
+            "filter_field": "resume_filter.call_id", "key_source": "receipts object key"},
         "receipts": receipts,
     });
     ResponseItem::Message {

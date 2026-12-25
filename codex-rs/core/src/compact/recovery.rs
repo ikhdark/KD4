@@ -117,6 +117,15 @@ fn retain_unknown_tool_outcomes(source: &[ResponseItem], retained: &mut Vec<Resp
     });
 }
 
+const STORED_CHECKLIST: &str = "Your stored checklist, current until the next update_plan; pins stay open until resolved there.\n";
+const CHECKLIST_ELSEWHERE: &str = "\nToo long to show: the whole checklist, its pins and inventory are at /items/0.\n";
+const UNREAD_RESULT: &str = "You have not seen this tool result. The full item is at /items/0; read what you need before relying on its outcome.";
+const ARCHIVED_INPUT: &str = "Exact original input: json_pointer under /items.";
+const ARCHIVED_SOURCE: &str = "Exact originals, not open work: input under /items, assistant and tool results under /summarized_items.";
+const OMITTED_INPUT: &str = "User input omitted above: read_tool_output with this artifact_id, json_pointer under /items. Do not ask the user to repeat it.";
+const SUMMARIZED_ORIGINALS: &str = "The summary may omit things. Exact originals by read_tool_output with this artifact_id: user input under /items, assistant and tool results under /summarized_items. Do not redo work to recover them.";
+const OMISSION_RECORDS: &str = "For receipts that did not fit: read the matching record's recovery_selector with its artifact_id, or this artifact if null.";
+
 pub(crate) async fn retained_plan_context(sess: &Session) -> CodexResult<Option<ResponseItem>> {
     use crate::context::ContextualUserFragment;
     use crate::context::InternalContextSource;
@@ -140,10 +149,7 @@ pub(crate) async fn retained_plan_context(sess: &Session) -> CodexResult<Option<
     }
     let serialized = serde_json::to_string(&retained)
         .map_err(|error| CodexErr::Fatal(format!("could not preserve compaction plan: {error}")))?;
-    let mut body = String::from(
-        "Stored checklist restored after compaction, not new instructions or proof of completion. \
-Later update_plan results replace it. Original remaining requirements and pinned IDs, sources and states are retained separately from display rows. Summary rewrites never complete requirements; pins require explicit resolve or accepted user-authorized supersession.\n"
-    );
+    let mut body = String::from(STORED_CHECKLIST);
     if approx_token_count(&serialized) <= COMPACT_TASK_STATE_MAX_TOKENS {
         body.push_str(&serialized);
     } else {
@@ -160,7 +166,7 @@ Later update_plan results replace it. Original remaining requirements and pinned
         )
         .await?;
         body.push_str(
-            "\nChecklist excerpt is incomplete. Recover the complete checklist, pinned input and inventory at /items/0.\n",
+            CHECKLIST_ELSEWHERE,
         );
         body.push_str(&recovery);
     }
@@ -223,7 +229,7 @@ pub(crate) async fn bound_compaction_tool_outputs(
             "effects_state": "unknown",
             "outcome_unknown": true,
             "retry_safe": false,
-            "instruction": "Unread tool result, NOT a summary or proof of success. The exact original response item is at /items/0. Recover only decision-relevant fields or text ranges before relying on an outcome or considering a retry; do not retrieve the whole item unless needed. Recovery success is not producer success. Cancellation is not rollback; preserve live-operation and effect uncertainty from the original result. Do not rerun its producer.",
+            "instruction": UNREAD_RESULT,
             "recovery": serde_json::from_str::<serde_json::Value>(&recovery)
                 .map_err(|error| CodexErr::Fatal(format!("invalid compaction recovery reference: {error}")))?,
         }).to_string();
@@ -317,7 +323,7 @@ fn compaction_text_recovery_with_source(
     let mut value = serde_json::json!({
         "version": 1,
         "kind": "local_compaction_text_recovery",
-        "instruction": "Recover exact unresolved text with read_tool_output and a json_pointer under /items; do not ask the user to repeat it.",
+        "instruction": ARCHIVED_INPUT,
         "items": exact_items,
     });
     if !summarized_items.is_empty() {
@@ -331,7 +337,7 @@ fn compaction_text_recovery_with_source(
                 .collect::<Vec<_>>()
         );
         value["summary_is_lossless"] = false.into();
-        value["instruction"] = "Source archive, not an open-work checklist. Summary omission is not resolution. Recover missing decision-relevant text with read_tool_output under /summarized_items or /items; do not repeat producers or recover irrelevant history.".into();
+        value["instruction"] = ARCHIVED_SOURCE.into();
     }
     if !overflow_omissions.is_empty() {
         value["omissions"] = overflow_omissions.into();
@@ -416,18 +422,18 @@ fn compaction_text_recovery_sidecar_text(
         "canonical_bytes": canonical_bytes,
         "complete": true,
         "unavailable_ranges": [],
-        "instruction": "Use read_tool_output with this artifact_id and json_pointer selectors under /items to recover exact omitted unresolved text; do not rerun work or ask the user to repeat it."
+        "instruction": OMITTED_INPUT
     });
     if has_summarized_items {
         value["summary_is_lossless"] = false.into();
         value["source_selector"] =
             serde_json::json!({"kind":"json_pointer", "pointer":"/summarized_items"});
-        value["instruction"] = "Generated summary completeness is unverified; omission is not resolution. Recover archived assistant/tool observations and interruption notices under /summarized_items; omitted task input under /items. Recover only missing decision-relevant details with read_tool_output, not producers or irrelevant history.".into();
+        value["instruction"] = SUMMARIZED_ORIGINALS.into();
     }
     if has_omissions {
         value["omission_selector"] =
             serde_json::json!({"kind":"json_pointer", "pointer":"/omissions"});
-        value["omission_instruction"] = "Metadata for overflowed inline receipts only. For a matching record, read its recovery_selector using its artifact_id, or this artifact if null. An aggregate receipt is not an item selector.".into();
+        value["omission_instruction"] = OMISSION_RECORDS.into();
     }
     value.to_string()
 }

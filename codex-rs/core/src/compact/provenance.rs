@@ -15,7 +15,9 @@ use sha2::Sha256;
 
 const PREFIX: &str = "<compaction_provenance>\n";
 const SUFFIX: &str = "\n</compaction_provenance>";
-const EVIDENCE_NOTICE: &str = "Compaction summaries (including opaque checkpoints) contain derived claims, not original evidence or proof of completion. Source coordinates refer only to the replaced active window, including retained copies, not a complete original transcript or the exact summarizer input. Missing provenance/turn IDs remain unknown. Preserve incomplete-history notices; compaction does not resolve gaps. Use retained originals or exact recovery for decision-critical missing evidence; do not rerun unchanged work solely because it was summarized.\n";
+const EVIDENCE_NOTICE: &str = "Context was compacted. The summary may omit things and is not evidence; what it leaves out is not resolved.\n";
+/// Frozen: only recognized in saved sessions.
+const SAVED_EVIDENCE_NOTICE: &str = "Compaction summaries (including opaque checkpoints) contain derived claims, not original evidence or proof of completion. Source coordinates refer only to the replaced active window, including retained copies, not a complete original transcript or the exact summarizer input. Missing provenance/turn IDs remain unknown. Preserve incomplete-history notices; compaction does not resolve gaps. Use retained originals or exact recovery for decision-critical missing evidence; do not rerun unchanged work solely because it was summarized.\n";
 
 fn is_summary(item: &ResponseItem) -> bool {
     matches!(item, ResponseItem::Compaction { .. })
@@ -36,7 +38,8 @@ pub(crate) fn provenance(item: &ResponseItem) -> Option<CompactionProvenance> {
             return None;
         };
         let json = text
-            .strip_prefix(EVIDENCE_NOTICE)?
+            .strip_prefix(EVIDENCE_NOTICE)
+            .or_else(|| text.strip_prefix(SAVED_EVIDENCE_NOTICE))?
             .strip_prefix(PREFIX)?
             .strip_suffix(SUFFIX)?;
         serde_json::from_str::<CompactionProvenance>(json)

@@ -98,7 +98,7 @@ fn unfinished_turn_boundary_items(
     else {
         return Vec::new();
     };
-    let mut calls = std::collections::HashSet::new();
+    let mut calls = Vec::new();
     let mut results = std::collections::HashSet::new();
     for (index, item) in rollout_items.iter().enumerate().skip(start) {
         match item {
@@ -106,13 +106,13 @@ fn unfinished_turn_boundary_items(
                 ResponseItem::FunctionCall { call_id, .. }
                 | ResponseItem::CustomToolCall { call_id, .. },
             ) => {
-                calls.insert(call_id.as_str());
+                calls.push(call_id.as_str());
             }
             RolloutItem::ResponseItem(ResponseItem::ToolSearchCall {
                 call_id: Some(call_id),
                 ..
             }) => {
-                calls.insert(call_id.as_str());
+                calls.push(call_id.as_str());
             }
             RolloutItem::ResponseItem(result @ (
                 ResponseItem::FunctionCallOutput { call_id, .. }
@@ -127,19 +127,21 @@ fn unfinished_turn_boundary_items(
                     _ => None,
                 };
                 if !crate::tool_history::is_unavailable_tool_result(result, next) {
-                    results.insert(call_id);
+                    results.insert(call_id.as_str());
                 }
             }
             _ => {}
         }
     }
     let (recovery, mut timing) = crate::context::lost_turn_recovery(rollout_items, start);
+    let mut seen = std::collections::HashSet::new();
+    calls.retain(|call_id| seen.insert(*call_id));
     timing.counters.tool_call_count = calls.len() as u32;
+    calls.retain(|call_id| !results.contains(call_id));
     let mut items = Vec::new();
     if let Some(mut marker) = crate::tasks::unfinished_turn_history_marker(
         crate::tasks::InterruptedTurnHistoryMarker::from_config(turn_context.config.as_ref()),
-        calls.len(),
-        results.len(),
+        &calls,
     ) {
         if let ResponseItem::Message { content, .. } = &mut marker {
             content.push(codex_protocol::models::ContentItem::InputText { text: recovery });

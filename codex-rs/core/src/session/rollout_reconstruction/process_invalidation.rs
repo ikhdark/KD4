@@ -1,6 +1,13 @@
 use super::*;
 
 const UNIFIED_EXEC_RESUME_INVALIDATION_START: &str = "<unified_exec_resume_invalidated>";
+const UNIFIED_EXEC_RESUME_INVALIDATION_END: &str = "</unified_exec_resume_invalidated>";
+const PROCESSES_NOT_CARRIED_OVER: &str = concat!(
+    "Processes and cells from before this resume or fork cannot be controlled here; do not poll their session IDs. ",
+    "Whether they finished is not established beyond their results: they may have taken effect, so check before repeating one. ",
+    "Read a saved result with manage_process/wait (session_id, incarnation), saved output by raw_output_artifact_id. ",
+    "Newly returned session IDs are valid. Recorded handles:",
+);
 
 /// Reserve handles from the entire reloaded rollout, including compacted and
 /// rolled-back spans. Those handles may still be present in retained receipts.
@@ -234,21 +241,7 @@ pub(in crate::session) fn append_unified_exec_resume_invalidation_with_rollout(
     let evidence = serde_json::json!({"recorded_process_handles": recorded_handles,
         "omitted_handle_count": omitted});
     let text = format!(
-        "{UNIFIED_EXEC_RESUME_INVALIDATION_START}\n\
-Process session IDs recorded before this thread was resumed or forked are not live in this process owner. \
-Do not poll those old sessions. \
-Newly returned session IDs are valid and do not reuse recorded process IDs. \
-This includes sessions in nested code-mode command receipts. Live cell execution from before \
-that boundary cannot be resumed. Only durably retained terminal receipts may be recoverable through \
-manage_process/wait with the recorded session_id and incarnation (not a Code Mode cell wait); \
-do not restart work to recreate evidence. Invalidation does not establish \
-whether a command completed or was terminated; retain its recorded output and recovery references, \
-and re-establish uncertain effects before repeating it. \
-Start another process only when the current task still requires execution; \
-do not rerun completed commands merely because this thread was resumed or forked.\n\
-Recorded process handles and saved output references (historical evidence, not a crash-time inventory):\n\
-{evidence}\n\
-</unified_exec_resume_invalidated>"
+        "{UNIFIED_EXEC_RESUME_INVALIDATION_START}\n{PROCESSES_NOT_CARRIED_OVER}\n{evidence}\n{UNIFIED_EXEC_RESUME_INVALIDATION_END}"
     );
     history.push(ResponseItem::Message {
         id: None,
