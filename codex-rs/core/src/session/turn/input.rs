@@ -16,8 +16,12 @@ use crate::session::TurnInput;
 use crate::session::session::Session;
 use crate::session::turn_context::TurnContext;
 use crate::tasks::TurnTaskResult;
+use crate::hook_runtime::run_pending_session_start_hooks;
 
-pub(super) async fn finish_stopped_session_start(
+use super::opened_project::OpenedRemoteProject;
+use super::opened_project::finish_opened_remote_project;
+
+async fn finish_stopped_session_start(
     sess: &Session,
     turn_context: &TurnContext,
     input: Vec<TurnInput>,
@@ -159,7 +163,7 @@ fn renews_generation_budget(input: &TurnInput) -> bool {
     }
 }
 
-pub(super) struct InspectedInputs {
+struct InspectedInputs {
     pub(super) items: Vec<TurnInput>,
     pub(super) prompt_context: std::collections::HashSet<usize>,
     pub(super) outcome: RecordedInputOutcome,
@@ -257,7 +261,7 @@ async fn record_inspected_batch(
     Ok(())
 }
 
-pub(super) async fn inspect_inputs(
+async fn inspect_inputs(
     sess: &Arc<Session>,
     turn_context: &Arc<TurnContext>,
     input: &[TurnInput],
@@ -342,4 +346,45 @@ pub(super) async fn inspect_inputs(
             instructions_changed: renews_budget,
         },
     })
+}
+
+pub(super) enum InitialInput {
+    Ready {
+        /// What inspection accepted.
+        input: Vec<TurnInput>,
+        /// Mail that inspection refused keeps its wake lease until the caller drops this.
+        submitted: Vec<TurnInput>,
+    },
+    Finished(TurnTaskResult),
+}
+
+pub(super) async fn admit_initial_input(
+    sess: &Arc<Session>,
+    turn_context: &Arc<TurnContext>,
+    input: Vec<TurnInput>,
+) -> CodexResult<InitialInput> {
+    if run_pending_session_start_hooks(&sess, &turn_context).await {
+        return Ok(InitialInput::Finished(finish_stopped_session_start(&sess, &turn_context, input).await));
+    }
+    let state = sess.input_queue
+        .turn_state_for_sub_id(&sess.active_turn, &turn_context.sub_id)
+        .await;
+    let inspected = inspect_inputs(&sess, &turn_context, &input, state.as_deref()).await?;
+    if let Some(state) = state {
+        let replay = super::super::InFlightTurnInput::inspected(&inspected.items, &inspected.prompt_context);
+        let mut state = state.lock().await;
+        if !input.is_empty() || !state.input_in_flight.is_empty() {
+            state.input_in_flight = replay;
+        }
+    }
+    let submitted = input;
+    let input = inspected.items;
+    if inspected.outcome.should_stop {
+        record_inspected_inputs(&sess, &turn_context, &input).await?;
+        return Ok(InitialInput::Finished(TurnTaskResult::default()));
+    }
+    if turn_context.extension_data.remove::<OpenedRemoteProject>().is_some() {
+        return finish_opened_remote_project(&sess, &turn_context, &input).await.map(InitialInput::Finished);
+    }
+    Ok(InitialInput::Ready { input, submitted })
 }

@@ -1,7 +1,28 @@
 //! Owns a tool-owned final result held back until its plan is reconciled.
 
+use std::sync::Arc;
+
+use codex_protocol::error::Result as CodexResult;
+
 use crate::session::turn_execution::AuthoritativeWaitOwnerResult;
 use crate::session::turn_execution::SamplingRequestBaselines;
+use crate::session::candidate_review::DeliveryScope;
+use crate::session::session::Session;
+use crate::session::step_context::StepContext;
+use crate::session::turn_context::TurnContext;
+use crate::session::turn_execution::AuthoritativeWaitResolution;
+use crate::session::turn_execution::ContinuationDisposition;
+use crate::session::turn_execution::GenerationRequestDisposition;
+use crate::session::turn_execution::SamplingConvergenceDecision;
+use crate::session::turn_execution::SamplingRequestSettledState;
+use crate::session::turn_execution::SamplingRequestSignalCollector;
+use crate::session::turn_execution::TurnExecutionControl;
+use crate::tools::context::SharedTurnDiffTracker;
+use crate::turn_timing::ContinuationCause;
+
+use super::generation_budget::ForcedTerminalReason;
+use super::loop_state::TurnLoopState;
+use super::request_context::record_developer_steering;
 
 /// Tool-owned final text held for one ordinary plan-only reconciliation.
 pub(super) struct BlockedNativeDelivery {
@@ -11,4 +32,169 @@ pub(super) struct BlockedNativeDelivery {
     pub(super) scope: SamplingRequestBaselines,
     pub(super) plan_revision: String,
     pub(super) superseded: usize,
+}
+
+/// The held result for this one admitted sample, with the open plan it must reconcile.
+pub(super) fn take_held_delivery(
+    state: &mut TurnLoopState,
+    sess: &Arc<Session>,
+    step_context: &Arc<StepContext>,
+    turn_execution: &TurnExecutionControl,
+) -> (Option<BlockedNativeDelivery>, Option<String>) {
+    let prior_delivery = state.blocked_delivery.take().filter(|proof| {
+        proof.user_intent_epoch == step_context.user_intent_epoch
+            && sess.input_queue.is_current_user_intent(proof.user_intent_epoch)
+    });
+    let open_plan_revision_at_dispatch = prior_delivery
+        .as_ref()
+        .and_then(|_| turn_execution.unresolved_plan())
+        .map(|plan| plan.revision.clone());
+    (prior_delivery, open_plan_revision_at_dispatch)
+}
+
+/// Hold the next proof, or clear an older one, and tell the model why delivery waits.
+pub(super) async fn announce_held_delivery(
+    state: &mut TurnLoopState,
+    sess: &Arc<Session>,
+    turn_context: &Arc<TurnContext>,
+    next_delivery_proof: Option<BlockedNativeDelivery>,
+    turn_execution: &TurnExecutionControl,
+) -> CodexResult<()> {
+    if next_delivery_proof.is_some() {
+        let notice = if turn_execution.plan_snapshot().is_some_and(|plan| !plan.stale_validation_ids.is_empty()) {
+            concat!(
+                "Native final delivery is held: a retained validation receipt does not verify the current inputs. ",
+                "Keep the affected inventory IDs unresolved until current evidence is available.",
+            )
+        } else {
+            concat!(
+                "Native final delivery is held by open plan obligations. ",
+                "If the exact result is still final and the evidence already supports closing the remaining obligations, make only the native plan status update now (with no prose or cell output). ",
+                "The runtime can publish the original result after reconciliation. ",
+                "If evidence is missing, facts changed, or interpretation is needed, continue normally; do not close obligations just to release the result.",
+            )
+        };
+        record_developer_steering(&sess, &turn_context, "delivery_held", notice.into()).await?;
+    }
+    state.blocked_delivery = next_delivery_proof;
+    Ok(())
+}
+
+pub(super) struct ReconciledDelivery {
+    pub(super) delivery_scope: Option<DeliveryScope>,
+    pub(super) carried_delivery: Option<SamplingConvergenceDecision>,
+    pub(super) next_delivery_proof: Option<BlockedNativeDelivery>,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn reconcile_held_delivery(
+    state: &TurnLoopState,
+    sess: &Arc<Session>,
+    turn_context: &Arc<TurnContext>,
+    step_context: &Arc<StepContext>,
+    prior_delivery: &Option<BlockedNativeDelivery>,
+    open_plan_revision_at_dispatch: &Option<String>,
+    turn_execution: &TurnExecutionControl,
+    turn_diff_tracker: &SharedTurnDiffTracker,
+    request_baselines: &SamplingRequestBaselines,
+    request_signals: &SamplingRequestSignalCollector,
+    settled_state: &SamplingRequestSettledState,
+    request_hooks: &Arc<codex_hooks::Hooks>,
+    generation_request: &GenerationRequestDisposition,
+    allows_ordinary_final_reconciliation: impl Fn() -> bool,
+    budget_forced_terminal: Option<ForcedTerminalReason>,
+    ordinary_root: bool,
+    gate_plan_final: bool,
+    has_pending_input: bool,
+    has_terminal_feedback: bool,
+    server_end_turn_false: bool,
+    needs_follow_up: bool,
+    tool_result_continuation: bool,
+    sampled_assistant_output: bool,
+) -> ReconciledDelivery {
+    let unsteered_request = budget_forced_terminal.is_none()
+        && !has_pending_input
+        && sess.input_queue.is_current_user_intent(step_context.user_intent_epoch)
+        && !has_terminal_feedback
+        && !server_end_turn_false
+        && !turn_execution.has_pending_validation_for_stop();
+    // Only the request that sealed this attempt may offer its handoff.
+    // A refused offer leaves the ordinary tool-free generation intact.
+    if !ordinary_root
+        && gate_plan_final
+        && !generation_request.terminal_completion_only
+        && !state.stop_hook_active
+        && unsteered_request
+        && needs_follow_up
+        && tool_result_continuation
+        && !sampled_assistant_output
+        && let Some(sealed) = turn_context.extension_data
+            .get::<crate::agent::task_coordinator::AuthoredReceiptSealed>()
+        && Arc::ptr_eq(&request_hooks, &sess.hooks())
+    {
+        request_signals.offer_direct_receipt_handoff(&sealed, &request_hooks);
+    }
+    let delivery_scope = if ordinary_root {
+        request_signals.settle_delivery_scope(&sess, &turn_context, &turn_diff_tracker).await
+    } else {
+        None
+    };
+    let draft_reconciliation_eligible = ordinary_root
+        && allows_ordinary_final_reconciliation()
+        && unsteered_request;
+    let settled_draft_scope = || {
+        let mut scope = turn_execution.baselines_with_tool_exposure_revision(
+            settled_state.mutation_revision,
+            settled_state.tool_exposure_revision,
+        );
+        scope.set_attributed_mutation_revision(settled_state.attributed_mutation_revision);
+        scope.set_command_mutation_intent_revision(settled_state.command_mutation_intent_revision);
+        scope
+    };
+    let carried_delivery = if draft_reconciliation_eligible
+        && needs_follow_up
+        && tool_result_continuation
+        && !sampled_assistant_output
+        && !matches!(state.pending_continuation_cause, Some(ContinuationCause::Compaction))
+        && let Some(proof) = prior_delivery.as_ref()
+        && open_plan_revision_at_dispatch.as_ref() == Some(&proof.plan_revision)
+        && let Some(plan) = turn_execution.plan_snapshot()
+        && plan.obligations.unresolved.is_empty()
+        && plan.obligations.superseded == proof.superseded
+        && proof.scope.same_draft_scope(&request_baselines)
+        && proof.scope.same_draft_scope(&settled_draft_scope())
+        && request_signals.reconciled_only_plan_status(&plan.revision)
+        && proof.review.is_current(&sess, &turn_context, &turn_diff_tracker).await
+    {
+        Some(SamplingConvergenceDecision {
+            continuation: ContinuationDisposition::SurfaceExistingResult,
+            authoritative_wait: Some(AuthoritativeWaitResolution::Terminal(
+                proof.result.clone(),
+            )),
+            ..Default::default()
+        })
+    } else {
+        None
+    };
+    let next_delivery_proof = (draft_reconciliation_eligible
+        && needs_follow_up
+        && tool_result_continuation
+        && !sampled_assistant_output)
+        .then(|| {
+            let plan = turn_execution.unresolved_plan()?;
+            Some(BlockedNativeDelivery {
+                result: request_signals.explicit_completion()?,
+                review: delivery_scope.clone()?,
+                user_intent_epoch: step_context.user_intent_epoch,
+                scope: settled_draft_scope(),
+                plan_revision: plan.revision.clone(),
+                superseded: plan.obligations.superseded,
+            })
+        })
+        .flatten();
+    ReconciledDelivery {
+        delivery_scope,
+        carried_delivery,
+        next_delivery_proof,
+    }
 }

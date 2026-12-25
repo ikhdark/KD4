@@ -3,6 +3,8 @@
 //! The parent owns sampling and completion; this state distinguishes regular,
 //! explicitly terminal and exhausted requests without imposing a generation cap.
 
+use std::sync::Arc;
+
 use crate::session::turn_failure::emit_status_affecting_turn_error;
 use crate::session::session::Session;
 use crate::session::turn_context::TurnContext;
@@ -10,6 +12,8 @@ use crate::session::turn_execution::GenerationRequestDisposition;
 use codex_protocol::protocol::EventMsg;
 use codex_protocol::protocol::SessionSource;
 use codex_protocol::protocol::WarningEvent;
+
+use super::loop_state::TurnLoopState;
 
 // Repetition is established by execution receipts and relevant state, never
 // by a generation count. Retain only explicit owner/context terminal fences.
@@ -229,7 +233,7 @@ pub(super) fn observe_context_pressure_event(
     reached
 }
 
-pub(super) async fn record_forced_terminal_budget_boundary(
+async fn record_forced_terminal_budget_boundary(
     sess: &Session,
     turn_context: &TurnContext,
     reason: ForcedTerminalReason,
@@ -273,5 +277,71 @@ pub(super) async fn admit_regular_follow_up(
         false
     } else {
         true
+    }
+}
+
+pub(super) enum GenerationAdmission {
+    Admitted {
+        generation_request: GenerationRequestDisposition,
+        generation_budget_admission: LogicalGenerationAdmission,
+        /// The request a forced terminal boundary replaced.
+        request_before_forced_terminal: Option<GenerationRequestDisposition>,
+        budget_forced_terminal: Option<ForcedTerminalReason>,
+    },
+    Exhausted,
+}
+
+pub(super) async fn admit_generation(
+    state: &mut TurnLoopState,
+    sess: &Arc<Session>,
+    turn_context: &Arc<TurnContext>,
+    mut generation_request: GenerationRequestDisposition,
+    logical_generation_budget: &mut LogicalGenerationBudget,
+) -> GenerationAdmission {
+    let generation_budget_admission =
+        logical_generation_budget.admit(generation_request.terminal_completion_only);
+    let mut request_before_forced_terminal = None;
+    let budget_forced_terminal = match generation_budget_admission {
+        LogicalGenerationAdmission::Regular => None,
+        LogicalGenerationAdmission::Terminal { forced } => {
+            if forced {
+                request_before_forced_terminal = Some(generation_request.clone());
+            }
+            generation_request = generation_request.require_terminal_completion();
+            forced.then_some(if state.subagent_context_budget_reached {
+                ForcedTerminalReason::SubagentContextBudget
+            } else {
+                ForcedTerminalReason::GenerationBudget
+            })
+        }
+        LogicalGenerationAdmission::Exhausted => {
+            state.defer_pending_input = true;
+            report_logical_generation_budget_exhausted(
+                sess.as_ref(),
+                turn_context.as_ref(),
+                &mut state.generation_budget_error_reported,
+            )
+            .await;
+            return GenerationAdmission::Exhausted;
+        }
+    };
+    // A replacement for a refused terminal generation keeps its directive;
+    // the boundary warning was already sent.
+    let replaces_refused_terminal = logical_generation_budget.take_terminal_refund();
+    if let Some(reason) = budget_forced_terminal
+        && !replaces_refused_terminal
+    {
+        record_forced_terminal_budget_boundary(
+            sess.as_ref(),
+            turn_context.as_ref(),
+            reason,
+        )
+        .await;
+    }
+    GenerationAdmission::Admitted {
+        generation_request,
+        generation_budget_admission,
+        request_before_forced_terminal,
+        budget_forced_terminal,
     }
 }

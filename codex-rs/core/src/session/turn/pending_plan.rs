@@ -2,6 +2,7 @@
 
 use std::future::Future;
 use std::sync::Arc;
+use std::path::PathBuf;
 
 use codex_analytics::TrackEventsContext;
 use codex_analytics::build_track_events_context;
@@ -37,8 +38,12 @@ use super::context_maintenance::ProjectedPromptPressure;
 use super::context_maintenance::run_history_pre_sampling_compact;
 use super::context_maintenance::run_pending_input_pre_sampling_compact;
 use crate::tasks::TurnTaskResult;
+use crate::context::world_state::WorldState;
+use crate::turn_timing::TurnLocalPhase;
 use super::input::record_inspected_inputs;
 use super::tool_surface::built_tools_for_pending_turn;
+use super::LOG_TARGET;
+use super::turn_diff::turn_diff_display_roots;
 
 mod context_items;
 mod prompt_pressure;
@@ -71,7 +76,7 @@ pub(super) struct PendingTurnPlan {
     mentioned_plugins: Vec<PluginCapabilitySummary>,
 }
 
-pub(super) fn take_stabilized_context_update(
+fn take_stabilized_context_update(
     prepared_context_update: &mut Option<PreparedContextUpdate>,
 ) -> CodexResult<PreparedContextUpdate> {
     prepared_context_update.take().ok_or_else(|| {
@@ -86,7 +91,7 @@ enum PendingTurnPlanBuild {
     Ready(Box<PendingTurnPlan>),
 }
 
-pub(super) fn time_planning_step<T, F: Future<Output = T>>(
+fn time_planning_step<T, F: Future<Output = T>>(
     step: &'static str,
     make_work: impl FnOnce() -> F,
 ) -> impl Future<Output = T> {
@@ -283,7 +288,7 @@ async fn build_pure_pending_turn_plan(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn stabilize_pending_turn_plan<'a>(
+fn stabilize_pending_turn_plan<'a>(
     sess: &'a Arc<Session>,
     turn_context: &'a Arc<TurnContext>,
     input: &'a [TurnInput],
@@ -492,7 +497,7 @@ pub(super) async fn commit_pending_turn_plan_effects(
     }
 }
 
-pub(super) async fn finish_pending_turn_planning_failure(
+async fn finish_pending_turn_planning_failure(
     sess: &Arc<Session>,
     turn_context: &Arc<TurnContext>,
     input: &[TurnInput],
@@ -523,4 +528,92 @@ pub(super) fn planning_failure_with_timing(
 ) -> CodexErr {
     turn_context.turn_timing_state.record_planning_failure();
     planning_failure(message)
+}
+
+pub(super) enum PendingPlanCommit {
+    Committed {
+        pending_turn_plan: PendingTurnPlan,
+        world_state: Arc<WorldState>,
+        display_roots: Vec<(String, PathBuf)>,
+    },
+    Finished(TurnTaskResult),
+}
+
+pub(super) async fn commit_pending_turn_plan(
+    sess: &Arc<Session>,
+    turn_context: &Arc<TurnContext>,
+    input: &[TurnInput],
+    client_session: &mut ModelClientSession,
+    cancellation_token: &CancellationToken,
+) -> CodexResult<PendingPlanCommit> {
+    let planning_timing_guard = turn_context
+        .turn_timing_state
+        .begin_local_phase(TurnLocalPhase::Planning);
+    let mut planning_iterations = 0;
+    let mut completed_model_transition = None;
+    let pending_turn_plan_result = loop {
+        let mut pending_turn_plan = match Box::pin(stabilize_pending_turn_plan(
+            &sess,
+            &turn_context,
+            &input,
+            client_session,
+            &mut planning_iterations,
+            &mut completed_model_transition,
+            &cancellation_token,
+        ))
+        .await
+        {
+            Ok(plan) => plan,
+            Err(err) => break Err(err),
+        };
+        let prepared_context_update =
+            take_stabilized_context_update(&mut pending_turn_plan.prepared_context_update)?;
+        let (world_state, display_roots) = tokio::join!(
+            time_planning_step("context_commit", || sess
+                .compare_and_record_context_updates(
+                    prepared_context_update,
+                    pending_turn_plan.planning_generation,
+                )),
+            time_planning_step("diff_roots", || turn_diff_display_roots(
+                sess.as_ref(),
+                turn_context.as_ref()
+            )),
+        );
+        let world_state = match world_state {
+            Ok(world_state) => world_state,
+            Err(error) => break Err(CodexErr::from(error)),
+        };
+        let Some(world_state) = world_state else {
+            tracing::debug!(
+                target: LOG_TARGET,
+                turn_id = %turn_context.sub_id,
+                thread_id = %sess.thread_id,
+                maintenance_event = "publication_invalidated",
+                expected_generation = pending_turn_plan.planning_generation,
+                current_generation = sess.services.planning_generation(),
+                completed_model_transition = completed_model_transition.is_some(),
+                planning_iterations,
+                "pending-turn maintenance observation"
+            );
+            turn_context
+                .turn_timing_state
+                .record_planning_invalidation();
+            continue;
+        };
+        break Ok((pending_turn_plan, world_state, display_roots));
+    };
+    drop(planning_timing_guard);
+    let (pending_turn_plan, world_state, display_roots) = match pending_turn_plan_result {
+        Ok(committed) => committed,
+        Err(err) => {
+            return finish_pending_turn_planning_failure(&sess, &turn_context, &input, err)
+                .await
+                .map(PendingPlanCommit::Finished);
+        }
+    };
+    Ok(PendingPlanCommit::Committed {
+        pending_turn_plan,
+        world_state,
+        display_roots,
+    })
 }

@@ -4,13 +4,15 @@
 mod answer_delivery;
 mod assistant_stream;
 mod background_completions;
+mod client_session;
 mod completion;
 mod completion_repair;
-pub(super) mod context_maintenance;
+mod context_maintenance;
 mod continuation;
 mod generation_budget;
 mod held_delivery;
 mod input;
+mod loop_state;
 mod opened_project;
 mod ordered_tool_delivery;
 mod pending_plan;
@@ -30,41 +32,19 @@ pub(crate) mod terminal_read_delivery;
 mod tool_surface;
 mod turn_diff;
 
-use completion::assess_completion_state;
 use completion::completion_stop_hook_event;
-use completion::run_completion_stop_hook;
-use continuation::SettledContinuation;
-use continuation::generation_needs_follow_up;
 use continuation::ordinary_continuation_cause;
-use continuation::rebase_generation_request_after_compaction;
 use continuation::record_convergence_decision;
-use continuation::settle_continuation;
 use input::RecordedInputOutcome;
 use input::drain_and_record_pending_inputs;
-use crate::session::turn::opened_project::finish_opened_remote_project;
-use input::finish_stopped_session_start;
-use input::inspect_inputs;
 use input::record_inspected_inputs;
 use crate::session::turn::resolved_config_analytics::track_turn_resolved_config_analytics;
-use crate::session::turn::request_policy::no_prose_authorized;
 use request_context::record_developer_steering;
-use request_context::record_sampling_notices;
-use crate::session::turn::request_policy::request_policy;
 pub(crate) use crate::session::turn::request_policy::validation_mode_base_instructions;
 
 pub(super) use answer_delivery::NoProseAuthorization;
-use answer_delivery::MISSING_ANSWER_REPAIR_DIRECTIVE;
-use answer_delivery::TurnOutputState;
 pub(crate) use generation_budget::LogicalGenerationBudget;
-use generation_budget::CompletionPendingInputDisposition;
-use generation_budget::ForcedTerminalReason;
-use generation_budget::LogicalGenerationAdmission;
-use generation_budget::admit_regular_follow_up;
 use generation_budget::report_logical_generation_budget_exhausted;
-use generation_budget::completion_pending_input_disposition;
-use generation_budget::generation_budget_blocks_follow_up;
-use generation_budget::observe_context_pressure_event;
-use generation_budget::record_forced_terminal_budget_boundary;
 
 pub(super) use request_scaffold::RequestScaffoldCache;
 pub(crate) use request_scaffold::build_projected_prompt;
@@ -78,78 +58,85 @@ pub(crate) use prepared_prompt::ProviderReadOffers;
 pub(crate) use prepared_prompt::prompt_token_estimates;
 
 pub(crate) use context_maintenance::CONTEXT_PRESSURE_KEPT_GENERATIONS;
-use context_maintenance::ConsumedOutputRetirement;
-use context_maintenance::ContextPressureRelief;
-use context_maintenance::EarlyCheckpoint;
-use context_maintenance::can_defer_compaction_once;
-use context_maintenance::retire_consumed_tool_outputs_before_limit;
-use context_maintenance::run_auto_compact;
-use context_maintenance::summary_is_coming;
-use crate::session::turn::background_completions::collect_ready_commands_before_history;
 use pending_plan::PendingTurnPlan;
 use pending_plan::commit_pending_turn_plan_effects;
-use pending_plan::finish_pending_turn_planning_failure;
-use pending_plan::stabilize_pending_turn_plan;
-use pending_plan::take_stabilized_context_update;
-use pending_plan::time_planning_step;
 use prepared_prompt::FinishReadOfferMeasurements;
-use sampling_retry::StreamInterruptionRecovery;
-use sampling_retry::run_sampling_request;
 
 use std::sync::Arc;
 
-use codex_analytics::CompactionPhase;
-use codex_analytics::CompactionReason;
-use codex_async_utils::OrCancelExt;
 use codex_protocol::error::CodexErr;
 use codex_protocol::error::Result as CodexResult;
 use codex_protocol::protocol::CodexErrorInfo;
 use codex_protocol::protocol::ErrorEvent;
 use codex_protocol::protocol::EventMsg;
-use codex_protocol::protocol::SurfacedToolResult;
-use codex_protocol::protocol::TurnTimingGenerationPurpose;
-use codex_protocol::protocol::WarningEvent;
-use futures::FutureExt;
 use tokio_util::sync::CancellationToken;
-use tracing::Instrument;
 use tracing::info;
-use tracing::trace;
-use tracing::trace_span;
 
 use crate::client::ModelClientSession;
 use crate::client_common::Prompt;
 use crate::compact::ahead::AheadCompaction;
 use crate::hook_runtime::emit_hook_stop_reason;
-use crate::hook_runtime::run_pending_session_start_hooks;
-use crate::responses_metadata::CodexResponsesRequestKind;
 use crate::session::PreviousTurnSettings;
 use crate::session::TurnInput;
 use crate::session::session::Session;
 use crate::session::turn_context::TurnContext;
-use crate::session::turn_execution::AuthoritativeWaitResolution;
-use crate::session::turn_execution::ContinuationDisposition;
-use crate::session::turn_execution::GenerationRequestDisposition;
-use crate::session::turn_execution::SamplingConvergenceDecision;
 use crate::session::turn_execution::TurnExecutionControl;
-use crate::session::turn_execution::WaitOwnerAdapter;
 use crate::tasks::TurnTaskResult;
 use crate::tool_history::ModelGenerationId;
-use crate::tools::parallel::required_terminal::RequiredToolTerminalCause;
 use crate::turn_diff_tracker::TurnDiffTracker;
-use crate::turn_timing::ContinuationCause;
-use crate::turn_timing::TurnLocalPhase;
 pub(crate) use crate::session::service_tier::service_tier_for_sampling;
 use crate::session::turn_failure::emit_status_affecting_turn_error;
 pub(crate) use sampling_request::prepare_sampling_prompt_for_client;
 pub(super) use opened_project::OpenedRemoteProject;
-use completion_repair::rejected_completion_result;
-use crate::session::turn::context_maintenance::post_sampling_relief::POST_SAMPLING_TOKEN_ESTIMATE_TARGET;
-use held_delivery::BlockedNativeDelivery;
 use pending_plan::planning_failure_with_timing;
 use prepared_prompt::AdmissionRefusedProjection;
-use request_settlement::collect_post_sampling_state;
 use sampling_attempt::SamplingRequestResult;
-use turn_diff::turn_diff_display_roots;
+use answer_delivery::CompletionAcceptance;
+use answer_delivery::accept_completion;
+use client_session::open_client_session;
+use completion::CompletionChecks;
+use completion::run_completion_checks;
+use completion_repair::AnswerRepair;
+use completion_repair::MissingAnswerRepair;
+use completion_repair::StopHookRepair;
+use completion_repair::recover_pending_validation;
+use completion_repair::repair_after_stop_hook;
+use completion_repair::repair_missing_answer;
+use completion_repair::repair_rejected_schema;
+use context_maintenance::overflow_relief::RefusedRequestRelief;
+use context_maintenance::overflow_relief::refused_request_can_be_relieved;
+use context_maintenance::overflow_relief::relieve_refused_checkpoint;
+use context_maintenance::overflow_relief::relieve_refused_request;
+use context_maintenance::post_sampling_relief::PostSamplingRelief;
+use context_maintenance::post_sampling_relief::relieve_before_continuation;
+use context_maintenance::summary_is_coming;
+use continuation::SettledFollowUp;
+use continuation::choose_generation_request;
+use continuation::decide_follow_up;
+use continuation::settle_follow_up;
+use generation_budget::GenerationAdmission;
+use generation_budget::admit_generation;
+use held_delivery::ReconciledDelivery;
+use held_delivery::announce_held_delivery;
+use held_delivery::reconcile_held_delivery;
+use held_delivery::take_held_delivery;
+use input::InitialInput;
+use input::admit_initial_input;
+use loop_state::TurnLoopState;
+use loop_state::apply_accepted_input;
+use loop_state::reset_after_manual_compaction;
+use pending_plan::PendingPlanCommit;
+use pending_plan::commit_pending_turn_plan;
+use plan_blocker::BlockedPlanStop;
+use plan_blocker::stop_on_missing_prerequisite;
+use plan_blocker::stop_on_required_tool;
+use request_settlement::SampledOutput;
+use request_settlement::observe_sampled_output;
+use request_settlement::settle_request_evidence;
+use sampling_request::dispatch_logical_request;
+
+// Child modules log under this module's path, so existing log filters keep matching.
+const LOG_TARGET: &str = module_path!();
 
 /// Takes initial turn input and runs a loop where, at each sampling request,
 /// the model replies with either:
@@ -201,40 +188,12 @@ pub(crate) fn run_turn<'a>(
             sess.report_turn_codex_error(&turn_context, &err).await;
             return Err(err);
         }
-        let mut seen_stop_repairs = Vec::new();
-        let mut validation_stop_recovery_attempted = false;
-        let mut stop_hook_bookkeeping_revisions = 0_u64;
-        let mut completion_evidence = None;
-        let mut provider_overflow_recovery_attempted = false;
-        let mut stream_interruption_recovery = StreamInterruptionRecovery::default();
-        // How the overflow arm last relieved the context, until a request
-        // completes. A summary leaves no smaller history to summarize.
-        let mut unsampled_overflow_relief: Option<ContextPressureRelief> = None;
-        let mut unsampled_checkpoint = None;
-        let mut soft_compaction_deferred = false;
-        let mut one_request_soft_limit_waiver = None;
-        if run_pending_session_start_hooks(&sess, &turn_context).await {
-            return Ok(finish_stopped_session_start(&sess, &turn_context, input).await);
-        }
-        let state = sess.input_queue
-            .turn_state_for_sub_id(&sess.active_turn, &turn_context.sub_id)
-            .await;
-        let inspected = inspect_inputs(&sess, &turn_context, &input, state.as_deref()).await?;
-        if let Some(state) = state {
-            let replay = super::InFlightTurnInput::inspected(&inspected.items, &inspected.prompt_context);
-            let mut state = state.lock().await;
-            if !input.is_empty() || !state.input_in_flight.is_empty() {
-                state.input_in_flight = replay;
-            }
-        }
-        let input = inspected.items;
-        if inspected.outcome.should_stop {
-            record_inspected_inputs(&sess, &turn_context, &input).await?;
-            return Ok(TurnTaskResult::default());
-        }
-        if turn_context.extension_data.remove::<OpenedRemoteProject>().is_some() {
-            return finish_opened_remote_project(&sess, &turn_context, &input).await;
-        }
+        // The submitted batch lives as long as the turn: its mail holds wake leases.
+        let (input, _submitted_input) =
+            match Box::pin(admit_initial_input(&sess, &turn_context, input)).await? {
+                InitialInput::Ready { input, submitted } => (input, submitted),
+                InitialInput::Finished(result) => return Ok(result),
+            };
         // A late input can re-enter run_turn on this very same root turn.
         // Reuse the hook and tool owner, including any incomplete patch state.
         let history = sess.services.session_extension_data.get_or_init(
@@ -250,115 +209,30 @@ pub(crate) fn run_turn<'a>(
         };
         let mut preparation_timing_guard = None;
         let mut client_session =
-            continuing_client_session.unwrap_or_else(|| sess.services.model_client.new_session());
-        client_session.set_turn_timing(Arc::clone(&turn_context.turn_timing_state));
-        // The first turn adopts the session's startup dial however far it has got, with a
-        // fresh dial behind it if that one fails or stalls. An attestation-capable client
-        // disables that path but is available now, and later turns have no dial left:
-        // preconnect now rather than dial serially at dispatch.
-        let startup_transport = if sess.services.model_client.startup_attestation_ready_hint() {
-            sess.take_session_startup_transport().await
-        } else {
-            None
-        };
-        let metadata = turn_context.turn_metadata_state.to_responses_metadata(
-            sess.installation_id.clone(),
-            sess.current_window_id().await,
-            CodexResponsesRequestKind::Turn,
-        );
-        let service_tier = service_tier_for_sampling(&sess, &turn_context).await;
-        if let Some(startup_transport) = startup_transport {
-            client_session
-                .adopt_startup_preconnect(
-                    startup_transport.into_dial(),
-                    &turn_context.model_info,
-                    service_tier,
-                    &turn_context.session_telemetry,
-                    &metadata,
-                )
-                .await;
-        } else {
-            client_session
-                .start_websocket_preconnect(
-                    &turn_context.model_info,
-                    service_tier,
-                    &turn_context.session_telemetry,
-                    &metadata,
-                )
-                .await;
-        }
-        if !sess.has_reference_context_item().await {
-            client_session
-                .invalidate_provider_history_inheritance("realized context baseline is unknown");
-        }
-        let planning_timing_guard = turn_context
-            .turn_timing_state
-            .begin_local_phase(TurnLocalPhase::Planning);
-        let mut planning_iterations = 0;
-        let mut completed_model_transition = None;
-        let pending_turn_plan_result = loop {
-            let mut pending_turn_plan = match Box::pin(stabilize_pending_turn_plan(
+            Box::pin(open_client_session(&sess, &turn_context, continuing_client_session)).await;
+        let (pending_turn_plan, mut world_state, display_roots) = match Box::pin(
+            commit_pending_turn_plan(
                 &sess,
                 &turn_context,
                 &input,
                 &mut client_session,
-                &mut planning_iterations,
-                &mut completed_model_transition,
                 &cancellation_token,
-            ))
-            .await
-            {
-                Ok(plan) => plan,
-                Err(err) => break Err(err),
-            };
-            let prepared_context_update =
-                take_stabilized_context_update(&mut pending_turn_plan.prepared_context_update)?;
-            let (world_state, display_roots) = tokio::join!(
-                time_planning_step("context_commit", || sess
-                    .compare_and_record_context_updates(
-                        prepared_context_update,
-                        pending_turn_plan.planning_generation,
-                    )),
-                time_planning_step("diff_roots", || turn_diff_display_roots(
-                    sess.as_ref(),
-                    turn_context.as_ref()
-                )),
-            );
-            let world_state = match world_state {
-                Ok(world_state) => world_state,
-                Err(error) => break Err(CodexErr::from(error)),
-            };
-            let Some(world_state) = world_state else {
-                tracing::debug!(
-                    turn_id = %turn_context.sub_id,
-                    thread_id = %sess.thread_id,
-                    maintenance_event = "publication_invalidated",
-                    expected_generation = pending_turn_plan.planning_generation,
-                    current_generation = sess.services.planning_generation(),
-                    completed_model_transition = completed_model_transition.is_some(),
-                    planning_iterations,
-                    "pending-turn maintenance observation"
-                );
-                turn_context
-                    .turn_timing_state
-                    .record_planning_invalidation();
-                continue;
-            };
-            break Ok((pending_turn_plan, world_state, display_roots));
-        };
-        drop(planning_timing_guard);
-        let (pending_turn_plan, mut world_state, display_roots) = match pending_turn_plan_result {
-            Ok(committed) => committed,
-            Err(err) => {
-                return finish_pending_turn_planning_failure(&sess, &turn_context, &input, err)
-                    .await;
-            }
+            ),
+        )
+        .await?
+        {
+            PendingPlanCommit::Committed {
+                pending_turn_plan,
+                world_state,
+                display_roots,
+            } => (pending_turn_plan, world_state, display_roots),
+            PendingPlanCommit::Finished(result) => return Ok(result),
         };
         commit_pending_turn_plan_effects(&sess, &turn_context, &pending_turn_plan).await;
         let PendingTurnPlan {
             step_context: first_step_context,
             first_router,
-            mut pending_soft_limit_waiver,
+            pending_soft_limit_waiver,
             injection_items,
             ..
         } = pending_turn_plan;
@@ -380,23 +254,7 @@ pub(crate) fn run_turn<'a>(
 
         track_turn_resolved_config_analytics(&sess, &turn_context, &input).await;
 
-        let mut last_agent_message: Option<String> = None;
-        let mut surfaced_result: Option<SurfacedToolResult> = None;
-        let mut reconciled_final_epoch = None;
-        let mut output_state = TurnOutputState::default();
         let ordinary_root = !turn_context.session_source.is_non_root_agent();
-        // Keep each proof only for the immediately following admitted sample.
-        let mut blocked_delivery: Option<BlockedNativeDelivery> = None;
-        let mut accepted_final_message = None;
-        let mut accepted_no_prose = false;
-        let mut completion_assessment: Option<codex_protocol::protocol::TurnCompletionAssessment>;
-        let mut stop_hook_active = false;
-        let mut pending_continuation_cause = None;
-        let mut pending_generation_request: Option<GenerationRequestDisposition> = None;
-        let mut missing_answer_terminal_repair_revision: Option<String> = None;
-        let mut generation_budget_error_reported = false;
-        let mut subagent_context_budget_reached = !logical_generation_budget.has_regular_generation_capacity();
-        let mut defer_pending_input = false;
         // Although from the perspective of codex.rs, TurnDiffTracker has the lifecycle of a Task which contains
         // many turns, from the perspective of the user, it is a single turn.
         turn_diff_tracker
@@ -429,8 +287,12 @@ pub(crate) fn run_turn<'a>(
         // Only steering admitted after startup waits for the next sampling safe point;
         // compaction reopens the ordinary pending-input drain.
 
-        let mut next_step_context = Some(first_step_context);
-        let mut first_router = Some(first_router);
+        let mut state = TurnLoopState::new(
+            first_step_context,
+            first_router,
+            pending_soft_limit_waiver,
+            /*subagent_context_budget_reached*/ !logical_generation_budget.has_regular_generation_capacity(),
+        );
         let compaction = turn_context.extension_data
             .get::<crate::compact::inline::InlineCompaction>();
         // Every way out of this turn drops it, which stops its request.
@@ -438,7 +300,7 @@ pub(crate) fn run_turn<'a>(
         'sampling_loop: loop {
             // Metadata belongs to this attempt, while underlying evidence stays in
             // the turn execution owner across repairs and pending-input continuations.
-            completion_assessment = None;
+            state.completion_assessment = None;
             if cancellation_token.is_cancelled() {
                 return Err(CodexErr::TurnAborted);
             }
@@ -446,11 +308,11 @@ pub(crate) fn run_turn<'a>(
             // submitted through the UI while the model was running. Though the UI
             // may support this, the model might not.
             if logical_generation_budget.is_exhausted() {
-                defer_pending_input = true;
+                state.defer_pending_input = true;
                 report_logical_generation_budget_exhausted(
                     sess.as_ref(),
                     turn_context.as_ref(),
-                    &mut generation_budget_error_reported,
+                    &mut state.generation_budget_error_reported,
                 )
                 .await;
                 break 'sampling_loop;
@@ -472,17 +334,7 @@ pub(crate) fn run_turn<'a>(
                 ))
                 .await?
             {
-                turn_context.interventions.compacted(/*context_limit*/ false);
-                next_step_context = None;
-                first_router = None;
-                blocked_delivery = None;
-                pending_soft_limit_waiver = false;
-                one_request_soft_limit_waiver = None;
-                pending_continuation_cause = Some(ContinuationCause::Compaction);
-                unsampled_overflow_relief = Some(ContextPressureRelief::Compaction);
-                if let Some(id) = unsampled_checkpoint.take() {
-                    super::workflow_checkpoint::rearm_lost_workflow_checkpoint(&sess, id).await;
-                }
+                reset_after_manual_compaction(&mut state, &sess, &turn_context).await;
             }
             // A final-looking item is not terminal authority. Every admitted
             // regular continuation (including provider-false and Stop repairs)
@@ -513,37 +365,17 @@ pub(crate) fn run_turn<'a>(
                 RecordedInputOutcome::default()
             };
 
-            if recorded_input.accepted_context_input {
-                pending_soft_limit_waiver = false;
-                one_request_soft_limit_waiver = None;
-                seen_stop_repairs.clear();
-                stop_hook_bookkeeping_revisions = 0;
-                completion_evidence = None;
-                provider_overflow_recovery_attempted = false;
-                turn_execution.accepted_context_input(recorded_input.instructions_changed);
-                if recorded_input.instructions_changed {
-                    turn_diff_tracker.lock().await.reset_edit_audit();
-                }
-                // Only incorporated input revokes this turn's answer-delivery grant.
-                // Request composition (including compaction) and output acceptance
-                // read the same grant; rejected or deferred input leaves it alone.
-                turn_context.extension_data.remove::<NoProseAuthorization>();
-                output_state = TurnOutputState::default();
-                blocked_delivery = None;
-                turn_execution.refresh_plan(sess.services.plan_store.execution_snapshot().await);
-            }
-            if recorded_input.instructions_changed {
-                logical_generation_budget.accepted_user_input();
-                // A queued disposition describes the previous instructions.
-                // Do not apply its delivery-only fence or failure identity to
-                // new work. Receipt and budget fences are reapplied below.
-                if has_started_generation {
-                    pending_generation_request = None;
-                    missing_answer_terminal_repair_revision = None;
-                    // Preserve a tool, compaction or hook cause already owed.
-                    pending_continuation_cause.get_or_insert(ContinuationCause::PendingInput);
-                }
-            }
+            apply_accepted_input(
+                &mut state,
+                &sess,
+                &turn_context,
+                &recorded_input,
+                has_started_generation,
+                &mut turn_execution,
+                &turn_diff_tracker,
+                logical_generation_budget,
+            )
+            .await;
             if recorded_input.should_stop {
                 emit_status_affecting_turn_error(
                     sess.as_ref(),
@@ -557,8 +389,8 @@ pub(crate) fn run_turn<'a>(
 
             let window_id = sess.current_window_id().await;
             // Capture once so context, advertised tools, and tool calls share one request view.
-            let prebuilt_step_context = next_step_context.is_some();
-            let mut step_context = match next_step_context.take() {
+            let prebuilt_step_context = state.next_step_context.is_some();
+            let mut step_context = match state.next_step_context.take() {
                 Some(step_context) => step_context,
                 None => sess.capture_step_context(Arc::clone(&turn_context)).await?,
             };
@@ -584,98 +416,44 @@ pub(crate) fn run_turn<'a>(
                 baselines
             };
             let request_signals = turn_execution.collector(&request_baselines);
-            let mut generation_request = pending_generation_request.take().unwrap_or_else(|| {
-                if prebuilt_step_context || recorded_input.instructions_changed {
-                    turn_execution.initial_generation_request(&request_baselines)
-                } else {
-                    GenerationRequestDisposition {
-                        purpose: match pending_continuation_cause {
-                            Some(ContinuationCause::Compaction) => {
-                                Some(TurnTimingGenerationPurpose::CompactionRecovery)
-                            }
-                            Some(ContinuationCause::StopHook) => {
-                                Some(TurnTimingGenerationPurpose::Repair)
-                            }
-                            Some(ContinuationCause::PendingInput) => {
-                                Some(TurnTimingGenerationPurpose::InitialReasoning)
-                            }
-                            Some(ContinuationCause::ToolResult) => {
-                                Some(TurnTimingGenerationPurpose::ArtifactContinuation)
-                            }
-                            Some(ContinuationCause::ServerEndTurnFalse) | None => {
-                                Some(TurnTimingGenerationPurpose::TerminalCompletionReasoning)
-                            }
-                        },
-                        relevant_state_fingerprint: request_baselines.relevant_state_fingerprint(),
-                        failure_fingerprint: None,
-                        terminal_completion_only: false,
-                    }
-                }
-            });
-            let repair_revision = missing_answer_terminal_repair_revision.take();
-            if let Some(repair_revision) = repair_revision.as_deref()
-                && repair_revision != request_baselines.relevant_state_fingerprint()
+            let (generation_request, repair_revision) = choose_generation_request(
+                &mut state,
+                prebuilt_step_context,
+                &recorded_input,
+                &turn_execution,
+                &request_baselines,
+                authored_receipt_sealed,
+            );
+            let (
+                generation_request,
+                generation_budget_admission,
+                request_before_forced_terminal,
+                budget_forced_terminal,
+            ) = match admit_generation(
+                &mut state,
+                &sess,
+                &turn_context,
+                generation_request,
+                logical_generation_budget,
+            )
+            .await
             {
-                // New input/effects reopen ordinary work, rather than carrying a
-                // delivery-only fence into a different task state.
-                generation_request.terminal_completion_only = false;
-                generation_request.purpose = Some(TurnTimingGenerationPurpose::Repair);
-            }
-            if matches!(
-                pending_continuation_cause,
-                Some(ContinuationCause::Compaction)
-            ) {
-                generation_request = rebase_generation_request_after_compaction(
+                GenerationAdmission::Admitted {
                     generation_request,
-                    request_baselines.relevant_state_fingerprint(),
-                );
-            }
-            // Sealing a typed receipt revokes tool authority. Use the remaining
-            // generation to hand off the result, not to advertise another tool call.
-            if authored_receipt_sealed() && !generation_request.terminal_completion_only {
-                generation_request = generation_request.require_terminal_completion();
-            }
-            let generation_budget_admission =
-                logical_generation_budget.admit(generation_request.terminal_completion_only);
-            let mut request_before_forced_terminal = None;
-            let budget_forced_terminal = match generation_budget_admission {
-                LogicalGenerationAdmission::Regular => None,
-                LogicalGenerationAdmission::Terminal { forced } => {
-                    if forced {
-                        request_before_forced_terminal = Some(generation_request.clone());
-                    }
-                    generation_request = generation_request.require_terminal_completion();
-                    forced.then_some(if subagent_context_budget_reached {
-                        ForcedTerminalReason::SubagentContextBudget
-                    } else {
-                        ForcedTerminalReason::GenerationBudget
-                    })
-                }
-                LogicalGenerationAdmission::Exhausted => {
-                    defer_pending_input = true;
-                    report_logical_generation_budget_exhausted(
-                        sess.as_ref(),
-                        turn_context.as_ref(),
-                        &mut generation_budget_error_reported,
-                    )
-                    .await;
-                    break 'sampling_loop;
-                }
+                    generation_budget_admission,
+                    request_before_forced_terminal,
+                    budget_forced_terminal,
+                } => (
+                    generation_request,
+                    generation_budget_admission,
+                    request_before_forced_terminal,
+                    budget_forced_terminal,
+                ),
+                GenerationAdmission::Exhausted => break 'sampling_loop,
             };
-            // A replacement for a refused terminal generation keeps its directive;
-            // the boundary warning was already sent.
-            let replaces_refused_terminal = logical_generation_budget.take_terminal_refund();
-            if let Some(reason) = budget_forced_terminal
-                && !replaces_refused_terminal
-            {
-                record_forced_terminal_budget_boundary(
-                    sess.as_ref(),
-                    turn_context.as_ref(),
-                    reason,
-                )
-                .await;
-            }
 
+            // Only a Stop-hook repair sets this, and that restarts the loop.
+            let stop_hook_active = state.stop_hook_active;
             let allows_ordinary_final_reconciliation = || {
                 !generation_request.terminal_completion_only
                     && !stop_hook_active
@@ -708,178 +486,29 @@ pub(crate) fn run_turn<'a>(
                 turn_id: turn_context.sub_id.clone(),
                 ordinal: logical_generation_budget.take_generation_ordinal(),
             };
-            let prior_delivery = blocked_delivery.take().filter(|proof| {
-                proof.user_intent_epoch == step_context.user_intent_epoch
-                    && sess.input_queue.is_current_user_intent(proof.user_intent_epoch)
-            });
-            let open_plan_revision_at_dispatch = prior_delivery
-                .as_ref()
-                .and_then(|_| turn_execution.unresolved_plan())
-                .map(|plan| plan.revision.clone());
-            let sampling_request_result: CodexResult<_> = async {
-                // Resolve once so checkpoint references and this request use
-                // the same effective policy, including any explicit override.
-                let (base_instructions, embedded_policy_source) = request_policy(&turn_context).await;
-                let checkpoint_policy = match embedded_policy_source {
-                    Some(source) => source,
-                    None => &base_instructions.text,
-                };
-                if generation_id.ordinal == 0 {
-                    if let Some(policy) = embedded_policy_source {
-                        // The compiled reference table is immutable across all
-                        // turns. Authored overrides may change between turns.
-                        static EMBEDDED_POLICY_AUDIT: std::sync::Once = std::sync::Once::new();
-                        EMBEDDED_POLICY_AUDIT.call_once(|| {
-                            super::workflow_checkpoint::audit_effective_policy_preflight(policy);
-                        });
-                    } else {
-                        super::workflow_checkpoint::audit_effective_policy_preflight(
-                            checkpoint_policy,
-                        );
-                    }
-                }
-                // The partial/unavailable turn-diff warning tells the model not to claim
-                // unchanged files; deliver it once, at this request boundary, not only to the UI.
-                let (diff_warning, checkpoint_activity) = {
-                    let mut tracker = turn_diff_tracker.lock().await;
-                    (tracker.take_pending_model_warning(), tracker.workflow_checkpoint_activity())
-                };
-                if let Some(message) = diff_warning {
-                    let item = request_context::developer_message(message);
-                    sess.record_conversation_items(turn_context.as_ref(), std::slice::from_ref(&item))
-                        .await?;
-                }
-                if let Some(id) = super::workflow_checkpoint::maybe_record_workflow_checkpoint(
-                    sess.as_ref(),
-                    turn_context.as_ref(),
-                    checkpoint_policy,
-                    checkpoint_activity,
-                    embedded_policy_source.is_some(),
-                )
-                .await?
-                {
-                    // Exact retirement can retry the same unsampled history without
-                    // appending another reminder. Keep the original ID until sampled.
-                    unsampled_checkpoint = Some(id);
-                }
-
-                world_state = sess
-                    .record_step_world_state_if_changed(step_context.as_ref())
-                    .await?;
-
-                // Request preparation includes notices, routing, and the history snapshot. Pending-turn
-                // planning, hooks, input recording, and analytics above remain owned
-                // orchestration, but are not part of the model-request preparation lane.
-                // The guard is consumed at dispatch, so begin it again for every
-                // logical generation rather than measuring only the first request.
-                turn_context
-                    .turn_timing_state
-                    .begin_request_preparation(&mut preparation_timing_guard);
-
-                record_sampling_notices(
-                    sess.as_ref(),
-                    turn_context.as_ref(),
-                    step_context.plan_sampling_revision.as_ref(),
-                    step_context.mcp_tool_snapshot().await,
-                    budget_forced_terminal,
-                    *logical_generation_budget,
-                )
-                .await?;
-                sess.record_reasoning_effort_override(&turn_context).await?;
-                // Keep this future lazy: the finalized router must record its source
-                // notice before we snapshot and normalize history, so source changes
-                // cannot discard a prematurely prepared snapshot.
-                let sampling_request_input = Box::pin(async {
-                    // A yielded cell can finish an admitted launch between
-                    // requests. Register it before selecting ready receipts.
-                    if turn_execution.settle_late_commands() {
-                        turn_context.interventions.late_failure();
-                        turn_diff_tracker.lock().await.settle_edit_audit(true);
-                    }
-                    let process_ids = turn_execution.pending_command_process_ids();
-                    if !process_ids.is_empty() {
-                        let receipts = collect_ready_commands_before_history(
-                            &sess,
-                            &turn_context,
-                            process_ids,
-                        ).await?;
-                        if turn_execution.settle_pre_capture_commands(&receipts) {
-                            turn_context.interventions.late_failure();
-                            turn_diff_tracker.lock().await.settle_edit_audit(true);
-                        }
-                    }
-                    // Sweep only after ordered receipt custody and late collection.
-                    // This also covers a yielded cell without a subsequent tool relay.
-                    let notices = crate::tools::source_changes::reconcile(&sess, &step_context).await;
-                    if !notices.is_empty() {
-                        sess.record_conversation_items(&turn_context, &notices).await?;
-                    }
-                    // A new user message is answered before anything is repeated.
-                    if generation_id.ordinal != 0 && !generation_request.terminal_completion_only {
-                        crate::tools::reruns::repeat_changed(
-                            &sess, &turn_context, &cancellation_token,
-                        ).await?;
-                    }
-                    request_context::record_sampling_interventions(
-                        &sess,
-                        &turn_context,
-                        recorded_input.accepted_context_input,
-                        generation_request.terminal_completion_only,
-                        &turn_execution,
-                    ).await?;
-                    let history_snapshot_guard = turn_context
-                        .turn_timing_state
-                        .begin_local_phase(TurnLocalPhase::HistorySnapshot);
-                    let history = sess.clone_history().await;
-                    drop(history_snapshot_guard);
-                    let normalization_guard = turn_context
-                        .turn_timing_state
-                        .begin_local_phase(TurnLocalPhase::Normalization);
-                    let prepared = prepare_sampling_prompt_for_client(history, turn_context.as_ref());
-                    drop(normalization_guard);
-                    Ok::<_, CodexErr>(prepared)
-                })
-                .instrument(trace_span!("run_turn.prepare_sampling_request_input"))
-                // A blocked history snapshot must not delay interruption until
-                // the task owner's forced-abort timeout.
-                .or_cancel(&cancellation_token)
-                .map(|result| result.unwrap_or(Err(CodexErr::TurnAborted)));
-
-                let responses_metadata = turn_context.turn_metadata_state.to_responses_metadata(
-                    sess.installation_id.clone(),
-                    window_id,
-                    CodexResponsesRequestKind::Turn,
-                );
-                let pending_waiver = std::mem::take(&mut pending_soft_limit_waiver);
-                soft_compaction_deferred |= pending_waiver;
-                Box::pin(run_sampling_request(
-                    Arc::clone(&sess),
-                    Arc::clone(&step_context),
-                    Arc::clone(&turn_extension_data),
-                    Arc::clone(&turn_diff_tracker),
-                    &mut client_session,
-                    &responses_metadata,
-                    &mut world_state,
-                    sampling_request_input,
-                    &mut first_router,
-                    &base_instructions,
-                    &mut preparation_timing_guard,
-                    generation_request.clone(),
-                    pending_waiver || one_request_soft_limit_waiver.as_ref().is_some_and(|(epoch, fingerprint)|
-                        *epoch == step_context.user_intent_epoch
-                            && *fingerprint == request_baselines.relevant_state_fingerprint()),
-                    generation_id.clone(),
-                    request_signals.clone(),
-                    &mut pending_continuation_cause,
-                    &mut stream_interruption_recovery,
-                    cancellation_token.child_token(),
-                ))
-                .instrument(trace_span!("run_sampling_request",
-                    turn_id = %step_context.turn.sub_id,
-                    model = %step_context.turn.model_info.slug,
-                    cwd = %step_context.turn.cwd().display()))
-                .await
-            }
+            let (prior_delivery, open_plan_revision_at_dispatch) =
+                take_held_delivery(&mut state, &sess, &step_context, &turn_execution);
+            let sampling_request_result: CodexResult<_> = Box::pin(dispatch_logical_request(
+                &mut state,
+                &sess,
+                &turn_context,
+                &turn_extension_data,
+                &step_context,
+                &recorded_input,
+                generation_id,
+                &generation_request,
+                budget_forced_terminal,
+                logical_generation_budget,
+                window_id,
+                &mut turn_execution,
+                &turn_diff_tracker,
+                &request_baselines,
+                &request_signals,
+                &mut client_session,
+                &mut world_state,
+                &mut preparation_timing_guard,
+                &cancellation_token,
+            ))
             .await;
             // Dispatch normally consumes this guard. A request that fails before
             // dispatch must close it here so error lifecycle and cancellation work
@@ -893,9 +522,9 @@ pub(crate) fn run_turn<'a>(
             match sampling_request_result {
                 Ok((sampling_request_output, _)) => {
                     crate::compact::ahead::confirm(&sess);
-                    one_request_soft_limit_waiver = None;
-                    unsampled_overflow_relief = None;
-                    unsampled_checkpoint = None;
+                    state.one_request_soft_limit_waiver = None;
+                    state.unsampled_overflow_relief = None;
+                    state.unsampled_checkpoint = None;
                     let SamplingRequestResult {
                         needs_follow_up: model_needs_follow_up,
                         generation_cache_warm,
@@ -908,108 +537,50 @@ pub(crate) fn run_turn<'a>(
                         required_tool_terminal,
                         background_completions,
                     } = sampling_request_output;
-                    // A worker's completed receipt closes its coverage row here,
-                    // before this boundary reads the plan debt.
-                    sess.settle_completed_delegations().await;
-                    // An authored answer does not settle host-anchored input.
-                    let plan = sess.services.plan_store.execution_snapshot().await;
-                    if !authored_receipt_sealed()
-                        && plan.as_ref().is_some_and(|plan| !plan.validation_receipts.is_empty())
-                    {
-                        let completion_possible = required_tool_terminal.is_some()
-                            || generation_request.terminal_completion_only
-                            || !model_needs_follow_up
-                            || !logical_generation_budget.has_regular_generation_capacity()
-                            || prior_delivery.is_some()
-                            || request_signals.has_native_completion_candidate();
-                        turn_execution.refresh_plan_for_settlement(
-                            &sess, &turn_context, plan, completion_possible,
-                        ).or_cancel(&cancellation_token).await.map_err(|_| CodexErr::TurnAborted)?;
-                    } else {
-                        turn_execution.refresh_plan(plan);
-                    }
-                    let fresh_failure = turn_execution.settle(&request_signals, &background_completions);
-                    turn_context.interventions.generation_completed(
-                        std::time::Instant::now(),
-                        assistant_output.as_ref().is_some_and(|output| !output.text.trim().is_empty()),
-                        fresh_failure,
-                    );
-                    let rework_only = if fresh_failure || request_baselines.has_patch_effect(&settled_state) {
-                        turn_diff_tracker.lock().await.settle_edit_audit(fresh_failure)
-                    } else {
-                        false
-                    };
-                    let (progress_kinds, progressed) = turn_execution.observe_progress(
+                    let (progress_kinds, progressed) = Box::pin(settle_request_evidence(
+                        &sess,
+                        &turn_context,
+                        &mut turn_execution,
+                        &turn_diff_tracker,
                         &request_baselines,
                         &request_signals,
                         &settled_state,
-                        rework_only,
-                    );
-                    if let Some((guard, changed)) = turn_execution.take_guard_notice_outcome() {
-                        turn_context
-                            .turn_timing_state
-                            .record_steering_outcome(guard.steering_kind(), changed);
-                    }
-                    // All owner outcomes have drained. Settle them even when a
-                    // required sibling stops this generation; Drop can retain
-                    // only settled failures and live validation questions.
-                    if let Some(mut required_tool_terminal) = required_tool_terminal {
-                        let blocked = required_tool_terminal.cause == RequiredToolTerminalCause::Blocked;
-                        if blocked
-                            && allows_ordinary_final_reconciliation()
-                            && turn_context.post_tool_stop_reason.get().is_none()
-                            && turn_execution.unresolved_plan().is_some()
-                            && logical_generation_budget.has_regular_generation_capacity()
-                        {
-                            match plan_blocker::handoff(
-                                &sess, &turn_context, step_context.user_intent_epoch,
-                                None, &cancellation_token,
-                            ).await? {
-                                plan_blocker::Handoff::Resume => {
-                                    output_state.discard_held_answer(&turn_context, &mut last_agent_message);
-                                    pending_generation_request = None;
-                                    pending_continuation_cause = Some(ContinuationCause::PendingInput);
-                                    continue 'sampling_loop;
-                                }
-                                plan_blocker::Handoff::Stop(detail) => {
-                                    required_tool_terminal.message.push('\n');
-                                    required_tool_terminal.message.push_str(&detail);
-                                    sess.send_event(&turn_context, EventMsg::Warning(WarningEvent {
-                                        message: required_tool_terminal.message.clone(),
-                                    })).await;
-                                }
-                            }
-                        }
-                        let obligation_assessment = (gate_plan_final
-                            && turn_execution.unresolved_plan().is_some())
-                            .then(|| turn_execution.obligation_stop_assessment(
-                                settled_state.mutation_revision, &required_tool_terminal,
-                            ));
-                        if !blocked {
-                            let error = CodexErrorInfo::Other;
-                            sess.emit_turn_error_lifecycle(turn_context.as_ref(), error.clone()).await;
-                            sess.send_event(&turn_context, EventMsg::Error(ErrorEvent {
-                                message: required_tool_terminal.message.clone(),
-                                codex_error_info: Some(error),
-                            })).await;
-                        }
-                        return Ok(TurnTaskResult {
-                            stop_cause: None,
-                            last_agent_message: if obligation_assessment.is_some() { None } else { last_agent_message },
-                            accepted_final_message: None,
-                            surfaced_result: if obligation_assessment.is_some() { None } else { surfaced_result },
-                            reconciled_final_epoch: None,
-                            completion_assessment: obligation_assessment,
-                            required_tool_terminal: Some(required_tool_terminal),
-                            defer_pending_input: false,
-                        });
+                        &background_completions,
+                        &required_tool_terminal,
+                        &generation_request,
+                        model_needs_follow_up,
+                        logical_generation_budget,
+                        &prior_delivery,
+                        &assistant_output,
+                        authored_receipt_sealed,
+                        &cancellation_token,
+                    ))
+                    .await?;
+                    match Box::pin(stop_on_required_tool(
+                        &mut state,
+                        &sess,
+                        &turn_context,
+                        &step_context,
+                        required_tool_terminal,
+                        allows_ordinary_final_reconciliation,
+                        gate_plan_final,
+                        &turn_execution,
+                        logical_generation_budget,
+                        &settled_state,
+                        &cancellation_token,
+                    ))
+                    .await?
+                    {
+                        BlockedPlanStop::Resume => continue 'sampling_loop,
+                        BlockedPlanStop::Finish(result) => return Ok(result),
+                        BlockedPlanStop::Continue => {}
                     }
                     if let Some(stop_reason) = turn_context.post_tool_stop_reason.get() {
                         // Tool outcomes are already drained and retained. A workflow
                         // stop must not invite another generation or completion repair.
-                        last_agent_message =
-                            sampling_request_last_agent_message.or(last_agent_message);
-                        defer_pending_input = true;
+                        state.last_agent_message =
+                            sampling_request_last_agent_message.or(state.last_agent_message);
+                        state.defer_pending_input = true;
                         emit_hook_stop_reason(
                             &sess,
                             &turn_context,
@@ -1019,213 +590,93 @@ pub(crate) fn run_turn<'a>(
                         .await;
                         break 'sampling_loop;
                     }
-                    let terminal_feedback = sess
-                        .settle_extension_terminal_intents(&turn_extension_data)
-                        .or_cancel(&cancellation_token)
-                        .await
-                        .map_err(|_| CodexErr::TurnAborted)??;
-                    let has_terminal_feedback = !terminal_feedback.is_empty();
-                    for text in terminal_feedback {
-                        record_developer_steering(&sess, &turn_context, "terminal_feedback", text).await?;
-                    }
-                    let output_revision = turn_execution
-                        .baselines_with_tool_exposure_revision(
-                            settled_state.mutation_revision,
-                            settled_state.tool_exposure_revision,
-                        )
-                        .relevant_state_fingerprint();
-                    let sampled_assistant_output = assistant_output.is_some();
-                    output_state.observe(
+                    let SampledOutput {
+                        has_terminal_feedback,
+                        sampled_assistant_output,
+                        has_pending_input,
+                        token_status,
+                    } = Box::pin(observe_sampled_output(
+                        &mut state,
+                        &sess,
+                        &turn_context,
+                        &turn_extension_data,
+                        &turn_execution,
+                        &request_signals,
+                        &settled_state,
                         assistant_output,
                         final_message_candidate,
-                        output_revision,
-                        !tool_result_continuation,
-                        no_prose_authorized(&turn_context),
-                    );
-                    if let Some(evidence) = request_signals.completion_evidence_key() {
-                        completion_evidence = Some(evidence);
-                    }
-                    // Overlap the usual continuation estimate with the input
-                    // check. Finals need no history snapshot unless a pending
-                    // input reopens work or tracing requests the measurement.
-                    let context_status = || super::context_window::context_window_token_status(
-                        sess.as_ref(),
-                        turn_context.as_ref(),
-                    );
-                    let (has_pending_input, mut token_status) = collect_post_sampling_state(
-                        sess.input_queue.has_pending_input(&sess.active_turn),
-                        async {
-                            if model_needs_follow_up && !generation_request.terminal_completion_only {
-                                Some(context_status().await)
-                            } else {
-                                None
-                            }
-                        },
-                    )
-                    .instrument(trace_span!("run_turn.collect_post_sampling_state"))
-                    .await;
-                    // Consume a report at its own settlement, not after a later
-                    // generation or newly admitted input changes the turn.
-                    let blocked = turn_execution.take_blocked_prerequisite(
+                        tool_result_continuation,
+                        model_needs_follow_up,
+                        &generation_request,
+                        &cancellation_token,
+                    ))
+                    .await?;
+                    match Box::pin(stop_on_missing_prerequisite(
+                        &mut state,
+                        &sess,
+                        &turn_context,
                         &step_context,
-                        sess.input_queue.incorporated_user_intent_epoch(),
-                    ).or_cancel(&cancellation_token).await.map_err(|_| CodexErr::TurnAborted)?;
-                    if !has_pending_input
-                        && allows_ordinary_final_reconciliation()
-                        && let Some(blocked) = blocked
+                        has_pending_input,
+                        allows_ordinary_final_reconciliation,
+                        &turn_execution,
+                        logical_generation_budget,
+                        &settled_state,
+                        &cancellation_token,
+                    ))
+                    .await?
                     {
-                        if cancellation_token.is_cancelled() {
-                            return Err(CodexErr::TurnAborted);
-                        }
-                        let mut terminal = blocked.terminal();
-                        if logical_generation_budget.has_regular_generation_capacity() {
-                            match plan_blocker::handoff(
-                                &sess, &turn_context, step_context.user_intent_epoch,
-                                Some((blocked.plan_call_id(), blocked.question())), &cancellation_token,
-                            ).await? {
-                                plan_blocker::Handoff::Resume => {
-                                    output_state.discard_held_answer(&turn_context, &mut last_agent_message);
-                                    pending_generation_request = None;
-                                    pending_continuation_cause = Some(ContinuationCause::PendingInput);
-                                    continue 'sampling_loop;
-                                }
-                                plan_blocker::Handoff::Stop(detail) => terminal.message = detail,
-                            }
-                        }
-                        sess.send_event(&turn_context, EventMsg::Warning(WarningEvent {
-                            message: terminal.message.clone(),
-                        })).await;
-                        let mut assessment = turn_execution.obligation_stop_assessment(
-                            settled_state.mutation_revision,
-                            &terminal,
-                        );
-                        if let Some(disposition) = assessment.task_disposition.as_mut() {
-                            crate::task_disposition::TaskSettlement::MissingPrerequisite.apply(disposition);
-                            disposition.evidence_refs.push(blocked.read_evidence_ref());
-                        }
-                        return Ok(TurnTaskResult {
-                            stop_cause: None,
-                            last_agent_message: None,
-                            accepted_final_message: None,
-                            surfaced_result: None,
-                            reconciled_final_epoch: None,
-                            completion_assessment: Some(assessment),
-                            required_tool_terminal: Some(terminal),
-                            defer_pending_input: false,
-                        });
+                        BlockedPlanStop::Resume => continue 'sampling_loop,
+                        BlockedPlanStop::Finish(result) => return Ok(result),
+                        BlockedPlanStop::Continue => {}
                     }
-                    // Explicit owner completion and the emergency generation budget
-                    // may request one final tool-free response. Repeated actions and
-                    // passing validation do not establish completion of the task.
-                    let mut needs_follow_up = generation_needs_follow_up(
+                    let needs_follow_up = decide_follow_up(
+                        &mut state,
+                        &sess,
+                        &turn_context,
                         &generation_request,
                         model_needs_follow_up,
                         has_pending_input,
-                    );
-                    if let Some(reason) = budget_forced_terminal {
-                        // The budget grants one final tool-free synthesis request.
-                        // Queued input remains in the mailbox for the next turn;
-                        // it must not reopen this exhausted sampling loop.
-                        defer_pending_input = true;
-                        needs_follow_up = false;
-                        // A spawned agent's context budget ends with its report as
-                        // the result; a turn error would replace it for the parent.
-                        if reason == ForcedTerminalReason::GenerationBudget {
-                            report_logical_generation_budget_exhausted(
-                                sess.as_ref(),
-                                turn_context.as_ref(),
-                                &mut generation_budget_error_reported,
-                            )
-                            .await;
-                        }
-                    }
-                    let unsteered_request = budget_forced_terminal.is_none()
-                        && !has_pending_input
-                        && sess.input_queue.is_current_user_intent(step_context.user_intent_epoch)
-                        && !has_terminal_feedback
-                        && !server_end_turn_false
-                        && !turn_execution.has_pending_validation_for_stop();
-                    // Only the request that sealed this attempt may offer its handoff.
-                    // A refused offer leaves the ordinary tool-free generation intact.
-                    if !ordinary_root
-                        && gate_plan_final
-                        && !generation_request.terminal_completion_only
-                        && !stop_hook_active
-                        && unsteered_request
-                        && needs_follow_up
-                        && tool_result_continuation
-                        && !sampled_assistant_output
-                        && let Some(sealed) = turn_context.extension_data
-                            .get::<crate::agent::task_coordinator::AuthoredReceiptSealed>()
-                        && Arc::ptr_eq(&request_hooks, &sess.hooks())
-                    {
-                        request_signals.offer_direct_receipt_handoff(&sealed, &request_hooks);
-                    }
-                    let delivery_scope = if ordinary_root {
-                        request_signals.settle_delivery_scope(&sess, &turn_context, &turn_diff_tracker).await
-                    } else {
-                        None
-                    };
-                    let draft_reconciliation_eligible = ordinary_root
-                        && allows_ordinary_final_reconciliation()
-                        && unsteered_request;
-                    let settled_draft_scope = || {
-                        let mut scope = turn_execution.baselines_with_tool_exposure_revision(
-                            settled_state.mutation_revision,
-                            settled_state.tool_exposure_revision,
-                        );
-                        scope.set_attributed_mutation_revision(settled_state.attributed_mutation_revision);
-                        scope.set_command_mutation_intent_revision(settled_state.command_mutation_intent_revision);
-                        scope
-                    };
-                    let carried_delivery = if draft_reconciliation_eligible
-                        && needs_follow_up
-                        && tool_result_continuation
-                        && !sampled_assistant_output
-                        && !matches!(pending_continuation_cause, Some(ContinuationCause::Compaction))
-                        && let Some(proof) = prior_delivery.as_ref()
-                        && open_plan_revision_at_dispatch.as_ref() == Some(&proof.plan_revision)
-                        && let Some(plan) = turn_execution.plan_snapshot()
-                        && plan.obligations.unresolved.is_empty()
-                        && plan.obligations.superseded == proof.superseded
-                        && proof.scope.same_draft_scope(&request_baselines)
-                        && proof.scope.same_draft_scope(&settled_draft_scope())
-                        && request_signals.reconciled_only_plan_status(&plan.revision)
-                        && proof.review.is_current(&sess, &turn_context, &turn_diff_tracker).await
-                    {
-                        Some(SamplingConvergenceDecision {
-                            continuation: ContinuationDisposition::SurfaceExistingResult,
-                            authoritative_wait: Some(AuthoritativeWaitResolution::Terminal(
-                                proof.result.clone(),
-                            )),
-                            ..Default::default()
-                        })
-                    } else {
-                        None
-                    };
-                    let next_delivery_proof = (draft_reconciliation_eligible
-                        && needs_follow_up
-                        && tool_result_continuation
-                        && !sampled_assistant_output)
-                        .then(|| {
-                            let plan = turn_execution.unresolved_plan()?;
-                            Some(BlockedNativeDelivery {
-                                result: request_signals.explicit_completion()?,
-                                review: delivery_scope.clone()?,
-                                user_intent_epoch: step_context.user_intent_epoch,
-                                scope: settled_draft_scope(),
-                                plan_revision: plan.revision.clone(),
-                                superseded: plan.obligations.superseded,
-                            })
-                        })
-                        .flatten();
-                    let SettledContinuation {
-                        mut needs_follow_up,
+                        budget_forced_terminal,
+                    )
+                    .await;
+                    let ReconciledDelivery {
+                        delivery_scope,
+                        carried_delivery,
+                        next_delivery_proof,
+                    } = Box::pin(reconcile_held_delivery(
+                        &state,
+                        &sess,
+                        &turn_context,
+                        &step_context,
+                        &prior_delivery,
+                        &open_plan_revision_at_dispatch,
+                        &turn_execution,
+                        &turn_diff_tracker,
+                        &request_baselines,
+                        &request_signals,
+                        &settled_state,
+                        &request_hooks,
+                        &generation_request,
+                        allows_ordinary_final_reconciliation,
+                        budget_forced_terminal,
+                        ordinary_root,
+                        gate_plan_final,
+                        has_pending_input,
+                        has_terminal_feedback,
+                        server_end_turn_false,
+                        needs_follow_up,
+                        tool_result_continuation,
+                        sampled_assistant_output,
+                    ))
+                    .await;
+                    let SettledFollowUp {
+                        needs_follow_up,
                         used_carried_delivery,
                         mut convergence_decision,
                         authoritative_wait_terminal_surface,
-                        mut next_generation_request,
-                    } = settle_continuation(
+                    } = settle_follow_up(
+                        &mut state,
+                        &sess,
                         &turn_context,
                         &mut turn_execution,
                         &request_baselines,
@@ -1234,601 +685,156 @@ pub(crate) fn run_turn<'a>(
                         carried_delivery,
                         needs_follow_up,
                         has_pending_input,
-                    );
-                    if needs_follow_up
-                        && generation_budget_blocks_follow_up(
-                            *logical_generation_budget,
-                            next_generation_request.as_ref(),
-                        )
+                        logical_generation_budget,
+                        &progress_kinds,
+                        progressed,
+                    )
+                    .await;
+                    let (token_status, next_request_is_tool_free, final_answer_next) =
+                        match Box::pin(relieve_before_continuation(
+                        &mut state,
+                        &sess,
+                        &turn_context,
+                        &step_context,
+                        &world_state,
+                        &mut client_session,
+                        &mut turn_execution,
+                        &turn_diff_tracker,
+                        logical_generation_budget,
+                        &provider_read_offers,
+                        &request_signals,
+                        authored_receipt_sealed,
+                        &compaction,
+                        &mut ahead,
+                        &next_delivery_proof,
+                        &mut convergence_decision,
+                        token_status,
+                        sampling_request_last_agent_message,
+                        generation_cache_warm,
+                        model_needs_follow_up,
+                        needs_follow_up,
+                        has_pending_input,
+                        &cancellation_token,
+                    ))
+                    .await?
                     {
-                        defer_pending_input = true;
-                        report_logical_generation_budget_exhausted(
-                            sess.as_ref(),
-                            turn_context.as_ref(),
-                            &mut generation_budget_error_reported,
-                        )
-                        .await;
-                        needs_follow_up = false;
-                        next_generation_request = None;
-                    }
-                    turn_context.turn_timing_state.record_generation_outcome(
-                        progress_kinds.clone(),
-                        request_signals.structured_action_fingerprint(),
-                        request_signals.has_no_structured_actions(),
-                        !progressed,
-                    );
-                    pending_generation_request = next_generation_request;
-                    if request_signals.is_wait_only() {
-                        turn_context.turn_timing_state.record_wait_only_generation();
-                    }
-                    // Retire consumed, exactly recoverable evidence above the
-                    // steady-state ceiling once re-sending it has cost more than
-                    // the cache miss retiring it causes, rather than only at the
-                    // compaction limit. A tool-free terminal continuation has no
-                    // further tool loop to amortize a proactive prefix rewrite.
-                    // Mandatory pressure relief and prepared-prompt admission
-                    // below still apply, including to the terminal request.
-                    // Admission also fences tools after a typed receipt is sealed
-                    // or when the regular-generation budget is exhausted. These
-                    // continuations need not already carry the terminal flag.
-                    let next_request_is_tool_free = pending_generation_request
-                        .as_ref()
-                        .is_some_and(|request| request.terminal_completion_only)
-                        || authored_receipt_sealed()
-                        || (!has_pending_input
-                            && !logical_generation_budget.has_regular_generation_capacity());
-                    if token_status.is_none() && (needs_follow_up || tracing::enabled!(tracing::Level::TRACE)) {
-                        token_status = Some(context_status().await);
-                    }
-                    let cache_warm = if needs_follow_up {
-                        client_session.cache_warmth()
-                    } else {
-                        None
+                        PostSamplingRelief::Proceed {
+                            token_status,
+                            next_request_is_tool_free,
+                            final_answer_next,
+                        } => (token_status, next_request_is_tool_free, final_answer_next),
+                        PostSamplingRelief::NextRequest => continue 'sampling_loop,
+                        PostSamplingRelief::EndTurn => break 'sampling_loop,
                     };
-                    if needs_follow_up
-                        && !next_request_is_tool_free
-                        && token_status.as_ref().is_some_and(|status| !status.token_limit_reached)
-                        && retire_consumed_tool_outputs_before_limit(
-                            sess.as_ref(),
-                            turn_context.as_ref(),
-                            client_session.effective_history().map(Arc::as_ref),
-                            cache_warm == Some(false),
-                            request_signals.cell_output_starved(),
-                            &cancellation_token,
-                        )
-                        .await
-                    {
-                        // Later decisions in this iteration compare against the
-                        // limit, so they must see the post-retirement usage.
-                        token_status = Some(context_status().await);
-                    }
-                    // Canonical history includes settled native bytes, not necessarily
-                    // the next provider view. Let prepared-prompt admission own the
-                    // compaction decision for this continuation; it sees all siblings,
-                    // notices, and fallback representations before dispatch.
-                    let pressure = token_status.as_ref().is_some_and(|status| status.token_limit_reached);
-                    let check_prepared_delivery = pressure
-                        && needs_follow_up
-                        && !has_pending_input
-                        && provider_read_offers.has_entries()
-                        && provider_read_offers.applies_to(sess.clone_history().await.raw_items());
-                    let token_limit_reached = pressure && !check_prepared_delivery;
-
-                    if let Some(token_status) = token_status.as_ref() {
-                        trace!(
-                            turn_id = %turn_context.sub_id,
-                            total_usage_tokens = token_status.active_context_tokens,
-                            auto_compact_scope_tokens = token_status.auto_compact_scope_tokens,
-                            auto_compact_scope_limit = ?token_status.auto_compact_scope_limit,
-                            auto_compact_limit_scope = ?turn_context.config.model_auto_compact_token_limit_scope,
-                            auto_compact_window_prefill_tokens = ?token_status.auto_compact_window_prefill_tokens,
-                            full_context_window_limit = ?token_status.full_context_window_limit,
-                            full_context_window_limit_reached = token_status.full_context_window_limit_reached,
-                            token_limit_reached,
-                            check_prepared_delivery,
-                            model_needs_follow_up,
-                            has_pending_input,
-                            needs_follow_up,
-                            "post sampling token usage"
-                        );
-                    }
-                    if tracing::event_enabled!(
-                        target: POST_SAMPLING_TOKEN_ESTIMATE_TARGET,
-                        tracing::Level::TRACE,
-                        turn_id,
-                        estimated_token_count,
-                        message
-                    ) {
-                        let estimated_token_count =
-                            sess.get_estimated_token_count(turn_context.as_ref()).await;
-                        trace!(
-                            target: POST_SAMPLING_TOKEN_ESTIMATE_TARGET,
-                            turn_id = %turn_context.sub_id,
-                            estimated_token_count = ?estimated_token_count,
-                            "post sampling token estimate"
-                        );
-                    }
-
-                    // The next request probably writes the final answer, which
-                    // should still see all that the window holds.
-                    let final_answer_next = !has_pending_input
-                        && (turn_execution.plan_completed()
-                            || pending_generation_request
-                                .as_ref()
-                                .is_some_and(|request| request.terminal_completion_only)
-                            // Admission will force the next request to report the
-                            // budget boundary, even without a completed checklist.
-                            || !logical_generation_budget.has_regular_generation_capacity());
-                    let defer_compaction = needs_follow_up
-                        && !has_pending_input
-                        && token_limit_reached
-                        && !soft_compaction_deferred
-                        && token_status.as_ref().is_some_and(|token_status| can_defer_compaction_once(
-                            final_answer_next
-                                // Recheck after tool waits. Unknown and replay retain
-                                // the receipt heuristic, never waive physical pressure.
-                                || (cache_warm.unwrap_or(generation_cache_warm)
-                                    && !token_status.full_context_window_limit_reached),
-                            token_status.active_context_tokens,
-                            turn_context.model_context_window(),
-                        ));
-                    soft_compaction_deferred |= defer_compaction;
-                    if defer_compaction && !has_pending_input {
-                        let tracker = turn_diff_tracker.lock().await;
-                        one_request_soft_limit_waiver = Some((
-                            sess.input_queue.incorporated_user_intent_epoch(),
-                            turn_execution.baselines_with_tool_exposure_revision(
-                                tracker.current_mutation_revision(),
-                                turn_context.deferred_tool_activation_revision(),
-                            ).relevant_state_fingerprint(),
-                        ));
-                    }
-                    // Automatic compaction verifies that the replacement fits before continuing.
-                    // A checkpoint that was prepared beside the turn goes in at the first
-                    // boundary after it arrived, before the limit is reached.
-                    let compact_now = !defer_compaction && needs_follow_up && token_limit_reached;
-                    if compaction.as_ref().is_some_and(|queue| queue.pending()) {
-                        ahead.abandon();
-                    }
-                    // It never costs a held answer its delivery, or the final answer its
-                    // context: a later boundary does as well.
-                    let early = if needs_follow_up
-                        && (compact_now || (next_delivery_proof.is_none() && !final_answer_next))
-                    {
-                        EarlyCheckpoint::of(&mut ahead, &sess, &turn_context, compact_now).await
-                    } else {
-                        EarlyCheckpoint::None
-                    };
-                    if compact_now || early.is_ready() {
-                        record_convergence_decision(
-                            sess.as_ref(),
-                            turn_context.as_ref(),
-                            &mut turn_execution,
-                            convergence_decision.take().as_mut(),
-                        )
-                        .await?;
-                        let relief = match run_auto_compact(
-                            &sess,
-                            Arc::clone(&step_context),
-                            &mut client_session,
-                            Some(Arc::clone(&world_state)),
-                            CompactionReason::ContextLimit,
-                            CompactionPhase::MidTurn,
-                            !subagent_context_budget_reached,
-                            ConsumedOutputRetirement::Eligible {
-                                projected_pressure: None,
-                            },
-                            early,
-                            &cancellation_token,
-                        )
-                        .await
-                        {
-                            Ok(ContextPressureRelief::BudgetExhausted) => {
-                                defer_pending_input = true;
-                                last_agent_message = Some(
-                                    generation_budget::HANDOFF_DID_NOT_FIT.to_string(),
-                                );
-                                break;
-                            }
-                            Ok(relief) => relief,
-                            Err(err) => {
-                                if matches!(err, CodexErr::TurnAborted) {
-                                    return Err(err);
-                                }
-                                // `run_auto_compact` reports no failure itself; this
-                                // boundary owns the turn's single terminal error.
-                                sess.report_turn_codex_error(&turn_context, &err).await;
-                                last_agent_message =
-                                    sampling_request_last_agent_message.or(last_agent_message);
-                                defer_pending_input |= has_pending_input;
-                                break 'sampling_loop;
-                            }
-                        };
-                        // Only a summary invalidates a held delivery. Routine
-                        // exact retirement falls through to ordinary handoff,
-                        // with all plan, scope and epoch checks still required.
-                        if relief.counts_as_context_pressure_event() {
-                            pending_continuation_cause = Some(ContinuationCause::Compaction);
-                            subagent_context_budget_reached |= observe_context_pressure_event(
-                                &turn_context,
-                                logical_generation_budget,
-                            );
-                            continue;
-                        }
-                        if relief == ContextPressureRelief::RoutineRetirement {
-                            // Measured before the rewrite, so no longer the window's size.
-                            token_status = None;
-                        }
-                    }
 
                     if !needs_follow_up {
-                        // Terminal budgets, user Stop, and sealed receipts keep their authority.
-                        let ordinary_final_reconciliation = allows_ordinary_final_reconciliation();
-                        let recover_pending_validation = ordinary_root
-                            && ordinary_final_reconciliation
-                            && !validation_stop_recovery_attempted
-                            && turn_execution.has_pending_validation_for_stop()
-                            && turn_context.extension_data
-                                .get::<crate::stream_events_utils::DeferredFinalOutput>()
-                                .is_some()
-                            && !generation_budget_error_reported
-                            && logical_generation_budget.can_admit(/*terminal_requested*/ false);
-                        // One bounded opportunity to collect an already launched validation
-                        // through its owner. Capture loss and terminal failures do not earn a
-                        // new check, and the hook has not run yet. A pending check
-                        // tracked by this completion owner does not become optional at
-                        // the generation limit.
-                        if recover_pending_validation {
-                            validation_stop_recovery_attempted = true;
-                            record_developer_steering(
-                                &sess,
-                                &turn_context,
-                                "final_answer_deferred",
-                                concat!(
-                                    "Final answer deferred: a validation check already launched in this turn has no terminal result. ",
-                                    "Collect the exact existing operation through its owner using the retained launch receipt. ",
-                                    "Do not launch or replay the check. ",
-                                    "If the owner cannot deliver a terminal result, report the pending validation honestly.",
-                                ).to_string(),
-                            ).await?;
-                            output_state.discard_held_answer(&turn_context, &mut last_agent_message);
-                            pending_generation_request = Some(GenerationRequestDisposition::repair(
-                                &turn_execution,
-                                settled_state.mutation_revision,
-                                settled_state.tool_exposure_revision,
-                            ));
-                            pending_continuation_cause = Some(ContinuationCause::StopHook);
-                            continue 'sampling_loop;
+                        match Box::pin(recover_pending_validation(
+                            &mut state,
+                            &sess,
+                            &turn_context,
+                            ordinary_root,
+                            allows_ordinary_final_reconciliation,
+                            &turn_execution,
+                            logical_generation_budget,
+                            &settled_state,
+                        ))
+                        .await?
+                        {
+                            AnswerRepair::Repair => continue 'sampling_loop,
+                            AnswerRepair::Proceed => {}
                         }
                         // A delivery candidate has no publication authority until this
                         // completion attempt survives hooks and pending-input admission.
                         let candidate = authoritative_wait_terminal_surface;
-                        // The structured-output owner gates every final before
-                        // effectful completion hooks. Repair only the answer;
-                        // never replay tools or silently coerce a candidate.
-                        if let Some(schema) = turn_context.final_output_json_schema.as_ref() {
-                            let answer = candidate.as_ref()
-                                .and_then(|result| result.canonical_message.clone())
-                                .or_else(|| output_state.answer_text());
-                            if let Err(validation) = schema.validate_text(answer.as_deref()) {
-                                output_state.invalidate_for_repair();
-                                if logical_generation_budget.can_admit(true)
-                                    && turn_context.claim_final_response_repair()
-                                {
-                                    record_developer_steering(
-                                        &sess,
-                                        &turn_context,
-                                        "schema_repair",
-                                        format!(
-                                            concat!(
-                                                "Final response validation failed: {}\n",
-                                                "Repair the final JSON to satisfy the explicitly requested output schema. ",
-                                                "Preserve its types and constraints; do not coerce values or replay tools. ",
-                                                "Return only the corrected final JSON. ",
-                                                "This is the single tool-free final-schema repair attempt; another failure ends this turn with a recoverable validation error.",
-                                            ),
-                                            validation,
-                                        ),
-                                    ).await?;
-                                    pending_generation_request = Some(GenerationRequestDisposition::repair(
-                                        &turn_execution,
-                                        settled_state.mutation_revision,
-                                        settled_state.tool_exposure_revision,
-                                    ).require_terminal_completion());
-                                    pending_continuation_cause = Some(ContinuationCause::StopHook);
-                                    continue 'sampling_loop;
-                                }
-                                return Err(turn_context.final_response_validation_error(validation));
-                            }
-                        }
-                        // Repair delivery before running potentially effectful completion
-                        // hooks. Missing prose must not trigger an effectful hook.
-                        if candidate.is_none()
-                            && !output_state.has_answer()
-                            && !generation_budget_error_reported
-                        {
-                            if !output_state.missing_answer_repair_attempted
-                                && admit_regular_follow_up(
-                                    sess.as_ref(),
-                                    turn_context.as_ref(),
-                                    logical_generation_budget,
-                                    &mut generation_budget_error_reported,
-                                )
-                                .await
-                            {
-                                output_state.missing_answer_repair_attempted = true;
-                                let repair_revision = turn_diff_tracker.lock().await.current_mutation_revision();
-                                // Missing delivery grants one tool-free answer, not a
-                                // new implementation or validation attempt.
-                                record_developer_steering(
-                                    &sess,
-                                    &turn_context,
-                                    "missing_answer_repair",
-                                    MISSING_ANSWER_REPAIR_DIRECTIVE.to_string(),
-                                ).await?;
-                                let repair = GenerationRequestDisposition::repair(
-                                    &turn_execution,
-                                    repair_revision,
-                                    settled_state.tool_exposure_revision,
-                                ).require_terminal_completion();
-                                missing_answer_terminal_repair_revision =
-                                    Some(repair.relevant_state_fingerprint.clone());
-                                pending_generation_request = Some(repair);
-                                pending_continuation_cause = Some(ContinuationCause::StopHook);
-                                continue 'sampling_loop;
-                            }
-                            // A budget refusal was just reported as the terminal
-                            // cause; no repair was attempted to report on.
-                            if !generation_budget_error_reported {
-                                emit_status_affecting_turn_error(
-                                    sess.as_ref(),
-                                    turn_context.as_ref(),
-                                    "no_final_answer",
-                                    "The model stopped without delivering a final answer after the bounded answer-repair attempt.",
-                                ).await;
-                            }
-                            return Ok(rejected_completion_result(defer_pending_input));
-                        }
-                        let completion_message = match candidate.as_ref() {
-                            Some(result) => result.canonical_message.clone(),
-                            None => output_state.answer_text(),
-                        };
-                        let reused_final = used_carried_delivery && candidate.is_some();
-                        // The admitted modern terminal hooks settle before the
-                        // final-state proof and publication boundary.
-                        let completion_stop_report = run_completion_stop_hook(
+                        match Box::pin(repair_rejected_schema(
+                            &mut state,
                             &sess,
                             &turn_context,
-                            stop_hook_active,
-                            completion_message.clone(),
-                            candidate.is_some() || turn_context.extension_data
-                                .get::<crate::stream_events_utils::DeferredFinalOutput>()
-                                .is_some(),
-                            &turn_diff_tracker,
-                            &cancellation_token,
-                        ).await?;
-                        let completion_mutation_revision =
-                            turn_diff_tracker.lock().await.current_mutation_revision();
-                        if completion_stop_report.mutation_receipt.is_some()
-                            && !completion_stop_report.should_block
-                            && !completion_stop_report.should_stop
-                            && turn_execution.plan_snapshot().is_some_and(|plan| {
-                                !plan.validation_receipts.is_empty()
-                            })
+                            &candidate,
+                            &turn_execution,
+                            logical_generation_budget,
+                            &settled_state,
+                        ))
+                        .await?
                         {
-                            let plan = sess.services.plan_store.execution_snapshot().await;
-                            turn_execution.refresh_plan_for_settlement(
-                                &sess, &turn_context, plan, true,
-                            ).or_cancel(&cancellation_token).await.map_err(|_| CodexErr::TurnAborted)?;
+                            AnswerRepair::Repair => continue 'sampling_loop,
+                            AnswerRepair::Proceed => {}
                         }
-                        // An approved Stop command always records one unknown
-                        // mutation, even when it only reports a verdict. Its
-                        // receipt may preserve this candidate, never validation
-                        // evidence or another writer's/context revision.
-                        let answer_mutation_revision = if completion_stop_report
-                            .mutation_receipt
-                            .as_ref()
-                            .is_some_and(|receipt| {
-                                receipt.covers_only_hook_effect(
-                                    settled_state.mutation_revision,
-                                    completion_mutation_revision,
-                                )
-                            }) {
-                            settled_state.mutation_revision
-                        } else {
-                            completion_mutation_revision
-                        };
-                        // A native result and an assistant answer share the
-                        // same settled revision, including the hook exception.
-                        let work_moved = output_state.revision.as_deref() != Some(
-                            turn_execution
-                                .baselines_with_tool_exposure_revision(
-                                    answer_mutation_revision,
-                                    turn_context.deferred_tool_activation_revision(),
-                                )
-                                .relevant_state_fingerprint()
-                                .as_str(),
-                        );
-                        let admitted = if used_carried_delivery {
-                            prior_delivery.as_ref().map(|proof| &proof.review)
-                        } else {
-                            delivery_scope.as_ref()
-                        };
-                        let assessment = Box::pin(assess_completion_state(
+                        match Box::pin(repair_missing_answer(
+                            &mut state,
                             &sess,
                             &turn_context,
+                            &candidate,
                             &turn_execution,
                             &turn_diff_tracker,
-                            completion_mutation_revision,
-                            &completion_stop_report,
-                            work_moved,
-                            candidate.as_ref().filter(|result| {
-                                result.adapter == WaitOwnerAdapter::CodeModeDelivery.as_str()
-                            }).and(admitted),
-                            candidate.as_ref().and_then(|_| step_context.environments.primary()),
+                            logical_generation_budget,
+                            &settled_state,
+                        ))
+                        .await?
+                        {
+                            MissingAnswerRepair::Repair => continue 'sampling_loop,
+                            MissingAnswerRepair::Rejected(result) => return Ok(result),
+                            MissingAnswerRepair::Proceed => {}
+                        }
+                        let CompletionChecks {
+                            completion_message,
+                            reused_final,
+                            completion_stop_report,
+                        } = Box::pin(run_completion_checks(
+                            &mut state,
+                            &sess,
+                            &turn_context,
+                            &step_context,
+                            &candidate,
+                            used_carried_delivery,
+                            &prior_delivery,
+                            &delivery_scope,
+                            &mut turn_execution,
+                            &turn_diff_tracker,
+                            &settled_state,
                             &cancellation_token,
-                        )).or_cancel(&cancellation_token).await.map_err(|_| CodexErr::TurnAborted)?;
-                        completion_assessment = Some(assessment);
-                        if let Some(hook_prompt_message) =
-                            completion_stop_report.continuation_prompt
+                        ))
+                        .await?;
+                        match Box::pin(repair_after_stop_hook(
+                            &mut state,
+                            &sess,
+                            &turn_context,
+                            completion_stop_report,
+                            &turn_execution,
+                            &turn_diff_tracker,
+                            logical_generation_budget,
+                            &settled_state,
+                        ))
+                        .await?
                         {
-                            let mut repair_state = settled_state.clone();
-                            let current_revision =
-                                turn_diff_tracker.lock().await.current_mutation_revision();
-                            if completion_stop_report
-                                .mutation_receipt
-                                .as_ref()
-                                .is_some_and(|receipt| {
-                                    receipt.covers_only_hook_effect(
-                                        settled_state.mutation_revision,
-                                        current_revision,
-                                    )
-                                })
-                            {
-                                stop_hook_bookkeeping_revisions =
-                                    stop_hook_bookkeeping_revisions.saturating_add(1);
-                            }
-                            // A possible hook effect remains an unknown mutation for
-                            // validation. Its own accounting is not independent repair
-                            // progress, and cannot keep identical blocked answers alive.
-                            // Other mutations, new input, evidence and verdicts still
-                            // distinguish repairs. Repetition fails closed, never proves
-                            // the hook or its descendants harmless.
-                            repair_state.mutation_revision = current_revision
-                                .saturating_sub(stop_hook_bookkeeping_revisions);
-                            // The answer's wording is not part of the key: the first
-                            // block already bought the one repair that can fix answer
-                            // content. A reworded answer that draws the same feedback
-                            // against the same state and evidence is the repetition.
-                            let repair = (
-                                completion_stop_report
-                                    .continuation_feedback
-                                    .iter()
-                                    .map(|feedback| {
-                                        crate::tools::context::normalize_observation_text(feedback)
-                                    })
-                                    .collect::<Vec<_>>(),
-                                turn_execution.settled_revision_key(&repair_state),
-                                completion_evidence.clone(),
-                            );
-                            if seen_stop_repairs.contains(&repair) {
-                                emit_status_affecting_turn_error(
-                                    sess.as_ref(), turn_context.as_ref(), "stop_hook_repeated",
-                                    "Stop hook repeated the same blocking feedback without changed state or evidence after a repair attempt.",
-                                ).await;
-                                return Ok(rejected_completion_result(defer_pending_input));
-                            }
-                            seen_stop_repairs.push(repair);
-                            if admit_regular_follow_up(
-                                sess.as_ref(),
-                                turn_context.as_ref(),
-                                logical_generation_budget,
-                                &mut generation_budget_error_reported,
-                            )
-                            .await
-                            {
-                                sess.record_response_item_and_emit_turn_item(
-                                    &turn_context,
-                                    hook_prompt_message,
-                                )
-                                .await?;
-                                sess.note_steering(&turn_context, "hook_prompt", "stop_hook").await;
-                                stop_hook_active = true;
-                                pending_generation_request = None;
-                                pending_continuation_cause = Some(ContinuationCause::StopHook);
-                                output_state.invalidate_for_repair();
-                                continue 'sampling_loop;
-                            }
+                            StopHookRepair::Repair => continue 'sampling_loop,
+                            StopHookRepair::Rejected(result) => return Ok(result),
+                            StopHookRepair::EndTurn => break 'sampling_loop,
+                            StopHookRepair::Proceed => {}
                         }
-                        if completion_stop_report.should_block {
-                            emit_status_affecting_turn_error(
-                                sess.as_ref(),
-                                turn_context.as_ref(),
-                                "stop_hook_blocked",
-                                "Stop hook blocked completion; no actionable repair could be admitted.",
-                            )
-                            .await;
-                            return Ok(rejected_completion_result(defer_pending_input));
-                        }
-                        if completion_stop_report.should_stop {
-                            last_agent_message = None;
-                            emit_hook_stop_reason(
-                                &sess,
-                                &turn_context,
-                                "Stop",
-                                completion_stop_report.stop_reason.as_deref(),
-                            )
-                            .await;
-                            break 'sampling_loop;
-                        }
-                        match completion_pending_input_disposition(
-                            *logical_generation_budget,
-                            sess.input_queue.has_pending_input(&sess.active_turn).await,
-                        ) {
-                            CompletionPendingInputDisposition::Continue => {
-                                pending_continuation_cause = Some(ContinuationCause::PendingInput);
-                                continue 'sampling_loop;
-                            }
-                            CompletionPendingInputDisposition::Defer => {
-                                defer_pending_input = true;
-                            }
-                            CompletionPendingInputDisposition::None => {}
-                        }
-                        // Close what the managed-patch ledger can prove. Evidence it cannot
-                        // reconcile is information, never a reason to withhold the answer.
-                        if let Some(diagnostic) =
-                            crate::tools::source_path_repair::completion::settle_completion(
-                                sess.as_ref(), turn_context.as_ref(),
-                            ).or_cancel(&cancellation_token).await.map_err(|_| CodexErr::TurnAborted)?
+                        match Box::pin(accept_completion(
+                            &mut state,
+                            &sess,
+                            &turn_context,
+                            &step_context,
+                            candidate,
+                            completion_message,
+                            reused_final,
+                            gate_plan_final,
+                            hold_final_at_dispatch,
+                            &turn_execution,
+                            logical_generation_budget,
+                            authored_receipt_sealed,
+                            &cancellation_token,
+                        ))
+                        .await?
                         {
-                            tracing::debug!(%diagnostic, "managed-patch evidence left open at completion");
+                            CompletionAcceptance::ReopenForInput => continue 'sampling_loop,
+                            CompletionAcceptance::Accepted => break 'sampling_loop,
                         }
-                        // Native handoffs and carried deliveries must retain the
-                        // original input's eligibility through the history append.
-                        if (gate_plan_final && turn_execution.plan_snapshot().is_some())
-                            || hold_final_at_dispatch || reused_final
-                            || turn_execution.plan_snapshot().is_some_and(|plan| {
-                                !authored_receipt_sealed()
-                                    && !plan.validation_receipts.is_empty()
-                            })
-                            || candidate.as_ref().is_some_and(|result| {
-                                result.adapter == WaitOwnerAdapter::ArtifactHandoff.as_str()
-                                    || result.adapter == WaitOwnerAdapter::AgentReceipt.as_str()
-                            })
-                        {
-                            reconciled_final_epoch = Some(step_context.user_intent_epoch);
-                        }
-                        surfaced_result = candidate;
-                        if surfaced_result.is_some() {
-                            last_agent_message = completion_message;
-                        }
-                        accepted_final_message = if surfaced_result.is_none() {
-                            last_agent_message = output_state.answer_text();
-                            accepted_no_prose = matches!(output_state.answer, answer_delivery::AnswerDelivery::NoProse);
-                            output_state.take_answer()
-                        } else {
-                            None
-                        };
-                        break;
                     }
-                    if next_delivery_proof.is_some() {
-                        let notice = if turn_execution.plan_snapshot().is_some_and(|plan| !plan.stale_validation_ids.is_empty()) {
-                            concat!(
-                                "Native final delivery is held: a retained validation receipt does not verify the current inputs. ",
-                                "Keep the affected inventory IDs unresolved until current evidence is available.",
-                            )
-                        } else {
-                            concat!(
-                                "Native final delivery is held by open plan obligations. ",
-                                "If the exact result is still final and the evidence already supports closing the remaining obligations, make only the native plan status update now (with no prose or cell output). ",
-                                "The runtime can publish the original result after reconciliation. ",
-                                "If evidence is missing, facts changed, or interpretation is needed, continue normally; do not close obligations just to release the result.",
-                            )
-                        };
-                        record_developer_steering(&sess, &turn_context, "delivery_held", notice.into()).await?;
-                    }
-                    blocked_delivery = next_delivery_proof;
-                    pending_continuation_cause = ordinary_continuation_cause(
+                    announce_held_delivery(&mut state, &sess, &turn_context, next_delivery_proof, &turn_execution).await?;
+                    state.pending_continuation_cause = ordinary_continuation_cause(
                         tool_result_continuation,
                         server_end_turn_false,
                         has_pending_input,
@@ -1840,7 +846,7 @@ pub(crate) fn run_turn<'a>(
                         convergence_decision.as_mut(),
                     )
                     .await?;
-                    debug_assert!(pending_continuation_cause.is_some());
+                    debug_assert!(state.pending_continuation_cause.is_some());
                     // The turn goes on and everything this generation did is
                     // recorded. If the window will soon need a summary, let the
                     // provider write it while the turn works.
@@ -1848,7 +854,7 @@ pub(crate) fn run_turn<'a>(
                         && !next_request_is_tool_free
                         && !final_answer_next
                         && let Some(status) = token_status.as_ref()
-                        && let Some(tool_router) = first_router.as_ref()
+                        && let Some(tool_router) = state.first_router.as_ref()
                         && ahead.can_start(&sess).await
                         && summary_is_coming(&sess, status).await
                     {
@@ -1860,127 +866,37 @@ pub(crate) fn run_turn<'a>(
                     return Err(err);
                 }
                 Err(CodexErr::ContextWindowExceeded)
-                    if turn_context.post_tool_stop_reason.get().is_none()
-                        && !unsampled_overflow_relief
-                            .is_some_and(ContextPressureRelief::counts_as_context_pressure_event)
-                        // A dispatched terminal request has spent its one
-                        // allowance. Recovery must not turn a schema or answer
-                        // repair into a fresh tool-capable generation. Exhausted
-                        // turns still report their budget boundary below.
-                        && (admission_refusal.is_some()
-                            || (!provider_overflow_recovery_attempted
-                                && (!generation_request.terminal_completion_only
-                                    || logical_generation_budget.is_exhausted()))) =>
-                {
-                    let retire_consumed_outputs = match admission_refusal.as_deref() {
-                        // Admission refused this projection before dispatch. Like a
-                        // limit found after sampling, it is relieved for each crossing,
-                        // first by exact retirement judged against that projection.
-                        Some(refusal)
-                            if !refusal.requires_compaction && unsampled_overflow_relief.is_none() =>
-                        {
-                            ConsumedOutputRetirement::Eligible {
-                                projected_pressure: Some(refusal.pressure),
-                            }
-                        }
-                        // A recovery-only offer cannot relieve a terminal request.
-                        // Otherwise retirement already failed to make room.
-                        Some(_) => ConsumedOutputRetirement::Unavailable,
-                        // The provider rejected the prompt, so the local estimate
-                        // already failed; only a real summary can be trusted here.
-                        None => {
-                            provider_overflow_recovery_attempted = true;
-                            ConsumedOutputRetirement::Unavailable
-                        }
-                    };
-                    // Refused before dispatch, the request produced no response, so a
-                    // terminal admission must not leave its replacement Exhausted.
-                    if admission_refusal.is_some() {
-                        logical_generation_budget.release_undispatched(generation_budget_admission);
-                    }
-                    if !admit_regular_follow_up(
-                        sess.as_ref(),
-                        turn_context.as_ref(),
+                    if refused_request_can_be_relieved(
+                        &state,
+                        &turn_context,
+                        &admission_refusal,
+                        &generation_request,
                         logical_generation_budget,
-                        &mut generation_budget_error_reported,
-                    )
-                    .await
-                    {
-                        break;
-                    }
-                    // After the provider's own refusal only a checkpoint of everything
-                    // is sure to fit, and a manual request asks for one of now.
-                    let early = if admission_refusal.is_none()
-                        || compaction.as_ref().is_some_and(|queue| queue.pending())
-                    {
-                        ahead.abandon();
-                        EarlyCheckpoint::None
-                    } else {
-                        EarlyCheckpoint::of(
-                            &mut ahead, &sess, &turn_context, /*limit_reached*/ true,
-                        ).await
-                    };
-                    let relief = match run_auto_compact(
+                    ) =>
+                {
+                    match Box::pin(relieve_refused_request(
+                        &mut state,
                         &sess,
-                        Arc::clone(&step_context),
+                        &turn_context,
+                        &step_context,
+                        &world_state,
                         &mut client_session,
-                        Some(Arc::clone(&world_state)),
-                        CompactionReason::ContextLimit,
-                        CompactionPhase::MidTurn,
-                        !subagent_context_budget_reached,
-                        retire_consumed_outputs,
-                        early,
+                        logical_generation_budget,
+                        &compaction,
+                        &mut ahead,
+                        &admission_refusal,
+                        generation_budget_admission,
+                        request_before_forced_terminal,
+                        generation_request,
+                        repair_revision,
+                        prior_delivery,
                         &cancellation_token,
-                    )
-                    .await
+                    ))
+                    .await?
                     {
-                        Ok(ContextPressureRelief::BudgetExhausted) => {
-                            defer_pending_input = true;
-                            last_agent_message = Some(
-                                generation_budget::HANDOFF_DID_NOT_FIT.to_string(),
-                            );
-                            break;
-                        }
-                        Ok(relief) => relief,
-                        Err(err) => {
-                            if matches!(err, CodexErr::TurnAborted) {
-                                return Err(err);
-                            }
-                            sess.report_turn_codex_error(&turn_context, &err).await;
-                            break;
-                        }
-                    };
-                    unsampled_overflow_relief = Some(relief);
-                    if admission_refusal.is_some() {
-                        // No request reached the provider. Preserve the intended
-                        // purpose and tool fence; let admission reapply any forced
-                        // terminal boundary whose allowance we just refunded.
-                        pending_generation_request =
-                            Some(request_before_forced_terminal.unwrap_or(generation_request));
-                        missing_answer_terminal_repair_revision = repair_revision;
-                        if relief == ContextPressureRelief::RoutineRetirement {
-                            // The refused projection did not use the proof's
-                            // single admitted sample. Recheck it at dispatch.
-                            blocked_delivery = prior_delivery;
-                        }
-                    } else {
-                        pending_generation_request = None;
+                        RefusedRequestRelief::Retry => continue 'sampling_loop,
+                        RefusedRequestRelief::EndTurn => break 'sampling_loop,
                     }
-                    // Turn timing restores the refused cause after exact retirement.
-                    // Only an applied summary creates a compaction continuation.
-                    if relief == ContextPressureRelief::Compaction {
-                        if let Some(id) = unsampled_checkpoint.take() {
-                            super::workflow_checkpoint::rearm_lost_workflow_checkpoint(&sess, id).await;
-                        }
-                        pending_continuation_cause = Some(ContinuationCause::Compaction);
-                    }
-                    if relief.counts_as_context_pressure_event() {
-                        subagent_context_budget_reached |= observe_context_pressure_event(
-                            &turn_context,
-                            logical_generation_budget,
-                        );
-                    }
-                    continue;
                 }
                 // The provider does not take the history that an early checkpoint
                 // left. Compact the one before it instead, as without the attempt.
@@ -1988,47 +904,23 @@ pub(crate) fn run_turn<'a>(
                     if turn_context.post_tool_stop_reason.get().is_none()
                         && crate::compact::ahead::refused(&sess, &turn_context, &refusal).await =>
                 {
-                    if !admit_regular_follow_up(
-                        sess.as_ref(),
-                        turn_context.as_ref(),
-                        logical_generation_budget,
-                        &mut generation_budget_error_reported,
-                    )
-                    .await
-                    {
-                        break;
-                    }
-                    match run_auto_compact(
+                    match Box::pin(relieve_refused_checkpoint(
+                        &mut state,
                         &sess,
-                        Arc::clone(&step_context),
+                        &turn_context,
+                        &step_context,
+                        &world_state,
                         &mut client_session,
-                        Some(Arc::clone(&world_state)),
-                        CompactionReason::ContextLimit,
-                        CompactionPhase::MidTurn,
-                        /*allow_remote*/ true,
-                        ConsumedOutputRetirement::Unavailable,
-                        EarlyCheckpoint::None,
+                        logical_generation_budget,
+                        generation_request,
+                        refusal,
                         &cancellation_token,
-                    )
-                    .await
+                    ))
+                    .await?
                     {
-                        Ok(_) => {}
-                        Err(err @ CodexErr::TurnAborted) => return Err(err),
-                        Err(err) => {
-                            info!("Compaction after a refused early checkpoint failed: {err:#}");
-                            sess.report_turn_codex_error(&turn_context, &refusal).await;
-                            break;
-                        }
+                        RefusedRequestRelief::Retry => continue 'sampling_loop,
+                        RefusedRequestRelief::EndTurn => break 'sampling_loop,
                     }
-                    if let Some(id) = unsampled_checkpoint.take() {
-                        super::workflow_checkpoint::rearm_lost_workflow_checkpoint(&sess, id).await;
-                    }
-                    // A refused request for the final answer stays one.
-                    pending_generation_request = generation_request
-                        .terminal_completion_only
-                        .then_some(generation_request);
-                    pending_continuation_cause = Some(ContinuationCause::Compaction);
-                    continue;
                 }
                 Err(codex_error @ CodexErr::InvalidImageRequest()) => {
                     // This provider error has no item/index attribution. Do not
@@ -2055,23 +947,23 @@ pub(crate) fn run_turn<'a>(
             }
         }
 
-        if (accepted_final_message.is_some() || surfaced_result.is_some() || accepted_no_prose)
-            && !subagent_context_budget_reached
-            && !defer_pending_input
+        if (state.accepted_final_message.is_some() || state.surfaced_result.is_some() || state.accepted_no_prose)
+            && !state.subagent_context_budget_reached
+            && !state.defer_pending_input
             && turn_context.post_tool_stop_reason.get().is_none()
         {
             *final_response_client_session = Some(client_session);
         }
         Ok(TurnTaskResult {
-            stop_cause: subagent_context_budget_reached
+            stop_cause: state.subagent_context_budget_reached
                 .then_some(codex_protocol::protocol::TurnExecutionStopCause::SubagentContextBudget),
-            last_agent_message,
-            accepted_final_message,
-            surfaced_result,
-            reconciled_final_epoch,
-            completion_assessment,
+            last_agent_message: state.last_agent_message,
+            accepted_final_message: state.accepted_final_message,
+            surfaced_result: state.surfaced_result,
+            reconciled_final_epoch: state.reconciled_final_epoch,
+            completion_assessment: state.completion_assessment,
             required_tool_terminal: None,
-            defer_pending_input: defer_pending_input
+            defer_pending_input: state.defer_pending_input
                 || turn_context.post_tool_stop_reason.get().is_some(),
         })
     })

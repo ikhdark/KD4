@@ -1,8 +1,11 @@
 //! Decide how to continue one settled request. Execution control owns the evidence;
 //! only the turn loop can admit another generation or publish a candidate.
 
+use std::sync::Arc;
+
 use codex_protocol::protocol::SurfacedToolResult;
 use codex_protocol::protocol::TurnTimingGenerationPurpose;
+use codex_protocol::protocol::TurnTimingProgressKind;
 
 use crate::session::session::Session;
 use crate::session::turn_context::TurnContext;
@@ -16,6 +19,13 @@ use crate::session::turn_execution::SamplingRequestSettledState;
 use crate::session::turn_execution::TurnExecutionControl;
 use crate::session::turn_execution::SamplingRequestSignalCollector;
 use crate::turn_timing::ContinuationCause;
+
+use super::generation_budget::ForcedTerminalReason;
+use super::generation_budget::LogicalGenerationBudget;
+use super::generation_budget::generation_budget_blocks_follow_up;
+use super::generation_budget::report_logical_generation_budget_exhausted;
+use super::input::RecordedInputOutcome;
+use super::loop_state::TurnLoopState;
 
 pub(super) fn ordinary_continuation_cause(
     tool_result: bool,
@@ -33,7 +43,7 @@ pub(super) fn ordinary_continuation_cause(
     }
 }
 
-pub(super) fn rebase_generation_request_after_compaction(
+fn rebase_generation_request_after_compaction(
     mut request: GenerationRequestDisposition,
     relevant_state_fingerprint: String,
 ) -> GenerationRequestDisposition {
@@ -46,7 +56,7 @@ pub(super) fn rebase_generation_request_after_compaction(
     request
 }
 
-pub(super) fn generation_needs_follow_up(
+fn generation_needs_follow_up(
     generation_request: &GenerationRequestDisposition,
     model_needs_follow_up: bool,
     has_pending_input: bool,
@@ -58,15 +68,15 @@ pub(super) fn generation_needs_follow_up(
     }
 }
 
-pub(super) struct SettledContinuation {
-    pub(super) needs_follow_up: bool,
-    pub(super) used_carried_delivery: bool,
-    pub(super) convergence_decision: Option<SamplingConvergenceDecision>,
-    pub(super) authoritative_wait_terminal_surface: Option<SurfacedToolResult>,
-    pub(super) next_generation_request: Option<GenerationRequestDisposition>,
+struct SettledContinuation {
+    needs_follow_up: bool,
+    used_carried_delivery: bool,
+    convergence_decision: Option<SamplingConvergenceDecision>,
+    authoritative_wait_terminal_surface: Option<SurfacedToolResult>,
+    next_generation_request: Option<GenerationRequestDisposition>,
 }
 
-pub(super) fn settle_continuation(
+fn settle_continuation(
     turn_context: &TurnContext,
     turn_execution: &mut TurnExecutionControl,
     request_baselines: &SamplingRequestBaselines,
@@ -239,4 +249,178 @@ pub(super) async fn record_convergence_decision(
         }
     }
     Ok(())
+}
+
+/// The request the next generation serves, and the answer-repair revision it consumed.
+pub(super) fn choose_generation_request(
+    state: &mut TurnLoopState,
+    prebuilt_step_context: bool,
+    recorded_input: &RecordedInputOutcome,
+    turn_execution: &TurnExecutionControl,
+    request_baselines: &SamplingRequestBaselines,
+    authored_receipt_sealed: impl Fn() -> bool,
+) -> (GenerationRequestDisposition, Option<String>) {
+    let mut generation_request = state.pending_generation_request.take().unwrap_or_else(|| {
+        if prebuilt_step_context || recorded_input.instructions_changed {
+            turn_execution.initial_generation_request(&request_baselines)
+        } else {
+            GenerationRequestDisposition {
+                purpose: match state.pending_continuation_cause {
+                    Some(ContinuationCause::Compaction) => {
+                        Some(TurnTimingGenerationPurpose::CompactionRecovery)
+                    }
+                    Some(ContinuationCause::StopHook) => {
+                        Some(TurnTimingGenerationPurpose::Repair)
+                    }
+                    Some(ContinuationCause::PendingInput) => {
+                        Some(TurnTimingGenerationPurpose::InitialReasoning)
+                    }
+                    Some(ContinuationCause::ToolResult) => {
+                        Some(TurnTimingGenerationPurpose::ArtifactContinuation)
+                    }
+                    Some(ContinuationCause::ServerEndTurnFalse) | None => {
+                        Some(TurnTimingGenerationPurpose::TerminalCompletionReasoning)
+                    }
+                },
+                relevant_state_fingerprint: request_baselines.relevant_state_fingerprint(),
+                failure_fingerprint: None,
+                terminal_completion_only: false,
+            }
+        }
+    });
+    let repair_revision = state.missing_answer_terminal_repair_revision.take();
+    if let Some(repair_revision) = repair_revision.as_deref()
+        && repair_revision != request_baselines.relevant_state_fingerprint()
+    {
+        // New input/effects reopen ordinary work, rather than carrying a
+        // delivery-only fence into a different task state.
+        generation_request.terminal_completion_only = false;
+        generation_request.purpose = Some(TurnTimingGenerationPurpose::Repair);
+    }
+    if matches!(
+        state.pending_continuation_cause,
+        Some(ContinuationCause::Compaction)
+    ) {
+        generation_request = rebase_generation_request_after_compaction(
+            generation_request,
+            request_baselines.relevant_state_fingerprint(),
+        );
+    }
+    // Sealing a typed receipt revokes tool authority. Use the remaining
+    // generation to hand off the result, not to advertise another tool call.
+    if authored_receipt_sealed() && !generation_request.terminal_completion_only {
+        generation_request = generation_request.require_terminal_completion();
+    }
+    (generation_request, repair_revision)
+}
+
+pub(super) async fn decide_follow_up(
+    state: &mut TurnLoopState,
+    sess: &Arc<Session>,
+    turn_context: &Arc<TurnContext>,
+    generation_request: &GenerationRequestDisposition,
+    model_needs_follow_up: bool,
+    has_pending_input: bool,
+    budget_forced_terminal: Option<ForcedTerminalReason>,
+) -> bool {
+    // Explicit owner completion and the emergency generation budget
+    // may request one final tool-free response. Repeated actions and
+    // passing validation do not establish completion of the task.
+    let mut needs_follow_up = generation_needs_follow_up(
+        generation_request,
+        model_needs_follow_up,
+        has_pending_input,
+    );
+    if let Some(reason) = budget_forced_terminal {
+        // The budget grants one final tool-free synthesis request.
+        // Queued input remains in the mailbox for the next turn;
+        // it must not reopen this exhausted sampling loop.
+        state.defer_pending_input = true;
+        needs_follow_up = false;
+        // A spawned agent's context budget ends with its report as
+        // the result; a turn error would replace it for the parent.
+        if reason == ForcedTerminalReason::GenerationBudget {
+            report_logical_generation_budget_exhausted(
+                sess.as_ref(),
+                turn_context.as_ref(),
+                &mut state.generation_budget_error_reported,
+            )
+            .await;
+        }
+    }
+    needs_follow_up
+}
+
+pub(super) struct SettledFollowUp {
+    pub(super) needs_follow_up: bool,
+    pub(super) used_carried_delivery: bool,
+    pub(super) convergence_decision: Option<SamplingConvergenceDecision>,
+    pub(super) authoritative_wait_terminal_surface: Option<SurfacedToolResult>,
+}
+
+/// Settle the continuation, then let an exhausted budget withdraw it.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn settle_follow_up(
+    state: &mut TurnLoopState,
+    sess: &Arc<Session>,
+    turn_context: &Arc<TurnContext>,
+    turn_execution: &mut TurnExecutionControl,
+    request_baselines: &SamplingRequestBaselines,
+    request_signals: &SamplingRequestSignalCollector,
+    settled_state: &SamplingRequestSettledState,
+    carried_delivery: Option<SamplingConvergenceDecision>,
+    needs_follow_up: bool,
+    has_pending_input: bool,
+    logical_generation_budget: &LogicalGenerationBudget,
+    progress_kinds: &Vec<TurnTimingProgressKind>,
+    progressed: bool,
+) -> SettledFollowUp {
+    let SettledContinuation {
+        mut needs_follow_up,
+        used_carried_delivery,
+        convergence_decision,
+        authoritative_wait_terminal_surface,
+        mut next_generation_request,
+    } = settle_continuation(
+        &turn_context,
+        turn_execution,
+        &request_baselines,
+        &request_signals,
+        &settled_state,
+        carried_delivery,
+        needs_follow_up,
+        has_pending_input,
+    );
+    if needs_follow_up
+        && generation_budget_blocks_follow_up(
+            *logical_generation_budget,
+            next_generation_request.as_ref(),
+        )
+    {
+        state.defer_pending_input = true;
+        report_logical_generation_budget_exhausted(
+            sess.as_ref(),
+            turn_context.as_ref(),
+            &mut state.generation_budget_error_reported,
+        )
+        .await;
+        needs_follow_up = false;
+        next_generation_request = None;
+    }
+    turn_context.turn_timing_state.record_generation_outcome(
+        progress_kinds.clone(),
+        request_signals.structured_action_fingerprint(),
+        request_signals.has_no_structured_actions(),
+        !progressed,
+    );
+    state.pending_generation_request = next_generation_request;
+    if request_signals.is_wait_only() {
+        turn_context.turn_timing_state.record_wait_only_generation();
+    }
+    SettledFollowUp {
+        needs_follow_up,
+        used_carried_delivery,
+        convergence_decision,
+        authoritative_wait_terminal_surface,
+    }
 }

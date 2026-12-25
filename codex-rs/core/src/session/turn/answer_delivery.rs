@@ -1,11 +1,30 @@
 //! Turn-local answer acceptance, revision invalidation and visible-output identity.
 //!
-//! The parent turn loop owns repair admission, hooks and final publication.
+//! `completion_repair` owns repair admission; the parent turn loop orders repairs,
+//! hooks and publication.
+
+use std::sync::Arc;
 
 use crate::session::turn_context::TurnContext;
 use crate::stream_events_utils::DeferredFinalOutput;
 use crate::stream_events_utils::FinalizedAssistantOutput;
+use crate::session::session::Session;
+use crate::session::step_context::StepContext;
+use crate::session::turn_execution::TurnExecutionControl;
+use crate::session::turn_execution::WaitOwnerAdapter;
+use crate::turn_timing::ContinuationCause;
 use codex_protocol::models::MessagePhase;
+use codex_async_utils::OrCancelExt;
+use codex_protocol::error::CodexErr;
+use codex_protocol::error::Result as CodexResult;
+use codex_protocol::protocol::SurfacedToolResult;
+use tokio_util::sync::CancellationToken;
+
+use super::LOG_TARGET;
+use super::generation_budget::CompletionPendingInputDisposition;
+use super::generation_budget::LogicalGenerationBudget;
+use super::generation_budget::completion_pending_input_disposition;
+use super::loop_state::TurnLoopState;
 
 /// Host-only, turn-scoped opt-in; schema absence and model text cannot grant it.
 pub(in crate::session) struct NoProseAuthorization;
@@ -171,4 +190,77 @@ pub(super) fn update_final_message_candidate(
     {
         *current = Some(candidate);
     }
+}
+
+pub(super) enum CompletionAcceptance {
+    ReopenForInput,
+    Accepted,
+}
+
+/// The last pending-input check before the answer becomes the turn's result.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn accept_completion(
+    state: &mut TurnLoopState,
+    sess: &Arc<Session>,
+    turn_context: &Arc<TurnContext>,
+    step_context: &Arc<StepContext>,
+    candidate: Option<SurfacedToolResult>,
+    completion_message: Option<String>,
+    reused_final: bool,
+    gate_plan_final: bool,
+    hold_final_at_dispatch: bool,
+    turn_execution: &TurnExecutionControl,
+    logical_generation_budget: &LogicalGenerationBudget,
+    authored_receipt_sealed: impl Fn() -> bool,
+    cancellation_token: &CancellationToken,
+) -> CodexResult<CompletionAcceptance> {
+    match completion_pending_input_disposition(
+        *logical_generation_budget,
+        sess.input_queue.has_pending_input(&sess.active_turn).await,
+    ) {
+        CompletionPendingInputDisposition::Continue => {
+            state.pending_continuation_cause = Some(ContinuationCause::PendingInput);
+            return Ok(CompletionAcceptance::ReopenForInput);
+        }
+        CompletionPendingInputDisposition::Defer => {
+            state.defer_pending_input = true;
+        }
+        CompletionPendingInputDisposition::None => {}
+    }
+    // Close what the managed-patch ledger can prove. Evidence it cannot
+    // reconcile is information, never a reason to withhold the answer.
+    if let Some(diagnostic) =
+        crate::tools::source_path_repair::completion::settle_completion(
+            sess.as_ref(), turn_context.as_ref(),
+        ).or_cancel(&cancellation_token).await.map_err(|_| CodexErr::TurnAborted)?
+    {
+        tracing::debug!(target: LOG_TARGET, %diagnostic, "managed-patch evidence left open at completion");
+    }
+    // Native handoffs and carried deliveries must retain the
+    // original input's eligibility through the history append.
+    if (gate_plan_final && turn_execution.plan_snapshot().is_some())
+        || hold_final_at_dispatch || reused_final
+        || turn_execution.plan_snapshot().is_some_and(|plan| {
+            !authored_receipt_sealed()
+                && !plan.validation_receipts.is_empty()
+        })
+        || candidate.as_ref().is_some_and(|result| {
+            result.adapter == WaitOwnerAdapter::ArtifactHandoff.as_str()
+                || result.adapter == WaitOwnerAdapter::AgentReceipt.as_str()
+        })
+    {
+        state.reconciled_final_epoch = Some(step_context.user_intent_epoch);
+    }
+    state.surfaced_result = candidate;
+    if state.surfaced_result.is_some() {
+        state.last_agent_message = completion_message;
+    }
+    state.accepted_final_message = if state.surfaced_result.is_none() {
+        state.last_agent_message = state.output_state.answer_text();
+        state.accepted_no_prose = matches!(state.output_state.answer, AnswerDelivery::NoProse);
+        state.output_state.take_answer()
+    } else {
+        None
+    };
+    Ok(CompletionAcceptance::Accepted)
 }

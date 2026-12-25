@@ -3,6 +3,8 @@
 mod changed_tests;
 mod stop_hook;
 
+use std::sync::Arc;
+
 use codex_protocol::protocol::EventMsg;
 use codex_protocol::protocol::WarningEvent;
 use tokio_util::sync::CancellationToken;
@@ -11,6 +13,10 @@ use crate::session::session::Session;
 use crate::session::turn_context::TurnContext;
 use crate::session::turn_execution::TurnExecutionControl;
 use crate::tools::context::SharedTurnDiffTracker;
+use crate::session::candidate_review::DeliveryScope;
+use crate::session::step_context::StepContext;
+use crate::session::turn_execution::SamplingRequestSettledState;
+use crate::session::turn_execution::WaitOwnerAdapter;
 pub(super) use stop_hook::CompletionStopHookReport;
 pub(super) use stop_hook::completion_stop_hook_event;
 pub(super) use stop_hook::run_completion_stop_hook;
@@ -18,6 +24,13 @@ use changed_tests::ExistingTestChanges;
 use changed_tests::changed_existing_tests;
 use changed_tests::changed_tests_advisory;
 use changed_tests::incomplete_test_evidence_advisory;
+use codex_async_utils::OrCancelExt;
+use codex_protocol::error::CodexErr;
+use codex_protocol::error::Result as CodexResult;
+use codex_protocol::protocol::SurfacedToolResult;
+
+use super::held_delivery::BlockedNativeDelivery;
+use super::loop_state::TurnLoopState;
 
 /// Attribution uncertainty applies to all content, not just existing tests.
 fn uncertain_content_advisory(paths: &[String]) -> Option<String> {
@@ -76,7 +89,7 @@ fn completion_verification_warning(
     assessment.verification_warning()
 }
 
-pub(super) async fn assess_completion_state(
+async fn assess_completion_state(
     sess: &Session,
     turn_context: &TurnContext,
     execution: &TurnExecutionControl,
@@ -223,4 +236,112 @@ pub(super) async fn assess_completion_state(
         sess.note_steering(turn_context, "warning", "completion_advisory").await;
     }
     assessment
+}
+
+pub(super) struct CompletionChecks {
+    pub(super) completion_message: Option<String>,
+    pub(super) reused_final: bool,
+    pub(super) completion_stop_report: CompletionStopHookReport,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn run_completion_checks(
+    state: &mut TurnLoopState,
+    sess: &Arc<Session>,
+    turn_context: &Arc<TurnContext>,
+    step_context: &Arc<StepContext>,
+    candidate: &Option<SurfacedToolResult>,
+    used_carried_delivery: bool,
+    prior_delivery: &Option<BlockedNativeDelivery>,
+    delivery_scope: &Option<DeliveryScope>,
+    turn_execution: &mut TurnExecutionControl,
+    turn_diff_tracker: &SharedTurnDiffTracker,
+    settled_state: &SamplingRequestSettledState,
+    cancellation_token: &CancellationToken,
+) -> CodexResult<CompletionChecks> {
+    let completion_message = match candidate.as_ref() {
+        Some(result) => result.canonical_message.clone(),
+        None => state.output_state.answer_text(),
+    };
+    let reused_final = used_carried_delivery && candidate.is_some();
+    // The admitted modern terminal hooks settle before the
+    // final-state proof and publication boundary.
+    let completion_stop_report = run_completion_stop_hook(
+        &sess,
+        &turn_context,
+        state.stop_hook_active,
+        completion_message.clone(),
+        candidate.is_some() || turn_context.extension_data
+            .get::<crate::stream_events_utils::DeferredFinalOutput>()
+            .is_some(),
+        &turn_diff_tracker,
+        &cancellation_token,
+    ).await?;
+    let completion_mutation_revision =
+        turn_diff_tracker.lock().await.current_mutation_revision();
+    if completion_stop_report.mutation_receipt.is_some()
+        && !completion_stop_report.should_block
+        && !completion_stop_report.should_stop
+        && turn_execution.plan_snapshot().is_some_and(|plan| {
+            !plan.validation_receipts.is_empty()
+        })
+    {
+        let plan = sess.services.plan_store.execution_snapshot().await;
+        turn_execution.refresh_plan_for_settlement(
+            &sess, &turn_context, plan, true,
+        ).or_cancel(&cancellation_token).await.map_err(|_| CodexErr::TurnAborted)?;
+    }
+    // An approved Stop command always records one unknown
+    // mutation, even when it only reports a verdict. Its
+    // receipt may preserve this candidate, never validation
+    // evidence or another writer's/context revision.
+    let answer_mutation_revision = if completion_stop_report
+        .mutation_receipt
+        .as_ref()
+        .is_some_and(|receipt| {
+            receipt.covers_only_hook_effect(
+                settled_state.mutation_revision,
+                completion_mutation_revision,
+            )
+        }) {
+        settled_state.mutation_revision
+    } else {
+        completion_mutation_revision
+    };
+    // A native result and an assistant answer share the
+    // same settled revision, including the hook exception.
+    let work_moved = state.output_state.revision.as_deref() != Some(
+        turn_execution
+            .baselines_with_tool_exposure_revision(
+                answer_mutation_revision,
+                turn_context.deferred_tool_activation_revision(),
+            )
+            .relevant_state_fingerprint()
+            .as_str(),
+    );
+    let admitted = if used_carried_delivery {
+        prior_delivery.as_ref().map(|proof| &proof.review)
+    } else {
+        delivery_scope.as_ref()
+    };
+    let assessment = Box::pin(assess_completion_state(
+        &sess,
+        &turn_context,
+        &turn_execution,
+        &turn_diff_tracker,
+        completion_mutation_revision,
+        &completion_stop_report,
+        work_moved,
+        candidate.as_ref().filter(|result| {
+            result.adapter == WaitOwnerAdapter::CodeModeDelivery.as_str()
+        }).and(admitted),
+        candidate.as_ref().and_then(|_| step_context.environments.primary()),
+        &cancellation_token,
+    )).or_cancel(&cancellation_token).await.map_err(|_| CodexErr::TurnAborted)?;
+    state.completion_assessment = Some(assessment);
+    Ok(CompletionChecks {
+        completion_message,
+        reused_final,
+        completion_stop_report,
+    })
 }

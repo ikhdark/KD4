@@ -2,25 +2,42 @@
 
 use std::collections::BTreeSet;
 use std::sync::Mutex;
+use std::sync::Arc;
 
 use codex_protocol::error::CodexErr;
 use codex_protocol::request_user_input::RequestUserInputArgs;
 use codex_protocol::request_user_input::RequestUserInputDisposition;
 use codex_protocol::request_user_input::RequestUserInputQuestion;
 use tokio_util::sync::CancellationToken;
+use codex_async_utils::OrCancelExt;
+use codex_protocol::error::Result as CodexResult;
+use codex_protocol::protocol::CodexErrorInfo;
+use codex_protocol::protocol::ErrorEvent;
+use codex_protocol::protocol::EventMsg;
+use codex_protocol::protocol::WarningEvent;
+
+use crate::session::step_context::StepContext;
+use crate::session::turn_execution::SamplingRequestSettledState;
+use crate::session::turn_execution::TurnExecutionControl;
+use crate::tasks::TurnTaskResult;
+use crate::tools::parallel::required_terminal::RequiredToolTerminal;
+use crate::tools::parallel::required_terminal::RequiredToolTerminalCause;
+use crate::turn_timing::ContinuationCause;
 
 use super::super::Session;
 use super::super::turn_context::TurnContext;
+use super::generation_budget::LogicalGenerationBudget;
+use super::loop_state::TurnLoopState;
 
 #[derive(Default)]
 struct AskedBlockers(Mutex<BTreeSet<(u64, String)>>);
 
-pub(super) enum Handoff {
+enum Handoff {
     Resume,
     Stop(String),
 }
 
-pub(super) async fn handoff(
+async fn handoff(
     sess: &Session,
     turn: &TurnContext,
     epoch: u64,
@@ -139,4 +156,147 @@ pub(super) async fn handoff(
         return Err(CodexErr::TurnAborted);
     }
     Ok(Handoff::Resume)
+}
+
+pub(super) enum BlockedPlanStop {
+    Resume,
+    Finish(TurnTaskResult),
+    Continue,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn stop_on_required_tool(
+    state: &mut TurnLoopState,
+    sess: &Arc<Session>,
+    turn_context: &Arc<TurnContext>,
+    step_context: &Arc<StepContext>,
+    required_tool_terminal: Option<RequiredToolTerminal>,
+    allows_ordinary_final_reconciliation: impl Fn() -> bool,
+    gate_plan_final: bool,
+    turn_execution: &TurnExecutionControl,
+    logical_generation_budget: &LogicalGenerationBudget,
+    settled_state: &SamplingRequestSettledState,
+    cancellation_token: &CancellationToken,
+) -> CodexResult<BlockedPlanStop> {
+    // All owner outcomes have drained. Settle them even when a
+    // required sibling stops this generation; Drop can retain
+    // only settled failures and live validation questions.
+    if let Some(mut required_tool_terminal) = required_tool_terminal {
+        let blocked = required_tool_terminal.cause == RequiredToolTerminalCause::Blocked;
+        if blocked
+            && allows_ordinary_final_reconciliation()
+            && turn_context.post_tool_stop_reason.get().is_none()
+            && turn_execution.unresolved_plan().is_some()
+            && logical_generation_budget.has_regular_generation_capacity()
+        {
+            match handoff(
+                &sess, &turn_context, step_context.user_intent_epoch,
+                None, &cancellation_token,
+            ).await? {
+                Handoff::Resume => {
+                    state.output_state.discard_held_answer(&turn_context, &mut state.last_agent_message);
+                    state.pending_generation_request = None;
+                    state.pending_continuation_cause = Some(ContinuationCause::PendingInput);
+                    return Ok(BlockedPlanStop::Resume);
+                }
+                Handoff::Stop(detail) => {
+                    required_tool_terminal.message.push('\n');
+                    required_tool_terminal.message.push_str(&detail);
+                    sess.send_event(&turn_context, EventMsg::Warning(WarningEvent {
+                        message: required_tool_terminal.message.clone(),
+                    })).await;
+                }
+            }
+        }
+        let obligation_assessment = (gate_plan_final
+            && turn_execution.unresolved_plan().is_some())
+            .then(|| turn_execution.obligation_stop_assessment(
+                settled_state.mutation_revision, &required_tool_terminal,
+            ));
+        if !blocked {
+            let error = CodexErrorInfo::Other;
+            sess.emit_turn_error_lifecycle(turn_context.as_ref(), error.clone()).await;
+            sess.send_event(&turn_context, EventMsg::Error(ErrorEvent {
+                message: required_tool_terminal.message.clone(),
+                codex_error_info: Some(error),
+            })).await;
+        }
+        return Ok(BlockedPlanStop::Finish(TurnTaskResult {
+            stop_cause: None,
+            last_agent_message: if obligation_assessment.is_some() { None } else { state.last_agent_message.take() },
+            accepted_final_message: None,
+            surfaced_result: if obligation_assessment.is_some() { None } else { state.surfaced_result.take() },
+            reconciled_final_epoch: None,
+            completion_assessment: obligation_assessment,
+            required_tool_terminal: Some(required_tool_terminal),
+            defer_pending_input: false,
+        }));
+    }
+    Ok(BlockedPlanStop::Continue)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn stop_on_missing_prerequisite(
+    state: &mut TurnLoopState,
+    sess: &Arc<Session>,
+    turn_context: &Arc<TurnContext>,
+    step_context: &Arc<StepContext>,
+    has_pending_input: bool,
+    allows_ordinary_final_reconciliation: impl Fn() -> bool,
+    turn_execution: &TurnExecutionControl,
+    logical_generation_budget: &LogicalGenerationBudget,
+    settled_state: &SamplingRequestSettledState,
+    cancellation_token: &CancellationToken,
+) -> CodexResult<BlockedPlanStop> {
+    // Consume a report at its own settlement, not after a later
+    // generation or newly admitted input changes the turn.
+    let blocked = turn_execution.take_blocked_prerequisite(
+        &step_context,
+        sess.input_queue.incorporated_user_intent_epoch(),
+    ).or_cancel(&cancellation_token).await.map_err(|_| CodexErr::TurnAborted)?;
+    if !has_pending_input
+        && allows_ordinary_final_reconciliation()
+        && let Some(blocked) = blocked
+    {
+        if cancellation_token.is_cancelled() {
+            return Err(CodexErr::TurnAborted);
+        }
+        let mut terminal = blocked.terminal();
+        if logical_generation_budget.has_regular_generation_capacity() {
+            match handoff(
+                &sess, &turn_context, step_context.user_intent_epoch,
+                Some((blocked.plan_call_id(), blocked.question())), &cancellation_token,
+            ).await? {
+                Handoff::Resume => {
+                    state.output_state.discard_held_answer(&turn_context, &mut state.last_agent_message);
+                    state.pending_generation_request = None;
+                    state.pending_continuation_cause = Some(ContinuationCause::PendingInput);
+                    return Ok(BlockedPlanStop::Resume);
+                }
+                Handoff::Stop(detail) => terminal.message = detail,
+            }
+        }
+        sess.send_event(&turn_context, EventMsg::Warning(WarningEvent {
+            message: terminal.message.clone(),
+        })).await;
+        let mut assessment = turn_execution.obligation_stop_assessment(
+            settled_state.mutation_revision,
+            &terminal,
+        );
+        if let Some(disposition) = assessment.task_disposition.as_mut() {
+            crate::task_disposition::TaskSettlement::MissingPrerequisite.apply(disposition);
+            disposition.evidence_refs.push(blocked.read_evidence_ref());
+        }
+        return Ok(BlockedPlanStop::Finish(TurnTaskResult {
+            stop_cause: None,
+            last_agent_message: None,
+            accepted_final_message: None,
+            surfaced_result: None,
+            reconciled_final_epoch: None,
+            completion_assessment: Some(assessment),
+            required_tool_terminal: Some(terminal),
+            defer_pending_input: false,
+        }));
+    }
+    Ok(BlockedPlanStop::Continue)
 }
