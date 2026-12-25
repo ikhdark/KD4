@@ -10,6 +10,9 @@ use crate::tools::parallel::completion::ToolCallCompletion;
 use crate::tools::registry::AnyToolResult;
 use crate::tools::router::ToolCall;
 
+const WAIT_STILL_BLOCKED: &str =
+    "the exact authoritative wait remains blocked at the same owner revision; act on the blocker or report it";
+
 const NOT_REPEATED: &str = "Not executed: this call failed the same way before and nothing relevant changed since.";
 
 fn reused_failure_diagnosis(
@@ -69,7 +72,7 @@ impl ToolCallRuntime {
                         "disposition": AuthoritativeWaitDisposition::Blocked.as_str(),
                         "owner": guard.owner,
                         "state_revision": guard.state_revision,
-                        "reason": "the exact authoritative wait remains blocked at the same owner revision; act on the blocker or report it",
+                        "reason": WAIT_STILL_BLOCKED,
                     })
                     .to_string(),
                     Some(false),

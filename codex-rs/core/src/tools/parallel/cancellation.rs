@@ -21,6 +21,20 @@ use live_operations::command_operations;
 use live_operations::observe_cancelled_process_before_deadline;
 use live_operations::outstanding_operations;
 
+const HOOK_EFFECTS_UNPROVEN: &str =
+    "A tool hook entered and its effects are not proven absent; inspect owned completion before considering a retry.";
+const REISSUE_READ: &str = "Reissue this read if its result is still needed.";
+const READ_CANCELLED: &str =
+    "This read-only call was cancelled before it returned and changed nothing. Reissue it if its result is still needed.";
+const NOTHING_LAUNCHED: &str =
+    "Nothing was launched; reissue the command if its result is still needed.";
+const EFFECTS_REPORTED_ACTION: &str =
+    "The handler finished; its details state the committed effects. Retry only work those details show was not committed.";
+const NOT_LAUNCHED_ACTION: &str =
+    "This command was cancelled before launch and did not run; preserve effects of earlier calls and reissue it only if still needed and authorized.";
+const EFFECTS_UNKNOWN_ACTION: &str =
+    "Inspect committed effects and retained process state before retrying.";
+
 /// Freeze handler capabilities before admission. The same policy reserves
 /// the commit guard and determines which cleanup the abort owner must join.
 #[derive(Clone, Copy)]
@@ -82,7 +96,7 @@ impl CancelledDispatchCleanupPolicy {
             let recovery = cancellation_recovery.get_or_insert_with(|| serde_json::json!({}));
             recovery["effects_state"] = serde_json::json!(ToolEffectsState::Unknown);
             recovery["retry_safe"] = false.into();
-            recovery["required_action"] = "A tool hook entered and its effects are not proven absent; inspect owned completion before considering a retry.".into();
+            recovery["required_action"] = HOOK_EFFECTS_UNPROVEN.into();
         } else if !cancelled_before_admission
             && self.observational_call
             && let Some(recovery) = cancellation_recovery.as_mut()
@@ -91,8 +105,8 @@ impl CancelledDispatchCleanupPolicy {
             recovery["effects_state"] = serde_json::json!(ToolEffectsState::None);
             recovery["retry_safe"] = true.into();
             recovery["effects"] = serde_json::json!({"safe_next_actions": [
-                "Reissue this read if its result is still needed."]});
-            recovery["required_action"] = "This read-only call was cancelled before it returned and changed nothing. Reissue it if its result is still needed.".into();
+                REISSUE_READ]});
+            recovery["required_action"] = READ_CANCELLED.into();
         }
     }
 }
@@ -424,7 +438,7 @@ pub(super) async fn supervise_cancelled_dispatch_cleanup(
         && recovery.iter().all(|entry| matches!(entry, CleanupDetail::HandlerRecovery { .. }));
     if not_launched {
         effects.safe_next_actions =
-            vec!["Nothing was launched; reissue the command if its result is still needed.".into()];
+            vec![NOTHING_LAUNCHED.into()];
     }
     // The settlement below carries this exact value. Point to it, as `details`
     // does, instead of delivering a second copy of the whole result.
@@ -455,10 +469,10 @@ pub(super) async fn supervise_cancelled_dispatch_cleanup(
         "handler_settlement": settlement,
         "required_action": match effects_state {
             ToolEffectsState::Reported =>
-                "The handler finished; its details state the committed effects. Retry only work those details show was not committed.",
+                EFFECTS_REPORTED_ACTION,
             ToolEffectsState::None =>
-                "This command was cancelled before launch and did not run; preserve effects of earlier calls and reissue it only if still needed and authorized.",
-            ToolEffectsState::Unknown => "Inspect committed effects and retained process state before retrying.",
+                NOT_LAUNCHED_ACTION,
+            ToolEffectsState::Unknown => EFFECTS_UNKNOWN_ACTION,
         },
         "details": recovery,
     }))

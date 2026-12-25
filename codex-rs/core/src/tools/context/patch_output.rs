@@ -14,6 +14,24 @@ use codex_tools::ToolPayload;
 use super::function_tool_response;
 use added_line_advisories::scan_added_lines;
 
+const PATCH_FAILED: &str = "Patch failed; inspect the retained diagnostic and change receipt.";
+const INSPECT_UNREPORTED_CHANGES: &str =
+    "Inspect the committed receipt and current files; additional changes may be unreported. Do not replay the patch.";
+const RECONCILE_RETAINED_FILES: &str =
+    "Inspect manifest[].cleanup_required and reconcile retained files before writing again.";
+const SUBMIT_UNFINISHED_SUFFIX: &str =
+    "Preserve the reported committed changes; reconcile and submit only the unfinished suffix.";
+const ADVISORY_DIAGNOSTICS: &str = "Advisory patch diagnostics: ";
+const PATCH_COMMITTED: &str = "Success. Updated the files.";
+const PATCH_EFFECTS_UNKNOWN: &str =
+    "Patch completed with unknown filesystem effects; inspect the affected files.";
+const PUBLICATION_SCOPE: &str =
+    "\nPublication is per file, not multi-file atomic; rollback is best-effort.";
+const CHANGES_NOT_EXACT: &str =
+    "\nchanges_exact=false: the committed change inventory is incomplete or uncertain.";
+const APPLIED_CHANGES_HEADING: &str =
+    "\nApplied changes (unified hunk +ranges are post-edit line numbers): ";
+
 pub struct ApplyPatchToolOutput {
     pub text: String,
     pub success: bool,
@@ -262,7 +280,7 @@ impl ApplyPatchToolOutput {
         use codex_protocol::tool_failure::{ToolEffectsState, ToolFailure, ToolFailureCode};
         if self.success && self.changes_exact { return None; }
         let mut failure = self.tool_failure.clone().unwrap_or_else(||
-            ToolFailure::new(ToolFailureCode::Failed, "Patch failed; inspect the retained diagnostic and change receipt."));
+            ToolFailure::new(ToolFailureCode::Failed, PATCH_FAILED));
         failure.retry_safe = false;
         let cleanup = self.manifest.iter().any(|entry| !entry.cleanup_required.is_empty());
         failure.effects = if !self.changes_exact {
@@ -271,13 +289,13 @@ impl ApplyPatchToolOutput {
             let cause_code = failure.code;
             failure.code = ToolFailureCode::UncertainEffects;
             failure.details.get_or_insert_with(|| serde_json::json!({}))["cause_code"] = serde_json::json!(cause_code);
-            failure.safe_next_actions.insert(0, "Inspect the committed receipt and current files; additional changes may be unreported. Do not replay the patch.".into());
+            failure.safe_next_actions.insert(0, INSPECT_UNREPORTED_CHANGES.into());
             ToolEffectsState::Unknown
         } else if cleanup {
-            failure.safe_next_actions.insert(0, "Inspect manifest[].cleanup_required and reconcile retained files before writing again.".into());
+            failure.safe_next_actions.insert(0, RECONCILE_RETAINED_FILES.into());
             ToolEffectsState::Reported
         } else if self.changes.is_empty() { ToolEffectsState::None } else {
-            failure.safe_next_actions.insert(0, "Preserve the reported committed changes; reconcile and submit only the unfinished suffix.".into());
+            failure.safe_next_actions.insert(0, SUBMIT_UNFINISHED_SUFFIX.into());
             ToolEffectsState::Reported
         };
         if !self.changes.is_empty() || cleanup {
@@ -342,22 +360,22 @@ impl ApplyPatchToolOutput {
             if self.diagnostics.is_empty() || !include_diagnostics {
                 message.to_string()
             } else {
-                format!("{message} Advisory patch diagnostics: {}", self.diagnostic_display())
+                format!("{message} {ADVISORY_DIAGNOSTICS}{}", self.diagnostic_display())
             }
         };
         let mut text = match (self.success, self.outcome) {
             (false, _) | (true, PatchOutcome::Failed) => failed_patch_text(&self.text, self.retry.as_ref()),
             (true, PatchOutcome::Unchanged) => codex_apply_patch::UNCHANGED_SUMMARY.to_string(),
-            (true, PatchOutcome::Committed) => with_diagnostics("Success. Updated the files."),
+            (true, PatchOutcome::Committed) => with_diagnostics(PATCH_COMMITTED),
             (true, PatchOutcome::Unknown) => with_diagnostics(
-                "Patch completed with unknown filesystem effects; inspect the affected files.",
+                PATCH_EFFECTS_UNKNOWN,
             ),
         };
         if let Some(failure) = self.failure() {
             text.push_str(&format!("\n{}", failure.model_message()));
         }
         text.push_str(&format!("\nOperation: {} ({}).", self.operation_id, self.outcome.as_str()));
-        text.push_str("\nPublication is per file, not multi-file atomic; rollback is best-effort.");
+        text.push_str(PUBLICATION_SCOPE);
         if !self.manifest.is_empty() {
             text.push_str(&format!("\nChange manifest: {}", serde_json::json!(self.manifest)));
         }
@@ -369,17 +387,17 @@ impl ApplyPatchToolOutput {
                 && let Some(fields) = display.as_object_mut()
             {
                 fields.remove("diagnostics");
-                text.push_str(&format!("\nAdvisory patch diagnostics: {display}"));
+                text.push_str(&format!("\n{ADVISORY_DIAGNOSTICS}{display}"));
             }
         }
         if !self.changes_exact {
             text.push_str(
-                "\nchanges_exact=false: the committed change inventory is incomplete or uncertain.",
+                CHANGES_NOT_EXACT,
             );
         }
 
         if !self.changes.is_empty() {
-            text.push_str("\nApplied changes (unified hunk +ranges are post-edit line numbers): ");
+            text.push_str(APPLIED_CHANGES_HEADING);
             let changes = self
                 .changes
                 .iter()

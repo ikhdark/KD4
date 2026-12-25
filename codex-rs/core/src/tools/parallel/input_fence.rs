@@ -5,6 +5,9 @@ use crate::session::session::Session;
 use crate::tools::parallel::workspace_hooks::TOOL_HOOK_EFFECTS;
 use crate::tools::parallel::workspace_hooks::TOOL_HOOK_ENTERED;
 
+const INPUT_CHANGED: &str =
+    "Input changed before dispatch. Preserve completed results and incorporate the new input before continuing in a new cell. Do not replay prior effects.";
+
 // Steering can win before packet admission, while waiting on a pre-hook,
 // or at the final handler fence. Never certify earlier hook effects as absent.
 pub(in crate::tools) fn input_change_refusal(
@@ -15,7 +18,7 @@ pub(in crate::tools) fn input_change_refusal(
 ) -> codex_protocol::tool_failure::ToolFailure {
     use codex_protocol::tool_failure::{ToolDispatchState, ToolFailure, ToolFailureCode};
 
-    let message = "Input changed before dispatch. Preserve completed results and incorporate the new input before continuing in a new cell. Do not replay prior effects.";
+    let message = INPUT_CHANGED;
     let hook_entered = TOOL_HOOK_EFFECTS.try_with(|effects|
         effects.load(std::sync::atomic::Ordering::Acquire) & TOOL_HOOK_ENTERED != 0
     ).unwrap_or(false);

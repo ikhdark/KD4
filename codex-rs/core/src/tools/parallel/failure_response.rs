@@ -10,6 +10,9 @@ use crate::tools::context::ToolPayload;
 use crate::tools::parallel::ToolCallRuntime;
 use crate::tools::router::ToolCall;
 
+const TOOL_SEARCH_INTERNAL_FAILURE: &str =
+    "Tool search could not complete because of an internal failure.";
+
 impl ToolCallRuntime {
     pub(crate) fn search_failure_detail(
         call: &ToolCall,
@@ -35,7 +38,7 @@ impl ToolCallRuntime {
             | FunctionCallError::RequiredOperationBlocked(message) => ("denied", message.as_str()),
             FunctionCallError::Fatal(_) => (
                 "internal",
-                "Tool search could not complete because of an internal failure.",
+                TOOL_SEARCH_INTERNAL_FAILURE,
             ),
         };
         let end = message.floor_char_boundary(1_024.min(message.len()));

@@ -27,6 +27,8 @@ mod evidence;
 mod passive_wait;
 mod retained_answer;
 
+const NESTED_WORK_UNSETTLED: &str = "Nested work was unsettled when review coverage was checked.";
+
 #[derive(Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(super) enum DeliveryRefusal {
@@ -157,7 +159,7 @@ impl CodeModeService {
                 return None;
             }
             if !cell.pending_calls.is_empty() {
-                return Some(Err("Nested work was unsettled when review coverage was checked.".into()));
+                return Some(Err(NESTED_WORK_UNSETTLED.into()));
             }
             Arc::clone(&intent.tracker)
         };

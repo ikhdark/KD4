@@ -10,6 +10,11 @@ use crate::tools::code_mode::packet::CodeModeNestedResultEvidence;
 
 use super::retained_results::RetainedResults;
 
+const SEE_DIRECTORY_SUMMARY: &str =
+    "nested_result_recovery_directory: matching call_id, outcome.summary and outcome.recovery";
+const SEE_DIRECTORY_RESULT: &str =
+    "nested_result_recovery_directory: matching call_id, outcome.result";
+
 /// Must run before the entry's result is compacted or moved to storage.
 pub(super) fn complete_read_summary(entry: &JsonValue, script_failed: bool) -> Option<JsonValue> {
     // A retained text or structured selection already has an exact recovery
@@ -61,7 +66,7 @@ pub(super) fn defer_inline_preview(
         }
         if entry["outcome"]["summary"].is_object() {
             retained.nested_presentations.entry(ordinal).or_insert_with(|| (
-                serde_json::json!({"see":"nested_result_recovery_directory: matching call_id, outcome.summary and outcome.recovery"}).to_string(),
+                serde_json::json!({"see":SEE_DIRECTORY_SUMMARY}).to_string(),
                 true,
             ));
         }
@@ -84,7 +89,7 @@ pub(super) fn defer_inline_preview(
         && bounded_serialized_json(full).0 == preview.output
     {
         retained.nested_presentations.insert(ordinal, (
-            serde_json::json!({"see":"nested_result_recovery_directory: matching call_id, outcome.result"}).to_string(),
+            serde_json::json!({"see":SEE_DIRECTORY_RESULT}).to_string(),
             true,
         ));
     }

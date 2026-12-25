@@ -15,6 +15,11 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::time::Instant;
 
+const INPUT_RECHECK_INCOMPLETE: &str =
+    "Input recheck incomplete. Do not infer unchanged inputs from the command exit.";
+const INPUTS_DIFFER: &str =
+    "Named inputs differ from admission. The exit describes that run, not the integrated revision. Reconcile affected changes before verifying consumers.";
+
 #[derive(Clone)]
 struct Observation {
     path: String,
@@ -285,9 +290,9 @@ async fn pack(
         if let Origin::Compilation { incomplete, .. } = &origin {
             value["incomplete"] = (*incomplete).into();
             value["compilation_drift"] = if total == 0 {
-                "Input recheck incomplete. Do not infer unchanged inputs from the command exit."
+                INPUT_RECHECK_INCOMPLETE
             } else {
-                "Named inputs differ from admission. The exit describes that run, not the integrated revision. Reconcile affected changes before verifying consumers."
+                INPUTS_DIFFER
             }.into();
         }
         value.to_string()

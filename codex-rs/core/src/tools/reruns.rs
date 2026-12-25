@@ -39,6 +39,8 @@ use crate::session::turn_context::TurnContext;
 use crate::tools::context::SharedTurnDiffTracker;
 use crate::unified_exec::ProcessOutputSnapshot;
 
+const NOT_PROVEN_BY_CHECKS: &str = "Compiling or checking it does not show that it works.";
+
 /// Shared by every repeat at one boundary, so a slow program cannot stall a turn.
 const BUDGET: Duration = Duration::from_secs(10);
 const PARALLEL: usize = 4;
@@ -323,7 +325,7 @@ pub(crate) async fn completion_notes(
     let mut notes = Vec::new();
     if let Some(files) = shown(files) {
         notes.push(format!(
-            "No run of the changed code was seen after its last edit: {files}. Compiling or checking it does not show that it works."
+            "No run of the changed code was seen after its last edit: {files}. {NOT_PROVEN_BY_CHECKS}"
         ));
     }
     if let Some(commands) = shown(open.differing.iter().cloned()) {

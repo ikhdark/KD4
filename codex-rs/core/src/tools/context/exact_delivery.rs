@@ -12,6 +12,11 @@ use super::ToolCallSource;
 use super::ToolInvocation;
 use super::boxed_tool_output;
 
+const SELECTION_EXCEEDS_BUDGET: &str =
+    "Exact selection cannot fit the current model delivery budget. Request fewer or narrower selectors; no complete-range claim was delivered.";
+const EXACT_RETENTION_UNAVAILABLE: &str =
+    "The read completed, but its result did not fit and exact retention was unavailable. No recovery artifact was published.";
+
 /// Exact-result owners opt into this check after choosing their final model
 /// representation. Never publish ranges/completeness for a packet history
 /// would subsequently cut; JS still owns its independent native/display budget.
@@ -39,7 +44,7 @@ pub(crate) fn ensure_exact_model_delivery(
     ) != *payload
     {
         return Err(codex_tools::FunctionCallError::RespondToModel(
-            "Exact selection cannot fit the current model delivery budget. Request fewer or narrower selectors; no complete-range claim was delivered.".into(),
+            SELECTION_EXCEEDS_BUDGET.into(),
         ));
     }
     Ok(())
@@ -82,7 +87,7 @@ pub(crate) async fn deliver_exact_or_retain(
     }) else {
         tracing::warn!(target: super::LOG_TARGET, error = ?artifact.error, "could not retain an oversized exact tool result");
         return Err(codex_tools::FunctionCallError::RespondToModel(
-            "The read completed, but its result did not fit and exact retention was unavailable. No recovery artifact was published.".into(),
+            EXACT_RETENTION_UNAVAILABLE.into(),
         ));
     };
     let mut recovery = crate::tools::command_output_artifact::byte_recovery_recipe(

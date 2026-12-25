@@ -8,6 +8,15 @@ use serde_json::Value;
 
 use super::super::runtime_response::bounded_failed_cell_error;
 
+const FORMAT_DIFFERENCES: &str = "Formatting differences found; see the command diff";
+const WILDCARD_SEARCH_PATH: &str =
+    "rg received a literal wildcard path. Resolve matching files or directories in the search's working directory and pass those roots explicitly. Keep existing filters and results from other stages.";
+const UNATTRIBUTED_SHELL_EXIT: &str =
+    "This is a shell exit, not an attributed search result. Run searches separately to distinguish no matches from a failed pipeline.";
+const DIAGNOSTIC_IN_COMMAND_LOG: &str =
+    "No diagnostic in this observation; see the retained command log";
+const NO_DIAGNOSTIC_MESSAGE: &str = "The tool reported failure without a diagnostic message.";
+
 // Preserve the full receipt, but don't let a warning preamble consume
 // the failure item's entire display budget.
 pub(in crate::tools) fn bounded_stderr(stderr: &str) -> String {
@@ -81,7 +90,7 @@ pub(in crate::tools::code_mode) fn nested_diagnostic(result: &Value) -> String {
     if result["outcome"].as_str().and_then(CommandResult::from_wire)
         == Some(CommandResult::FormatDifferences)
     {
-        parts.push("Formatting differences found; see the command diff".to_string());
+        parts.push(FORMAT_DIFFERENCES.to_string());
     }
     if let Some(reason) = reason {
         parts.push(if result["stderr"].as_str() == Some(reason) {
@@ -97,7 +106,7 @@ pub(in crate::tools::code_mode) fn nested_diagnostic(result: &Value) -> String {
             })
         {
             parts.push(
-                "rg received a literal wildcard path. Resolve matching files or directories in the search's working directory and pass those roots explicitly. Keep existing filters and results from other stages.".into()
+                WILDCARD_SEARCH_PATH.into()
             );
         }
     } else if result["exit_code"].as_i64().is_some_and(|code| code != 0)
@@ -112,14 +121,14 @@ pub(in crate::tools::code_mode) fn nested_diagnostic(result: &Value) -> String {
             })
         {
             parts.push(
-                "This is a shell exit, not an attributed search result. Run searches separately to distinguish no matches from a failed pipeline.".into()
+                UNATTRIBUTED_SHELL_EXIT.into()
             );
         }
     } else if result["exit_code"].as_i64().is_some_and(|code| code != 0)
         && result["output_reference"]["capture_complete"] == true
         && result["output_reference"]["retained_bytes"].as_u64().is_some_and(|n| n > 0)
     {
-        parts.push("No diagnostic in this observation; see the retained command log".into());
+        parts.push(DIAGNOSTIC_IN_COMMAND_LOG.into());
     } else if result["read_mode"] == ReadMode::UnsupportedText.as_str()
         && let Some(reason) = result["classification"]["reason"].as_str().filter(|s| !s.trim().is_empty())
     {
@@ -129,7 +138,7 @@ pub(in crate::tools::code_mode) fn nested_diagnostic(result: &Value) -> String {
         parts.push(bounded_failed_cell_error(reason));
     }
     if parts.is_empty() {
-        return "The tool reported failure without a diagnostic message.".into();
+        return NO_DIAGNOSTIC_MESSAGE.into();
     }
     bounded_failed_cell_error(&parts.join(": "))
 }

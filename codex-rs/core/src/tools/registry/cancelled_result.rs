@@ -15,6 +15,10 @@ use crate::tools::registry::projection_is_provider_visible;
 use crate::tools::registry::record_lifecycle_phase;
 use crate::tools::registry::result::AnyToolResult;
 
+const SEE_RESULT_TEXT: &str = "result text: outcome.result for this call_id";
+const SEE_RESULT_TEXT_WITH_HISTORY: &str =
+    "result text: outcome.result for this call_id plus operation_history here";
+
 impl AnyToolResult {
     pub(crate) fn cancellation_result(&self, inline: &mut Value) -> Value {
         let result = self.result.code_mode_result(&self.payload);
@@ -37,7 +41,7 @@ impl AnyToolResult {
                         }
                         if text.contains(&exact) {
                             *settled = serde_json::json!({
-                                "see": "result text: outcome.result for this call_id"
+                                "see": SEE_RESULT_TEXT
                             });
                         } else if command {
                             // Match only the directory's known first-attempt projection.
@@ -47,7 +51,7 @@ impl AnyToolResult {
                                 && text.contains(&projected.to_string())
                             {
                                 *settled = serde_json::json!({
-                                    "see": "result text: outcome.result for this call_id plus operation_history here",
+                                    "see": SEE_RESULT_TEXT_WITH_HISTORY,
                                     "operation_history": settled["operation_history"],
                                 });
                             }

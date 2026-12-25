@@ -8,6 +8,13 @@ use serde_json::Value as JsonValue;
 use super::CodeModeDeliveryIntent;
 use super::DeliveryRefusal;
 
+const RETAINED_ANSWER_DISCARDED: &str =
+    "discarded as stale; recover the evidence and print a new answer.";
+const RETAINED_ANSWER_KEPT: &str =
+    "kept; once recovered, a deliver cell that prints nothing delivers it unchanged. Print a new answer instead if the recovered evidence changes it.";
+const RETAINED_ANSWER_STALE: &str =
+    "input, candidate, review scope or output schema changed after the refusal; print the answer";
+
 /// A finished answer whose delivery waited only on evidence recovery. Once the
 /// evidence is recovered, a deliver cell that prints nothing delivers it
 /// unchanged, so the model does not compose the same answer twice.
@@ -50,9 +57,9 @@ pub(super) fn resolve_retained_answer(
             );
         }
         if stale {
-            refusal["retained_answer"] = "discarded as stale; recover the evidence and print a new answer.".into();
+            refusal["retained_answer"] = RETAINED_ANSWER_DISCARDED.into();
         } else if retained_answers.contains_key(&turn.sub_id) {
-            refusal["retained_answer"] = "kept; once recovered, a deliver cell that prints nothing delivers it unchanged. Print a new answer instead if the recovered evidence changes it.".into();
+            refusal["retained_answer"] = RETAINED_ANSWER_KEPT.into();
         }
         return Err(refusal);
     }
@@ -67,7 +74,7 @@ pub(super) fn resolve_retained_answer(
     if stale {
         return if empty_retry {
             Err(serde_json::json!({"category":DeliveryRefusal::RetainedAnswerStale,
-                "reason":"input, candidate, review scope or output schema changed after the refusal; print the answer"}))
+                "reason":RETAINED_ANSWER_STALE}))
         } else {
             Err(refusal)
         };

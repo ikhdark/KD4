@@ -22,6 +22,9 @@ use super::proof_identity;
 use super::read_manifest;
 use super::rust_restoration;
 
+const RUN_PROBE_DIRECTLY: &str =
+    "run this argv directly and synchronously from that checkout root; require exit 0, complete streams, empty stderr, and stdout containing only";
+
 pub(super) fn observe(
     operation: &Operation, postimages: Option<Hash>, issues: &mut Vec<String>,
 ) -> (Hash, Option<super::CoverageGap>) {
@@ -271,7 +274,7 @@ pub(super) fn current(
                     Branch::ExplicitOverride => "explicit override",
                 };
                 issues.push(format!(
-                    "{branch} diagnostic not verified in {:?}: {argv:?}; run this argv directly and synchronously from that checkout root; require exit 0, complete streams, empty stderr, and stdout containing only {path:?}",
+                    "{branch} diagnostic not verified in {:?}: {argv:?}; {RUN_PROBE_DIRECTLY} {path:?}",
                     op.root,
                 ));
             },

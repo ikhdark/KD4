@@ -28,6 +28,11 @@ use crate::tools::code_mode::delegate::nested_call::duration_ms;
 use crate::tools::code_mode::delegate::nested_call::invoke_with_user_intent;
 use crate::tools::code_mode::delegate::turn_host::CoreTurnHost;
 
+const CELL_SCOPE_CHANGED: &str =
+    "code mode cell execution directory or scope changed; start a new cell for the current scope";
+const LAUNCH_ADMISSION_EXPIRED: &str =
+    "Code Mode command launch admission reached its nested deadline return margin; execution did not start";
+
 impl CodeModeDispatchBroker {
     pub(in crate::tools::code_mode) fn start_turn_worker(
         &self,
@@ -201,7 +206,7 @@ impl CodeModeDispatchBroker {
                             };
                             if !scope_matches {
                                 observation.progress = DispatchProgress::ScopeRefused;
-                                let message = "code mode cell execution directory or scope changed; start a new cell for the current scope";
+                                let message = CELL_SCOPE_CHANGED;
                                 host.exec.report_failure(&observation.tool_name, &runtime_tool_call_id, cell_id.as_str(), message);
                                 let _ = response_tx.send((Err(nested_tool_failure(
                                     &cell_id,
@@ -240,7 +245,7 @@ impl CodeModeDispatchBroker {
                                 }
                                 // Drop the readiness watch borrow before async failure accounting.
                                 if matches!(observation.progress, DispatchProgress::GateTimedOut) {
-                                    let message = "Code Mode command launch admission reached its nested deadline return margin; execution did not start";
+                                    let message = LAUNCH_ADMISSION_EXPIRED;
                                     let mut failure = nested_tool_failure(&cell_id, ToolFailureCode::TimedOut, message, false);
                                     failure.dispatch_state = Some(codex_protocol::tool_failure::ToolDispatchState::NotAdmitted);
                                     // Block even a caught timeout before returning it to JS. No packet

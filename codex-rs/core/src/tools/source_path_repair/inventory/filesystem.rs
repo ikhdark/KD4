@@ -21,6 +21,10 @@ use super::SourceScope;
 use super::key;
 use super::valid_path;
 
+const NON_PORTABLE_PATH: &str = "non-portable inventory path";
+const BYTES_NOT_READ: &str = "eligible bytes not read:";
+const INVENTORY_CUT_SHORT: &str = "reached; remaining inventory not enumerated";
+
 fn historical(name: &str) -> bool {
     name.split(['-', '_', '.']).any(|part| {
         matches!(
@@ -200,7 +204,7 @@ pub(in crate::tools::source_path_repair) fn guarded_metadata(
     path: &str,
 ) -> io::Result<fs::Metadata> {
     if !valid_path(path) {
-        return Err(io::Error::other("non-portable inventory path"));
+        return Err(io::Error::other(NON_PORTABLE_PATH));
     }
     // A missing checkout or a failed admission is not proof of absence.
     let checkout = PinnedDirectory::open(root).map_err(io::Error::other)?;
@@ -239,7 +243,7 @@ pub(super) fn inventory(
                 || Ok(()),
                 |name, info| {
                     if entries == ENTRY_LIMIT {
-                        notes.gap(&dir, &format!("directory-entry limit {ENTRY_LIMIT} reached; remaining inventory not enumerated"));
+                        notes.gap(&dir, &format!("directory-entry limit {ENTRY_LIMIT} {INVENTORY_CUT_SHORT}"));
                         exhausted = true;
                         return Ok(false);
                     }
@@ -281,7 +285,7 @@ pub(super) fn inventory(
                 continue;
             }
             if !valid_path(&path) {
-                notes.gap(&path, "non-portable inventory path");
+                notes.gap(&path, NON_PORTABLE_PATH);
                 continue;
             }
             if attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
@@ -301,7 +305,7 @@ pub(super) fn inventory(
                 }
             } else if eligible(&path) {
                 if census.files.len() == INVENTORY_LIMIT {
-                    notes.gap(&path, &format!("eligible-file limit {INVENTORY_LIMIT} reached; remaining inventory not enumerated"));
+                    notes.gap(&path, &format!("eligible-file limit {INVENTORY_LIMIT} {INVENTORY_CUT_SHORT}"));
                     return census;
                 } else if !keys.insert(normalized) {
                     notes.gap(&path, "ambiguous case-equivalent inventory name");
@@ -372,7 +376,7 @@ impl Body {
         match self.result {
             Ok(bytes) => Some(bytes),
             Err(error) => {
-                notes.gap(path, &format!("eligible bytes not read: {error}"));
+                notes.gap(path, &format!("{BYTES_NOT_READ} {error}"));
                 None
             }
         }
@@ -513,7 +517,7 @@ pub(super) fn read(
     let pinned = match PinnedDirectory::open(&root.join(directory)) {
         Ok(pinned) => pinned,
         Err(error) => {
-            notes.gap(path, &format!("eligible bytes not read: {error}"));
+            notes.gap(path, &format!("{BYTES_NOT_READ} {error}"));
             return None;
         }
     };

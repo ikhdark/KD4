@@ -24,6 +24,9 @@ use super::timing::LifecycleCounter;
 use super::timing::LifecycleCounterGuard;
 pub(super) use wait_budget::GateBudget;
 
+const NO_GATE_HOLDER: &str =
+    " No holder remained at the expiry snapshot (admission may also queue behind an earlier waiter).";
+
 fn workspace_tool_may_use_parallel_gate(supports_parallel: bool, workspace_capable: bool) -> bool {
     supports_parallel && !workspace_capable
 }
@@ -517,7 +520,7 @@ pub(super) async fn acquire_workspace_gate_for_call(
             count - holders.len()
         ));
     } else if count == 0 {
-        message.push_str(" No holder remained at the expiry snapshot (admission may also queue behind an earlier waiter).");
+        message.push_str(NO_GATE_HOLDER);
     }
     Err(WorkspaceGateTimeout {
         message,

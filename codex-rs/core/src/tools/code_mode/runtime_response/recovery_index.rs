@@ -4,6 +4,10 @@ use codex_protocol::models::FunctionCallOutputContentItem;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
+const NOTICE_DECODER: &str =
+    "await recovery_directory(notice) returns historical rows, not fresh execution";
+const DIRECTORY_DECODER: &str = "await recovery_directory(directory)";
+
 const DIRECTORY_VERSION: u8 = 1;
 
 /// Resolve the host directory after status, diagnostic and helper insertion.
@@ -38,7 +42,7 @@ impl DirectoryIdentity {
         Some(json!({
             "version": DIRECTORY_VERSION,
             "selector": selector,
-            "decoder": "await recovery_directory(notice) returns historical rows, not fresh execution",
+            "decoder": NOTICE_DECODER,
         }))
     }
 }
@@ -88,7 +92,7 @@ pub(super) fn compact(directory: &mut Value) -> bool {
     }
     let header = json!({
         "version": DIRECTORY_VERSION,
-        "decoder": "await recovery_directory(directory)",
+        "decoder": DIRECTORY_DECODER,
         "call_id_prefix":prefix,
         "columns":["call_id_suffix","tool_name","artifact_id","canonical_bytes","canonical_sha256","summary_or_null"],
         "failed":false,

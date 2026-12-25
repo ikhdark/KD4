@@ -13,6 +13,8 @@ use crate::tools::context::QUIET_SUCCESS_SUMMARY;
 use crate::tools::context::ToolOutput;
 use crate::tools::context::windows_abnormal_exit_notice;
 
+const NO_EXIT_CODE: &str = "\nProcess exited without an available exit code";
+
 impl ExecCommandToolOutput {
     pub(in crate::tools::context) fn projection_metadata_from_raw(&self, raw_output: &str) -> ToolOutputProjectionMetadata {
         let (raw_output_artifact_id, raw_output_artifact_bytes, raw_output_artifact_error) = self
@@ -242,7 +244,7 @@ impl ExecCommandToolOutput {
         }
         let mut text = projected.text;
         if self.process_exited && self.exit_code.is_none() {
-            text.push_str("\nProcess exited without an available exit code");
+            text.push_str(NO_EXIT_CODE);
         }
         if let Some(notice) = self.exit_code.and_then(windows_abnormal_exit_notice) {
             text.push_str(&format!("\n{notice}"));

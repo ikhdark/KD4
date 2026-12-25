@@ -21,6 +21,14 @@ use super::PlannedTools;
 use eager_contract::EagerBuiltin;
 use eager_contract::shorten_eager_contract;
 
+const PATCH_TOOL_UNAVAILABLE: &str = "Native apply_patch is unavailable in this session.";
+const LIST_FILES: &str =
+    r#"- `await tools.inspect_files({operation:"list", arguments:{path, include?, exclude?, exclude_directories?, include_hidden?, include_ignored?, include_metadata?, summary_only?, max_depth?, max_entries?}})`: include/exclude/exclude_directories are arrays of case-sensitive basename patterns, never booleans. Default depth 8 and 2000 entries; respects .gitignore inside Git repositories and skips hidden directories unless include_ignored/include_hidden. Returns `{entries:[{path,kind}], truncated, complete}`; check completeness and per-path errors. summary_only:true aggregates counts and bytes. For root-relative patterns and other options, resolve_tool("inspect_files") gives the full contract."#;
+const LAZY_TOOLS_HEADING: &str =
+    "Other built-in nested tools (lazy contracts; resolve_tool(name) and call in the same cell):";
+const WORKER_CAPABILITIES: &str =
+    "Worker capabilities: use native read/search to independently confirm findings. Worker commands and owned process tools follow inherited permissions and validation policy. Commands are not confined to the assignment's write scope, and read-only assignments must stay read-only. External tools remain unavailable. Scoped apply_patch requires a typed writable assignment. Root-owned integration/delegation/acceptance restrictions remain in force. If permitted tools cannot finish the assignment, preserve useful results and report the exact blocked/unverified remainder; a blocked operation is not completion.\n\n";
+
 const LAZY_MANAGE_PROCESS: &str =
     "manage_process (interact with one owned process or wait for a group)";
 // The base instructions ask for self_review here; this line is all a request says about where.
@@ -144,11 +152,11 @@ fn build_code_mode_executors(
         )]
     };
     if !has_native_apply_patch {
-        eager_nested_tool_descriptions.push("Native apply_patch is unavailable in this session.".to_string());
+        eager_nested_tool_descriptions.push(PATCH_TOOL_UNAVAILABLE.to_string());
     }
     if has_nested_list_files && !read_task_eager_only {
         eager_nested_tool_descriptions.push(
-            r#"- `await tools.inspect_files({operation:"list", arguments:{path, include?, exclude?, exclude_directories?, include_hidden?, include_ignored?, include_metadata?, summary_only?, max_depth?, max_entries?}})`: include/exclude/exclude_directories are arrays of case-sensitive basename patterns, never booleans. Default depth 8 and 2000 entries; respects .gitignore inside Git repositories and skips hidden directories unless include_ignored/include_hidden. Returns `{entries:[{path,kind}], truncated, complete}`; check completeness and per-path errors. summary_only:true aggregates counts and bytes. For root-relative patterns and other options, resolve_tool("inspect_files") gives the full contract."#.to_string(),
+            LIST_FILES.to_string(),
         );
     }
     // Derive availability from the same admitted group used by resolve_tool,
@@ -163,7 +171,7 @@ fn build_code_mode_executors(
         lazy_builtin_tool_names.sort();
         lazy_builtin_tool_names.dedup();
         eager_nested_tool_descriptions.push(format!(
-            "Other built-in nested tools (lazy contracts; resolve_tool(name) and call in the same cell): {}.",
+            "{LAZY_TOOLS_HEADING} {}.",
             lazy_builtin_tool_names
                 .iter()
                 .map(|name| match name.as_str() {
@@ -182,7 +190,7 @@ fn build_code_mode_executors(
     if matches!(turn_context.session_source, SessionSource::SubAgent(_))
         && let ToolSpec::Freeform(tool) = &mut code_mode_tool
     {
-        tool.description.insert_str(0, "Worker capabilities: use native read/search to independently confirm findings. Worker commands and owned process tools follow inherited permissions and validation policy. Commands are not confined to the assignment's write scope, and read-only assignments must stay read-only. External tools remain unavailable. Scoped apply_patch requires a typed writable assignment. Root-owned integration/delegation/acceptance restrictions remain in force. If permitted tools cannot finish the assignment, preserve useful results and report the exact blocked/unverified remainder; a blocked operation is not completion.\n\n");
+        tool.description.insert_str(0, WORKER_CAPABILITIES);
     }
     phases.mark("exec_description");
     let mut result: Vec<Arc<dyn CoreToolRuntime>> = vec![Arc::new(CodeModeExecuteHandler::new_with_input_schemas(

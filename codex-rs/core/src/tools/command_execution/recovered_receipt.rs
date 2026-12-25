@@ -8,6 +8,11 @@ use crate::tools::command_output_artifact::RawOutputArtifact;
 use super::CommandExecutionLedger;
 use super::CommandTerminalFacts;
 
+const TERMINAL_DETAILS_NOT_RETAINED: &str =
+    "Terminal outcome details were not retained; do not infer successful execution from the exit code or replay the command.";
+const RETAINED_RECEIPT_NOTICE: &str =
+    "Retained process receipt, not a live control handle. Retirement alone does not establish exit or complete output capture. Output is not replayed; use the retained output reference. Do not restart the command.";
+
 impl CommandExecutionLedger {
     pub(crate) async fn completed_process_result(
         &self,
@@ -89,11 +94,11 @@ impl CommandExecutionLedger {
                 && facts.success() == Some(true)),
             "outcome": command.and_then(|facts| facts.result),
             "error": facts.and_then(|facts| facts.failure_cause.as_deref()).or(late_failure.as_deref()).or_else(|| {
-                facts.is_none().then_some("Terminal outcome details were not retained; do not infer successful execution from the exit code or replay the command.")
+                facts.is_none().then_some(TERMINAL_DETAILS_NOT_RETAINED)
             }),
             "terminal_facts_available": facts.is_some(),
             "retained_artifact_complete": process_exited && output_reference["capture_complete"] == true,
-            "notice": "Retained process receipt, not a live control handle. Retirement alone does not establish exit or complete output capture. Output is not replayed; use the retained output reference. Do not restart the command.",
+            "notice": RETAINED_RECEIPT_NOTICE,
         });
         if let Some(signal) = facts.and_then(|facts| facts.sampling_signal.as_ref()) {
             let mut signal = signal.clone();

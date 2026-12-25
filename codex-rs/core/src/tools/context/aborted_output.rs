@@ -19,6 +19,9 @@ use serde_json::Value as JsonValue;
 
 use super::function_output::function_tool_response;
 
+const REISSUE_READ_ONLY_CALL: &str =
+    "This read-only call changed nothing; reissue it if its result is still needed.";
+
 /// The shared disposition tag, independent of each owner's retained result shape.
 #[derive(Clone, Copy, serde::Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -70,7 +73,7 @@ impl AbortedToolOutput {
             if failure.effects == ToolEffectsState::None && recovery["retry_safe"] == true {
                 failure.retry_safe = true;
                 failure.safe_next_actions = vec![
-                    "This read-only call changed nothing; reissue it if its result is still needed.".into(),
+                    REISSUE_READ_ONLY_CALL.into(),
                 ];
             }
             // Live operations belong to the typed field that callers inspect;

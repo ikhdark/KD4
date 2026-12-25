@@ -22,6 +22,10 @@ use super::super::packet_admission::InlineResult;
 use crate::tool_history::SourceDependencyV1;
 use crate::tools::command_output_artifact::byte_recovery_recipe;
 
+const RETENTION_FAILED: &str = "Canonical retention failed; do not replay effects.";
+const RESULT_RETAINED: &str =
+    "The raw result is retained, not inline. Recover it with bounded read_tool_output selections; do not replay the tool.";
+
 pub(super) const INLINE_RECOVERY_BYTES: u64 = 2 * 1024;
 
 // Read only the authority fields. Decoding the full envelope would require
@@ -243,7 +247,7 @@ pub(in crate::tools::code_mode) fn retention_failure(output: &str, output_trunca
         "output": output,
         "output_truncated": output_truncated,
         "recovery_available": !output_truncated,
-        "notice": "Canonical retention failed; do not replay effects.",
+        "notice": RETENTION_FAILED,
     })
 }
 
@@ -369,7 +373,7 @@ pub(in crate::tools::code_mode) async fn retain_settled_result(
         serde_json::json!({"result_retained":true,"call_id":nested_call_id,
             "completed":outcome == ToolOutputOutcome::Success,
             "failed":nested_failed, "outcome":artifact,
-            "notice":"The raw result is retained, not inline. Recover it with bounded read_tool_output selections; do not replay the tool."})
+            "notice":RESULT_RETAINED})
     });
     if let Some(id) = pending_id {
         exec.session.services.code_mode_service.record_packet_recovery(cell_id, packet_ordinal,

@@ -6,6 +6,8 @@ use crate::tools::code_mode::nested_results::compact_escaped_command_display;
 use crate::tools::code_mode::nested_results::compact_exact_failed_command_streams;
 use crate::tools::code_mode::receipt_status::no_effects;
 
+const SEE_SCRIPT_ERROR: &str = "Script error: tool_failure for this call_id";
+
 pub(super) fn compact_directory_display(
     directory: &mut JsonValue,
     emitted: &str,
@@ -45,7 +47,7 @@ pub(super) fn compact_directory_display(
                     || projected_call == Some(call_id))
             {
                 entry["outcome"]["result"]["tool_failure"] =
-                    serde_json::json!({"see":"Script error: tool_failure for this call_id"});
+                    serde_json::json!({"see":SEE_SCRIPT_ERROR});
                 compacted = true;
             }
         }

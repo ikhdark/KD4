@@ -7,6 +7,16 @@ use serde_json::Value as JsonValue;
 
 use super::super::command_owns_work;
 
+pub(crate) const RUNNING_COMMAND_SESSION_ID: &str = "Running command session_id: ";
+const CLOSED_INPUT_COMPLETION: &str = concat!(
+    "Continue independent work without status polls. A ready result may accompany a later tool result. ",
+    "If still needed, use await_command(r) on the original receipt, not a relaunch. ",
+    "For one observation use await tools.manage_process(r.continuation.arguments); ",
+    "put any yield_time_ms inside r.continuation.arguments.arguments.",
+);
+const OPEN_INPUT_COMPLETION: &str =
+    "Input is open. Supply any required input or EOF through this owner before waiting for exit.";
+
 pub(in crate::tools::code_mode) fn command_control_receipts(
     states: &[JsonValue],
     visible: &str,
@@ -29,7 +39,7 @@ pub(in crate::tools::code_mode) fn command_control_receipts(
             let running = state["execution_state"] == ExecutionState::Running.as_str();
             if !has_capabilities && running {
                 items.push(FunctionCallOutputContentItem::InputText {
-                    text: format!("Running command session_id: {}", state["session_id"]),
+                    text: format!("{RUNNING_COMMAND_SESSION_ID}{}", state["session_id"]),
                 });
             }
             if has_capabilities || state["process_exited"] == true {
@@ -59,14 +69,9 @@ pub(in crate::tools::code_mode) fn command_control_receipts(
                     // Only closed-input non-PTY commands are unattended.
                     // A writable pipe may be waiting for its caller's EOF.
                     if caps["stdin"] == false {
-                        receipt["completion"] = concat!(
-                            "Continue independent work without status polls. A ready result may accompany a later tool result. ",
-                            "If still needed, use await_command(r) on the original receipt, not a relaunch. ",
-                            "For one observation use await tools.manage_process(r.continuation.arguments); ",
-                            "put any yield_time_ms inside r.continuation.arguments.arguments.",
-                        ).into();
+                        receipt["completion"] = CLOSED_INPUT_COMPLETION.into();
                     } else if caps["stdin"] == true {
-                        receipt["completion"] = "Input is open. Supply any required input or EOF through this owner before waiting for exit.".into();
+                        receipt["completion"] = OPEN_INPUT_COMPLETION.into();
                     }
                 }
                 items.push(FunctionCallOutputContentItem::InputText { text: receipt.to_string() });

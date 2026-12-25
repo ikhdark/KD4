@@ -14,6 +14,8 @@ use super::inventory::Kind;
 use super::inventory::Transition;
 use super::relative_path;
 
+const CONSUMERS_NOT_VALIDATED: &str = "affected consumers are not validated";
+
 const MAX_BYTES: usize = 8 * 1024 * 1024;
 const OUTSIDE_MOVE: &str = "move destination is outside the checkout";
 const MAX_TRANSITIONS: usize = 128;
@@ -283,7 +285,7 @@ fn declaration_changes(
                     }
                     let action = if change.removed { "removed" } else { "changed" };
                     impact.diagnostics.push(format!(
-                        "{path}: Rust interface {} {action}; affected consumers are not validated{}",
+                        "{path}: Rust interface {} {action}; {CONSUMERS_NOT_VALIDATED}{}",
                         change.identity, change.macro_hint.as_deref().unwrap_or_default(),
                     ));
                 }
@@ -291,7 +293,7 @@ fn declaration_changes(
             Err(reason) => {
                 impact.gap.get_or_insert_with(|| super::CoverageGap::new(reason));
                 impact.diagnostics.push(format!(
-                    "{path}: Rust interface coverage unavailable: {reason}; affected consumers are not validated",
+                    "{path}: Rust interface coverage unavailable: {reason}; {CONSUMERS_NOT_VALIDATED}",
                 ));
             }
         }

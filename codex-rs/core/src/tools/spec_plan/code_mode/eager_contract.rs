@@ -1,5 +1,8 @@
 //! Owns the shortened contract of a built-in tool shown eagerly in Code Mode.
 
+const DEFERRED_SELECTOR_FORMS: &str =
+    "Use resolve_tool(name).section(\"structured\") or .section(\"json_pointer\") for those selectors; other forms are in section(\"arguments\").";
+
 #[derive(Clone, Copy)]
 pub(super) enum EagerBuiltin {
     ExecCommand,
@@ -39,7 +42,7 @@ pub(super) fn defer_nested_selector_details(properties: &mut serde_json::Map<Str
             "properties": {"kind": {"type": "string", "enum": deferred}},
             "required": ["kind"],
             "additionalProperties": true,
-            "description": "Use resolve_tool(name).section(\"structured\") or .section(\"json_pointer\") for those selectors; other forms are in section(\"arguments\")."
+            "description": DEFERRED_SELECTOR_FORMS
         }));
     }
 }

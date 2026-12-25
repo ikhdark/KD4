@@ -11,6 +11,15 @@ use crate::tools::handlers::ParsedFunctionArguments;
 use crate::tools::registry::catalog::RegisteredTool;
 use crate::tools::registry::schema_diagnostics::is_validator_indeterminate;
 
+const FREEFORM_CALL_FORM: &str =
+    "raw text in a custom/freeform tool call, not JSON function arguments";
+const TOOL_SEARCH_CALL_FORM: &str =
+    "a dedicated search payload via tool_search in Code Mode, not a direct function call";
+const FUNCTION_CALL_FORM: &str =
+    "JSON arguments in a function tool call, not raw custom/freeform text";
+const ADVERTISED_CALL_FORM: &str = "the call format declared in its advertised tool schema";
+const RETRY_DECLARED_FORMAT: &str = "The tool was not run; retry with the declared format.";
+
 /// Checked before the tool starts, so a refusal always means no effects.
 pub(super) fn check_payload(
     registered: &RegisteredTool,
@@ -23,18 +32,18 @@ pub(super) fn check_payload(
     if !registered.runtime().matches_kind(&invocation.payload) {
         let expected = match registered.spec() {
             ToolSpec::Freeform(_) => {
-                "raw text in a custom/freeform tool call, not JSON function arguments"
+                FREEFORM_CALL_FORM
             }
             ToolSpec::ToolSearch { .. } => {
-                "a dedicated search payload via tool_search in Code Mode, not a direct function call"
+                TOOL_SEARCH_CALL_FORM
             }
             ToolSpec::Function(_) => {
-                "JSON arguments in a function tool call, not raw custom/freeform text"
+                FUNCTION_CALL_FORM
             }
-            _ => "the call format declared in its advertised tool schema",
+            _ => ADVERTISED_CALL_FORM,
         };
         let message = format!(
-            "tool {tool_name} invoked with incompatible payload; expected {expected}. The tool was not run; retry with the declared format."
+            "tool {tool_name} invoked with incompatible payload; expected {expected}. {RETRY_DECLARED_FORMAT}"
         );
         return Err(
             codex_protocol::tool_failure::ToolFailure::no_effects(

@@ -22,6 +22,13 @@ use super::{
 use super::inventory::{Kind, Transition};
 use super::readback::{verify_endpoint, verify_endpoints};
 
+const LAYOUT_CONTRACT_INVALID: &str =
+    "the checkout-local path/layout contract is unreadable or invalid; provide readable version-1 JSON in .codex/path-layout-diagnostics.json";
+const PROBE_CONTRACT_INVALID: &str =
+    "the applicable checkout-local default/layout probe contract is missing, ambiguous, or invalid; register exactly one matching from/to operation in .codex/path-layout-diagnostics.json with distinct default and explicit argv for the same executable";
+const RELOCATION_CONTRACT_MISSING: &str =
+    "the proved directory relocation has no applicable checkout-local diagnostic contract; register the outer relocation or a proved consumer move within it in .codex/path-layout-diagnostics.json";
+
 pub(in crate::tools::source_path_repair) struct Preparation(Operation);
 
 /// A supported default change or proved outer directory relocation requires
@@ -47,7 +54,7 @@ pub(in crate::tools::source_path_repair) async fn prepare(
                 None
             } else {
                 Some(read_manifest(&root).ok_or(
-                    "the checkout-local path/layout contract is unreadable or invalid; provide readable version-1 JSON in .codex/path-layout-diagnostics.json",
+                    LAYOUT_CONTRACT_INVALID,
                 )?)
             };
             for change in relevant {
@@ -59,7 +66,7 @@ pub(in crate::tools::source_path_repair) async fn prepare(
                         })
                     });
                     if matching || change.kind == Kind::Default {
-                        return Err("the applicable checkout-local default/layout probe contract is missing, ambiguous, or invalid; register exactly one matching from/to operation in .codex/path-layout-diagnostics.json with distinct default and explicit argv for the same executable");
+                        return Err(PROBE_CONTRACT_INVALID);
                     }
                     continue;
                 };
@@ -89,7 +96,7 @@ pub(in crate::tools::source_path_repair) async fn prepare(
             if !nested && !contracts.iter().any(|spec| {
                 relocation_contains(directory, &spec.from, &spec.to, &case)
             }) {
-                return Err("the proved directory relocation has no applicable checkout-local diagnostic contract; register the outer relocation or a proved consumer move within it in .codex/path-layout-diagnostics.json");
+                return Err(RELOCATION_CONTRACT_MISSING);
             }
         }
         Ok(Preparation(Operation {

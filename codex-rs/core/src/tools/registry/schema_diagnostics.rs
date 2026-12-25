@@ -1,6 +1,27 @@
 use serde_json::Value;
 use std::time::Instant;
 
+const REQUIRED_FIELDS: &str = "; required: ";
+const ALLOWED_VALUES: &str = "allowed values: ";
+const REQUIRED_PROPERTY_VALUE: &str = "a value for this required property";
+const SUPPLY_REQUIRED_FIELD: &str = "Supply this required field using the advertised contract.";
+const ADVERTISED_PROPERTIES_ONLY: &str = "only properties accepted by the advertised schema";
+const REMOVE_UNSUPPORTED_FIELD: &str =
+    "Remove this unsupported field; use an advertised property instead.";
+const CORRECT_PROPERTY_NAMES: &str =
+    "Use property names satisfying the advertised propertyNames constraint.";
+const SCHEMA_ALTERNATIVES: &str = "the advertised schema alternatives";
+const CHOOSE_ALTERNATIVE: &str =
+    "Choose an advertised form and satisfy its fields; branch diagnostics are alternatives, not cumulative requirements.";
+const CUSTOM_CONSTRAINT: &str = "the advertised custom constraint";
+const CORRECT_CUSTOM_FIELD: &str = "Correct this field using the advertised contract.";
+const CHOOSE_ALLOWED_VALUE: &str =
+    "Choose one of the allowed values without changing other arguments.";
+const SATISFY_CONSTRAINT: &str = "Set this field to a value satisfying the stated constraint.";
+const SEE_FIRST_FIELD: &str = "See the first field in this schema diagnostic for accepted inputs.";
+const VALIDATOR_LIMITATION: &str =
+    "This is a validator limitation on the advertised pattern, not a proved argument error; changing other arguments cannot resolve it. Resubmit only with a shorter or simpler equivalent value for the reported field if one is legitimate; otherwise continue without this call and report the unevaluable pattern to the tool contract's owner.";
+
 /// Property names an object schema accepts.
 ///
 /// Order follows the serialized schema map, which is sorted rather than
@@ -147,7 +168,7 @@ fn accepted_shape(error: &jsonschema::ValidationError<'_>, schema: &Value) -> Op
                     if let Some(required) = branch.get("required")
                         && required.as_array().is_some_and(|items| !items.is_empty())
                     {
-                        keys.push_str(&format!("; required: {}", bounded_preflight_diagnostic(required)));
+                        keys.push_str(&format!("{REQUIRED_FIELDS}{}", bounded_preflight_diagnostic(required)));
                     }
                     if tag.is_none() && keys.is_empty() {
                         return None;
@@ -187,7 +208,7 @@ fn accepted_shape(error: &jsonschema::ValidationError<'_>, schema: &Value) -> Op
         .filter(|required| !required.is_empty());
     let mut description = format!("accepted properties: {}", properties.join(", "));
     if let Some(required) = required {
-        description.push_str(&format!("; required: {required}"));
+        description.push_str(&format!("{REQUIRED_FIELDS}{required}"));
     }
     Some(bounded_preflight_diagnostic(description))
 }
@@ -357,8 +378,8 @@ pub(super) fn argument_schema_diagnostic_with_focus(
                     .or_else(|| schema_at(schema, &path));
                 let expected = property_schema.and_then(|node| node.get("enum").or_else(|| node.get("const")).or_else(|| node.get("type")))
                     .map(bounded_preflight_diagnostic)
-                    .unwrap_or_else(|| "a value for this required property".into());
-                (vec![path], expected, "Supply this required field using the advertised contract.")
+                    .unwrap_or_else(|| REQUIRED_PROPERTY_VALUE.into());
+                (vec![path], expected, SUPPLY_REQUIRED_FIELD)
             }
             ValidationErrorKind::AdditionalProperties { unexpected }
             | ValidationErrorKind::UnevaluatedProperties { unexpected } => (
@@ -367,35 +388,35 @@ pub(super) fn argument_schema_diagnostic_with_focus(
                     omitted |= path.is_none();
                     path
                 }).collect(),
-                accepted_shape(error, schema).unwrap_or_else(|| "only properties accepted by the advertised schema".into()),
-                "Remove this unsupported field; use an advertised property instead.",
+                accepted_shape(error, schema).unwrap_or_else(|| ADVERTISED_PROPERTIES_ONLY.into()),
+                REMOVE_UNSUPPORTED_FIELD,
             ),
             // Do not display the rejected key or the nested unmasked instance.
             ValidationErrorKind::PropertyNames { error } => (
                 vec![pointer.to_string()], bounded_preflight_diagnostic(error.masked()),
-                "Use property names satisfying the advertised propertyNames constraint.",
+                CORRECT_PROPERTY_NAMES,
             ),
             ValidationErrorKind::AnyOf { .. } | ValidationErrorKind::OneOfNotValid { .. }
             | ValidationErrorKind::OneOfMultipleValid { .. } => (
                 vec![pointer.to_string()], accepted_shape(error, schema)
-                    .unwrap_or_else(|| "the advertised schema alternatives".into()),
-                "Choose an advertised form and satisfy its fields; branch diagnostics are alternatives, not cumulative requirements.",
+                    .unwrap_or_else(|| SCHEMA_ALTERNATIVES.into()),
+                CHOOSE_ALTERNATIVE,
             ),
             ValidationErrorKind::Custom { .. } => (
-                vec![pointer.to_string()], "the advertised custom constraint".into(),
-                "Correct this field using the advertised contract.",
+                vec![pointer.to_string()], CUSTOM_CONSTRAINT.into(),
+                CORRECT_CUSTOM_FIELD,
             ),
             ValidationErrorKind::Enum { options } => (
-                vec![pointer.to_string()], format!("allowed values: {}", bounded_preflight_diagnostic(options)),
-                "Choose one of the allowed values without changing other arguments.",
+                vec![pointer.to_string()], format!("{ALLOWED_VALUES}{}", bounded_preflight_diagnostic(options)),
+                CHOOSE_ALLOWED_VALUE,
             ),
             _ => (vec![pointer.to_string()], bounded_preflight_diagnostic(error.masked()),
-                "Set this field to a value satisfying the stated constraint."),
+                SATISFY_CONSTRAINT),
         };
         let mut expected = Some(expected);
         (paths.into_iter().map(|path| ToolFieldError {
             path,
-            expected: expected.take().unwrap_or_else(|| "See the first field in this schema diagnostic for accepted inputs.".into()),
+            expected: expected.take().unwrap_or_else(|| SEE_FIRST_FIELD.into()),
             correction: correction.into(),
         }).collect(), omitted)
     }
@@ -409,7 +430,7 @@ pub(super) fn argument_schema_diagnostic_with_focus(
             ValidationErrorKind::PropertyNames { error } => return describe(error, schema),
             ValidationErrorKind::Custom { .. } => "custom schema constraint failed".to_string(),
             ValidationErrorKind::Enum { options } => {
-                format!("allowed values: {}", bounded_preflight_diagnostic(options))
+                format!("{ALLOWED_VALUES}{}", bounded_preflight_diagnostic(options))
             }
             _ => bounded_preflight_diagnostic(error.masked()),
         };
@@ -508,7 +529,7 @@ pub(super) fn argument_schema_diagnostic_with_focus(
                 describe(&error, schema),
             ));
             failure.safe_next_actions = vec![
-                "This is a validator limitation on the advertised pattern, not a proved argument error; changing other arguments cannot resolve it. Resubmit only with a shorter or simpler equivalent value for the reported field if one is legitimate; otherwise continue without this call and report the unevaluable pattern to the tool contract's owner.".into(),
+                VALIDATOR_LIMITATION.into(),
             ];
             // As with field paths, never put a truncated pointer on the wire.
             let bounded_pointer = |pointer: &str| (pointer.len() <= MAX_FIELD_PATH_BYTES).then(|| pointer.to_string());

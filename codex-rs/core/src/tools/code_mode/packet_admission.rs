@@ -20,6 +20,15 @@ use super::delegate;
 use super::delivery::DeliveryObservation;
 use super::operation_evidence;
 
+const CELL_CLOSED: &str =
+    "Code Mode cell is closed; recover earlier operations through their owners. Do not replay the cell.";
+const TURN_RECOVERY_CAPACITY: &str =
+    "Code Mode turn recovery capacity reached; use read_tool_output with the exact pending line cursor or byte-recovery selectors before starting new work.";
+const CONTINUATION_CAPACITY: &str =
+    "Code Mode continuation capacity reached; await started work and use yield_control() to deliver receipts before continuing unexecuted work.";
+const RECOVERY_METADATA_CAPACITY: &str =
+    "Code Mode recovery metadata capacity reached; await started work and use yield_control() to deliver retained receipts before continuing only unexecuted work; do not replay the cell.";
+
 const MAX_RETAINED_NESTED_RESULTS: usize = 2;
 
 // Bounded receipts for nested work the script stopped waiting for.
@@ -136,7 +145,7 @@ impl CodeModeService {
             .saturating_add(runtime_tool_call_id.len());
         let cell_closed = || Self::packet_admission_refusal(
             AdmissionRefusal::CellClosed,
-            "Code Mode cell is closed; recover earlier operations through their owners. Do not replay the cell.",
+            CELL_CLOSED,
             None,
         );
         let mut admission = self.lock_packets();
@@ -161,7 +170,7 @@ impl CodeModeService {
                 if !recovery_only {
                     return Err(Self::packet_admission_refusal(
                         AdmissionRefusal::TurnRecoveryCapacity,
-                        "Code Mode turn recovery capacity reached; use read_tool_output with the exact pending line cursor or byte-recovery selectors before starting new work.",
+                        TURN_RECOVERY_CAPACITY,
                         Some((charges, 2, MAX_TURN_DELIVERY_OBLIGATIONS)),
                     ));
                 }
@@ -174,7 +183,7 @@ impl CodeModeService {
         if let Some((pending, _)) = self.continuation_saturation(cell_id, metrics) {
             return Err(Self::packet_admission_refusal(
                 AdmissionRefusal::CellContinuationCapacity,
-                "Code Mode continuation capacity reached; await started work and use yield_control() to deliver receipts before continuing unexecuted work.",
+                CONTINUATION_CAPACITY,
                 Some((pending, 1, delegate::MAX_PENDING_CONTINUATIONS_PER_CELL)),
             ));
         }
@@ -189,7 +198,7 @@ impl CodeModeService {
             metrics.delivery_blocked = true;
             return Err(Self::packet_admission_refusal(
                 AdmissionRefusal::PacketRecoveryMetadataCapacity,
-                "Code Mode recovery metadata capacity reached; await started work and use yield_control() to deliver retained receipts before continuing only unexecuted work; do not replay the cell.",
+                RECOVERY_METADATA_CAPACITY,
                 Some((metrics.recovery_metadata_bytes, bytes, MAX_PACKET_RECOVERY_METADATA_BYTES)),
             ));
         }

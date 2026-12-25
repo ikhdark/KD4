@@ -20,6 +20,11 @@ use super::ExecContext;
 use super::delegate::CodeModeDispatchBroker;
 use super::delegate::CodeModeDispatchWorker;
 
+const UNAVAILABLE_CONSEQUENCE: &str =
+    "Cells and ordinary nested tool calls fail closed until this is fixed; check that the matching `codex-code-mode-host` is installed and Code Mode is permitted.";
+const UNOBSERVED_CELL_CAPACITY: &str =
+    "Code Mode has 256 unobserved cells; use wait on returned cell IDs to collect their receipts before starting new work. No new cell started.";
+
 pub(super) const CANCELLED_BEFORE_CELL_START: &str = "Code Mode execution was cancelled; no cell was started.";
 use codex_code_mode::SESSION_SHUTTING_DOWN;
 const RUNTIME_REPLACED_EARLIER_IN_STEP: &str = "This cell did not run: an earlier `exec` call in this response reported that the Code Mode runtime was replaced. Follow that result's recovery guidance before retrying this unstarted cell if still needed.";
@@ -58,7 +63,7 @@ impl CodeModeService {
         let error = self.availability.as_ref().err()?;
         (!self.unavailable_warning_emitted.swap(true, Ordering::Relaxed)).then(|| {
             format!(
-                "Code Mode is unavailable because {error}. Cells and ordinary nested tool calls fail closed until this is fixed; check that the matching `codex-code-mode-host` is installed and Code Mode is permitted."
+                "Code Mode is unavailable because {error}. {UNAVAILABLE_CONSEQUENCE}"
             )
         })
     }
@@ -81,7 +86,7 @@ impl CodeModeService {
         // Terminal custody cannot grow without bound when callers abandon
         // yielded cells. Refuse only new execution; never evict known effects.
         let permit = Arc::clone(&self.receipt_capacity).try_acquire_owned().map_err(|_| {
-            "Code Mode has 256 unobserved cells; use wait on returned cell IDs to collect their receipts before starting new work. No new cell started.".to_string()
+            UNOBSERVED_CELL_CAPACITY.to_string()
         })?;
         let replaced_earlier_in_step = self
             .replacement_step

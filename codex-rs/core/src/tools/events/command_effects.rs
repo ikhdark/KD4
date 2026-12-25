@@ -7,6 +7,9 @@ use codex_protocol::protocol::EventMsg;
 use crate::tools::events::ToolEventCtx;
 use crate::tools::events::command::ExecCommandInput;
 
+const COMMAND_EFFECTS_NOT_CERTIFIED: &str =
+    "the command may have changed operational state, but it supplied no authoritative before/after endpoints. References and dependent state are not certified.";
+
 pub(super) async fn account_command_effects(
     ctx: ToolEventCtx<'_>,
     exec_input: &ExecCommandInput<'_>,
@@ -32,7 +35,7 @@ pub(super) async fn account_command_effects(
                 ctx.turn,
                 EventMsg::Warning(codex_protocol::protocol::WarningEvent {
                     message: format!(
-                        "Dependency reconciliation for command {}: the command may have changed operational state, but it supplied no authoritative before/after endpoints. References and dependent state are not certified.",
+                        "Dependency reconciliation for command {}: {COMMAND_EFFECTS_NOT_CERTIFIED}",
                         ctx.call_id,
                     ),
                 }),

@@ -4,6 +4,8 @@ use serde_json::Value as JsonValue;
 
 use super::super::BoundedJsonWriter;
 
+pub(super) const EXIT_CODE_LINE: &str = "exit_code: ";
+
 const SERIALIZATION_FAILURE: &str = "<nested result could not be serialized>";
 
 pub(in crate::tools::code_mode) fn bounded_serialized_json(value: &JsonValue) -> (String, bool, usize) {
@@ -130,7 +132,7 @@ pub(in crate::tools::code_mode) fn retained_nested_output(
     let (compact_controls, overflow, _) = bounded_serialized_json(&controls);
     let rendered = match (command_text, failure_reference) {
         (Some(text), None) => {
-            let mut rendered = format!("exit_code: {}\n", result_value["exit_code"]);
+            let mut rendered = format!("{EXIT_CODE_LINE}{}\n", result_value["exit_code"]);
             if let Some(error) = result_value["error"].as_str()
                 .or_else(|| failure["message"].as_str())
             {

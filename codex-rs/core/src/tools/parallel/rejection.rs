@@ -11,6 +11,10 @@ use crate::tools::router::ToolCall;
 use crate::tools::router::ToolCallSource;
 use crate::tools::tool_dispatch_trace::ToolDispatchTiming;
 
+const NOT_TOP_LEVEL: &str = "is not a top-level tool, so nothing ran.";
+const FIND_NESTED_TOOL: &str =
+    "Call `exec` and use `ALL_TOOL_NAMES` or `resolve_tool(name)` in the cell to find the nested tool you need.";
+
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum RejectionPhase {
     NativeGroupResolution,
@@ -96,7 +100,7 @@ impl ToolCallRuntime {
         let (message, next_action) = if nested {
             (
                 format!(
-                    "`{name}` is not a top-level tool, so nothing ran. Ordinary tools run only inside Code Mode: call `exec` and invoke it in the cell."
+                    "`{name}` {NOT_TOP_LEVEL} Ordinary tools run only inside Code Mode: call `exec` and invoke it in the cell."
                 ),
                 format!(
                     "Call `exec` with `text(await resolve_tool({name:?})(args))`, passing the same arguments; use `resolve_tool({name:?}).description` there for its contract."
@@ -105,9 +109,9 @@ impl ToolCallRuntime {
         } else {
             (
                 format!(
-                    "`{name}` is not a top-level tool, so nothing ran. The model can call only `exec`, `wait` and the other tools listed in this request; ordinary tools run only inside Code Mode."
+                    "`{name}` {NOT_TOP_LEVEL} The model can call only `exec`, `wait` and the other tools listed in this request; ordinary tools run only inside Code Mode."
                 ),
-                "Call `exec` and use `ALL_TOOL_NAMES` or `resolve_tool(name)` in the cell to find the nested tool you need.".to_string(),
+                FIND_NESTED_TOOL.to_string(),
             )
         };
         let mut failure = ToolFailure::no_effects(ToolFailureCode::InvalidInput, message);

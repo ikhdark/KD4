@@ -8,6 +8,9 @@ use crate::tools::context::ToolCallSource;
 use crate::tools::registry::output_projection::projection_is_provider_visible;
 use crate::tools::registry::result::AnyToolResult;
 
+const SOURCE_BYTES_WITHHELD: &str =
+    "The read succeeded, but this request carried no source bytes from it. Use recovery.arguments with read_tool_output for the exact retained ranges.";
+
 /// The response and artifact still settle normally. Only a matching immutable
 /// provider input may replace this exact body with the recovery-only view.
 #[derive(Debug)]
@@ -81,7 +84,7 @@ pub(super) fn exact_read_offer(output: &ResponseInputItem, receipt: &Value) -> O
     packet.as_object_mut()?.remove("readback_sha256");
     packet["recovery"] = recovery;
     packet["delivery_note"] = serde_json::json!(
-        "The read succeeded, but this request carried no source bytes from it. Use recovery.arguments with read_tool_output for the exact retained ranges."
+        SOURCE_BYTES_WITHHELD
     );
     let offer = packet.to_string();
     (offer.len() < full.len()).then(|| (full.clone(), offer))

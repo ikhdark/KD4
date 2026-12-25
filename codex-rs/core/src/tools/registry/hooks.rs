@@ -15,6 +15,9 @@ use super::record_lifecycle_phase;
 use super::tool_not_registered_failure;
 use super::ToolRegistry;
 
+const SPAWN_HOOK_BATCH_REFUSED: &str =
+    "A single-spawn hook cannot rewrite its input into a batch. No worker was launched.";
+
 impl ToolRegistry {
     pub(crate) fn post_tool_use_hook_may_run(&self, invocation: &ToolInvocation) -> bool {
         if !invocation
@@ -168,7 +171,7 @@ impl ToolRegistry {
                 if spawn_hook && updated.get("assignments").is_some() {
                     return Err(FunctionCallError::structured(codex_protocol::tool_failure::ToolFailure::new(
                         codex_protocol::tool_failure::ToolFailureCode::UncertainEffects,
-                        "A single-spawn hook cannot rewrite its input into a batch. No worker was launched.",
+                        SPAWN_HOOK_BATCH_REFUSED,
                     )));
                 }
                 let notice = format!(

@@ -10,6 +10,8 @@ use serde_json::Value;
 use serde_json::json;
 use std::path::Path;
 
+const SEARCH_ATTRIBUTION: &str = "direct rg argv and output format; executable identity unverified";
+
 impl ExecCommandToolOutput {
     /// Only point at complete, original UTF-8 pipes in this result, never a
     /// projected transcript, earlier poll, or reinterpreted binary stream.
@@ -214,7 +216,7 @@ impl BoundSearch {
         };
         Some(json!({
             "coverage": "incomplete", "status": 2,
-            "attribution":"direct rg argv and output format; executable identity unverified",
+            "attribution":SEARCH_ATTRIBUTION,
             "first_positive_record": {"kind":kind, "stdout_line":first + 1,
                 "path":spelling_on_pipe, "source_line":source_line},
             "stdout_ref":"stdout", "missing_operands":missing, "other_stderr_lines":other,

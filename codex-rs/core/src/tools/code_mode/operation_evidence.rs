@@ -16,6 +16,9 @@ use crate::tools::context::ToolPayload;
 
 use super::ExecContext;
 
+const RECEIPT_RETENTION_FAILED: &str =
+    "Native operation receipt retention failed; do not replay effects.";
+
 pub(super) const MAX_INLINE_RECEIPT_BYTES: usize = 64 * 1024;
 
 pub(super) type ExactResultArtifact = Arc<std::sync::OnceLock<(String, String, u64)>>;
@@ -305,7 +308,7 @@ fn publish_envelope(
                         serde_json::json!({"evidence_unavailable": true,
                             "canonical_sha256": canonical.sha256,
                             "canonical_bytes": canonical.exact_bytes,
-                            "notice": "Native operation receipt retention failed; do not replay effects."}).to_string()
+                            "notice": RECEIPT_RETENTION_FAILED}).to_string()
                     }
                 }
             };

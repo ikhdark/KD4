@@ -23,6 +23,9 @@ pub(crate) use crate::tools::runtimes::patch_failure::patch_failure_kind;
 
 mod assignment;
 
+const AUTOMATIC_RETRY_WITHHELD: &str =
+    "Automatic patch retry withheld because files changed or a failed write may have changed them.\n";
+
 #[derive(Debug)]
 pub struct ApplyPatchRequest {
     pub(crate) native_checkpoint: crate::tools::handlers::apply_patch_operations::NativeCheckpoint,
@@ -170,7 +173,7 @@ impl ToolRuntime<ApplyPatchRequest, ApplyPatchRuntimeOutput> for ApplyPatchRunti
                 }
             }
             if failed && !retry_safe {
-                stderr.push_str("Automatic patch retry withheld because files changed or a failed write may have changed them.\n");
+                stderr.push_str(AUTOMATIC_RETRY_WITHHELD);
             }
             let output = ExecToolCallOutput {
                 exit_code,

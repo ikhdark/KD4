@@ -3,6 +3,13 @@
 use serde::Serialize;
 use serde_json::Value as JsonValue;
 
+const EFFECTS_NOT_ESTABLISHED: &str =
+    "The runtime has not established which effects committed or stopped.";
+const INSPECT_BEFORE_REPLAY: &str =
+    "Inspect retained results and external state; do not replay the request automatically.";
+const REUSE_COMMITTED_RESULT: &str =
+    "Reuse the committed result; retry only work explicitly reported as uncommitted.";
+
 /// Runtime-owned recovery facts. Cancellation never implies rollback or grants
 /// permission to replay an effectful request.
 #[derive(Clone, Debug, Serialize, serde::Deserialize)]
@@ -21,10 +28,10 @@ impl ToolEffectRecovery {
         Self {
             committed_effects: Vec::new(),
             uncertain_effects: vec![error.unwrap_or(
-                "The runtime has not established which effects committed or stopped."
+                EFFECTS_NOT_ESTABLISHED
             ).to_string()],
             safe_next_actions: vec![
-                "Inspect retained results and external state; do not replay the request automatically.".into(),
+                INSPECT_BEFORE_REPLAY.into(),
             ],
             observed_result: result.cloned(),
         }
@@ -35,7 +42,7 @@ impl ToolEffectRecovery {
             committed_effects: vec![result],
             uncertain_effects: Vec::new(),
             safe_next_actions: vec![
-                "Reuse the committed result; retry only work explicitly reported as uncommitted."
+                REUSE_COMMITTED_RESULT
                     .into(),
             ],
             observed_result: None,

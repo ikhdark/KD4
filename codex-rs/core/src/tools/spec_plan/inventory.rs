@@ -16,6 +16,10 @@ use crate::tools::registry::RegisteredTool;
 use crate::tools::registry::ToolExposure;
 use super::tool_search::search_tool_enabled;
 
+const REPAIR_INSTALLED_CONTRACT: &str =
+    "Repair the installed contract; repeated discovery will not make it callable.";
+const NAME_CONFLICT_ADVICE: &str = "Rename or disable the conflicting tool.";
+
 pub(in crate::tools) const REJECTED_TOOL_WARNING_PREFIX: &str = "Tool registration rejected (not callable): ";
 
 #[derive(Default)]
@@ -49,7 +53,7 @@ impl PlannedTools {
                 }
             };
             format!(
-                "{REJECTED_TOOL_WARNING_PREFIX}{}: {}. Repair the installed contract; repeated discovery will not make it callable.",
+                "{REJECTED_TOOL_WARNING_PREFIX}{}: {}. {REPAIR_INSTALLED_CONTRACT}",
                 bounded(name.to_string(), 256),
                 bounded(error.to_string(), 384)
             )
@@ -116,7 +120,7 @@ fn retain_unique_tool_name(
     }
 
     let warning = format!(
-        "Tool `{tool_name}` was not loaded because that name is already registered. Rename or disable the conflicting tool."
+        "Tool `{tool_name}` was not loaded because that name is already registered. {NAME_CONFLICT_ADVICE}"
     );
     warn!(target: super::LOG_TARGET, "{warning}");
     warnings.push(warning);

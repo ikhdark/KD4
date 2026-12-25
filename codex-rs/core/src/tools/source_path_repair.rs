@@ -40,6 +40,18 @@ use repair_patch::Edit;
 use repair_patch::Replacement;
 use repair_patch::append_edits;
 
+const COVERAGE_NOT_PERSISTED: &str = "managed-patch coverage could not be persisted";
+const EVIDENCE_NOT_SETTLED: &str = "managed-patch evidence could not be settled durably";
+const CONSUMERS_NOT_CERTIFIED: &str = "External and dynamic consumers are not certified.";
+const READBACK_HEADING: &str =
+    "Dependency reconciliation: readback diagnostics (coverage limited to checkout-local static references; external and dynamic consumers are not certified):";
+const REFERENCES_VERIFIED: &str =
+    "Dependency reconciliation: verified within the supported checkout-local static reference scope; external and dynamic consumers are not certified.";
+const POSTIMAGES_VERIFIED: &str =
+    "Dependency reconciliation: verified exact postimages; no supported reference transition detected. Semantic consumers are not certified.";
+const UNRELATED_DEPENDENCIES_HEADING: &str =
+    "\nPre-existing unrelated dependencies (not changed):\n- ";
+
 const FILE_LIMIT: usize = 64;
 const REPLACEMENT_LIMIT: usize = 256;
 pub(crate) const COVERAGE_INCOMPLETE: &str = "dependency_coverage_incomplete";
@@ -90,7 +102,7 @@ impl Reconciliation {
                 // if admission fails before we have an authenticated intent.
                 if let Err(error) = completion::record_gap(ctx, None, gap.clone()).await {
                     tracing::warn!(target: "codex_core::tools::handlers::source_path_repair", %error, "managed-patch coverage could not be persisted");
-                    self.diagnostics.push("managed-patch coverage could not be persisted".into());
+                    self.diagnostics.push(COVERAGE_NOT_PERSISTED.into());
                 }
                 None
             }
@@ -122,8 +134,8 @@ impl Reconciliation {
                 }
                 Err(error) => {
                     tracing::warn!(target: "codex_core::tools::handlers::source_path_repair", %error, "managed-patch evidence could not be settled");
-                    self.gap.get_or_insert_with(|| CoverageGap::new("managed-patch evidence could not be settled durably"));
-                    self.diagnostics.push("managed-patch evidence could not be settled durably".into());
+                    self.gap.get_or_insert_with(|| CoverageGap::new(EVIDENCE_NOT_SETTLED));
+                    self.diagnostics.push(EVIDENCE_NOT_SETTLED.into());
                 }
             }
         }
@@ -166,7 +178,7 @@ impl Reconciliation {
             && let Err(error) = completion::record_gap(ctx, id, gap.clone()).await
         {
             tracing::warn!(target: "codex_core::tools::handlers::source_path_repair", %error, "managed-patch readback gap could not be persisted");
-            self.diagnostics.push("managed-patch coverage could not be persisted".into());
+            self.diagnostics.push(COVERAGE_NOT_PERSISTED.into());
         }
         if !(managed || self.active || self.gap.is_some()) || (!may_have_mutated && self.diagnostics.is_empty()) {
             return None;
@@ -174,7 +186,7 @@ impl Reconciliation {
         // Full integrity is only asserted for the declared static scope.
         let mut note = if let Some(gap) = &self.gap {
             let mut note = format!(
-                "Dependency reconciliation incomplete: {}. External and dynamic consumers are not certified.", gap.0,
+                "Dependency reconciliation incomplete: {}. {CONSUMERS_NOT_CERTIFIED}", gap.0,
             );
             for diagnostic in &self.diagnostics {
                 if diagnostic != &gap.0 {
@@ -185,16 +197,16 @@ impl Reconciliation {
             note
         } else if !self.diagnostics.is_empty() {
             format!(
-                "Dependency reconciliation: readback diagnostics (coverage limited to checkout-local static references; external and dynamic consumers are not certified):\n- {}",
+                "{READBACK_HEADING}\n- {}",
                 self.diagnostics.join("\n- "),
             )
         } else if self.reference_inventory {
-            "Dependency reconciliation: verified within the supported checkout-local static reference scope; external and dynamic consumers are not certified.".into()
+            REFERENCES_VERIFIED.into()
         } else {
-            "Dependency reconciliation: verified exact postimages; no supported reference transition detected. Semantic consumers are not certified.".into()
+            POSTIMAGES_VERIFIED.into()
         };
         if !self.unrelated.is_empty() {
-            note.push_str("\nPre-existing unrelated dependencies (not changed):\n- ");
+            note.push_str(UNRELATED_DEPENDENCIES_HEADING);
             note.push_str(&self.unrelated.join("\n- "));
         }
         Some(note)

@@ -18,6 +18,9 @@ use super::mixed_search::BoundSearch;
 use super::mixed_search::CommandExitEvidence;
 use super::semantic_evidence::*;
 
+const OUTPUT_NOT_UTF8: &str =
+    "Output contained invalid UTF-8 bytes, which were replaced with U+FFFD. The displayed text is not byte-exact.";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct ExecSessionCapabilities {
     /// Creation identity; numeric IDs alone are never authority across runtimes.
@@ -147,7 +150,7 @@ impl ExecCommandToolOutput {
 
     pub(super) fn output_decoding_notice(&self) -> Option<&'static str> {
         std::str::from_utf8(&self.raw_output).err().map(|_| {
-            "Output contained invalid UTF-8 bytes, which were replaced with U+FFFD. The displayed text is not byte-exact."
+            OUTPUT_NOT_UTF8
         })
     }
 

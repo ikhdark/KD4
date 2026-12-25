@@ -22,6 +22,17 @@ use codex_tools::ToolPayload;
 use super::semantic_evidence_sampling_signal;
 use super::semantic_failure_sampling_signal;
 
+const RETENTION_NOT_REGISTERED: &str =
+    "Original MCP result retention unavailable: recovery ownership could not be registered; do not repeat an effectful call.";
+const RETENTION_UNAVAILABLE: &str =
+    "Original MCP result retention unavailable; do not repeat an effectful call merely to recover its response.";
+const RETENTION_NOT_SERIALIZED: &str =
+    "Original MCP result retention unavailable: canonical serialization failed.";
+const RECOVERY_EXCEEDS_BUDGET: &str =
+    "MCP recovery unavailable within this delivery budget; do not rerun an effectful call.";
+const IMAGE_INPUT_UNSUPPORTED: &str =
+    "<image content omitted because you do not support image input>";
+
 #[derive(Clone, Debug)]
 pub struct McpToolOutput {
     result: CallToolResult,
@@ -165,14 +176,14 @@ impl McpToolOutput {
                         "canonical_sha256":canonical.sha256, "canonical_bytes":canonical.exact_bytes,
                         "recovery":crate::tools::command_output_artifact::pointer_recovery_recipe(id, "")
                         }).to_string() } else {
-                            "Original MCP result retention unavailable: recovery ownership could not be registered; do not repeat an effectful call.".into()
+                            RETENTION_NOT_REGISTERED.into()
                         }
                     },
-                    None => "Original MCP result retention unavailable; do not repeat an effectful call merely to recover its response.".into(),
+                    None => RETENTION_UNAVAILABLE.into(),
                 }
             }
             None => {
-                "Original MCP result retention unavailable: canonical serialization failed.".into()
+                RETENTION_NOT_SERIALIZED.into()
             }
         };
         // The old provider allowance was 1.2x history's cap, so an appended
@@ -181,7 +192,7 @@ impl McpToolOutput {
         let notice = if notice.len() <= budget {
             notice
         } else {
-            "MCP recovery unavailable within this delivery budget; do not rerun an effectful call."
+            RECOVERY_EXCEEDS_BUDGET
                 .to_string()
         };
         let notice = &notice[..notice.floor_char_boundary(budget)];
@@ -295,7 +306,7 @@ impl McpToolOutput {
                             }
                             told_about_image_support = true;
                             *item = FunctionCallOutputContentItem::InputText {
-                                text: "<image content omitted because you do not support image input>"
+                                text: IMAGE_INPUT_UNSUPPORTED
                                     .into(),
                             };
                             return true;

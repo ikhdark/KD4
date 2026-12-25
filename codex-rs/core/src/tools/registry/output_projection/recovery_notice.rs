@@ -11,6 +11,14 @@ use super::rendering::BoundedModelProjection;
 use crate::tools::registry::output_projection::cell_paging::CellGap;
 use crate::tools::registry::unavailable_delivery::cell_recovery_receipt;
 
+fn output_lost() -> String {
+    format!("{OUTPUT_TRUNCATED_START}; saved output unavailable]")
+}
+
+fn output_truncated() -> String {
+    format!("{OUTPUT_TRUNCATED_START}]")
+}
+
 /// The packet a producer already bounded, with the room left beside it.
 pub(super) struct ProducerPacket<'a> {
     original_output_text: &'a str,
@@ -58,8 +66,8 @@ impl<'a> ProducerPacket<'a> {
 
     /// The truncated packet when nothing was retained to recover it from.
     pub(super) fn without_artifact(&self) -> String {
-        self.append_control(&format!("{OUTPUT_TRUNCATED_START}; saved output unavailable]"))
-            .or_else(|| self.append_control(&format!("{OUTPUT_TRUNCATED_START}]")))
+        self.append_control(&output_lost())
+            .or_else(|| self.append_control(&output_truncated()))
             .unwrap_or_else(|| self.original_output_text.to_owned())
     }
 
@@ -113,7 +121,7 @@ impl<'a> ProducerPacket<'a> {
                 {
                     return defer(text);
                 }
-                return defer(self.append_control(&format!("{OUTPUT_TRUNCATED_START}]")).unwrap_or_else(|| qualified.to_owned()));
+                return defer(self.append_control(&output_truncated()).unwrap_or_else(|| qualified.to_owned()));
             };
             if live_code_mode_output || !fits(&joined) {
                 return defer(joined);

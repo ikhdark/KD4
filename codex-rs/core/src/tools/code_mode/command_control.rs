@@ -14,6 +14,9 @@ use super::state_process_handle;
 pub(super) use crate::tools::code_mode::command_state::command_state_proven_success;
 pub(super) use visible_receipts::command_control_receipts;
 
+const COMMAND_SETTLEMENT_NOTICE: &str =
+    "This ready-only owner settlement supersedes the earlier command snapshot; no command was rerun.";
+
 pub(super) fn refresh_ready_command_states(exec: &ExecContext, packet: &mut CodeModePacketReceipt) {
     use codex_tools::ToolOutput;
     if exec.session.command_completion_requires_hook() {
@@ -49,7 +52,7 @@ pub(super) fn refresh_ready_command_states(exec: &ExecContext, packet: &mut Code
             text: serde_json::json!({"nested_command_settlement": {
                 "call_id": state["call_id"], "polled_session_id": process_id,
                 "incarnation": incarnation, "result": result,
-                "notice": "This ready-only owner settlement supersedes the earlier command snapshot; no command was rerun.",
+                "notice": COMMAND_SETTLEMENT_NOTICE,
             }}).to_string(),
         });
         retain_observations(state, &mut refreshed);

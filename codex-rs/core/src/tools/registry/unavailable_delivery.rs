@@ -14,6 +14,9 @@ use crate::tools::context::ToolOutput;
 use crate::tools::context::ToolPayload;
 use crate::tools::registry::result::AnyToolResult;
 
+const PRIVATE_RESULT_WITHHELD: &str =
+    "Private tool execution completed, but result delivery is unavailable at this size. No generic recovery artifact was created. Use a narrower read, line/character range, or search; do not repeat a mutation merely to recover its response.";
+
 pub(in crate::tools::registry) struct UnavailableModelProjectionOutput {
     pub(in crate::tools::registry) original: Box<dyn ToolOutput>,
     pub(in crate::tools::registry) model_visible: FunctionToolOutput,
@@ -22,7 +25,7 @@ pub(in crate::tools::registry) struct UnavailableModelProjectionOutput {
 /// An output its producer keeps private, at a size that cannot be shown inline.
 pub(in crate::tools::registry) fn withhold_private_output(result: &mut AnyToolResult) {
     let model_visible = FunctionToolOutput::from_text(
-        "Private tool execution completed, but result delivery is unavailable at this size. No generic recovery artifact was created. Use a narrower read, line/character range, or search; do not repeat a mutation merely to recover its response.".to_string(),
+        PRIVATE_RESULT_WITHHELD.to_string(),
         Some(result.success_for_logging()),
     );
     let original = std::mem::replace(

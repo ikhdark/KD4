@@ -5,6 +5,9 @@ use codex_code_mode::CellId;
 use super::CodeModePacketReceipt;
 use super::CodeModeService;
 
+const INPUT_CHANGE_RECOVERY: &str =
+    "Preserve prior results; reconcile the new input before resuming unfinished work in a new cell.";
+
 impl CodeModeService {
     pub(crate) fn record_cell_parent_call_id(&self, cell_id: &CellId, call_id: &str, source: Option<&str>) {
         // A local guard can skip publication without throwing. The runtime's
@@ -208,7 +211,7 @@ impl CodeModeService {
         if metrics.input_change_refusals != 0 {
             metrics.post_tool_use_feedback.push(super::FunctionCallOutputContentItem::InputText {
                 text: format!(
-                    "Input changed. Calls stopped before dispatch: {}. Preserve prior results; reconcile the new input before resuming unfinished work in a new cell.",
+                    "Input changed. Calls stopped before dispatch: {}. {INPUT_CHANGE_RECOVERY}",
                     metrics.input_change_refusals,
                 ),
             });

@@ -20,6 +20,8 @@ use codex_protocol::protocol::ReviewDecision;
 use codex_protocol::tool_failure::ToolFailure;
 use codex_protocol::tool_failure::ToolFailureCode;
 
+pub(super) const REJECTED_BY_USER: &str = "rejected by user";
+
 pub(crate) struct ToolOrchestrator;
 
 pub(crate) struct OrchestratorRunResult<Out> {
@@ -161,7 +163,7 @@ impl ToolOrchestrator {
 
     async fn reject_if_not_approved(decision: ReviewDecision) -> Result<(), ToolError> {
         match decision {
-            ReviewDecision::Denied => Err(approval_denial("rejected by user", "approval_response")),
+            ReviewDecision::Denied => Err(approval_denial(REJECTED_BY_USER, "approval_response")),
             ReviewDecision::Abort => Err(approval_refusal(ToolFailureCode::Cancelled, "approval was aborted")),
             ReviewDecision::Approved
             | ReviewDecision::ApprovedExecpolicyAmendment { .. }

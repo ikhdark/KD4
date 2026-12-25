@@ -17,6 +17,15 @@ use super::runtime::TerminalFailureReuse;
 use super::runtime::ToolSemanticCapabilities;
 use super::ToolRegistry;
 
+const UNSUPPORTED_CALL_ADVICE: &str =
+    "Rejected before execution; no tool was run. Use an exact name and call form from the current tool declarations.";
+const NAME_CORRECTIONS_SCOPE: &str =
+    "These are name corrections, not proof of equivalent behavior or permission.";
+const TOOL_SEARCH_AVAILABLE: &str =
+    " The registered tool_search can discover and activate tools; inspect its current contract.";
+const REJECTION_SCOPE: &str =
+    " Preserve earlier results and effects; this rejection does not authorize replaying other operations.";
+
 pub(super) fn tool_not_registered_failure(
     message: String,
     code: codex_protocol::tool_failure::ToolFailureCode,
@@ -45,17 +54,17 @@ pub(super) fn unsupported_tool_call_message(
         })
         .map(|(name, _)| name.to_string()).collect::<Vec<_>>();
     alternatives.sort();
-    let mut message = format!("{message}. Rejected before execution; no tool was run. Use an exact name and call form from the current tool declarations.");
+    let mut message = format!("{message}. {UNSUPPORTED_CALL_ADVICE}");
     if !alternatives.is_empty() {
-        message.push_str(&format!(" Current catalog names with this leaf: {}. These are name corrections, not proof of equivalent behavior or permission.", alternatives.join(", ")));
+        message.push_str(&format!(" Current catalog names with this leaf: {}. {NAME_CORRECTIONS_SCOPE}", alternatives.join(", ")));
     }
     if tools.values().any(|tool| {
         tool.exposure() != ToolExposure::Hidden
             && tool.native_name() == Some(codex_tools::TOOL_SEARCH_TOOL_NAME)
     }) {
-        message.push_str(" The registered tool_search can discover and activate tools; inspect its current contract.");
+        message.push_str(TOOL_SEARCH_AVAILABLE);
     }
-    message.push_str(" Preserve earlier results and effects; this rejection does not authorize replaying other operations.");
+    message.push_str(REJECTION_SCOPE);
     message
 }
 

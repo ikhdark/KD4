@@ -10,6 +10,11 @@ use crate::session::InputQueueActivity;
 use crate::tools::code_mode::ExecContext;
 use crate::tools::code_mode::cell_termination::terminate_interrupted_cell;
 
+const WAIT_ENDED_BY_MAILBOX: &str = "Wait interrupted by mailbox activity.";
+const WAIT_ENDED_BY_STEERING: &str = "Wait interrupted by new user input.";
+const DEFERRED_MCP_RESULT_WAITING: &str =
+    "A deferred MCP result is waiting in your next response. Read it instead of polling.";
+
 // Most cells preempted by already-queued mail finish well inside a second,
 // which is far less than the model request needed to wait for them again.
 const MAILBOX_PREEMPTION_GRACE: Duration = Duration::from_secs(1);
@@ -112,10 +117,10 @@ fn input_activity_response(
     activity: InputQueueActivity,
 ) -> codex_code_mode::RuntimeResponse {
     let text = match activity {
-        InputQueueActivity::Mailbox => "Wait interrupted by mailbox activity.",
-        InputQueueActivity::Steer => "Wait interrupted by new user input.",
+        InputQueueActivity::Mailbox => WAIT_ENDED_BY_MAILBOX,
+        InputQueueActivity::Steer => WAIT_ENDED_BY_STEERING,
         InputQueueActivity::InternalCompletion => {
-            "A deferred MCP result is waiting in your next response. Read it instead of polling."
+            DEFERRED_MCP_RESULT_WAITING
         }
     };
     codex_code_mode::RuntimeResponse::Yielded {

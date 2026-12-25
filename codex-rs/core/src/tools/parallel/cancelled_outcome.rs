@@ -18,6 +18,11 @@ use crate::tools::registry::record_synthetic_terminal_attempt;
 use crate::tools::router::ToolCall;
 use crate::tools::tool_dispatch_trace::scope_tool_dispatch_timing;
 
+const CALL_NOT_ADMITTED: &str =
+    "This call did not reach admission; preserve effects of earlier calls and retry only if still authorized.";
+const CLEANUP_IN_BACKGROUND: &str =
+    "Runtime cleanup is still supervised in the background; cancellation does not establish that effects stopped.";
+
 impl DispatchSupervisor {
     /// Runs only for the abort that owns the terminal outcome.
     pub(in crate::tools::parallel) async fn settle_cancelled(
@@ -46,7 +51,7 @@ impl DispatchSupervisor {
                 "kind": "cancellation_recovery",
                 "effects_state": codex_protocol::tool_failure::ToolEffectsState::None,
                 "retry_safe":false,
-                "required_action":"This call did not reach admission; preserve effects of earlier calls and retry only if still authorized.",
+                "required_action":CALL_NOT_ADMITTED,
             }));
             dispatch_handle.abort();
             match dispatch_handle.await {
@@ -83,7 +88,7 @@ impl DispatchSupervisor {
                     "cleanup_state": "pending",
                     "effects": crate::tools::context::ToolEffectRecovery::unknown(
                         None,
-                        Some("Runtime cleanup is still supervised in the background; cancellation does not establish that effects stopped."),
+                        Some(CLEANUP_IN_BACKGROUND),
                     ),
                 }));
                 abort_session.terminal_tasks.spawn(cleanup);

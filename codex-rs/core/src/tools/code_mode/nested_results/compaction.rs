@@ -2,6 +2,13 @@ use serde_json::Value as JsonValue;
 use sha2::Digest;
 use sha2::Sha256;
 
+const RESULT_ALREADY_EMITTED: &str =
+    "Exact result appears earlier in this cell output and its canonical artifact; do not replay the call.";
+const EMITTED_JSON_STRING_SOURCE: &str =
+    "UTF-8 input_text cell content items joined with LF; omit non-text items, the script wrapper header, and this recovery directory. Slice start_byte..start_byte+encoded_bytes and JSON-decode the string.";
+const EMITTED_PREFIX_SOURCE: &str =
+    "UTF-8 input_text cell content items joined with LF; omit non-text items, Script failed wrapper header, and this recovery directory. Slice start_byte..start_byte+canonical_bytes, verify SHA-256, then append suffix.";
+
 
 /// Reference only complete source bodies already present in one admitted item.
 /// Metadata and unprinted siblings remain explicit; raw JS and canonical nested
@@ -97,7 +104,7 @@ pub(in crate::tools::code_mode) fn compact_emitted_packet_recovery(
             "already_emitted_in_cell": true,
             "canonical_sha256": hex::encode(Sha256::digest(serialized.as_bytes())),
             "canonical_bytes": serialized.len(),
-            "notice": "Exact result appears earlier in this cell output and its canonical artifact; do not replay the call.",
+            "notice": RESULT_ALREADY_EMITTED,
         });
     } else if entry["tool_name"].as_str().is_some_and(codex_code_mode::is_command_launch_name)
         && result["process_exited"] == true
@@ -156,7 +163,7 @@ pub(in crate::tools::code_mode) fn compact_escaped_command_display(entry: &mut J
             serde_json::json!({
                 "emitted_json_string": {
                     "source": "earlier_cell_output_utf8",
-                    "source_definition": "UTF-8 input_text cell content items joined with LF; omit non-text items, the script wrapper header, and this recovery directory. Slice start_byte..start_byte+encoded_bytes and JSON-decode the string.",
+                    "source_definition": EMITTED_JSON_STRING_SOURCE,
                     "start_byte": start,
                     "encoded_bytes": escaped.len(),
                     "canonical_bytes": body.len(),
@@ -178,7 +185,7 @@ fn emitted_command_prefix(start: usize, prefix: &str, suffix: &str) -> JsonValue
     serde_json::json!({
         "emitted_prefix": {
             "source": "earlier_cell_output_utf8",
-            "source_definition": "UTF-8 input_text cell content items joined with LF; omit non-text items, Script failed wrapper header, and this recovery directory. Slice start_byte..start_byte+canonical_bytes, verify SHA-256, then append suffix.",
+            "source_definition": EMITTED_PREFIX_SOURCE,
             "start_byte": start,
             "canonical_bytes": prefix.len(),
             "canonical_sha256": hex::encode(Sha256::digest(prefix.as_bytes())),

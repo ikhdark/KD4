@@ -34,6 +34,12 @@ use patch::TurnDiffTrackerUpdate;
 use patch::emit_patch_end;
 use patch::tracker_update_for_known_delta;
 
+const EXECUTION_OUTCOME_FOLLOWS: &str = "The tool's execution outcome follows.";
+const OUTCOME_IN_COMPLETION_EVENT: &str = "The tool outcome was recorded in the completion event.";
+const KEEP_COMPLETED_EFFECTS: &str = "Do not repeat completed effects.";
+const HISTORY_PERSISTENCE_FAILED: &str =
+    "Tool-history persistence failed; continuation stopped because durability is unavailable:";
+
 const REJECTION_OUTPUT_MAX_TOKENS: usize = 900;
 
 #[derive(Clone, Copy)]
@@ -410,7 +416,7 @@ impl ToolEmitter {
     ) -> Result<String, FunctionCallError> {
         let execution_summary = match &out {
             Ok(output) => format!("Command completed with exit code {}.", output.exit_code),
-            Err(_) => "The tool's execution outcome follows.".to_string(),
+            Err(_) => EXECUTION_OUTCOME_FOLLOWS.to_string(),
         };
         let refusal = |mut failure: Box<codex_protocol::tool_failure::ToolFailure>| {
             let denied = failure.code == codex_protocol::tool_failure::ToolFailureCode::PermissionDenied;
@@ -491,10 +497,10 @@ impl ToolEmitter {
                 Ok(content) => content.as_str(),
                 Err(FunctionCallError::RespondToModel(content)) => content.as_str(),
                 Err(FunctionCallError::Structured(failure)) => failure.message.as_str(),
-                _ => "The tool outcome was recorded in the completion event.",
+                _ => OUTCOME_IN_COMPLETION_EVENT,
             };
             return Err(FunctionCallError::Fatal(format!(
-                "{execution_summary} Do not repeat completed effects.\n{outcome}\n\nTool-history persistence failed; continuation stopped because durability is unavailable: {error}"
+                "{execution_summary} {KEEP_COMPLETED_EFFECTS}\n{outcome}\n\n{HISTORY_PERSISTENCE_FAILED} {error}"
             )));
         }
         result

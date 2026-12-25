@@ -24,6 +24,12 @@ use crate::tools::registry::host_notice::with_model_delivery_notice;
 use crate::tools::registry::phase_timing::LifecyclePhase;
 use crate::tools::registry::phase_timing::record_lifecycle_phase;
 
+const CONTEXT_PUBLICATION_FAILED: &str =
+    "Stop continuation. Its effects remain applied; do not repeat the tool. Durable context recovery is unavailable.";
+const REJECTED_WITHOUT_REASON: &str = "The PostToolUse hook rejected the result without a reason.";
+const POST_TOOL_REJECTION: &str =
+    "PostToolUse rejected this result after the tool completed. Its effects have not been undone; do not repeat the operation merely because of this rejection. Resolve the hook's objection:";
+
 pub(super) struct PostToolUseFeedbackOutput {
     pub(super) original: Box<dyn ToolOutput>,
     pub(super) model_visible: FunctionToolOutput,
@@ -61,7 +67,7 @@ pub(super) async fn deliver_post_tool_use_outcome(
             .await
     {
         let message = format!(
-            "Tool completed; post-tool context publication failed: {error}. Stop continuation. Its effects remain applied; do not repeat the tool. Durable context recovery is unavailable."
+            "Tool completed; post-tool context publication failed: {error}. {CONTEXT_PUBLICATION_FAILED}"
         );
         result
             .code_mode_feedback
@@ -90,10 +96,10 @@ fn apply_post_tool_use_outcome(
     // owner's verdict separately; do not accept its optional additional context.
     if outcome.should_block {
         let reason = outcome.feedback_message.unwrap_or_else(|| {
-            "The PostToolUse hook rejected the result without a reason.".to_string()
+            REJECTED_WITHOUT_REASON.to_string()
         });
         return vec![format!(
-            "PostToolUse rejected this result after the tool completed. Its effects have not been undone; do not repeat the operation merely because of this rejection. Resolve the hook's objection: {reason}"
+            "{POST_TOOL_REJECTION} {reason}"
         )];
     }
     if let Some(feedback_message) = outcome.feedback_message {

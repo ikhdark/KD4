@@ -81,6 +81,8 @@ pub(crate) use workspace_gate::WorkspaceExecutionCoordinator;
 use workspace_evidence::ToolCallWorkspaceEvidenceContext;
 use workspace_hooks::TOOL_HOOK_EFFECTS;
 
+const ROUTER_NOT_FINALIZED: &str = "step tool router was not finalized before tool execution";
+
 pub(crate) const TOOL_RUNTIME_CLEANUP_DEADLINE: Duration = Duration::from_secs(30);
 
 pub(crate) fn workspace_admission_error(error: tokio::task::JoinError) -> String {
@@ -204,7 +206,7 @@ impl ToolCallRuntime {
         }
         let Some(router) = self.step_context.tool_router() else {
             return reject(FunctionCallError::Fatal(
-                "step tool router was not finalized before tool execution".to_string(),
+                ROUTER_NOT_FINALIZED.to_string(),
             ));
         };
         let (call, deferred_name) = match call {

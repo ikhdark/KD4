@@ -9,6 +9,11 @@ use codex_protocol::items::TurnItem;
 
 use super::ExecContext;
 
+const CELL_STATE_UNCERTAIN: &str =
+    "The enclosing cell state is uncertain; completed nested effects were not rolled back. Do not replay the cell.";
+const CELL_RESULT_RECOVERY: &str =
+    "Check the tool result for recovery details; do not replay the cell.";
+
 const FAILED_CELL_ITEM_NAMESPACE: &str = "codex.internal";
 const FAILED_CELL_ITEM_TOOL: &str = "code_mode_cell";
 const MAX_FAILED_CELL_ERROR_BYTES: usize = 4_096;
@@ -20,7 +25,7 @@ pub(in crate::tools::code_mode) fn observation_error_response(cell_id: &CellId, 
     RuntimeResponse::Result {
         cell_id: cell_id.clone(),
         content_items: Vec::new(),
-        error_text: Some(format!("Host observation failed: {error}. The enclosing cell state is uncertain; completed nested effects were not rolled back. Do not replay the cell.")),
+        error_text: Some(format!("Host observation failed: {error}. {CELL_STATE_UNCERTAIN}")),
         output_loss: None,
     }
 }
@@ -81,7 +86,7 @@ fn failed_cell_diagnostic(call_id: &str, error: &str) -> String {
         && let Some(diagnostic) = receipt["diagnostic"].as_str().filter(|s| !s.trim().is_empty())
     {
         return bounded_failed_cell_error(&format!(
-            "{diagnostic}\nCell owner: {call_id}. Check the tool result for recovery details; do not replay the cell."
+            "{diagnostic}\nCell owner: {call_id}. {CELL_RESULT_RECOVERY}"
         ));
     }
     bounded_failed_cell_error(error)
