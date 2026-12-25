@@ -9,6 +9,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use super::rejected;
+use super::target_options::TargetOptions;
 
 pub(super) fn env_value<'a>(env: &'a HashMap<String, String>, key: &str) -> Option<&'a str> {
     env.iter()
@@ -86,6 +87,66 @@ impl ConfigDirectory {
         }
         Ok(self.base.join(value))
     }
+}
+
+/// Where Cargo puts final artifacts and intermediate ones, in that order.
+pub(super) fn artifact_directories(
+    configured: &CargoDirectories,
+    mut walk: ConfigWalk,
+    options: &TargetOptions<'_>,
+    install_root: Option<&Path>,
+    home: Option<&Path>,
+    env: &HashMap<String, String>,
+    budget: &mut ConfigReadBudget,
+) -> Result<(PathBuf, PathBuf), String> {
+    let TargetOptions { cwd, target, overrides, manifest, .. } = options;
+    let mut configured = CargoDirectories {
+        target: configured.target.clone(),
+        build: configured.build.clone(),
+        ..Default::default()
+    };
+    for (key, destination) in [
+        ("CARGO_BUILD_TARGET_DIR", &mut configured.target),
+        ("CARGO_BUILD_BUILD_DIR", &mut configured.build),
+    ] {
+        if let Some(value) = env_value(env, key) {
+            *destination = Some(ConfigDirectory::new(value, cwd));
+        }
+    }
+    for value in overrides {
+        configured.merge(read_config_override(value, cwd, budget, &mut walk)?);
+    }
+    // Independently verified with Cargo 1.98.1 metadata: the dedicated variable
+    // beats --config build.target-dir, unlike CARGO_BUILD_TARGET_DIR.
+    if let Some(value) = env_value(env, "CARGO_TARGET_DIR") {
+        configured.target = Some(ConfigDirectory::new(value, cwd));
+    }
+    if let Some(value) = target {
+        configured.target = Some(ConfigDirectory::new(value, cwd));
+    }
+    let needs_workspace = configured.target.is_none()
+        || configured
+            .build
+            .as_ref()
+            .is_some_and(|value| value.value.contains("{workspace-root}"));
+    let workspace = if needs_workspace {
+        let manifest = install_root.map(|root| root.join("Cargo.toml"))
+            .or_else(|| cargo_manifest(cwd, manifest.as_deref()));
+        workspace_root(cwd, manifest.as_deref(), &mut |path| {
+            read_admission_toml(path, budget, &mut walk)
+        })?
+    } else {
+        cwd.clone()
+    };
+    let target = configured
+        .target
+        .map(|value| value.base.join(value.value))
+        .unwrap_or_else(|| workspace.join("target"));
+    let build = match configured.build {
+        Some(value) => value.build_path(&workspace, home)?,
+        None => target.clone(),
+    };
+    Ok((target, build))
 }
 
 pub(super) fn cargo_home(cwd: &Path, env: &HashMap<String, String>) -> Option<PathBuf> {

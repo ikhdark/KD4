@@ -21,7 +21,7 @@ use super::configuration::resolved;
 use super::configuration::workspace_excluded;
 use super::configuration::workspace_paths;
 use super::configuration::workspace_root;
-use super::cargo_option;
+use codex_shell_command::validation::cargo_option;
 use super::is_cargo_program;
 
 pub struct CargoCompilationSources {
