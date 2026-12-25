@@ -1,21 +1,24 @@
 //! Polling or writing to one retained process.
 
+mod admission;
 mod background_completions;
+mod delivery;
+mod observation_window;
 mod polling;
 
-use codex_protocol::protocol::ToolLifecycleTimerWait;
-use codex_protocol::protocol::ToolLifecycleWakeReason;
+use admission::Admission;
+use delivery::DeliveredInput;
+use delivery::StdinMutation;
+use observation_window::ObservationWindow;
+use observation_window::open_observation_window;
+
 use codex_utils_output_truncation::approx_token_count;
 use codex_utils_path_uri::PathUri;
 use crate::tools::context::BoundSearch;
 use crate::tools::context::ExecCommandToolOutput;
-use crate::tools::tool_dispatch_trace::active_tool_dispatch_timing;
-use crate::unified_exec::MAX_YIELD_TIME_MS;
-use crate::unified_exec::MIN_YIELD_TIME_MS;
 use crate::unified_exec::UnifiedExecError;
 use crate::unified_exec::UnifiedExecProcessManager;
 use crate::unified_exec::generate_chunk_id;
-use crate::unified_exec::head_tail_buffer::HeadTailBuffer;
 use crate::unified_exec::process::OutputBuffer;
 use crate::unified_exec::process::UnifiedExecProcess;
 use std::sync::Arc;
@@ -23,24 +26,15 @@ use std::sync::atomic::AtomicBool;
 use super::FailureOutputContext;
 use super::INITIAL_OUTPUT_QUIET_PERIOD;
 use super::OUTPUT_FINALIZATION_RESERVE;
-use super::ProcessStatus;
 use super::failure_handback_bound;
 use super::finish_exited_process_result;
 use super::nested_poll_bound;
-use super::output_observation_bound;
 use tokio::sync::Notify;
 use tokio::sync::watch;
 use tokio::time::Duration;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use codex_utils_output_truncation::TruncationPolicy;
-
-const INTERRUPT: &str = "\u{3}";
-
-struct StdinMutation<'a> {
-    cancellation: &'a CancellationToken,
-    started: bool,
-}
 
 /// Tokio's timeout polls its inner future first. Keep its timer wakeup, but
 /// check the absolute bound before each poll of an effect-bearing operation.
@@ -73,17 +67,6 @@ async fn poll_stdin_before<F: std::future::Future>(
         }
     } else {
         wait.await
-    }
-}
-
-// Record the manager's actual deadline, including failures before collection.
-struct WriteStdinWait(ToolLifecycleTimerWait);
-
-impl Drop for WriteStdinWait {
-    fn drop(&mut self) {
-        if let Some(timing) = active_tool_dispatch_timing() {
-            timing.record_timer_wait(self.0.clone());
-        }
     }
 }
 
@@ -207,280 +190,31 @@ impl UnifiedExecProcessManager {
         mutation: Option<&mut StdinMutation<'_>>,
         observation_deadline: &mut Option<Instant>,
     ) -> Result<ExecCommandToolOutput, UnifiedExecError> {
-        let process_id = request.process_id;
-
-        // The background candidate scan cannot reserve the interaction.
-        // Recheck without joining the queue, before updating last_used; a
-        // user poll admitted since the scan owns this process for this drain.
-        let background_interaction = if observation == WriteStdinObservation::BackgroundCompletion {
-            Some(locked_process.interaction_lock().try_lock_owned().map_err(|_| {
-                UnifiedExecError::process_failed("background completion skipped a busy process".into())
-            })?)
-        } else {
-            None
-        };
-
-        // Capture stable controls before spending the interaction-queue budget.
-        // Timeout handback must not reacquire store or artifact readiness locks.
-        let prepared_handles = match self
-            .prepare_process_handles(process_id, locked_process)
-            .await
-        {
-            Ok(handles) => handles,
-            Err(error) => {
-                if observation == WriteStdinObservation::BackgroundCompletion {
-                    return Err(error);
-                }
-                let store = self.process_store.lock().await;
-                return Self::finished_stdin_response(&store, &request).unwrap_or(Err(error));
-            }
-        };
-
-        // Register polls before joining the FIFO lock queue. A writer first
-        // joins that queue, then wakes registered polls; no notification can be
-        // lost between acquiring the lock and starting output collection.
-        let interaction_requested = locked_process.interaction_requested();
         let input_operation = !request.input.is_empty() || request.close_stdin;
-        let mut handoff = (!input_operation).then(|| {
-            let mut notified = Box::pin(Arc::clone(&interaction_requested).notified_owned());
-            notified.as_mut().enable();
-            notified
-        });
-        let queue_started_at = Instant::now();
-        // Queueing shares the requested yield window even for direct calls.
-        // An empty admitted poll may still use its existing idle minimum; we
-        // cannot inspect its output until it owns the interaction.
-        let max_yield = if input_operation {
-            MAX_YIELD_TIME_MS
-        } else {
-            self.max_write_stdin_yield_time_ms
-        };
-        let observation_bound = output_observation_bound(*observation_deadline);
-        let requested_admission_ms = request.yield_time_ms.max(MIN_YIELD_TIME_MS).min(max_yield);
-        let admission_deadline = queue_started_at + Duration::from_millis(requested_admission_ms);
-        let admission_deadline =
-            observation_bound.map_or(admission_deadline, |bound| admission_deadline.min(bound));
         let cancellation = mutation.as_ref().map(|mutation| mutation.cancellation);
-        let lock = locked_process.interaction_lock().lock_owned();
-        tokio::pin!(lock);
-        let guard = async {
-            if !input_operation {
-                lock.await
-            } else {
-                match futures::poll!(&mut lock) {
-                    std::task::Poll::Ready(guard) => guard,
-                    std::task::Poll::Pending => {
-                        interaction_requested.notify_waiters();
-                        lock.await
-                    }
-                }
-            }
-        };
-        let guard = if background_interaction.is_some() {
-            background_interaction
-        } else if input_operation {
-            poll_stdin_before(Some(admission_deadline), cancellation, guard).await
-        } else {
-            tokio::select! {
-                biased;
-                result = tokio::time::timeout_at(admission_deadline, guard) => result.ok(),
-                _ = crate::unified_exec::wait_for_turn_handoff(request.turn_handoff) => None,
-            }
-        };
-        let not_admitted = || {
-            Self::unadmitted_interaction_result(
-                &prepared_handles,
-                &request,
-                queue_started_at.elapsed(),
-            )
-        };
-        let Some(_interaction_guard) = guard else {
-            tracing::debug!(target: "codex_core::unified_exec::process_manager",
-                process_id,
-                interaction_queue_wait_ms = queue_started_at.elapsed().as_millis(),
-                "unified exec interaction not admitted within the owner budget"
-            );
-            return Ok(not_admitted());
-        };
-        tracing::debug!(target: "codex_core::unified_exec::process_manager",
-            process_id,
-            interaction_queue_wait_ms = queue_started_at.elapsed().as_millis(),
-            "unified exec interaction lock acquired"
-        );
-
-        // A preceding poll may have retired this process while we queued.
+        // Holds the interaction until the receipt is settled and acknowledged.
+        let mut admitted = match self
+            .admit_interaction(&request, locked_process, observation, cancellation, *observation_deadline)
+            .await?
         {
-            let store = self.process_store.lock();
-            let store = if input_operation {
-                let Some(store) = poll_stdin_before(Some(admission_deadline), cancellation, store).await else {
-                    return Ok(not_admitted());
-                };
-                store
-            } else {
-                let Ok(store) = tokio::time::timeout_at(admission_deadline, store).await else {
-                    return Ok(not_admitted());
-                };
-                store
-            };
-            if observation == WriteStdinObservation::BackgroundCompletion {
-                if !store.processes.get(&process_id).is_some_and(|entry| {
-                    Arc::ptr_eq(&entry.process, locked_process)
-                        && Self::background_completion_ready(entry)
-                }) {
-                    return Err(UnifiedExecError::UnknownProcessId { process_id });
-                }
-            } else if let Some(response) = Self::finished_stdin_response(&store, &request) {
-                return response;
-            }
-        }
-        if request.acknowledge_only && prepared_handles.tty {
-            return Err(UnifiedExecError::StdinModeRefused {
-                message: "acknowledge_only requires piped stdin, not a terminal; input was not delivered",
-            });
-        }
-        if request.close_stdin && prepared_handles.tty {
-            return Err(UnifiedExecError::StdinModeRefused {
-                message: "terminal input cannot be half-closed; use pipe_stdin=true with tty=false, not Ctrl-D",
-            });
-        }
-        if !request.input.is_empty() && locked_process.has_exited() {
-            return Err(UnifiedExecError::StdinProcessExited { process_id });
-        }
-        if !request.input.is_empty() && locked_process.termination_was_requested() {
-            return Err(UnifiedExecError::StdinModeRefused {
-                message: "process shutdown requested; input was not delivered",
-            });
-        }
-
-        let mut status_after_write = None;
-        let mut input_error = None;
-        let yield_time_ms = {
-            // Empty polls use configurable background timeout bounds. Non-empty
-            // writes keep a fixed max cap so interactive stdin remains responsive.
-            // Only undelivered output justifies a sub-five-second empty poll.
-            // The interaction guard serializes this check with acknowledgement.
-            let new_output = if input_operation {
-                false
-            } else {
-                let output = match tokio::time::timeout_at(admission_deadline, prepared_handles.output_buffer.lock()).await {
-                    Ok(output) => output,
-                    Err(_) => return Ok(not_admitted()),
-                };
-                output.has_uncollected_output()
-                    || output
-                        .pending_output()
-                        .is_some_and(HeadTailBuffer::has_uncollected_output)
-            };
-            let minimum = if !input_operation && !new_output {
-                crate::unified_exec::MIN_EMPTY_YIELD_TIME_MS
-            } else {
-                MIN_YIELD_TIME_MS
-            };
-            request.yield_time_ms.max(minimum).min(max_yield)
+            Admission::Admitted(admitted) => admitted,
+            Admission::Answered(response) => return Ok(response),
         };
-        // The yield timeout bounds the write and process-reaction window.
-        // Failure cleanup confirms termination under its separate deadline.
-        let start = Instant::now();
-        // Whatever the caller asked for, observation ends inside the nested
-        // budget that queueing has already drawn down. The minimum yield
-        // durations above bound the request, never the enclosing deadline.
-        let deadline = queue_started_at + Duration::from_millis(yield_time_ms);
-        let deadline = observation_bound.map_or(deadline, |bound| deadline.min(bound));
-        let effective_timeout_ms =
-            u64::try_from(deadline.saturating_duration_since(start).as_millis())
-                .unwrap_or(u64::MAX);
-        let mut wait = WriteStdinWait(ToolLifecycleTimerWait {
-            wait_kind: "write_stdin_yield".to_string(),
-            requested_timeout_ms: Some(request.yield_time_ms),
-            effective_timeout_ms: Some(effective_timeout_ms),
-            deadline_at_ms: active_tool_dispatch_timing()
-                .and_then(|timing| timing.deadline_after_ms(effective_timeout_ms)),
-            wake_reason: ToolLifecycleWakeReason::Cancelled,
-            sequence: 0,
-        });
+        let Some(ObservationWindow { start, deadline, mut wait }) =
+            open_observation_window(&request, &admitted, input_operation).await
+        else {
+            return Ok(admitted.not_dispatched(&request));
+        };
+        let DeliveredInput { status_after_write, input_error } = if input_operation {
+            match self.deliver_input(&request, &admitted.handles, deadline, mutation).await? {
+                Some(delivered) => delivered,
+                None => return Ok(admitted.not_dispatched(&request)),
+            }
+        } else {
+            DeliveredInput::default()
+        };
 
-        if input_operation {
-            let process = &prepared_handles.process;
-            let interrupt = !prepared_handles.tty && request.input == INTERRUPT;
-            // Prevent first dispatch after cancellation, but keep the existing bounded
-            // delivery path once an operation has been polled.
-            let mut started = false;
-            let write = poll_stdin_before(Some(deadline), None, async {
-                if cancellation.is_some_and(CancellationToken::is_cancelled) {
-                    return None;
-                }
-                started = true;
-                Some(if request.close_stdin {
-                    process.close_stdin().await
-                } else if interrupt {
-                    process.interrupt().await
-                } else {
-                    process.write(request.input.as_bytes()).await
-                })
-            })
-            .await
-            .flatten();
-            if !started {
-                return Ok(not_admitted());
-            }
-            if let Some(mutation) = mutation {
-                mutation.started = true;
-            }
-            if request.close_stdin {
-                write.ok_or_else(|| UnifiedExecError::CloseStdin {
-                    message: "close requested but pipe drain exceeded the yield deadline; the process remains available".into(),
-                })??;
-            } else if interrupt {
-                write.ok_or_else(|| UnifiedExecError::process_failed(
-                    "interrupt delivery was not confirmed before the yield deadline; the signal was not retried and the session remains available".to_string(),
-                ))??;
-            } else {
-                let write = match write {
-                    Some(write) => write,
-                    // Only terminal input interprets embedded ETX. The lone
-                    // pipe interrupt was handled above; every other pipe write
-                    // is data. A timed-out send has not acquired admission.
-                    None if !prepared_handles.tty || !request.input.contains(INTERRUPT) => {
-                        return Err(UnifiedExecError::StdinQueueTimeout);
-                    }
-                    None => {
-                        // The abandoned write contained Ctrl-C. Keep custody on the
-                        // existing termination path rather than automatically resending it.
-                        return Err(self
-                            .fail_process_with_message(
-                                process_id,
-                                process,
-                                "stdin delivery was not confirmed before the yield deadline; do not resend automatically".to_string(),
-                                FailureOutputContext::for_stdin(&prepared_handles, &request),
-                                prepared_handles.terminal_tasks.as_ref(),
-                                failure_handback_bound(request.nested_deadline),
-                            )
-                            .await);
-                    }
-                };
-                match write {
-                    Ok(()) => {}
-                    Err(err) => {
-                        let bound = failure_handback_bound(request.nested_deadline);
-                        let status = tokio::time::timeout_at(bound, self.refresh_process_state(process_id, process)).await.ok();
-                        if matches!(status, Some(ProcessStatus::Exited(_))) {
-                            input_error = Some(match err {
-                                UnifiedExecError::StdinClosed => "Input was not delivered because stdin closed. The process exit does not acknowledge this interaction.".to_string(),
-                                error @ UnifiedExecError::StdinInputTooLarge { .. } => {
-                                    format!("{error}. The process exit does not acknowledge this interaction.")
-                                }
-                                error => format!("Input delivery was not acknowledged: {error}. Delivery is uncertain; do not resend automatically. The process exit is independent."),
-                            });
-                            status_after_write = status;
-                        } else {
-                            return Err(err);
-                        }
-                    }
-                }
-            }
-        }
-
-        let failure_metadata = FailureOutputContext::for_stdin(&prepared_handles, &request);
+        let failure_metadata = FailureOutputContext::for_stdin(&admitted.handles, &request);
         let PreparedProcessHandles {
             process,
             output_buffer,
@@ -499,7 +233,7 @@ impl UnifiedExecProcessManager {
             validation_launch,
             terminal_tasks,
             ..
-        } = prepared_handles;
+        } = admitted.handles;
 
         // The write still used the full bounded delivery deadline. Do not
         // wait for a response after delivery when the caller will send EOF.
@@ -507,7 +241,7 @@ impl UnifiedExecProcessManager {
             let now = Instant::now();
             (now, Some(now))
         } else {
-            (deadline, observation_bound)
+            (deadline, admitted.observation_bound)
         };
         let collected = Self::collect_output_until_deadline_with_quiet_yield(
             &output_buffer,
@@ -528,7 +262,7 @@ impl UnifiedExecProcessManager {
                 && process.validation().is_none())
             .then_some(INITIAL_OUTPUT_QUIET_PERIOD),
             Duration::ZERO,
-            &mut handoff,
+            &mut admitted.handoff,
             request.turn_handoff,
         )
         .await;

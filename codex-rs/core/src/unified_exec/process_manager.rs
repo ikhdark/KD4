@@ -64,7 +64,6 @@ pub(super) use terminal_append::AppendFailureKind;
 pub(super) use terminal_append::BackgroundAppendPending;
 pub(super) use terminal_append::BackgroundTerminalAppend;
 pub(super) use terminal_append::TerminalAppendOwner;
-use completion::ProcessStatus;
 use deadlines::failure_handback_bound;
 use deadlines::output_observation_bound;
 use failure::FailureOutputContext;
