@@ -37,7 +37,6 @@ pub use contributors::ThreadLifecycleContributor;
 pub use contributors::ThreadStartInput;
 pub use contributors::ToolContributor;
 pub use contributors::ToolSurfaceSnapshot;
-pub use contributors::TurnContextContributionInput;
 pub use registry::ExtensionRegistry;
 pub use registry::ExtensionRegistryBuilder;
 pub use registry::empty_extension_registry;

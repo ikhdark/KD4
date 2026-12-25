@@ -3,7 +3,7 @@
 use codex_extension_api::PromptSlot;
 use codex_protocol::protocol::ContextFragmentDigest;
 
-use super::ContributionScope;
+use super::CONTRIBUTION_SCOPE;
 use super::RenderedFragment;
 use super::context_contribution_index;
 use super::retention::retained_contributions;
@@ -34,41 +34,23 @@ impl Session {
         };
         let retention_digests = represented_digests.or(fallback_digests.as_deref());
         let mut all_retained = Vec::new();
-        let thread = self.poll_context_contributors(None, estimate);
-        let turn = self.poll_context_contributors(Some(turn_context), estimate);
-        let (thread, turn) = if estimate {
-            // Estimates are read-only by contract; poll both deadlines together.
-            // Contribution methods can share mutable extension state and retain
-            // their historical thread-before-turn ordering below.
-            tokio::join!(thread, turn)
-        } else {
-            (thread.await, turn.await)
-        };
-        for (scope, batches) in [(ContributionScope::Thread, thread), (ContributionScope::Turn, turn)] {
-            let scope_label = scope.as_str();
-            for (producer, batch) in batches.into_iter().enumerate() {
-                let prefix = format!("turn-contributor:{scope_label}:{producer}:");
-                let Some(batch) = batch else {
-                    let retained = retained_contributions(
-                        &prefix,
-                        scope,
-                        retention_digests,
-                        retained_history,
-                        turn_context,
-                    );
-                    if retained.is_empty() {
-                        unavailable_items.push((PromptSlot::SeparateDeveloper, format!(
-                            "Context contributor {scope_label}:{producer} is temporarily unavailable, not authoritatively empty. No accepted same-scope contribution is retained."
-                        )));
-                    }
-                    all_retained.extend(retained);
-                    continue;
-                };
-                for (fragment_index, fragment) in batch.into_iter().enumerate() {
-                    // Pair registration and source-local positions before admission.
-                    let index = context_contribution_index(producer, fragment_index, scope);
-                    contributions.push((format!("{prefix}{index}"), index, fragment));
+        let batches = self.poll_context_contributors(estimate).await;
+        for (producer, batch) in batches.into_iter().enumerate() {
+            let prefix = format!("turn-contributor:{CONTRIBUTION_SCOPE}:{producer}:");
+            let Some(batch) = batch else {
+                let retained = retained_contributions(&prefix, retention_digests, retained_history);
+                if retained.is_empty() {
+                    unavailable_items.push((PromptSlot::SeparateDeveloper, format!(
+                        "Context contributor {CONTRIBUTION_SCOPE}:{producer} is temporarily unavailable, not authoritatively empty. No accepted same-scope contribution is retained."
+                    )));
                 }
+                all_retained.extend(retained);
+                continue;
+            };
+            for (fragment_index, fragment) in batch.into_iter().enumerate() {
+                // Pair registration and source-local positions before admission.
+                let index = context_contribution_index(producer, fragment_index);
+                contributions.push((format!("{prefix}{index}"), index, fragment));
             }
         }
         contributions

@@ -4,20 +4,16 @@ use codex_extension_api::PromptSlot;
 use codex_protocol::models::ResponseItem;
 use codex_protocol::protocol::ContextFragmentDigest;
 
-use super::ContributionScope;
 use super::RenderedFragment;
 use super::digest_context_fragments;
 use crate::context_manager::ContextManager;
 use crate::session::session::Session;
-use crate::session::turn_context::TurnContext;
 
 /// Returns nothing when no accepted contribution under `prefix` is known.
 pub(super) fn retained_contributions(
     prefix: &str,
-    scope: ContributionScope,
     retention_digests: Option<&[ContextFragmentDigest]>,
     retained_history: &ContextManager,
-    turn_context: &TurnContext,
 ) -> Vec<RenderedFragment> {
     let mut retained_contributions = Vec::new();
     for digest in retention_digests
@@ -38,11 +34,7 @@ pub(super) fn retained_contributions(
             .raw_items()
             .iter()
             .rev()
-            .filter(|item| {
-                crate::stable_context::is_trusted_stable_context_item(item)
-                    && (scope == ContributionScope::Thread
-                        || item.turn_id() == Some(turn_context.sub_id.as_str()))
-            })
+            .filter(|item| crate::stable_context::is_trusted_stable_context_item(item))
             .find_map(|item| {
                 let ResponseItem::Message { role, content, .. } = item else {
                     return None;

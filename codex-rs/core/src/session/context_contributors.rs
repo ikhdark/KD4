@@ -2,7 +2,6 @@
 
 use super::*;
 use codex_extension_api::PromptFragment;
-use codex_extension_api::TurnContextContributionInput;
 
 mod admission;
 pub(super) mod collection;
@@ -10,6 +9,9 @@ mod retention;
 
 /// The fragment's identity across turns, its place in the prompt, and its text.
 pub(super) type RenderedFragment = (String, PromptSlot, String);
+
+/// Part of the stored identity of every contribution.
+const CONTRIBUTION_SCOPE: &str = "thread";
 
 const CONTEXT_FRAGMENT_DIGEST_DOMAIN: &[u8] = b"codex.context-fragment.v1";
 
@@ -68,30 +70,11 @@ pub(super) fn digest_context_fragments(items: &[ResponseItem]) -> Vec<ContextFra
         .collect()
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum ContributionScope {
-    Thread,
-    Turn,
-}
-
-impl ContributionScope {
-    pub(super) fn as_str(self) -> &'static str {
-        match self {
-            Self::Thread => "thread",
-            Self::Turn => "turn",
-        }
-    }
-}
-
 #[expect(
     clippy::expect_used,
     reason = "context source identities must fit usize; overflow must fail rather than alias a different contributor"
 )]
-pub(super) fn context_contribution_index(
-    producer: usize,
-    fragment: usize,
-    scope: ContributionScope,
-) -> usize {
+pub(super) fn context_contribution_index(producer: usize, fragment: usize) -> usize {
     // Cantor pairing is injective; source identity cannot shift when another
     // contributor times out or an earlier fragment fails admission.
     let sum = producer
@@ -102,8 +85,10 @@ pub(super) fn context_contribution_index(
         .expect("context source count fits usize")
         / 2
         + fragment;
+    // Always odd: the even half belonged to turn-scoped context, and stored
+    // threads already carry these numbers.
     pair.checked_mul(2)
-        .and_then(|value| value.checked_add(usize::from(scope == ContributionScope::Thread)))
+        .and_then(|value| value.checked_add(1))
         .expect("context source identity fits usize")
 }
 
@@ -208,15 +193,9 @@ fn push_rendered_prompt_fragment(
 impl Session {
     pub(super) async fn poll_context_contributors(
         &self,
-        turn_context: Option<&TurnContext>,
         estimate: bool,
     ) -> Vec<Option<Vec<PromptFragment>>> {
         // Poll contributors concurrently, but yield their fragments in registration order.
-        let scope = if turn_context.is_some() {
-            ContributionScope::Turn
-        } else {
-            ContributionScope::Thread
-        };
         let mut pending = FuturesOrdered::new();
         let deadline = tokio::time::Instant::now() + EXTENSION_CONTEXT_CONTRIBUTOR_TIMEOUT;
         for (contributor_index, contributor) in self
@@ -226,21 +205,7 @@ impl Session {
             .iter()
             .enumerate()
         {
-            let contribution = if let Some(turn_context) = turn_context {
-                let input = TurnContextContributionInput {
-                    thread_id: self.thread_id(),
-                    turn_id: turn_context.sub_id.as_str(),
-                    session_store: &self.services.session_extension_data,
-                    thread_store: &self.services.thread_extension_data,
-                    turn_store: turn_context.extension_data.as_ref(),
-                    model_context_window: turn_context.model_context_window(),
-                };
-                if estimate {
-                    contributor.estimate_turn_context(input)
-                } else {
-                    contributor.contribute_turn_context(input)
-                }
-            } else if estimate {
+            let contribution = if estimate {
                 contributor.estimate_thread_context(
                     &self.services.session_extension_data,
                     &self.services.thread_extension_data,
@@ -258,7 +223,7 @@ impl Session {
                     Err(_) => {
                         warn!(target: "codex_core::session",
                             contributor_index,
-                            scope = scope.as_str(),
+                            scope = CONTRIBUTION_SCOPE,
                             timeout = ?EXTENSION_CONTEXT_CONTRIBUTOR_TIMEOUT,
                             "extension context contributor timed out; omitting its fragments"
                         );

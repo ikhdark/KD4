@@ -7,12 +7,10 @@ use codex_tools::ToolExecutor;
 
 use crate::ExtensionData;
 
-mod context;
 mod mcp;
 mod prompt;
 mod thread_lifecycle;
 
-pub use context::TurnContextContributionInput;
 pub use mcp::McpServerContribution;
 pub use mcp::McpServerContributionContext;
 pub use prompt::PromptFragment;
@@ -52,9 +50,7 @@ pub trait McpServerContributor<C: Sync>: Send + Sync {
 
 /// Extension contribution that adds prompt fragments during prompt assembly.
 ///
-/// Implementations should use the method matching the scope needed by the
-/// fragment: thread/session context for stable inputs, and turn context for
-/// fragments that depend on turn-local host state.
+/// Fragments may depend on session and thread state, not on turn-local state.
 pub trait ContextContributor: Send + Sync {
     /// Read-only preview used by pre-turn context accounting.
     ///
@@ -75,25 +71,6 @@ pub trait ContextContributor: Send + Sync {
         thread_store: &'a ExtensionData,
     ) -> ExtensionFuture<'a, Vec<PromptFragment>> {
         empty_contribution((self, session_store, thread_store))
-    }
-
-    /// Read-only preview used by pre-turn context accounting.
-    ///
-    /// Estimation must not mutate extension state, consume pending work, emit events, or schedule
-    /// follow-up work. The default is valid only when `contribute_turn_context` is side-effect-free;
-    /// otherwise implementations must override this method while preserving accurate accounting.
-    fn estimate_turn_context<'a>(
-        &'a self,
-        input: TurnContextContributionInput<'a>,
-    ) -> ExtensionFuture<'a, Vec<PromptFragment>> {
-        self.contribute_turn_context(input)
-    }
-
-    fn contribute_turn_context<'a>(
-        &'a self,
-        input: TurnContextContributionInput<'a>,
-    ) -> ExtensionFuture<'a, Vec<PromptFragment>> {
-        empty_contribution((self, input))
     }
 }
 
