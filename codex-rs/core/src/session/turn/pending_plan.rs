@@ -48,7 +48,6 @@ use super::turn_diff::turn_diff_display_roots;
 mod context_items;
 mod prompt_pressure;
 
-use context_items::build_extension_turn_input_items;
 use context_items::build_recommended_plugin_items;
 use prompt_pressure::estimate_pending_additional_context_tokens;
 use prompt_pressure::estimate_pending_tokens;
@@ -147,22 +146,12 @@ async fn build_pure_pending_turn_plan(
         turn_context.originator.clone(),
     );
 
-    // Read-only DAG roots P and E are independent. Extension contributors poll
-    // concurrently internally and collect by registration index.
     let plugins_config_input = turn_context.config.plugins_config_input();
-    let (loaded_plugins, extension_injection_items) = tokio::join!(
-        time_planning_step("plugins", || sess
-            .services
-            .plugins_manager
-            .plugins_for_config(&plugins_config_input)),
-        time_planning_step("extension_input", || build_extension_turn_input_items(
-            sess,
-            step_context.as_ref(),
-            &user_input,
-            cancellation_token
-        ))
-    );
-    let extension_injection_items = extension_injection_items?;
+    let loaded_plugins = time_planning_step("plugins", || sess
+        .services
+        .plugins_manager
+        .plugins_for_config(&plugins_config_input))
+    .await;
     // Start MCP inventory only when a mentioned plugin can consume it.
     let mentioned_plugins =
         collect_explicit_plugin_mentions(&user_input, loaded_plugins.capability_summaries());
@@ -219,7 +208,6 @@ async fn build_pure_pending_turn_plan(
     );
     let mut injection_items = recommended_plugin_items;
     injection_items.extend(plugin_items);
-    injection_items.extend(extension_injection_items);
     let history = sess.clone_history().await;
     for item in &mut injection_items {
         mark_trusted_stable_context_item(item);

@@ -1,29 +1,15 @@
-//! Build the bounded plugin and extension context for a pending turn.
+//! Owns the plugin recommendations a pending turn adds to its context.
 
-use std::sync::Arc;
-
-use codex_async_utils::OrCancelExt;
-use codex_context_fragments::ModelContextBudget;
-use codex_context_fragments::RenderedContextFragment;
 use codex_core_plugins::PluginLoadOutcome;
 use codex_core_plugins::PluginsConfigInput;
 use codex_core_plugins::RecommendedPluginCandidatesInput;
-use codex_extension_api::TurnInputContext;
-use codex_protocol::error::Result as CodexResult;
 use codex_protocol::models::ContentItem;
 use codex_protocol::models::ResponseItem;
-use codex_protocol::user_input::UserInput;
 use codex_tools::DiscoverablePluginInfo;
-use futures::StreamExt;
-use futures::stream::FuturesOrdered;
-use tokio_util::sync::CancellationToken;
-use tracing::warn;
 
 use crate::context::ContextualUserFragment;
 use crate::context::RecommendedPluginsInstructions;
-use crate::session::EXTENSION_CONTEXT_CONTRIBUTOR_TIMEOUT;
 use crate::session::session::Session;
-use crate::session::step_context::StepContext;
 use crate::session::turn_context::TurnContext;
 
 fn contains_task_term(task: &str, term: &str) -> bool {
@@ -103,114 +89,4 @@ pub(super) async fn build_recommended_plugin_items(
         .map(ContextualUserFragment::into)
         .into_iter()
         .collect()
-}
-
-#[tracing::instrument(target = "codex_core::session::turn",
-    level = "trace",
-    skip_all,
-    fields(user_input_count = user_input.len())
-)]
-pub(super) async fn build_extension_turn_input_items(
-    sess: &Arc<Session>,
-    step_context: &StepContext,
-    user_input: &[UserInput],
-    cancellation_token: &CancellationToken,
-) -> CodexResult<Vec<ResponseItem>> {
-    let turn_context = step_context.turn.as_ref();
-    let contributors = sess.services.extensions.turn_input_contributors().to_vec();
-    if contributors.is_empty() {
-        return Ok(Vec::new());
-    }
-
-    let environment = step_context.extension_environment(&sess.services.selected_capability_roots);
-    let turn_id = turn_context.sub_id.to_string();
-    let user_input = user_input.to_vec();
-    let bound_selected_capability_roots = environment.bound_roots.to_vec();
-
-    let deadline = tokio::time::Instant::now() + EXTENSION_CONTEXT_CONTRIBUTOR_TIMEOUT;
-    let input = TurnInputContext {
-        contribution_deadline: deadline.into_std(),
-        turn_id,
-        user_input,
-        local_environment: environment.local,
-        bound_selected_capability_roots,
-        ready_selected_capability_roots: environment.ready_roots,
-        selected_capability_roots_complete: environment.roots_complete,
-    };
-
-    // Contributors are independent read-only DAG leaves. FuturesOrdered polls
-    // them concurrently while preserving registration order in the result.
-    let mut pending = FuturesOrdered::new();
-    let session_extension_data = &sess.services.session_extension_data;
-    let thread_extension_data = &sess.services.thread_extension_data;
-    let turn_extension_data = turn_context.extension_data.as_ref();
-    for (contributor_index, contributor) in contributors.into_iter().enumerate() {
-        let input = &input;
-        pending.push_back(async move {
-            let contribution = contributor
-                .contribute(
-                    input,
-                    session_extension_data,
-                    thread_extension_data,
-                    turn_extension_data,
-                )
-                .or_cancel(cancellation_token);
-            match tokio::time::timeout_at(deadline, contribution).await {
-                Ok(result) => result,
-                Err(_) => {
-                    warn!(target: "codex_core::session::turn",
-                        contributor_index,
-                        scope = "turn_input",
-                        timeout = ?EXTENSION_CONTEXT_CONTRIBUTOR_TIMEOUT,
-                        "extension turn-input contributor timed out; omitting its fragments"
-                    );
-                    Ok(Vec::new())
-                }
-            }
-        });
-    }
-    let mut fragments = Vec::new();
-    while let Some(contributed_fragments) = pending.next().await {
-        let contributed_fragments = contributed_fragments?;
-        fragments.extend(
-            contributed_fragments
-                .into_iter()
-                .map(|fragment| (fragment.role(), fragment.render())),
-        );
-    }
-    let mut budget = ModelContextBudget::default();
-    let mut items = Vec::new();
-    let total = fragments.iter().map(|(_, text)| text.len()).sum::<usize>();
-    let notice = if total > budget.remaining_bytes() {
-        let recovery = sess
-            .retain_context_source(
-                "selected_extension_instructions",
-                serde_json::json!(
-                    fragments
-                        .iter()
-                        .map(|(role, text)| serde_json::json!({"role":role,"text":text}))
-                        .collect::<Vec<_>>()
-                ),
-            )
-            .await?;
-        let text = format!(
-            "Selected extension instructions: INCOMPLETE MODEL DELIVERY. Whole fragments follow where admitted; others (including producer recovery notices) remain in this exact directory. Recover /items before using selected capabilities. Loading is not delivery; recovered entries retain their recorded authority. {recovery}"
-        );
-        budget.try_take(&text);
-        Some(ContextualUserFragment::into(RenderedContextFragment::new(
-            "developer",
-            text,
-        )))
-    } else {
-        None
-    };
-    for (role, text) in fragments {
-        if budget.try_take(&text) {
-            items.push(ContextualUserFragment::into(RenderedContextFragment::new(
-                role, text,
-            )));
-        }
-    }
-    items.extend(notice);
-    Ok(items)
 }

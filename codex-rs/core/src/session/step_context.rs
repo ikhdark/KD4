@@ -78,7 +78,7 @@ pub(crate) struct StepContext {
     pub(crate) agents_md_freshness: AgentsMdFreshness,
 }
 
-/// Executor facts from this step, shared by world-state and turn-input contributors.
+/// Executor facts from this step, for world-state contributors.
 pub(super) struct ExtensionEnvironment<'a> {
     pub(super) local: Option<TurnInputEnvironment>,
     pub(super) ready_roots: Vec<SelectedCapabilityRoot>,

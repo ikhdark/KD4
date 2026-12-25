@@ -2,7 +2,6 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 
-use codex_context_fragments::ContextualUserFragment;
 use codex_tools::ToolCall;
 use codex_tools::ToolExecutor;
 
@@ -31,7 +30,6 @@ pub use tool_lifecycle::ToolCallSource;
 pub use tool_lifecycle::ToolFinishInput;
 pub use tool_lifecycle::ToolLifecycleFuture;
 pub use tool_lifecycle::ToolStartInput;
-pub use turn_input::TurnInputContext;
 pub use turn_input::TurnInputEnvironment;
 pub use turn_lifecycle::TurnAbortInput;
 pub use turn_lifecycle::TurnErrorInput;
@@ -222,26 +220,6 @@ pub trait TurnLifecycleContributor: Send + Sync {
     fn on_turn_error<'a>(&'a self, input: TurnErrorInput<'a>) -> ExtensionFuture<'a, ()> {
         empty_contribution((self, input))
     }
-}
-
-/// Extension contribution that can add turn-local model input.
-///
-/// Implementations should resolve only the model-visible input they own and
-/// must preserve authority boundaries for external resources. Expensive or
-/// host-specific dependencies belong on the extension value installed by the
-/// host, not in this input.
-pub trait TurnInputContributor: Send + Sync {
-    /// Returns additional contextual fragments for one submitted turn.
-    ///
-    /// The host shares one input snapshot across contributors. Clone only the data that must be
-    /// retained after this contribution completes.
-    fn contribute<'a>(
-        &'a self,
-        input: &'a TurnInputContext,
-        session_store: &'a ExtensionData,
-        thread_store: &'a ExtensionData,
-        turn_store: &'a ExtensionData,
-    ) -> ExtensionFuture<'a, Vec<Box<dyn ContextualUserFragment + Send>>>;
 }
 
 /// Contributor for host-owned configuration changes.
