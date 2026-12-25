@@ -98,16 +98,6 @@ impl AccountRequestProcessor {
         }
     }
 
-    fn current_account_updated_notification(&self) -> AccountUpdatedNotification {
-        let auth = self.auth_manager.auth_cached();
-        AccountUpdatedNotification {
-            auth_mode: auth
-                .as_ref()
-                .map(CodexAuth::auth_mode)
-                .map(AuthMode::from),
-            plan_type: auth.as_ref().and_then(CodexAuth::account_plan_type),
-        }
-    }
 
     async fn maybe_refresh_plugin_caches_for_current_config(
         config_manager: &ConfigManager,
@@ -508,10 +498,20 @@ impl AccountRequestProcessor {
         Ok(CancelLoginAccountResponse { status })
     }
 
-    async fn send_current_account_updated(&self) {
-        let Some(permit) = self.outgoing.reserve_server_notification().await else { return; };
-        let _guard = self.active_login.transition().await;
-        permit.send(ServerNotification::AccountUpdated(self.current_account_updated_notification()));
+    /// Reads the account under the login transition, so a concurrent login or
+    /// logout cannot publish an older account after a newer one.
+    async fn send_current_account_updated(
+        outgoing: &OutgoingMessageSender,
+        active_login: &Arc<LoginRegistry>,
+        auth_manager: &AuthManager,
+    ) {
+        let Some(permit) = outgoing.reserve_server_notification().await else { return; };
+        let _guard = active_login.transition().await;
+        let auth = auth_manager.auth_cached();
+        permit.send(ServerNotification::AccountUpdated(AccountUpdatedNotification {
+            auth_mode: auth.as_ref().map(CodexAuth::auth_mode).map(AuthMode::from),
+            plan_type: auth.as_ref().and_then(CodexAuth::account_plan_type),
+        }));
     }
 
     async fn publish_saved_login(
@@ -585,15 +585,13 @@ impl AccountRequestProcessor {
         outgoing
             .send_server_notification(ServerNotification::AccountLoginCompleted(payload_v2))
             .await;
-        if publish_account_updated
-            && let Some(permit) = outgoing.reserve_server_notification().await
-        {
-            let _guard = active_login.transition().await;
-            let auth = thread_manager.auth_manager().auth_cached();
-            permit.send(ServerNotification::AccountUpdated(AccountUpdatedNotification {
-                auth_mode: auth.as_ref().map(CodexAuth::auth_mode).map(AuthMode::from),
-                plan_type: auth.as_ref().and_then(CodexAuth::account_plan_type),
-            }));
+        if publish_account_updated {
+            Self::send_current_account_updated(
+                outgoing,
+                &active_login,
+                &thread_manager.auth_manager(),
+            )
+            .await;
         }
     }
 
@@ -647,7 +645,12 @@ impl AccountRequestProcessor {
             .await;
 
         if publish_account_updated {
-            self.send_current_account_updated().await;
+            Self::send_current_account_updated(
+                &self.outgoing,
+                &self.active_login,
+                &self.auth_manager,
+            )
+            .await;
         }
         Ok(())
     }
