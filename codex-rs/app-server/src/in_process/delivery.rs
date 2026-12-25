@@ -1,14 +1,23 @@
 //! Owns delivering server events to an embedded client that may lag.
 
+use std::ops::ControlFlow;
+
+use codex_app_server_protocol_types::OverloadReason;
 use codex_app_server_protocol_types::ServerNotification;
 use codex_app_server_protocol_types::ServerRequest;
+use codex_app_server_protocol_types::overloaded_error;
 use codex_app_server_protocol_types::server_notification_requires_delivery;
 use tokio::sync::mpsc;
 use tracing::warn;
 
+use super::IN_PROCESS_CONNECTION_ID;
 use super::InProcessServerEvent;
+use super::runtime::EmbeddedRuntime;
+use crate::error_code::internal_error;
+use crate::outgoing_message::OutgoingMessage;
+use crate::outgoing_message::QueuedOutgoingMessage;
 
-pub(super) enum ServerRequestDeliveryError {
+enum ServerRequestDeliveryError {
     Full(Box<ServerRequest>),
     Closed(Box<ServerRequest>),
 }
@@ -72,7 +81,7 @@ pub(super) async fn forward_server_notification(
     NotificationDelivery::Delivered
 }
 
-pub(super) fn forward_server_request(
+fn forward_server_request(
     event_tx: &mpsc::Sender<InProcessServerEvent>,
     skipped_events: &mut usize,
     request: ServerRequest,
@@ -104,4 +113,89 @@ pub(super) fn forward_server_request(
 
     permit.send(InProcessServerEvent::ServerRequest(request));
     Ok(())
+}
+
+impl EmbeddedRuntime {
+    /// Breaks when the client no longer takes events.
+    pub(super) async fn deliver_to_client(
+        &mut self,
+        queued_message: QueuedOutgoingMessage,
+    ) -> ControlFlow<()> {
+        let outgoing_message = queued_message.message;
+        let mut delivered = true;
+        match outgoing_message {
+            OutgoingMessage::Response(response) => {
+                if let Some(response_tx) = self.pending.settle(&response.id) {
+                    // Matching the request route settles publication even
+                    // when the caller dropped its waiter after dispatch.
+                    let _ = response_tx.send(Ok(response.result));
+                } else {
+                    delivered = false;
+                    warn!(
+                        target: super::TRACE_TARGET,
+                        request_id = ?response.id,
+                        "dropping unmatched in-process response"
+                    );
+                }
+            }
+            OutgoingMessage::Error(error) => {
+                if let Some(response_tx) = self.pending.settle(&error.id) {
+                    let _ = response_tx.send(Err(error.error));
+                } else {
+                    warn!(
+                        target: super::TRACE_TARGET,
+                        request_id = ?error.id,
+                        "dropping unmatched in-process error response"
+                    );
+                }
+            }
+            OutgoingMessage::Request(request) => {
+                if let Err(delivery_error) =
+                    forward_server_request(&self.event_tx, &mut self.skipped_events, request)
+                {
+                    let (error, request) = match delivery_error {
+                        ServerRequestDeliveryError::Full(request) => (
+                            overloaded_error(
+                                OverloadReason::InProcessServerRequestQueue,
+                                "in-process server request queue is full",
+                            ),
+                            request,
+                        ),
+                        ServerRequestDeliveryError::Closed(request) => (
+                            internal_error(
+                                "in-process server request consumer is closed",
+                            ),
+                            request,
+                        ),
+                    };
+                    let request_id = request.id().clone();
+                    self.outgoing_message_sender
+                        .notify_client_error(
+                            IN_PROCESS_CONNECTION_ID,
+                            request_id,
+                            error,
+                        )
+                        .await;
+                }
+            }
+            OutgoingMessage::AppServerNotification(notification) => {
+                let delivery = tokio::select! {
+                    _ = self.delivery_failure.cancelled() => NotificationDelivery::Closed,
+                    delivered = forward_server_notification(
+                        &self.event_tx,
+                        &mut self.skipped_events,
+                        notification,
+                    ) => delivered,
+                };
+                if delivery == NotificationDelivery::Closed {
+                    return ControlFlow::Break(());
+                }
+                delivered = delivery == NotificationDelivery::Delivered;
+            }
+        }
+        if delivered && let Some(write_complete_tx) = queued_message.write_complete_tx {
+            let _ = write_complete_tx.send(std::time::Instant::now());
+        }
+        ControlFlow::Continue(())
+    }
 }

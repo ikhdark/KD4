@@ -39,8 +39,15 @@
 //! which wraps this module behind a worker task with async request/response
 //! helpers, surface-specific startup policy, and bounded shutdown.
 
+mod client_ingress;
 mod delivery;
+mod negotiated_output;
+mod notification_relay;
+mod pending_requests;
+mod processor;
+mod response_lane;
 mod runtime;
+mod shutdown;
 
 use std::io::Error as IoError;
 use std::io::ErrorKind;
@@ -48,6 +55,7 @@ use std::io::Result as IoResult;
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::outgoing_message::ConnectionId;
 use crate::transport::CHANNEL_CAPACITY;
 use codex_app_server_protocol_types::ClientNotification;
 use codex_app_server_protocol_types::ClientRequest;
@@ -73,15 +81,12 @@ pub use codex_state::log_db::LogDbLayer;
 use tokio::sync::mpsc;
 use tokio::sync::oneshot;
 use toml::Value as TomlValue;
-use tracing::warn;
-use delivery::NotificationDelivery;
-use delivery::ServerRequestDeliveryError;
-use delivery::forward_server_notification;
-use delivery::forward_server_request;
+use shutdown::finish_in_process_task;
 
 const TRACE_TARGET: &str = module_path!();
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 const CONTROL_REQUEST_CAPACITY: usize = 8;
+const IN_PROCESS_CONNECTION_ID: ConnectionId = ConnectionId(0);
 /// Default bounded channel capacity for in-process runtime queues.
 pub const DEFAULT_IN_PROCESS_CHANNEL_CAPACITY: usize = CHANNEL_CAPACITY;
 
@@ -400,29 +405,4 @@ pub async fn start(mut args: InProcessStartArgs) -> IoResult<InProcessClientHand
     codex_protocol::timing::client_probe::record(100, client.observation_id, 0, 0, 0, [0; 4]);
 
     Ok(client)
-}
-
-async fn finish_in_process_task<T>(
-    name: &str,
-    handle: &mut tokio::task::JoinHandle<T>,
-    completed: Option<std::result::Result<T, tokio::task::JoinError>>,
-    deadline: tokio::time::Instant,
-) -> IoResult<T> {
-    let joined = match completed {
-        Some(result) => result,
-        None => match tokio::time::timeout_at(deadline, &mut *handle).await {
-            Ok(result) => result,
-            Err(_) => {
-                // The enclosing retained shutdown task keeps joining actual
-                // descendants. Never abort a processor between commit and its
-                // required background/core persistence cleanup.
-                warn!(
-                    name,
-                    "in-process shutdown observation expired; owner continues draining"
-                );
-                handle.await
-            }
-        },
-    };
-    joined.map_err(|error| IoError::other(format!("in-process {name} task failed: {error}")))
 }
