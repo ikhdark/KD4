@@ -2,6 +2,8 @@
 
 use std::sync::Arc;
 use std::sync::Mutex;
+use std::time::Instant;
+use crate::FunctionCallError;
 use crate::session::session::Session;
 use crate::session::turn_context::TurnContext;
 use codex_protocol::models::ResponseInputItem;
@@ -11,7 +13,11 @@ use super::ToolCallRuntime;
 use super::workspace_gate::acquire_non_cohort_workspace_gate;
 use super::workspace_gate::WorkspaceGateGuard;
 use crate::tools::context::ToolDispatchState;
+use crate::tools::parallel::dispatch_input::SettledDispatchInput;
+use crate::tools::parallel::dispatch_task::DispatchTask;
 use crate::tools::parallel::workspace_classification::WorkspaceAdmission;
+use crate::tools::parallel::workspace_classification::executed_workspace_classification;
+use crate::tools::registry::AnyToolResult;
 
 pub(super) fn workspace_evidence_baseline_is_compatible(
     original: &crate::tool_history::WorkspaceCallClassification,
@@ -111,7 +117,116 @@ impl ToolCallRuntime {
     }
 }
 
-type DirectWorkspaceClassifications = Arc<Mutex<Option<(
+impl DispatchTask {
+    /// A nested call registers here. A direct call hands its lease to the outer
+    /// response owner. The caller's guard is emptied at the point of release.
+    pub(super) async fn settle_workspace_evidence(
+        &self,
+        input: &SettledDispatchInput,
+        result: &mut Result<AnyToolResult, FunctionCallError>,
+        evidence_revision_before: Option<WorkspaceEvidenceBaseline>,
+        passive_poll: bool,
+        gate_guard: &mut Option<WorkspaceGateGuard>,
+        history_gate_slot: Option<Arc<Mutex<Option<WorkspaceGateGuard>>>>,
+    ) -> Result<(), FunctionCallError> {
+        let Self { runtime: ToolCallRuntime { session, step_context, .. }, timing, model_issued, .. } = self;
+        let turn = &step_context.turn;
+        let SettledDispatchInput {
+            evidence_call,
+            admission_tool_name,
+            workspace_admission_classification,
+            ..
+        } = input;
+        // Direct responses register in the outer owner. Both paths project
+        // dependencies only from the final, possibly rewritten invocation.
+        let workspace_call_classification =
+            (!model_issued).then_some(workspace_admission_classification);
+        let evidence_classification = match workspace_call_classification {
+            Some(classification) => Some(
+                executed_workspace_classification(
+                    classification,
+                    admission_tool_name.name.as_str(),
+                    result
+                        .as_ref()
+                        .ok()
+                        .map(|result| &result.payload)
+                        .filter(|payload| *payload != &evidence_call.payload),
+                    step_context,
+                )
+                .await?,
+            ),
+            None => None,
+        };
+        if let (Some(classification), Ok(result)) =
+            (evidence_classification.as_ref(), result.as_mut())
+        {
+            result.source_dependencies = classification.observes_workspace.then(|| {
+                result
+                    .projected_source_dependencies()
+                    .cloned()
+                    .unwrap_or_else(|| classification.source_dependencies.clone())
+            });
+        }
+        let source_dependencies_override = result
+            .as_ref()
+            .ok()
+            .and_then(|result| result.projected_source_dependencies().cloned());
+        let captured_current = result.as_ref().is_ok_and(|result| !result.workspace_source_invalidated);
+        let evidence_revision_before = evidence_revision_before.filter(|_| {
+            workspace_call_classification
+                .zip(evidence_classification.as_ref())
+                .is_some_and(|(original, executed)| {
+                    workspace_evidence_baseline_is_compatible(original, executed)
+                })
+        });
+        if self.dispatch_state.handler_started()
+            && let Some(classification) = evidence_classification
+                .as_ref()
+                .filter(|classification| classification.observes_workspace)
+        {
+            // Direct calls register in their outer response owner, and
+            // non-workspace calls have no evidence consumer at all.
+            let evidence_response = match result.as_ref() {
+                Ok(result) => Some(result.response()),
+                Err(FunctionCallError::Fatal(_)) => None,
+                Err(err) => Some(ToolCallRuntime::failure_response_for_message(
+                    evidence_call,
+                    err.to_string(),
+                )),
+            };
+            let Some(response) = evidence_response.as_ref() else {
+                drop(gate_guard.take());
+                return Ok(());
+            };
+            let evidence_capture_started = Instant::now();
+            if !passive_poll {
+                ToolCallRuntime::register_workspace_evidence_after_call(
+                    session.as_ref(),
+                    turn.as_ref(),
+                    WorkspaceEvidenceAfterCall {
+                        response,
+                        captured_current,
+                        baseline: evidence_revision_before,
+                        source_dependencies_override,
+                        classification,
+                        workspace_gate_guard: gate_guard.take(),
+                    },
+                )
+                .await;
+            }
+            timing.record_workspace_evidence_after(evidence_capture_started.elapsed());
+        } else {
+            if let Some(slot) = history_gate_slot {
+                *slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = gate_guard.take();
+            } else {
+                drop(gate_guard.take());
+            }
+        }
+        Ok(())
+    }
+}
+
+pub(super) type DirectWorkspaceClassifications = Arc<Mutex<Option<(
     crate::tool_history::WorkspaceCallClassification,
     Option<crate::tool_history::WorkspaceCallClassification>,
 )>>>;
