@@ -27,6 +27,10 @@ impl FunctionCallError {
         Self::Structured(Box::new(failure))
     }
 
+    pub fn response_not_serialized(tool: &str, error: impl std::fmt::Display) -> Self {
+        Self::Fatal(format!("failed to serialize {tool} response: {error}"))
+    }
+
     /// A pre-execution denial whose decision owner and scope are known.
     pub fn permission_denied_before_execution(
         message: impl Into<String>,

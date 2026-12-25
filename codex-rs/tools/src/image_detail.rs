@@ -2,6 +2,9 @@ use codex_protocol::models::FunctionCallOutputContentItem;
 use codex_protocol::models::ImageDetail;
 use codex_protocol::openai_models::ModelInfo;
 
+const ORIGINAL_IMAGE_NOT_SHOWN: &str =
+    "Image not shown: `original` detail is unavailable for the current model. Use `low`, `high`, or omit the detail for the default.";
+
 pub fn can_request_original_image_detail(model_info: &ModelInfo) -> bool {
     model_info.supports_image_detail_original
 }
@@ -24,7 +27,7 @@ pub fn sanitize_original_image_detail(
             }
         ) {
             *item = FunctionCallOutputContentItem::InputText {
-                text: "Image not shown: `original` detail is unavailable for the current model. Use `low`, `high`, or omit the detail for the default.".to_string(),
+                text: ORIGINAL_IMAGE_NOT_SHOWN.to_string(),
             };
         }
     }

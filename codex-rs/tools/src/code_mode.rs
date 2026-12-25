@@ -5,6 +5,15 @@ use codex_code_mode_protocol::CodeModeToolKind;
 use codex_code_mode_protocol::ToolDefinition as CodeModeToolDefinition;
 use serde_json::Value as JsonValue;
 
+/// What a search result tells the model to pass to resolve_tool.
+pub const RESOLVE_OMITTED_TOOL_ARGUMENT: &str = "exact activated_omitted_tools name";
+const TOOL_SEARCH_RESULT_ACTIVATED_OMITTED_TOOLS_DESCRIPTION: &str =
+    "Activated callable names whose schemas were omitted. Resolve these names without repeating the search.";
+const TOOL_SEARCH_RESULT_UNACTIVATED_MATCHES_DESCRIPTION: &str =
+    "Low-relevance names only, not activated. Refine the query or resolve an exact name.";
+const TOOL_SEARCH_RESULT_UNMATCHED_IDENTIFIERS_DESCRIPTION: &str =
+    "Query identifiers that are not callable names; these did not restrict the search to a provider.";
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CodeModeToolSearchStatus {
     Completed,
@@ -72,12 +81,12 @@ pub fn code_mode_tool_search_output_schema() -> serde_json::Value {
             "activated_omitted_tools": {
                 "type": "array",
                 "items": { "type": "string" },
-                "description": "Activated callable names whose schemas were omitted. Resolve these names without repeating the search."
+                "description": TOOL_SEARCH_RESULT_ACTIVATED_OMITTED_TOOLS_DESCRIPTION
             },
             "unactivated_matches": {
                 "type": "array",
                 "items": { "type": "string" },
-                "description": "Low-relevance names only, not activated. Refine the query or resolve an exact name."
+                "description": TOOL_SEARCH_RESULT_UNACTIVATED_MATCHES_DESCRIPTION
             },
             "omitted_result_count": {
                 "type": ["integer", "null"],
@@ -86,13 +95,13 @@ pub fn code_mode_tool_search_output_schema() -> serde_json::Value {
             "unmatched_identifiers": {
                 "type": "array",
                 "items": { "type": "string" },
-                "description": "Query identifiers that are not callable names; these did not restrict the search to a provider."
+                "description": TOOL_SEARCH_RESULT_UNMATCHED_IDENTIFIERS_DESCRIPTION
             },
             "resolution": {
                 "type": "object",
                 "properties": {
                     "helper": { "const": "resolve_tool" },
-                    "argument": { "const": "exact activated_omitted_tools name" }
+                    "argument": { "const": RESOLVE_OMITTED_TOOL_ARGUMENT }
                 },
                 "required": ["helper", "argument"],
                 "additionalProperties": false

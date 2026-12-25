@@ -5,39 +5,52 @@ use codex_protocol::validation::nonblank_text_schema_pattern;
 use serde_json::json;
 use std::collections::BTreeMap;
 
+const LIST_RESOURCES_SERVER_DESCRIPTION: &str =
+    "MCP server name. Omit to list the selected resource kind from eligible enabled servers supporting resources.";
+const LIST_RESOURCES_CURSOR_DESCRIPTION: &str =
+    "Opaque cursor for an explicit single-server page. Omit to start at the first page; page_only, prefix stopping, bounds or failures can limit collection. A cursor requires `server` and must come from the same resource kind.";
+const LIST_RESOURCES_STOP_PREFIX_DESCRIPTION: &str =
+    "For concrete resources on an explicit server, without a cursor or `page_only: true`: collect complete pages through the first page containing a URI with this exact nonempty prefix. Keep all visited rows in order and use nextCursor for any unvisited suffix. With no match, collect to the ordinary end, bound or failure.";
+const LIST_RESOURCES_KIND_DESCRIPTION: &str =
+    "Catalog to list: `resources` (default) returns concrete resources; `templates` returns parameterized URI templates under `resourceTemplates`. Cursors are specific to one server and kind.";
+const LIST_MCP_RESOURCES_DESCRIPTION: &str =
+    "Lists resources (default), or parameterized URI templates with `kind: \"templates\"`, provided by MCP servers. Use a known relevant resource or template for the requested source and scope. Do not list entries as a prerequisite for public web research or tool discovery. If an aggregate response includes `remainingServers`, those servers were omitted from the inline preview. Recover their retained entries with read_tool_output using the supplied artifact before listing them again. Use each server's cursor only to fetch pages not yet collected. In Code Mode, inspect the returned resource or template fields directly; printing the entire result shows a bounded preview.";
+const LIST_RESOURCES_PAGE_ONLY_DESCRIPTION: &str =
+    "With an explicit server, request just one page: the first page without a cursor or the continuation page with a cursor. Omit or set false without a cursor for bounded collection subject to any prefix stop.";
+const READ_RESOURCE_SERVER_DESCRIPTION: &str =
+    "MCP server name exactly as configured, supplied by the user, retained evidence, or resource discovery. Listing is not required for a known identity.";
+const READ_RESOURCE_URI_DESCRIPTION: &str =
+    "Resource URI supplied by the user, retained evidence, or resource discovery. For a known uriTemplate, fill every required variable to produce a concrete URI.";
+const READ_MCP_RESOURCE_DESCRIPTION: &str =
+    "Read a specific authorized MCP resource directly when its server and URI are known from the user or retained evidence. List resources or templates only when discovery is necessary; a known template must be instantiated with every required variable. In Code Mode, inspect `contents` directly; printing the entire result shows a bounded preview without encoded blobs. If a retained artifact is present, use read_tool_output for omitted content instead of reading the resource again. A preview row's sourceIndex identifies its original /contents/N path; top-level metadata is at /_meta.";
+
 pub fn create_list_mcp_resources_tool() -> ToolSpec {
     let properties = BTreeMap::from([
         (
             "server".to_string(),
-            nonblank_selector(
-                "MCP server name. Omit to list the selected resource kind from eligible enabled servers supporting resources.",
-            ).allow_null(),
+            nonblank_selector(LIST_RESOURCES_SERVER_DESCRIPTION).allow_null(),
         ),
         (
             "cursor".to_string(),
-            nonblank_selector(
-                "Opaque cursor for an explicit single-server page. Omit to start at the first page; page_only, prefix stopping, bounds or failures can limit collection. A cursor requires `server` and must come from the same resource kind.",
-            ).allow_null(),
+            nonblank_selector(LIST_RESOURCES_CURSOR_DESCRIPTION).allow_null(),
         ),
         page_only_property(),
         (
             "stop_after_uri_prefix".to_string(),
-            nonblank_selector(
-                "For concrete resources on an explicit server, without a cursor or `page_only: true`: collect complete pages through the first page containing a URI with this exact nonempty prefix. Keep all visited rows in order and use nextCursor for any unvisited suffix. With no match, collect to the ordinary end, bound or failure.",
-            ),
+            nonblank_selector(LIST_RESOURCES_STOP_PREFIX_DESCRIPTION),
         ),
         (
             "kind".to_string(),
             JsonSchema::string_enum(
                 vec![json!("resources"), json!("templates")],
-                Some("Catalog to list: `resources` (default) returns concrete resources; `templates` returns parameterized URI templates under `resourceTemplates`. Cursors are specific to one server and kind.".to_string()),
+                Some(LIST_RESOURCES_KIND_DESCRIPTION.to_string()),
             ),
         ),
     ]);
 
     ToolSpec::Function(ResponsesApiTool {
         name: "list_mcp_resources".to_string(),
-        description: "Lists resources (default), or parameterized URI templates with `kind: \"templates\"`, provided by MCP servers. Use a known relevant resource or template for the requested source and scope. Do not list entries as a prerequisite for public web research or tool discovery. If an aggregate response includes `remainingServers`, those servers were omitted from the inline preview. Recover their retained entries with read_tool_output using the supplied artifact before listing them again. Use each server's cursor only to fetch pages not yet collected. In Code Mode, inspect the returned resource or template fields directly; printing the entire result shows a bounded preview.".to_string(),
+        description: LIST_MCP_RESOURCES_DESCRIPTION.to_string(),
         strict: false,
         defer_loading: None,
         parameters: listing_parameters(properties),
@@ -109,9 +122,7 @@ fn listing_parameters(properties: BTreeMap<String, JsonSchema>) -> JsonSchema {
 fn page_only_property() -> (String, JsonSchema) {
     (
         "page_only".to_string(),
-        JsonSchema::boolean(Some(
-            "With an explicit server, request just one page: the first page without a cursor or the continuation page with a cursor. Omit or set false without a cursor for bounded collection subject to any prefix stop.".to_string(),
-        )),
+        JsonSchema::boolean(Some(LIST_RESOURCES_PAGE_ONLY_DESCRIPTION.to_string())),
     )
 }
 
@@ -119,23 +130,18 @@ pub fn create_read_mcp_resource_tool() -> ToolSpec {
     let properties = BTreeMap::from([
         (
             "server".to_string(),
-            nonblank_selector(
-                "MCP server name exactly as configured, supplied by the user, retained evidence, or resource discovery. Listing is not required for a known identity.",
-            ),
+            nonblank_selector(READ_RESOURCE_SERVER_DESCRIPTION),
         ),
         (
             "uri".to_string(),
-            nonblank_selector(
-                "Resource URI supplied by the user, retained evidence, or resource discovery. For a known uriTemplate, fill every required variable to produce a concrete URI.",
-            ),
+            nonblank_selector(READ_RESOURCE_URI_DESCRIPTION),
         ),
     ]);
 
     ToolSpec::Function(ResponsesApiTool {
         name: "read_mcp_resource".to_string(),
         description:
-            "Read a specific authorized MCP resource directly when its server and URI are known from the user or retained evidence. List resources or templates only when discovery is necessary; a known template must be instantiated with every required variable. In Code Mode, inspect `contents` directly; printing the entire result shows a bounded preview without encoded blobs. If a retained artifact is present, use read_tool_output for omitted content instead of reading the resource again. A preview row's sourceIndex identifies its original /contents/N path; top-level metadata is at /_meta."
-                .to_string(),
+            READ_MCP_RESOURCE_DESCRIPTION.to_string(),
         strict: false,
         defer_loading: None,
         parameters: JsonSchema::object(

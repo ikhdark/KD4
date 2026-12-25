@@ -2,6 +2,8 @@ use crate::FreeformTool;
 use crate::FreeformToolFormat;
 use crate::ToolSpec;
 
+const EAGER_CONTRACTS_HEADING: &str = "\n\nEager nested tool contracts:";
+
 pub fn create_code_mode_tool(
     has_nested_exec_command: bool,
     eager_nested_tool_descriptions: &[String],
@@ -18,7 +20,7 @@ SOURCE: /[\s\S]+/
 
     let mut description = codex_code_mode_protocol::build_exec_tool_description(has_nested_exec_command);
     if !eager_nested_tool_descriptions.is_empty() {
-        description.push_str("\n\nEager nested tool contracts:");
+        description.push_str(EAGER_CONTRACTS_HEADING);
         for eager_description in eager_nested_tool_descriptions {
             description.push_str("\n\n");
             description.push_str(eager_description);

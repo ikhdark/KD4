@@ -25,6 +25,7 @@ mod tool_schema_artifact;
 pub use tool_schema_artifact::ToolSchemaArtifact;
 
 pub use code_mode::CodeModeToolSearchStatus;
+pub use code_mode::RESOLVE_OMITTED_TOOL_ARGUMENT;
 pub use code_mode::code_mode_name_for_tool_name;
 pub use code_mode::code_mode_tool_definition_for_spec;
 pub use code_mode::code_mode_tool_search_output_schema;

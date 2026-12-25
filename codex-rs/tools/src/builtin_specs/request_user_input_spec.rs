@@ -11,6 +11,33 @@ use crate::ToolSpec;
 use serde_json::json;
 use std::collections::BTreeMap;
 
+const OPTION_LABEL_DESCRIPTION: &str = "User-facing label (1-5 words).";
+const OPTION_TRADEOFF_DESCRIPTION: &str =
+    "One short sentence explaining impact/tradeoff if selected.";
+const QUESTION_ID_DESCRIPTION: &str =
+    "Nonblank, stable identifier for mapping answers (prefer snake_case).";
+const QUESTION_TEXT_DESCRIPTION: &str = "Single-sentence prompt shown to the user.";
+const QUESTIONS_DESCRIPTION: &str =
+    "Questions to show the user. Prefer one; question IDs must be unique.";
+const SCOPE_REDUCTION_REVISION_DESCRIPTION: &str = "Exact current update_plan revision.";
+const SCOPE_REDUCTION_TARGETS_DESCRIPTION: &str =
+    "Exact active step or unresolved obligation IDs to retire. The host shows every affected original requirement and what will no longer be performed or verified.";
+const ARTIFACT_HANDOFF_DESCRIPTION: &str =
+    "Direct interactive root calls only. When the entire request is to choose one of two already verified build artifacts, ask one question with exactly two distinct, nonblank option labels. Bind each option to its artifact in displayed order. A native click returns the selected artifact's path, digest and size after rechecking both files. The host adds a dismissal control that selects nothing and grants no consent. This neither runs nor publishes either file; leave it absent when further work is required.";
+const SCOPE_REDUCTION_APPROVAL_DESCRIPTION: &str =
+    "Copy this exact reference for each approved superseded ID in update_plan. Only the shown revision and exact target set are authorized.";
+const REQUEST_USER_INPUT_DESCRIPTION: &str =
+    "Request user input for one to three short questions. Decision questions stay pending until the user answers or cancels, even without a recorded plan; no recommendation is selected automatically for them. The dedicated artifact picker has separate dismissal and timeout behavior. Use this only for conflicting requirements or a decision that is the user's alone and that evidence cannot settle. Only the interactive root may call directly for artifact handoff or scope reduction. To propose reducing authorized plan scope, use scope_reduction with one declared question and the exact revision and target IDs; the host renders the effects and approval options. Neither free-form text nor a timeout, dismissal, or refusal can authorize retirement. Without approval continue all original actionable work. The scope reduction choice does not change scope until the matching update_plan succeeds. If explicit consent is required for another decision and the tool is unavailable, ask in a message and wait.";
+const ANSWERS_DESCRIPTION: &str =
+    "Answers keyed by question id. Missing answers are not user approval.";
+const INTERRUPTED_DESCRIPTION: &str =
+    "Whether the request was interrupted before normal completion.";
+const DISPOSITION_DESCRIPTION: &str =
+    "How the request ended. Timed-out answers are automatic defaults, not user approval. Legacy clients may omit this field.";
+const ARTIFACT_HANDOFF_RESULT_DESCRIPTION: &str =
+    "A prebound artifact selection or dismissal receipt, or the reason no handoff was made.";
+const SCOPE_INPUT_PROVENANCE_DESCRIPTION: &str =
+    "Host-authenticated input references for pinning, plus an exact structured scope reduction approval only when an enumerated affirmative native option was selected. Ordinary answers, later steering, and default, interrupted, or dismissed responses cannot authorize a reduction.";
 pub const REQUEST_USER_INPUT_TOOL_NAME: &str = "request_user_input";
 
 const QUESTION_HEADER: &str = "Short header label shown in the UI.";
@@ -36,13 +63,11 @@ pub fn create_request_user_input_tool() -> ToolSpec {
     let option_props = BTreeMap::from([
         (
             "label".to_string(),
-            JsonSchema::string(Some("User-facing label (1-5 words).".to_string())),
+            JsonSchema::string(Some(OPTION_LABEL_DESCRIPTION.to_string())),
         ),
         (
             "description".to_string(),
-            JsonSchema::string(Some(
-                "One short sentence explaining impact/tradeoff if selected.".to_string(),
-            )),
+            JsonSchema::string(Some(OPTION_TRADEOFF_DESCRIPTION.to_string())),
         ),
     ]);
 
@@ -61,9 +86,7 @@ pub fn create_request_user_input_tool() -> ToolSpec {
             "id".to_string(),
             JsonSchema {
                 pattern: Some(nonblank_text_schema_pattern()),
-                ..JsonSchema::string(Some(
-                    "Nonblank, stable identifier for mapping answers (prefer snake_case).".to_string(),
-                ))
+                ..JsonSchema::string(Some(QUESTION_ID_DESCRIPTION.to_string()))
             },
         ),
         (
@@ -77,9 +100,7 @@ pub fn create_request_user_input_tool() -> ToolSpec {
         ),
         (
             "question".to_string(),
-            JsonSchema::string(Some(
-                "Single-sentence prompt shown to the user.".to_string(),
-            )),
+            JsonSchema::string(Some(QUESTION_TEXT_DESCRIPTION.to_string())),
         ),
         ("options".to_string(), options_schema),
     ]);
@@ -95,7 +116,7 @@ pub fn create_request_user_input_tool() -> ToolSpec {
             ]),
             Some(false.into()),
         ),
-        Some("Questions to show the user. Prefer one; question IDs must be unique.".to_string()),
+        Some(QUESTIONS_DESCRIPTION.to_string()),
     );
     questions_schema.min_items = Some(1);
     questions_schema.max_items = Some(MAX_QUESTIONS as u64);
@@ -115,13 +136,13 @@ pub fn create_request_user_input_tool() -> ToolSpec {
         BTreeMap::from([
             ("expected_revision".into(), JsonSchema {
                 pattern: Some("^[0-9a-f]{64}$".into()),
-                ..JsonSchema::string(Some("Exact current update_plan revision.".into()))
+                ..JsonSchema::string(Some(SCOPE_REDUCTION_REVISION_DESCRIPTION.into()))
             }),
             ("target_ids".into(), JsonSchema {
                 min_items: Some(1),
                 max_items: Some(32),
                 ..JsonSchema::array(JsonSchema::string(None), Some(
-                    "Exact active step or unresolved obligation IDs to retire. The host shows every affected original requirement and what will no longer be performed or verified.".into()
+                    SCOPE_REDUCTION_TARGETS_DESCRIPTION.into()
                 ))
             }),
         ]),
@@ -136,9 +157,7 @@ pub fn create_request_user_input_tool() -> ToolSpec {
             JsonSchema {
                 min_items: Some(2),
                 max_items: Some(2),
-                ..JsonSchema::array(artifact, Some(
-                    "Direct interactive root calls only. When the entire request is to choose one of two already verified build artifacts, ask one question with exactly two distinct, nonblank option labels. Bind each option to its artifact in displayed order. A native click returns the selected artifact's path, digest and size after rechecking both files. The host adds a dismissal control that selects nothing and grants no consent. This neither runs nor publishes either file; leave it absent when further work is required.".to_string()
-                ))
+                ..JsonSchema::array(artifact, Some(ARTIFACT_HANDOFF_DESCRIPTION.to_string()))
             },
         ),
     ]);
@@ -202,13 +221,13 @@ pub fn create_request_user_input_tool() -> ToolSpec {
     );
 
     let scope_reduction_approval = JsonSchema {
-        description: Some("Copy this exact reference for each approved superseded ID in update_plan. Only the shown revision and exact target set are authorized.".into()),
+        description: Some(SCOPE_REDUCTION_APPROVAL_DESCRIPTION.into()),
         ..super::plan_spec::input_reference_schema()
     };
 
     ToolSpec::Function(ResponsesApiTool {
         name: REQUEST_USER_INPUT_TOOL_NAME.to_string(),
-        description: "Request user input for one to three short questions. Decision questions stay pending until the user answers or cancels, even without a recorded plan; no recommendation is selected automatically for them. The dedicated artifact picker has separate dismissal and timeout behavior. Use this only for conflicting requirements or a decision that is the user's alone and that evidence cannot settle. Only the interactive root may call directly for artifact handoff or scope reduction. To propose reducing authorized plan scope, use scope_reduction with one declared question and the exact revision and target IDs; the host renders the effects and approval options. Neither free-form text nor a timeout, dismissal, or refusal can authorize retirement. Without approval continue all original actionable work. The scope reduction choice does not change scope until the matching update_plan succeeds. If explicit consent is required for another decision and the tool is unavailable, ask in a message and wait.".into(),
+        description: REQUEST_USER_INPUT_DESCRIPTION.into(),
         strict: false,
         defer_loading: None,
         parameters: JsonSchema {
@@ -224,7 +243,7 @@ pub fn create_request_user_input_tool() -> ToolSpec {
             "properties": {
                 "answers": {
                     "type": "object",
-                    "description": "Answers keyed by question id. Missing answers are not user approval.",
+                    "description": ANSWERS_DESCRIPTION,
                     "additionalProperties": {
                         "type": "object",
                         "properties": {
@@ -236,15 +255,15 @@ pub fn create_request_user_input_tool() -> ToolSpec {
                 },
                 "interrupted": {
                     "type": "boolean",
-                    "description": "Whether the request was interrupted before normal completion."
+                    "description": INTERRUPTED_DESCRIPTION
                 },
                 "disposition": {
                     "type": "string",
                     "enum": RequestUserInputDisposition::ALL,
-                    "description": "How the request ended. Timed-out answers are automatic defaults, not user approval. Legacy clients may omit this field."
+                    "description": DISPOSITION_DESCRIPTION
                 },
                 "artifact_handoff": {
-                    "description": "A prebound artifact selection or dismissal receipt, or the reason no handoff was made.",
+                    "description": ARTIFACT_HANDOFF_RESULT_DESCRIPTION,
                     "oneOf": [
                         {
                             "type": "object",
@@ -273,7 +292,7 @@ pub fn create_request_user_input_tool() -> ToolSpec {
                 },
                 "scope_input_provenance": {
                     "type": "object",
-                    "description": "Host-authenticated input references for pinning, plus an exact structured scope reduction approval only when an enumerated affirmative native option was selected. Ordinary answers, later steering, and default, interrupted, or dismissed responses cannot authorize a reduction.",
+                    "description": SCOPE_INPUT_PROVENANCE_DESCRIPTION,
                     "properties": {
                         "scope_change_refs": {
                             "type": "array",
