@@ -21,7 +21,9 @@ pub async fn extract_rollout_metadata(path: &Path) -> anyhow::Result<codex_state
     Ok(outcome.metadata)
 }
 
-fn apply_archive_hint(
+/// What an archive date becomes once the collection holding the rollout is known:
+/// `Some(true)` keeps an existing date, `Some(false)` clears it, `None` knows nothing.
+pub fn apply_archive_hint(
     archived_at: &mut Option<DateTime<Utc>>,
     archived_only: Option<bool>,
     fallback: DateTime<Utc>,

@@ -24,6 +24,7 @@ mod thread_queries;
 pub use recovery::flag_abandoned_rollout_publications;
 pub use recovery::flag_abandoned_rollout_publications_of;
 pub use recovery::settle_abandoned_rollout_publication;
+pub use row_repair::apply_archive_hint;
 pub use row_repair::extract_rollout_metadata;
 pub use row_repair::normalize_cwd_for_state_db;
 pub use row_repair::read_repair_rollout_path;

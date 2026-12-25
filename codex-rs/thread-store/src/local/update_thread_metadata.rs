@@ -9,6 +9,7 @@ use codex_protocol::protocol::GitInfo;
 use codex_protocol::protocol::RolloutItem;
 use codex_protocol::protocol::RolloutLine;
 use codex_rollout::read_session_meta_line;
+use codex_rollout::state_integration::apply_archive_hint;
 use codex_state::ExplicitThreadGitFields;
 use codex_state::ThreadGitCompatibilityRecord;
 use codex_state::ThreadMetadata;
@@ -443,9 +444,7 @@ async fn apply_metadata_update_with_compatibility(
                 && let Some(resolved) = resolve_rollout_path(store, metadata.id, true, true).await?
             {
                 metadata.rollout_path = resolved.path;
-                metadata.archived_at = resolved.archived.then_some(
-                    metadata.archived_at.unwrap_or(metadata.updated_at)
-                );
+                apply_archive_hint(&mut metadata.archived_at, Some(resolved.archived), metadata.updated_at);
             }
             if !include_archived
                 && (metadata.archived_at.is_some()

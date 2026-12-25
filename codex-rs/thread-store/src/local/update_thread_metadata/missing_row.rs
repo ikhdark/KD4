@@ -6,6 +6,7 @@ use chrono::Utc;
 use codex_protocol::ThreadId;
 use codex_protocol::protocol::SessionSource;
 use codex_rollout::read_session_meta_line;
+use codex_rollout::state_integration::apply_archive_hint;
 use codex_state::ThreadMetadataBuilder;
 
 use crate::ThreadMetadataPatch;
@@ -21,6 +22,7 @@ pub(super) async fn metadata_for_missing_sqlite_row(
     rollout_path_archived: bool,
     patch: &ThreadMetadataPatch,
 ) -> ThreadStoreResult<codex_state::ThreadMetadata> {
+    let archived_only = rollout_path_archived.then_some(true);
     if codex_rollout::try_existing_rollout_path(rollout_path)
         .await.map_err(crate::error::thread_store_io_error)?.is_some() {
         let mut metadata = codex_rollout::state_integration::extract_rollout_metadata(rollout_path)
@@ -34,9 +36,7 @@ pub(super) async fn metadata_for_missing_sqlite_row(
             });
         }
         metadata.cwd = normalize_cwd(metadata.cwd);
-        if rollout_path_archived {
-            metadata.archived_at = Some(metadata.archived_at.unwrap_or(metadata.updated_at));
-        }
+        apply_archive_hint(&mut metadata.archived_at, archived_only, metadata.updated_at);
         return Ok(metadata);
     }
     let created_at = patch
@@ -58,9 +58,7 @@ pub(super) async fn metadata_for_missing_sqlite_row(
     builder.cwd = patch.cwd.clone().map(normalize_cwd).unwrap_or_default();
     builder.cli_version = patch.cli_version.clone();
     let mut metadata = builder.build();
-    if rollout_path_archived {
-        metadata.archived_at = Some(metadata.updated_at);
-    }
+    apply_archive_hint(&mut metadata.archived_at, archived_only, metadata.updated_at);
     Ok(metadata)
 }
 
