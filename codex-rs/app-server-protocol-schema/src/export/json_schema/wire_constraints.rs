@@ -11,6 +11,7 @@ use codex_app_server_protocol_types as types;
 use serde_json::Map;
 use serde_json::Value;
 use absolute_paths::constrain_path_contract;
+use absolute_paths::hook_source_path;
 use submissions::constrain_submission;
 use thread_shapes::constrain_thread_contract;
 use timing::constrain_timing_contract;
@@ -220,29 +221,12 @@ pub(super) fn constrain_app_server_object(name: &str, schema: &mut Value) {
             return;
         }
         "HookRunSummary" | "HookCompletedRunSummary" | "HookMetadata" => {
-            let fields = &["sourcePath"];
             // Conjoin at the record level so Draft-07 never ignores a
             // keyword next to a $ref, and field references keep their types.
-            let shape = serde_json::json!({
-                "pattern": r"^(?:/|[A-Za-z]:[\\/]|\\\\[^\\/]+(?:[\\/][^\\/]+|$))",
-                "not": {
-                    "type": "string",
-                    "anyOf": [
-                        { "pattern": r"^/(?:[\s\S]*/)?\.{1,2}(?:/|$)" },
-                        {
-                            "pattern": r"^(?:[A-Za-z]:[\\/]|\\\\)(?:[\s\S]*[\\/])?\.{1,2}(?:[\\/]|$)",
-                            "not": { "pattern": r"^\\\\\?\\" }
-                        }
-                    ]
-                },
-                "description": "Absolute output path without ordinary dot segments. The producer normalizes paths on its native platform and preserves native verbatim syntax."
-            });
-            let properties = fields.iter().map(|field| (field.to_string(), shape.clone()))
-                .collect::<Map<String, Value>>();
             if let Some(assertions) = object.entry("allOf").or_insert_with(|| Value::Array(Vec::new()))
                 .as_array_mut()
             {
-                assertions.push(serde_json::json!({ "properties": properties }));
+                assertions.push(serde_json::json!({ "properties": { "sourcePath": hook_source_path() } }));
             }
             return;
         }

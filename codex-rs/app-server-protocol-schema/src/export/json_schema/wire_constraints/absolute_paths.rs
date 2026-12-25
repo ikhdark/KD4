@@ -5,6 +5,30 @@ use serde_json::Value;
 
 use super::wrap_property;
 
+/// Rejects ordinary dot segments in an absolute path. Native verbatim paths keep theirs.
+fn dot_segments() -> Value {
+    serde_json::json!({
+        "type": "string",
+        "anyOf": [
+            { "pattern": r"^/(?:[\s\S]*/)?\.{1,2}(?:/|$)" },
+            {
+                "pattern": r"^(?:[A-Za-z]:[\\/]|\\\\)(?:[\s\S]*[\\/])?\.{1,2}(?:[\\/]|$)",
+                "not": { "pattern": r"^\\\\\?\\" }
+            }
+        ]
+    })
+}
+
+/// The source path of a hook. Unlike the paths below, its UNC form may name a
+/// server without a share.
+pub(super) fn hook_source_path() -> Value {
+    serde_json::json!({
+        "pattern": r"^(?:/|[A-Za-z]:[\\/]|\\\\[^\\/]+(?:[\\/][^\\/]+|$))",
+        "not": dot_segments(),
+        "description": "Absolute output path without ordinary dot segments. The producer normalizes paths on its native platform and preserves native verbatim syntax."
+    })
+}
+
 pub(super) fn constrain_path_contract(name: &str, object: &mut Map<String, Value>) {
     use serde_json::json;
 
@@ -57,16 +81,7 @@ pub(super) fn constrain_path_contract(name: &str, object: &mut Map<String, Value
     };
     let shape = json!({
         "pattern": ABSOLUTE,
-        "not": {
-            "type": "string",
-            "anyOf": [
-                { "pattern": r"^/(?:[\s\S]*/)?\.{1,2}(?:/|$)" },
-                {
-                    "pattern": r"^(?:[A-Za-z]:[\\/]|\\\\)(?:[\s\S]*[\\/])?\.{1,2}(?:[\\/]|$)",
-                    "not": { "pattern": r"^\\\\\?\\" }
-                }
-            ]
-        }
+        "not": dot_segments()
     });
     for field in fields {
         wrap_property(object, field, shape.clone());
