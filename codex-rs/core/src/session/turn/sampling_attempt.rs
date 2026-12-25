@@ -660,15 +660,14 @@ pub(super) fn try_run_sampling_request<'a>(
             && settled_interruption_checkpoint
             && required_tool_terminal.is_none()
             && turn_context.post_tool_stop_reason.get().is_none()
+            && save_tool_checkpoint(&sess, &turn_context, client_session, &cancellation_token).await?
         {
-            if save_tool_checkpoint(&sess, &turn_context, client_session, &cancellation_token).await? {
-                attempt_progress.continued_after_interruption = true;
-                // The provider did not complete this response. Don't treat its
-                // streamed draft as a turn result or acknowledge consumption.
-                final_message_candidate = None;
-                should_emit_turn_diff = true;
-                outcome = Ok(UnsettledSamplingRequestResult::continuation(true));
-            }
+            attempt_progress.continued_after_interruption = true;
+            // The provider did not complete this response. Don't treat its
+            // streamed draft as a turn result or acknowledge consumption.
+            final_message_candidate = None;
+            should_emit_turn_diff = true;
+            outcome = Ok(UnsettledSamplingRequestResult::continuation(true));
         }
 
         let settled_state = {

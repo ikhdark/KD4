@@ -34,12 +34,12 @@ pub(super) fn start_session_telemetry(
         thread_id,
         session_model.as_str(),
         session_model.as_str(),
-        account_id.clone(),
-        account_email.clone(),
+        account_id,
+        account_email,
         auth_mode,
-        originator.clone(),
+        originator,
         config.otel.log_user_prompt,
-        terminal_type.clone(),
+        terminal_type,
         session_configuration.session_source.clone(),
     )
     .with_auth_env(auth_env_telemetry.to_otel_metadata());
