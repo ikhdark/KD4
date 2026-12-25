@@ -5,7 +5,6 @@ mod source_checksum;
 use std::collections::BTreeMap;
 
 use codex_protocol::tool_failure::ToolFailure;
-use codex_protocol::tool_failure::ToolFailureCode;
 use codex_tools::JsonSchema;
 use codex_tools::JsonToolOutput;
 use codex_tools::ResponsesApiTool;
@@ -74,11 +73,10 @@ impl ToolExecutor<ToolInvocation> for ChecksumFileHandler {
     fn handle(&self, invocation: ToolInvocation) -> codex_tools::ToolExecutorFuture<'_> {
         Box::pin(async move {
             let ToolPayload::Function { ref arguments } = invocation.payload else {
-                return Err(FunctionCallError::structured(ToolFailure::handler_refusal(
-                    ToolFailureCode::InvalidInput,
+                return Err(crate::tools::handlers::argument_refusal(
                     "checksum_file requires function arguments",
                     "checksum_payload",
-                )));
+                ));
             };
             let args: Arguments = parse_arguments(arguments)?;
             let expected = args

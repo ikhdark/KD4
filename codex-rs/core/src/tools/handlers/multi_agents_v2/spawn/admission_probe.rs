@@ -12,7 +12,7 @@ use tokio_util::sync::CancellationToken;
 use crate::FunctionCallError;
 use crate::session::session::Session;
 use crate::session::turn_context::TurnContext;
-use crate::tools::handlers::multi_agents_v2::pre_effect_refusal;
+use crate::tools::handlers::argument_refusal;
 
 use super::admission_metrics::emit_admission_rejection_metric;
 use super::arguments::TypedAssignmentArgs;
@@ -64,7 +64,7 @@ pub(super) async fn refuse_correctable_assignment(
         } else {
             "spawn_agent_assignment"
         };
-        return Err(pre_effect_refusal(kind, format!("agent_control/spawn: {error}")));
+        return Err(argument_refusal(format!("agent_control/spawn: {error}"), kind));
     }
     Ok(())
 }

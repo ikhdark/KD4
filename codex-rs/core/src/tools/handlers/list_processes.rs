@@ -131,9 +131,7 @@ impl ToolExecutor<ToolInvocation> for ListProcessesHandler {
     fn handle(&self, invocation: ToolInvocation) -> codex_tools::ToolExecutorFuture<'_> {
         let listed = async move {
             let refuse = |message: String| {
-                FunctionCallError::structured(ToolFailure::handler_refusal(
-                    ToolFailureCode::InvalidInput, message, "list_processes_arguments",
-                ))
+                crate::tools::handlers::argument_refusal(message, "list_processes_arguments")
             };
             let ToolPayload::Function { ref arguments } = invocation.payload else {
                 return Err(refuse("list_processes requires function arguments".into()));

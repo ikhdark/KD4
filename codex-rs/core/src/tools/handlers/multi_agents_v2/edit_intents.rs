@@ -91,11 +91,11 @@ impl ToolExecutor<ToolInvocation> for Handler {
             let (Some(assignment_id), Some(attempt_id)) =
                 (args.assignment_id, args.expected_attempt_id)
             else {
-                return Err(pre_effect_refusal(
-                    REFUSAL_KIND,
+                return Err(argument_refusal(
                     format!(
                         "{TOOL}: the root must name the assignment_id and expected_attempt_id it declares for"
                     ),
+                    REFUSAL_KIND,
                 ));
             };
             let store = coordinator.store().ok_or_else(|| {

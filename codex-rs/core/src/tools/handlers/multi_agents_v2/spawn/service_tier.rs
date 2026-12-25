@@ -5,6 +5,7 @@ use codex_protocol::config_types::SERVICE_TIER_DEFAULT_REQUEST_VALUE;
 use crate::FunctionCallError;
 use crate::config::Config;
 use crate::session::session::Session;
+use crate::tools::handlers::argument_refusal;
 
 /// An explicit `default` is a valid choice for every model: it selects the
 /// default tier rather than inheriting one.
@@ -57,9 +58,9 @@ pub(crate) async fn apply_spawn_agent_service_tier(
                 .join(", ")
         };
         // Only the tier is caller-selectable, so only this is an argument error.
-        return Err(super::super::pre_effect_refusal("spawn_agent_settings", format!(
+        return Err(argument_refusal(format!(
             "Service tier `{requested_service_tier}` is not supported for model `{model}`. Supported service tiers: {supported_service_tiers}"
-        )));
+        ), "spawn_agent_settings"));
     }
 
     config.service_tier = Some(requested_service_tier.to_string());

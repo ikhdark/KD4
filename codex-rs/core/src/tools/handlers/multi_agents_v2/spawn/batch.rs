@@ -28,9 +28,9 @@ fn decode_spawn(input: &JsonValue) -> Result<SpawnAgentArgs, FunctionCallError> 
         || rows(&assignment["prohibited_changes"])
             .any(|row| row.is_array() || rows(&row["scopes"]).any(JsonValue::is_array))
     {
-        return Err(pre_effect_refusal(
-            "spawn_agent_arguments",
+        return Err(argument_refusal(
             "Supply each spawn and its contract records as JSON objects, not positional arrays.",
+            "spawn_agent_arguments",
         ));
     }
     deserialize_argument_value(input)
@@ -58,9 +58,9 @@ pub(super) async fn dispatch(
     let Some(items) = items.as_array().filter(|items| {
         !items.is_empty() && input.as_object().is_some_and(|fields| fields.len() == 1)
     }) else {
-        return Err(pre_effect_refusal(
-            "spawn_agent_batch",
+        return Err(argument_refusal(
             "Supply only a nonempty assignments array or one single-spawn argument object.",
+            "spawn_agent_batch",
         ));
     };
 
@@ -72,9 +72,9 @@ pub(super) async fn dispatch(
     if hooks.has_pre_tool_use_handler_for(name.name(), name.matcher_aliases())
         || !hooks.plan_post_tool_use(name.name(), name.matcher_aliases()).is_empty()
     {
-        return Err(pre_effect_refusal(
-            "spawn_agent_batch_hooks",
+        return Err(argument_refusal(
             "Spawn hooks require one direct call per assignment. No worker was launched.",
+            "spawn_agent_batch_hooks",
         ));
     }
 
@@ -82,9 +82,9 @@ pub(super) async fn dispatch(
     let requests = items.iter().map(|item| {
         let args = decode_spawn(item)?;
         if !names.insert(args.task_name.clone()) {
-            return Err(pre_effect_refusal(
-                "spawn_agent_task_name",
+            return Err(argument_refusal(
                 "Repeated task_name in this batch; only the first occurrence is eligible.",
+                "spawn_agent_task_name",
             ));
         }
         Ok(args)

@@ -121,7 +121,7 @@ async fn spawn_agent_with_coverage(
     // observation or task-store startup can run.
     AgentPath::root()
         .join(&args.task_name)
-        .map_err(|error| pre_effect_refusal("spawn_agent_task_name", error))?;
+        .map_err(|error| argument_refusal(error, "spawn_agent_task_name"))?;
     args.validate_generic()?;
     if turn.session_source.is_non_root_agent() {
         return Err(pre_effect_capability_refusal(

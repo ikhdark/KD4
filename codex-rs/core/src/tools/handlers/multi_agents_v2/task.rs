@@ -152,7 +152,7 @@ pub(super) fn assignment_refusal(
     error: StoreError,
 ) -> FunctionCallError {
     match error {
-        StoreError::InvalidAssignment(_) => pre_effect_refusal(kind, format!("{tool_name}: {error}")),
+        StoreError::InvalidAssignment(_) => argument_refusal(format!("{tool_name}: {error}"), kind),
         error => task_store_error(tool_name, error),
     }
 }
@@ -168,7 +168,7 @@ fn task_store_error(tool_name: &'static str, error: StoreError) -> FunctionCallE
     let detail = task_store_error_detail(tool_name, error);
     let message = format!("{tool_name}: {detail}");
     if lookup_rejected {
-        return pre_effect_refusal("get_agent_task_lookup", message);
+        return argument_refusal(message, "get_agent_task_lookup");
     }
     FunctionCallError::RespondToModel(message)
 }

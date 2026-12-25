@@ -13,16 +13,16 @@ pub(super) async fn admit_working_directory(
     let admission_cwd = primary.native_cwd().clone();
     let admission_cwd = if let Some(cwd) = args.cwd.as_deref() {
         let selected = tokio::fs::canonicalize(cwd).await.map_err(|error| {
-            pre_effect_refusal("spawn_agent_cwd", format!("agent_control/spawn: cannot resolve cwd {cwd}: {error}"))
+            argument_refusal(format!("agent_control/spawn: cannot resolve cwd {cwd}: {error}"), "spawn_agent_cwd")
         })?;
         if !tokio::fs::metadata(&selected).await.is_ok_and(|metadata| metadata.is_dir()) {
-            return Err(pre_effect_refusal("spawn_agent_cwd", "agent_control/spawn: cwd must be an existing local directory",
+            return Err(argument_refusal("agent_control/spawn: cwd must be an existing local directory", "spawn_agent_cwd"
             ));
         }
         if !config.permissions.file_system_sandbox_policy()
             .can_read_path_with_cwd(&selected, admission_cwd.as_path())
         {
-            return Err(pre_effect_refusal("spawn_agent_cwd", "agent_control/spawn: selected cwd is outside inherited read permissions",
+            return Err(argument_refusal("agent_control/spawn: selected cwd is outside inherited read permissions", "spawn_agent_cwd"
             ));
         }
         // Changing a task's location is not a permission grant. Pin any implicit

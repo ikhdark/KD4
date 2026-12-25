@@ -23,7 +23,7 @@ pub(super) struct SpawnAgentArgs {
 impl SpawnAgentArgs {
     pub(super) fn validate_generic(&self) -> Result<(), FunctionCallError> {
         if self.cwd.as_deref().is_some_and(|cwd| !Path::new(cwd).is_absolute()) {
-            return Err(pre_effect_refusal("spawn_agent_cwd", "agent_control/spawn: cwd must be an absolute local directory; assignment scopes remain repository-relative"));
+            return Err(argument_refusal("agent_control/spawn: cwd must be an absolute local directory; assignment scopes remain repository-relative", "spawn_agent_cwd"));
         }
         Ok(())
     }

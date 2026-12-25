@@ -13,7 +13,6 @@ use crate::tools::registry::ToolExecutor;
 use crate::unified_exec::DEFAULT_MAX_BACKGROUND_TERMINAL_TIMEOUT_MS;
 use crate::unified_exec::process_manager::interaction::WriteStdinRequest;
 use codex_async_utils::OrCancelExt;
-use codex_protocol::tool_failure::ToolFailure;
 use codex_protocol::tool_failure::ToolFailureCode;
 use codex_tools::ToolName;
 use codex_tools::ToolSpec;
@@ -143,11 +142,7 @@ impl ToolExecutor<ToolInvocation> for WriteStdinHandler {
 /// An argument combination refused before any process is polled, written or
 /// signalled: nothing ran, so the failure says so instead of unknown effects.
 fn argument_refusal(message: &str) -> FunctionCallError {
-    FunctionCallError::structured(ToolFailure::handler_refusal(
-        ToolFailureCode::InvalidInput,
-        message,
-        "write_stdin_arguments",
-    ))
+    crate::tools::handlers::argument_refusal(message, "write_stdin_arguments")
 }
 
 impl WriteStdinHandler {

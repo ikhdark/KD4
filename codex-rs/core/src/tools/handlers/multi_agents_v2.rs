@@ -15,6 +15,7 @@ use self::json_output::tool_output_projection_metadata;
 use self::json_output::tool_output_response_item;
 use self::schema::function_arguments;
 use self::spawn::service_tier::apply_spawn_agent_service_tier;
+use crate::tools::handlers::argument_refusal;
 use self::spawn::session_source::thread_spawn_source;
 use self::spawn::startup_preflight::worker_startup_preflight;
 use self::worker_config::build_agent_resume_config;
@@ -87,16 +88,6 @@ pub(super) mod worker_config;
 mod communication;
 mod report_snapshot;
 mod task_store_errors;
-
-/// Only for correctable input errors known to precede the requested operation.
-/// Preserve the handler's own reason instead of a schema re-explanation.
-fn pre_effect_refusal(kind: &str, message: impl Into<String>) -> FunctionCallError {
-    FunctionCallError::structured(codex_protocol::tool_failure::ToolFailure::handler_refusal(
-        codex_protocol::tool_failure::ToolFailureCode::InvalidInput,
-        message,
-        kind,
-    ))
-}
 
 pub(crate) async fn emit_sub_agent_activity(
     session: &crate::session::session::Session,

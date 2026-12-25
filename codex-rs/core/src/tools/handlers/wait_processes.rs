@@ -3,8 +3,6 @@ use std::collections::HashSet;
 use std::time::Duration;
 
 use codex_code_mode::command_outcome::{GroupWaitMode as Mode, GroupWaitStatus as WaitStatus};
-use codex_protocol::tool_failure::ToolFailure;
-use codex_protocol::tool_failure::ToolFailureCode;
 use codex_tools::JsonSchema;
 use codex_tools::JsonToolOutput;
 use codex_tools::ResponsesApiTool;
@@ -19,7 +17,6 @@ use serde_json::Value;
 use serde_json::json;
 use tokio::time::Instant;
 
-use crate::FunctionCallError;
 use crate::tools::context::ToolInvocation;
 use crate::tools::context::ToolPayload;
 use crate::tools::context::boxed_tool_output;
@@ -180,9 +177,7 @@ impl ToolExecutor<ToolInvocation> for WaitProcessesHandler {
             // Reject before creating any subscriptions; keep the decoder's
             // field diagnostics separate from accepted-but-invalid handles.
             let refuse = |message: String| {
-                FunctionCallError::structured(ToolFailure::handler_refusal(
-                    ToolFailureCode::InvalidInput, message, "wait_processes_arguments",
-                ))
+                crate::tools::handlers::argument_refusal(message, "wait_processes_arguments")
             };
             let ToolPayload::Function { ref arguments } = invocation.payload else {
                 return Err(refuse("wait_processes requires function arguments".into()));

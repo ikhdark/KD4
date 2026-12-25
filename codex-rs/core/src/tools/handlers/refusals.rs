@@ -12,7 +12,9 @@ pub(crate) fn command_argument_refusal(message: String) -> FunctionCallError {
     argument_refusal(message, "command_arguments")
 }
 
-pub(crate) fn argument_refusal(message: String, kind: &str) -> FunctionCallError {
+/// Only for correctable input errors known to precede the requested operation.
+/// Preserve the handler's own reason instead of a schema re-explanation.
+pub(crate) fn argument_refusal(message: impl Into<String>, kind: &str) -> FunctionCallError {
     FunctionCallError::structured(codex_protocol::tool_failure::ToolFailure::handler_refusal(
         codex_protocol::tool_failure::ToolFailureCode::InvalidInput,
         message,

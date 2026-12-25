@@ -354,12 +354,12 @@ impl CoreToolRuntime for NativeToolGroup {
         payload: &ToolPayload,
     ) -> Result<Option<NativeOperationRoute>, FunctionCallError> {
         let parsed = ParsedFunctionArguments::from_payload(payload).ok_or_else(|| {
-            super::argument_refusal("native tool groups require JSON function arguments".into(), "group_arguments")
+            super::argument_refusal("native tool groups require JSON function arguments", "group_arguments")
         })?;
         let input = parsed.checked_value().map_err(|failure| FunctionCallError::structured(failure.clone()))?;
         if !input.is_object() {
             return Err(super::argument_refusal(
-                "native tool groups require an object with operation and arguments".into(), "group_arguments",
+                "native tool groups require an object with operation and arguments", "group_arguments",
             ));
         }
         let args: Arguments = super::deserialize_argument_value(input)

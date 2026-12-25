@@ -20,7 +20,7 @@ pub(super) struct WaitArgs {
 
 impl WaitArgs {
     pub(super) fn validate(&self) -> Result<(), FunctionCallError> {
-        let invalid_arguments = |message: &'static str| pre_effect_refusal("wait_agent_arguments", message);
+        let invalid_arguments = |message: &'static str| argument_refusal(message, "wait_agent_arguments");
         if (self.acceptance.is_some() && (self.dependencies_only || self.mailbox_only
             || self.targets.is_some() || self.cursor.is_some() || self.completion_mode.is_some()
             || self.dependency_cursor.is_some()))
