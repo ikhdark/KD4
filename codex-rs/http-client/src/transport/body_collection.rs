@@ -7,7 +7,8 @@ use tokio::time::Instant as TokioInstant;
 use crate::error::TransportError;
 use super::ReqwestTransport;
 
-const ERROR_BODY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
+/// How long reading the body of a failed response may take.
+pub const ERROR_BODY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
 
 const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
 

@@ -1,5 +1,6 @@
 use codex_core::config::Config;
 use codex_http_client::ClientRouteClass;
+use codex_http_client::ERROR_BODY_TIMEOUT;
 use codex_http_client::RouteAwareClientPool;
 use codex_login::AuthManager;
 use codex_login::CodexAuth;
@@ -14,7 +15,6 @@ use tokio::time::timeout_at;
 
 const OAI_PRODUCT_SKU_HEADER: &str = "OAI-Product-Sku";
 const CODEX_PRODUCT_SKU: &str = "codex";
-const ERROR_BODY_TIMEOUT: Duration = Duration::from_secs(1);
 const MAX_ERROR_BODY_BYTES: usize = 8 * 1024;
 
 /// One read budget includes transport, credential recovery, retries and body collection.

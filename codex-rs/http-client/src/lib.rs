@@ -60,6 +60,7 @@ pub use crate::transport::TransportObserverHealth;
 pub use crate::transport::capture_transport_timing_with_health;
 pub use crate::transport::transport_observer_health_diagnostics;
 pub use crate::transport::current_transport_interval_observer;
+pub use crate::transport::ERROR_BODY_TIMEOUT;
 pub use crate::transport::collect_error_body;
 pub use crate::transport::collect_response_body;
 pub use crate::transport::is_permanent_connection_error;

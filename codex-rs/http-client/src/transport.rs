@@ -25,6 +25,7 @@ pub use timing::{
 pub(crate) use timing::{
     TransportPreparationPhase, record_headers_received, record_send_started, record_timing,
 };
+pub use body_collection::ERROR_BODY_TIMEOUT;
 pub use body_collection::collect_error_body;
 pub use body_collection::collect_response_body;
 use body_collection::collect_error_body_before;
