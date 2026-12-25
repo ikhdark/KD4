@@ -88,8 +88,8 @@ impl Default for MultiAgentV2Config {
             max_wait_timeout_ms: MULTI_AGENT_MAX_WAIT_TIMEOUT_MS,
             default_wait_timeout_ms: MULTI_AGENT_DEFAULT_WAIT_TIMEOUT_MS,
             usage_hint_text: None,
-            root_agent_usage_hint_text: Some(agent_execution_guidance::default_root_hint()),
-            subagent_usage_hint_text: Some(agent_execution_guidance::default_worker_hint()),
+            root_agent_usage_hint_text: Some(agent_execution_guidance::ROOT_GUIDE.to_string()),
+            subagent_usage_hint_text: Some(agent_execution_guidance::WORKER_GUIDE.to_string()),
             tool_namespace: Some(DEFAULT_MULTI_AGENT_V2_TOOL_NAMESPACE.to_string()),
             hide_spawn_agent_metadata: true,
         }

@@ -1,9 +1,12 @@
 //! Owns the instruction text a typed worker starts with.
 
+use std::path::Path;
+
 use codex_agent_task_store::AgentStatusClaim;
 use codex_agent_task_store::Assignment;
 use codex_agent_task_store::Attempt;
 use codex_agent_task_store::CriterionStatus;
+use codex_agent_task_store::RepoScope;
 use codex_protocol::agent_execution_guidance as guidance;
 
 use crate::tools::handlers::multi_agents_v2::schema::RECEIPT_TEMPLATE_STATUSES;
@@ -15,21 +18,22 @@ pub(in crate::tools::handlers::multi_agents_v2::spawn) fn append_worker_instruct
     assignment: &Assignment,
     attempt: &Attempt,
 ) {
+    let mut sections = vec![guidance::TYPED_RECEIPT_LIFECYCLE];
+    if assignment.write_scope.is_empty() {
+        sections.extend([guidance::INVESTIGATOR, guidance::TYPED_READ_ONLY]);
+    } else {
+        sections.extend([guidance::IMPLEMENTER, guidance::TYPED_WRITABLE_VALIDATION]);
+        if assignment.write_scope.iter().all(is_json_file) {
+            sections.push(guidance::REPORT_FORMAT);
+        }
+    }
+    if !assignment.dependencies.is_empty() {
+        sections.push(guidance::TYPED_DEPENDENCY_RECEIPTS);
+    }
     if !instructions.is_empty() {
         instructions.push_str("\n\n");
     }
-    instructions.push_str(guidance::TYPED_RECEIPT_LIFECYCLE);
-    instructions.push_str(guidance::ASSIGNMENT_PRIORITIES);
-    if assignment.write_scope.is_empty() {
-        instructions.push_str(guidance::INVESTIGATOR);
-        instructions.push_str(guidance::TYPED_READ_ONLY);
-    } else {
-        instructions.push_str(guidance::IMPLEMENTER);
-        instructions.push_str(guidance::TYPED_WRITABLE_VALIDATION);
-    }
-    if !assignment.dependencies.is_empty() {
-        instructions.push_str(guidance::TYPED_DEPENDENCY_RECEIPTS);
-    }
+    instructions.push_str(&sections.join("\n\n"));
 
     // Every typed worker submits a receipt. State the shape once with the
     // admitted criterion IDs to avoid a separate schema lookup.
@@ -59,4 +63,11 @@ pub(in crate::tools::handlers::multi_agents_v2::spawn) fn append_worker_instruct
          omit validation_call_ids for auto-citation of unambiguous passing inspections on completed or needs_main receipts and current executions on completed receipts only; \
          for other passing native criteria or ambiguous evidence supply criterion_results[].evidence_ref with call_id):\n{arguments}"
     ));
+}
+
+fn is_json_file(scope: &RepoScope) -> bool {
+    !scope.recursive
+        && Path::new(&scope.path)
+            .extension()
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("json"))
 }
