@@ -12,6 +12,16 @@ pub(crate) fn command_owns_work(state: &JsonValue) -> bool {
         && (state["process_exited"] != true || state["output_complete"] == false)
 }
 
+/// The process handle a command state still names, if both parts are valid.
+/// Interaction arguments spell the same handle differently: see
+/// `operation_history::process_handle`.
+pub(crate) fn state_process_handle(state: &JsonValue) -> Option<(u32, uuid::Uuid)> {
+    Some((
+        u32::try_from(state["session_id"].as_u64()?).ok()?,
+        uuid::Uuid::parse_str(state["session_capabilities"]["incarnation"].as_str()?).ok()?,
+    ))
+}
+
 impl super::CodeModeService {
     pub(crate) const NESTED_PROCESS_IDENTITIES: &str = "nested_process_identities";
 

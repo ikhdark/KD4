@@ -10,6 +10,7 @@ use crate::tools::context::ToolPayload;
 use super::CodeModePacketReceipt;
 use super::ExecContext;
 use super::command_result_state;
+use super::state_process_handle;
 pub(super) use crate::tools::code_mode::command_state::command_state_proven_success;
 pub(super) use visible_receipts::command_control_receipts;
 
@@ -21,9 +22,7 @@ pub(super) fn refresh_ready_command_states(exec: &ExecContext, packet: &mut Code
         return;
     }
     for state in &mut packet.command_states {
-        let Some(process_id) = state["session_id"].as_u64().and_then(|id| u32::try_from(id).ok()) else { continue; };
-        let Some(incarnation) = state.pointer("/session_capabilities/incarnation")
-            .and_then(JsonValue::as_str).and_then(|id| uuid::Uuid::parse_str(id).ok()) else { continue; };
+        let Some((process_id, incarnation)) = state_process_handle(state) else { continue; };
         let Some(result) = exec.session.services.unified_exec_manager.try_finish_for_packet(
             process_id, incarnation, exec.turn.model_info.truncation_policy.into(),
             Some(codex_code_mode::MAX_NESTED_COMMAND_OUTPUT_TOKENS),

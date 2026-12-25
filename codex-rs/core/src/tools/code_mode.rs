@@ -54,6 +54,7 @@ use nested_dispatch::call_nested_tool;
 
 pub(crate) use command_state::command_owns_work;
 pub(crate) use command_state::command_result_state;
+pub(crate) use command_state::state_process_handle;
 
 pub(crate) use execute_handler::CodeModeExecuteHandler;
 pub(crate) use wait_handler::CodeModeWaitHandler;

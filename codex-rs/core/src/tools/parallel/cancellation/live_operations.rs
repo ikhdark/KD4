@@ -31,11 +31,7 @@ pub(super) fn command_operations(state: &Value, operations: &mut Vec<ToolOperati
     {
         return;
     }
-    let Some(id) = state["session_id"].as_u64().and_then(|id| u32::try_from(id).ok()) else {
-        return;
-    };
-    let Some(incarnation) = state["session_capabilities"]["incarnation"].as_str()
-        .and_then(|id| uuid::Uuid::parse_str(id).ok()) else {
+    let Some((id, incarnation)) = crate::tools::code_mode::state_process_handle(state) else {
         return;
     };
     let handle = ToolOperationHandle::process_collection(id, incarnation);
