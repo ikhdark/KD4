@@ -87,6 +87,10 @@ pub(crate) trait EventProcessor: Send {
     }
 }
 
+fn no_last_message_warning(path: &Path) -> String {
+    format!("Warning: no last agent message; wrote empty content to {}", path.display())
+}
+
 /// Writes through the destination bound before sandboxed tools ran, so tool
 /// activity cannot redirect this unsandboxed write through a link or rename.
 pub(crate) fn handle_last_message(

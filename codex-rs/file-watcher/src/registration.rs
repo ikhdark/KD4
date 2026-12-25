@@ -23,6 +23,9 @@ use super::check_registration_active;
 use super::paths::actual_watch_path;
 use super::paths::path_namespaces_overlap;
 use super::request_reconciliation;
+use crate::backend::OBSERVER_TERMINATED;
+
+const SUBSCRIBER_REMOVED: &str = "file watcher subscriber was removed";
 
 /// Registration-time watch data before it is merged into subscriber state.
 ///
@@ -207,7 +210,7 @@ impl FileWatcher {
         abandoned: Option<&AtomicBool>,
     ) -> notify::Result<RegisteredPaths> {
         if state.terminal {
-            return Err(notify::Error::generic("filesystem observer has terminated"));
+            return Err(notify::Error::generic(OBSERVER_TERMINATED));
         }
         let mut inner_guard = self.inner.as_ref().map(|inner| {
             inner
@@ -217,7 +220,7 @@ impl FileWatcher {
         check_registration_active(abandoned)?;
         if inner_guard.as_ref().is_some_and(|guard| !guard.observer_live()) {
             state.terminate();
-            return Err(notify::Error::generic("filesystem observer has terminated"));
+            return Err(notify::Error::generic(OBSERVER_TERMINATED));
         }
         let mut newly_covered_paths = Vec::new();
         for registration in watched_paths {
@@ -248,7 +251,7 @@ impl FileWatcher {
         let subscriber = state
             .subscribers
             .get(&subscriber_id)
-            .ok_or_else(|| notify::Error::generic("file watcher subscriber was removed"))?;
+            .ok_or_else(|| notify::Error::generic(SUBSCRIBER_REMOVED))?;
         let mut staged_counts = HashMap::new();
         let mut staged_watches = Vec::with_capacity(watched_paths.len());
         let mut moved_keys = Vec::new();
@@ -399,7 +402,7 @@ impl FileWatcher {
                     .get(&subscriber_id)
                     .and_then(|subscriber| subscriber.watched_paths.get(key))
                 else {
-                    return Err(notify::Error::generic("file watcher subscriber was removed"));
+                    return Err(notify::Error::generic(SUBSCRIBER_REMOVED));
                 };
                 let moved = watch.actual != actual;
                 let changed = moved || watch.matched != matched;

@@ -212,12 +212,16 @@ pub struct FileWatcher {
     observer: Option<watch::Receiver<()>>,
 }
 
+fn no_tokio_runtime(err: &impl std::fmt::Display) -> String {
+    format!("no Tokio runtime available for file watcher: {err}")
+}
+
 impl FileWatcher {
     /// Creates a live filesystem watcher and starts its background event loop
     /// on the current Tokio runtime.
     pub fn new() -> notify::Result<Self> {
         let handle = Handle::try_current().map_err(|err| {
-            let message = format!("no Tokio runtime available for file watcher: {err}");
+            let message = no_tokio_runtime(&err);
             notify::Error::generic(&message)
         })?;
         let state = WatchState::default();
@@ -270,7 +274,7 @@ impl FileWatcher {
         check_registration_active(abandoned)?;
         let runtime_id = Handle::try_current()
             .map_err(|err| {
-                let message = format!("no Tokio runtime available for file watcher: {err}");
+                let message = no_tokio_runtime(&err);
                 notify::Error::generic(&message)
             })?
             .id();

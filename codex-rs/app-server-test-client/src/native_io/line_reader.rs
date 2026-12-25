@@ -12,6 +12,8 @@ use anyhow::Result;
 
 use super::super::PROMPT_POLL_INTERVAL;
 
+const APP_SERVER_READ_FAILED: &str = "failed to read from codex app-server";
+
 pub(crate) struct StdioLineReader {
     lines: mpsc::Receiver<std::io::Result<String>>,
 }
@@ -55,7 +57,7 @@ impl StdioLineReader {
     pub(crate) fn read(&self, deadline: Option<Instant>, poll: bool) -> Result<Option<String>> {
         if poll {
             return match self.lines.recv_timeout(PROMPT_POLL_INTERVAL) {
-                Ok(result) => result.map(Some).context("failed to read from codex app-server"),
+                Ok(result) => result.map(Some).context(APP_SERVER_READ_FAILED),
                 Err(mpsc::RecvTimeoutError::Timeout) => Ok(None),
                 Err(error) => Err(error).context("stdio reader stopped"),
             };
@@ -67,6 +69,6 @@ impl StdioLineReader {
                 .context("stdio read operation deadline expired or reader stopped")?,
             None => self.lines.recv().context("stdio reader stopped")?,
         };
-        result.map(Some).context("failed to read from codex app-server")
+        result.map(Some).context(APP_SERVER_READ_FAILED)
     }
 }

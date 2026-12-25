@@ -15,6 +15,9 @@ use uuid::Uuid;
 
 use crate::server::send_request_with_response;
 
+pub(crate) const RESUME_NEEDS_TARGET: &str =
+    "resume requires a session ID or name, or the --last flag";
+
 fn all_thread_source_kinds() -> Vec<ThreadSourceKind> {
     vec![
         ThreadSourceKind::Cli,
@@ -133,7 +136,7 @@ pub(super) async fn resolve_resume_thread_id(
     }
 
     let Some(session_id) = args.session_id.as_deref() else {
-        anyhow::bail!("resume requires a session ID or name, or the --last flag");
+        anyhow::bail!("{RESUME_NEEDS_TARGET}");
     };
     if Uuid::parse_str(session_id).is_ok() {
         return Ok(session_id.to_string());

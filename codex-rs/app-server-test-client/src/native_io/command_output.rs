@@ -8,9 +8,12 @@ use std::time::Instant;
 use anyhow::Context;
 use anyhow::Result;
 
+use super::WRITE_FAILED;
 use super::WriteReceipt;
 use super::WriteWorker;
 use super::wait_for_write;
+
+const DISPLAY_WORKER_STOPPED: &str = "command display worker stopped";
 
 const DISPLAY_CHUNK_BYTES: usize = 16 * 1024;
 
@@ -30,10 +33,10 @@ impl BufferedOutput {
             match receipt.try_recv() {
                 Ok(result) => {
                     pending.pop_front();
-                    result.context("write or flush failed")?;
+                    result.context(WRITE_FAILED)?;
                 }
                 Err(mpsc::TryRecvError::Empty) => break,
-                Err(error) => return Err(error).context("command display worker stopped"),
+                Err(error) => return Err(error).context(DISPLAY_WORKER_STOPPED),
             }
         }
         if pending.len() == DISPLAY_QUEUE_CHUNKS {
@@ -51,8 +54,8 @@ impl BufferedOutput {
         for receipt in self.pending.borrow_mut().drain(..) {
             match deadline {
                 Some(deadline) => wait_for_write(receipt, deadline)?,
-                None => receipt.recv().context("command display worker stopped")?
-                    .context("write or flush failed")?,
+                None => receipt.recv().context(DISPLAY_WORKER_STOPPED)?
+                    .context(WRITE_FAILED)?,
             }
         }
         Ok(())

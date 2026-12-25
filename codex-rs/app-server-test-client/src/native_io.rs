@@ -12,6 +12,9 @@ use anyhow::Result;
 pub(super) use command_output::CommandOutput;
 pub(super) use line_reader::StdioLineReader;
 
+const WRITE_DEADLINE_EXPIRED: &str = "write deadline expired before IO";
+const WRITE_FAILED: &str = "write or flush failed";
+
 // Keep native writes outside the protocol/command caller. An in-flight OS
 // write may not be interruptible (e.g. a descendant retains the pipe), so do
 // not join its owner on deadline expiry and never retry an uncertain write.
@@ -48,7 +51,7 @@ impl WriteWorker {
     }
 
     fn submit(&self, bytes: Vec<u8>, deadline: Instant) -> Result<WriteReceipt> {
-        anyhow::ensure!(Instant::now() < deadline, "write deadline expired before IO");
+        anyhow::ensure!(Instant::now() < deadline, "{WRITE_DEADLINE_EXPIRED}");
         let (completed, receipt) = mpsc::channel();
         self.jobs
             .try_send(WriteJob { bytes, deadline, completed })
@@ -70,7 +73,7 @@ fn write_before_deadline(
         if Instant::now() >= deadline {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::TimedOut,
-                "write deadline expired before IO",
+                WRITE_DEADLINE_EXPIRED,
             ));
         }
         Ok(())
@@ -92,5 +95,5 @@ fn wait_for_write(receipt: WriteReceipt, deadline: Instant) -> Result<()> {
     receipt
         .recv_timeout(deadline.saturating_duration_since(Instant::now()))
         .context("write deadline expired or writer stopped")?
-        .context("write or flush failed")
+        .context(WRITE_FAILED)
 }

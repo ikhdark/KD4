@@ -4,6 +4,7 @@ use std::time::Duration;
 use anyhow::Context;
 use std::time::Instant;
 use url::Url;
+use super::CONNECTION_DEADLINE_EXPIRED;
 
 pub(super) fn websocket_connect_retry_delay(error: &tungstenite::Error) -> Option<Duration> {
     match error {
@@ -109,6 +110,6 @@ pub(super) async fn connect_until_deadline(
         Err(error) => Err(last_error
             .map(anyhow::Error::from)
             .unwrap_or_else(|| error.into()))
-        .context("websocket connection deadline expired"),
+        .context(CONNECTION_DEADLINE_EXPIRED),
     }
 }

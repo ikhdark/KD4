@@ -24,6 +24,9 @@ use crate::native_io::StdioLineReader;
 use crate::native_io::WriteWorker;
 use crate::process::add_codex_parent_to_path;
 use crate::websocket::BlockingWebSocket;
+use crate::websocket::READ_DEADLINE_EXPIRED;
+
+pub(crate) const HOLD_TOO_LONG: &str = "hold duration is too large";
 
 const APP_SERVER_GRACEFUL_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -141,7 +144,7 @@ impl CodexClient {
     pub(crate) fn service_lease_connection(&self, duration: Duration) -> Result<()> {
         let deadline = Instant::now()
             .checked_add(duration)
-            .context("hold duration is too large")?;
+            .context(HOLD_TOO_LONG)?;
         let ClientTransport::WebSocket { socket, url } = &self.transport else {
             bail!("holding an elicitation lease requires a websocket connection");
         };
@@ -198,7 +201,7 @@ impl CodexClient {
                 // the RPC deadline even if the async timeout polls IO first.
                 anyhow::ensure!(
                     deadline.is_none_or(|deadline| Instant::now() < deadline),
-                    "websocket read deadline expired"
+                    "{READ_DEADLINE_EXPIRED}"
                 );
                 let Some(frame) = socket
                     .read(deadline, poll)

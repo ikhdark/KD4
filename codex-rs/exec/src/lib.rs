@@ -96,6 +96,7 @@ use tracing_subscriber::prelude::*;
 use crate::cli::Command as ExecCommand;
 use crate::input::InitialOperation;
 use crate::input::prepare_initial_operation;
+use crate::resume::RESUME_NEEDS_TARGET;
 use crate::session::ExecForcedShutdown;
 use crate::session::run_exec_session;
 use launch_config::load_bootstrap_config_or_exit;
@@ -127,7 +128,7 @@ pub async fn run_main(cli: Cli, arg0_paths: Arg0DispatchPaths) -> anyhow::Result
     if let Some(ExecCommand::Resume(args)) = cli.command.as_ref() {
         anyhow::ensure!(
             args.last || args.session_id.is_some(),
-            "resume requires a session ID or name, or the --last flag"
+            "{RESUME_NEEDS_TARGET}"
         );
     }
     if let Err(err) = set_default_originator("codex_exec".to_string()) {

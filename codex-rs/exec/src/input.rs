@@ -7,6 +7,10 @@ use serde_json::Value;
 
 use crate::cli::Command as ExecCommand;
 
+/// Wrap piped input in the prompt that the model reads.
+const STDIN_OPEN_TAG: &str = "<stdin>";
+const STDIN_CLOSE_TAG: &str = "</stdin>";
+
 pub(super) struct InitialOperation {
     pub(super) items: Vec<UserInput>,
     pub(super) output_schema: Option<Value>,
@@ -25,6 +29,10 @@ enum StdinPromptBehavior {
     OptionalAppend,
 }
 
+fn schema_file_not_read(path: &std::path::Path) -> String {
+    format!("Failed to read output schema file {}", path.display())
+}
+
 async fn load_output_schema(path: Option<PathBuf>) -> anyhow::Result<Option<Value>> {
     use anyhow::Context;
     use tokio::io::AsyncReadExt;
@@ -33,12 +41,12 @@ async fn load_output_schema(path: Option<PathBuf>) -> anyhow::Result<Option<Valu
     };
     let file = tokio::fs::File::open(&path)
         .await
-        .with_context(|| format!("Failed to read output schema file {}", path.display()))?;
+        .with_context(|| schema_file_not_read(&path))?;
     let mut bytes = Vec::new();
     file.take(MAX_PROMPT_INPUT_BYTES + 1)
         .read_to_end(&mut bytes)
         .await
-        .with_context(|| format!("Failed to read output schema file {}", path.display()))?;
+        .with_context(|| schema_file_not_read(&path))?;
     anyhow::ensure!(
         bytes.len() as u64 <= MAX_PROMPT_INPUT_BYTES,
         "Output schema file {} exceeds the 64 MiB limit",
@@ -203,6 +211,10 @@ fn read_prompt_input(reader: impl Read) -> std::io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
+fn stdin_not_read(e: &impl std::fmt::Display) -> String {
+    format!("Failed to read prompt from stdin: {e}")
+}
+
 fn read_prompt_from_stdin(behavior: StdinPromptBehavior) -> Option<String> {
     let stdin_is_terminal = std::io::stdin().is_terminal();
 
@@ -226,7 +238,7 @@ fn read_prompt_from_stdin(behavior: StdinPromptBehavior) -> Option<String> {
     let bytes = match read_prompt_input(std::io::stdin().lock()) {
         Ok(bytes) => bytes,
         Err(e) => {
-            eprintln!("Failed to read prompt from stdin: {e}");
+            eprintln!("{}", stdin_not_read(&e));
             std::process::exit(1);
         }
     };
@@ -234,7 +246,7 @@ fn read_prompt_from_stdin(behavior: StdinPromptBehavior) -> Option<String> {
     let buffer = match decode_prompt_bytes(&bytes) {
         Ok(s) => s,
         Err(e) => {
-            eprintln!("Failed to read prompt from stdin: {e}");
+            eprintln!("{}", stdin_not_read(&e));
             std::process::exit(1);
         }
     };
@@ -253,15 +265,15 @@ fn read_prompt_from_stdin(behavior: StdinPromptBehavior) -> Option<String> {
 }
 
 fn prompt_with_stdin_context(prompt: &str, stdin_text: &str) -> String {
-    if stdin_text.contains("</stdin>") || stdin_text.contains("<stdin>") {
+    if stdin_text.contains(STDIN_CLOSE_TAG) || stdin_text.contains(STDIN_OPEN_TAG) {
         let encoded = stdin_text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
-        return format!("{prompt}\n\n<stdin encoding=\"xml-escaped\">\n{encoded}\n</stdin>");
+        return format!("{prompt}\n\n<stdin encoding=\"xml-escaped\">\n{encoded}\n{STDIN_CLOSE_TAG}");
     }
-    let mut combined = format!("{prompt}\n\n<stdin>\n{stdin_text}");
+    let mut combined = format!("{prompt}\n\n{STDIN_OPEN_TAG}\n{stdin_text}");
     if !stdin_text.ends_with('\n') {
         combined.push('\n');
     }
-    combined.push_str("</stdin>");
+    combined.push_str(STDIN_CLOSE_TAG);
     combined
 }
 

@@ -30,6 +30,8 @@ use super::MAX_PENDING_NOTIFICATION_WIRE_BYTES;
 use super::PendingTerminalPrompt;
 use crate::request_user_input;
 
+const UNSUPPORTED_SERVER_REQUEST: &str = "unsupported server request method";
+
 impl CodexClient {
     pub(super) fn handle_server_request(&mut self, request: JSONRPCRequest, wire_bytes: usize) -> Result<()> {
         // An observer must not settle another client's request, even with an
@@ -48,7 +50,7 @@ impl CodexClient {
                 return self.reject_server_request(request_id, INVALID_PARAMS_ERROR_CODE, "invalid server request parameters");
             }
             Err(_) => {
-                return self.reject_server_request(request_id, METHOD_NOT_FOUND_ERROR_CODE, "unsupported server request method");
+                return self.reject_server_request(request_id, METHOD_NOT_FOUND_ERROR_CODE, UNSUPPORTED_SERVER_REQUEST);
             }
         };
 
@@ -102,7 +104,7 @@ impl CodexClient {
                     },
                 )
             }
-            _ => self.reject_server_request(request_id, METHOD_NOT_FOUND_ERROR_CODE, "unsupported server request method"),
+            _ => self.reject_server_request(request_id, METHOD_NOT_FOUND_ERROR_CODE, UNSUPPORTED_SERVER_REQUEST),
         }
     }
 

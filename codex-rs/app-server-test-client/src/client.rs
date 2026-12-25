@@ -18,6 +18,7 @@ use codex_app_server_protocol_types::ToolRequestUserInputParams;
 use crate::native_io::CommandOutput;
 use crate::request_user_input;
 use transport::ClientTransport;
+pub(crate) use transport::HOLD_TOO_LONG;
 use rpc_exchange::MAX_PENDING_NOTIFICATIONS;
 use rpc_exchange::MAX_PENDING_NOTIFICATION_WIRE_BYTES;
 

@@ -17,6 +17,7 @@ pub use crate::event_processor::CodexStatus;
 use crate::event_processor::EventProcessor;
 use crate::event_processor::FallibleStderr;
 use crate::event_processor::handle_last_message;
+use crate::event_processor::no_last_message_warning;
 use crate::exec_events::ErrorItem;
 use crate::exec_events::ItemCompletedEvent;
 use crate::exec_events::ThreadErrorEvent;
@@ -346,8 +347,8 @@ impl EventProcessor for EventProcessorWithJsonOutput {
             && handle_last_message(self.final_message.as_deref(), path, output)?
         {
             self.stderr.write(format_args!(
-                "Warning: no last agent message; wrote empty content to {}\n",
-                path.display()
+                "{}\n",
+                no_last_message_warning(path)
             ));
         }
         Ok(())

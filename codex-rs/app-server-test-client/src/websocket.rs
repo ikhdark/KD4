@@ -16,6 +16,9 @@ use futures::StreamExt;
 use tokio_tungstenite::tungstenite::Message;
 use handshake::connect_until_deadline;
 
+pub(crate) const READ_DEADLINE_EXPIRED: &str = "websocket read deadline expired";
+const CONNECTION_DEADLINE_EXPIRED: &str = "websocket connection deadline expired";
+
 enum WebSocketOperation {
     Read(Option<Instant>, bool, mpsc::Sender<Result<Option<Message>>>),
     Send(Message, Option<Instant>, mpsc::Sender<Result<()>>),
@@ -83,7 +86,7 @@ impl BlockingWebSocket {
                                 if poll {
                                     return Ok(None);
                                 }
-                                bail!("websocket read deadline expired");
+                                bail!("{READ_DEADLINE_EXPIRED}");
                             }
                             let next = async {
                                 let message = socket.next().await.context("websocket stream ended")??;
@@ -107,7 +110,7 @@ impl BlockingWebSocket {
                             let result = until(deadline, next).await?;
                             anyhow::ensure!(
                                 deadline.is_none_or(|deadline| Instant::now() < deadline),
-                                "websocket read deadline expired"
+                                "{READ_DEADLINE_EXPIRED}"
                             );
                             Ok(result)
                         });
@@ -137,12 +140,12 @@ impl BlockingWebSocket {
         let ready = ready_rx.recv_timeout(deadline.saturating_duration_since(Instant::now()));
         if matches!(ready, Err(mpsc::RecvTimeoutError::Timeout)) {
             // Don't join an unfinished connection worker; it owns the same deadline.
-            bail!("websocket connection deadline expired");
+            bail!("{CONNECTION_DEADLINE_EXPIRED}");
         }
         ready.context("websocket connection worker stopped")??;
         anyhow::ensure!(
             Instant::now() < deadline,
-            "websocket connection deadline expired"
+            "{CONNECTION_DEADLINE_EXPIRED}"
         );
         let client = Self {
             operations: Some(operations_tx),

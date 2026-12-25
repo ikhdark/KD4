@@ -272,7 +272,7 @@ pub(super) async fn run_exec_session(args: ExecRunArgs) -> anyhow::Result<bool> 
             )
         }).await.unwrap_or(false)
     {
-        warn!(target: crate::EXEC_LOG_TARGET, "runtime observation journal drain was not confirmed");
+        warn!(target: crate::EXEC_LOG_TARGET, "{}", codex_protocol::timing::observations::JOURNAL_DRAIN_UNCONFIRMED);
     }
     let ExecOutcome { error_seen, stream_error, output_errors, .. } = session.outcome;
     if !output_errors.is_empty() {

@@ -31,6 +31,9 @@ pub(super) use port_listeners::kill_listeners_on_same_port;
 #[cfg(windows)]
 use bounded_helper::run_helper_until;
 
+const RESTART_LISTENER_INVALID: &str =
+    "invalid restart listener; existing listeners were not changed";
+
 // Child modules log under this module's path, so existing log filters keep matching.
 const LOG_TARGET: &str = module_path!();
 
@@ -46,7 +49,7 @@ pub(super) fn serve(_codex_bin: &Path, _config_overrides: &[String], _listen: &s
 pub(super) fn serve(codex_bin: &Path, config_overrides: &[String], listen: &str, kill: bool) -> Result<()> {
     let restart_port = if kill {
         let transport = AppServerTransport::from_listen_url(listen)
-            .context("invalid restart listener; existing listeners were not changed")?;
+            .context(RESTART_LISTENER_INVALID)?;
         let AppServerTransport::WebSocket { bind_address } = transport else {
             bail!("serve --kill requires a WebSocket listener (ws://IP:PORT)");
         };
@@ -56,7 +59,7 @@ pub(super) fn serve(codex_bin: &Path, config_overrides: &[String], listen: &str,
             bind_address,
             &codex_app_server_transport::auth::WebsocketAuthPolicy::default(),
         )
-        .context("invalid restart listener; existing listeners were not changed")?;
+        .context(RESTART_LISTENER_INVALID)?;
         CliConfigOverrides {
             raw_overrides: config_overrides.to_vec(),
         }

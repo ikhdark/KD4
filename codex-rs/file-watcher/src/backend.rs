@@ -20,6 +20,8 @@ use super::WatchState;
 use super::ingress::create_backend;
 use super::paths::path_namespaces_overlap;
 
+pub(crate) const OBSERVER_TERMINATED: &str = "filesystem observer has terminated";
+
 impl FileWatcherInner {
     pub(super) fn observer_live(&self) -> bool {
         self.raw_tx.upgrade().is_some_and(|tx| !tx.is_closed())
@@ -208,7 +210,7 @@ impl FileWatcher {
         let tx = guard
             .raw_tx
             .upgrade()
-            .ok_or_else(|| notify::Error::generic("filesystem observer has terminated"))?;
+            .ok_or_else(|| notify::Error::generic(OBSERVER_TERMINATED))?;
         let mut watcher = create_backend(tx, Arc::clone(&guard.raw_ingress))?;
         #[cfg(windows)]
         let mut native_ids = HashMap::with_capacity(roots.len());

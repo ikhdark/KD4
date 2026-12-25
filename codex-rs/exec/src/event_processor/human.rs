@@ -20,6 +20,7 @@ use crate::event_processor::EventProcessor;
 use crate::event_processor::FallibleStderr;
 use crate::event_processor::bounded_progress_text;
 use crate::event_processor::handle_last_message;
+use crate::event_processor::no_last_message_warning;
 
 macro_rules! stderr {
     ($this:ident, $($arg:tt)*) => { $this.stderr.write(format_args!($($arg)*)); }
@@ -472,7 +473,7 @@ impl EventProcessor for EventProcessorWithHumanOutput {
             && let (Some(path), Some(output)) = (self.last_message_path.as_deref(), output)
             && handle_last_message(self.final_message.as_deref(), path, output)?
         {
-            stderrln!(self, "Warning: no last agent message; wrote empty content to {}", path.display());
+            stderrln!(self, "{}", no_last_message_warning(path));
         }
         Ok(())
     }

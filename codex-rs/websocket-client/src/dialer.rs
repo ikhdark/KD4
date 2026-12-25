@@ -49,6 +49,9 @@ use proxy_endpoint::ProxyEndpoint;
 use proxy_endpoint::proxy_server_name;
 use proxy_endpoint::redact_proxy_config_error;
 
+const TRANSPORT_SETUP_TIMED_OUT: &str = "WebSocket transport setup timed out";
+const UPGRADE_TIMED_OUT: &str = "WebSocket upgrade timed out";
+
 pub(crate) async fn connect(
     request: Request,
     config: WebSocketConfig,
@@ -80,7 +83,7 @@ async fn connect_route(
 ) -> Result<(ConnectionInner, bool, Response), WebSocketError> {
     let proxied = matches!(&proxy_route, OutboundProxyRoute::Proxy { .. });
     if Instant::now() >= deadline {
-        return Err(dial_timeout("WebSocket transport setup timed out"));
+        return Err(dial_timeout(TRANSPORT_SETUP_TIMED_OUT));
     }
 
     let observer = current_transport_interval_observer();
@@ -101,12 +104,12 @@ async fn connect_route(
             connect_routed_stream(&request, &tls_config, proxy_route, tcp_nodelay, observer.as_ref()),
         )
         .await
-        .unwrap_or_else(|_| Err(dial_timeout("WebSocket transport setup timed out")))?
+        .unwrap_or_else(|_| Err(dial_timeout(TRANSPORT_SETUP_TIMED_OUT)))?
     };
 
     // Send the HTTP upgrade only once, after transport establishment.
     if Instant::now() >= deadline {
-        return Err(dial_timeout("WebSocket upgrade timed out"));
+        return Err(dial_timeout(UPGRADE_TIMED_OUT));
     }
     let refill = warm_key.map(|key| (key, request.uri().clone()));
     let (stream, response) = observe_dial_interval(
@@ -115,7 +118,7 @@ async fn connect_route(
         async {
             timeout_at(deadline, client_async_with_config(request, stream, Some(config)))
                 .await
-                .unwrap_or_else(|_| Err(dial_timeout("WebSocket upgrade timed out")))
+                .unwrap_or_else(|_| Err(dial_timeout(UPGRADE_TIMED_OUT)))
         },
     )
     .await?;
