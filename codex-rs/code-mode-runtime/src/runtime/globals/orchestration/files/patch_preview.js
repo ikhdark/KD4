@@ -106,23 +106,10 @@ function installPatchPreview({patchPath, patchHash, publishedPathKey, originals}
   // filesystem assertions: creates and dependencies still require admission.
   Object.defineProperty(globalThis, "preview_patch_plan", {
     value: async function preview_patch_plan(plan, before) {
-      const {draft} = await planBuilder.prepare(plan, true);
-      // The first guard binds the disk revision; a range chain checks its
-      // own intermediate revisions. Keep draft spellings for publication.
-      const sources = new Map();
-      for (const kind of ["guard","remove","replace","update"])
-        for (const [path, hash] of draft[kind])
-          if (hash !== null && !sources.has(path)) sources.set(path, hash);
       const pathKey = path => publishedPathKey(path) ?? path.replaceAll("\\", "/");
       const cached = before === undefined;
-      const aliases = new Map(Array.from(sources, ([path, hash]) => [pathKey(path), hash]));
-      const creates = new Set(draft.add.map(([path]) => pathKey(path)));
-      const rows = new Map(), endpoints = new Map(), kinds = new Map();
-      const bindings = new Map(draft.guard.filter(row => row.length === 3).map(
-        ([path,,endpoint]) => [path, endpoint]));
-      const claimed = new Set();
-      const originalsByPath = new Map();
-      for (const row of cached ? Array.from(originals.values(), v => v.row) : before) {
+      const retained = cached ? Array.from(originals.values(), v => v.row) : before;
+      const rowKeys = row => {
         const initial = row.value?.initial;
         const keys = new Set([pathKey(row.path)]);
         // A staged fresh literal uses the resolved checksum path even when
@@ -134,8 +121,31 @@ function installPatchPreview({patchPath, patchHash, publishedPathKey, originals}
           const relative = snapshotRelativePath(row);
           if (relative) keys.add(pathKey(relative));
         }
-        for (const key of keys) {
-          if (cached && !creates.has(key) && aliases.get(key) !== initial?.source_sha256) continue;
+        return keys;
+      };
+      const missingOriginal = path =>
+        new Error("missing live original: " + path + "; pass the complete read_files row for this path");
+      const {draft} = await planBuilder.prepare(plan, (path, hash) => {
+        const row = retained.find(row => row.value?.initial?.source_sha256 === hash && rowKeys(row).has(pathKey(path)));
+        if (!row) throw missingOriginal(path);
+        return full_read_text(row);
+      });
+      // The first guard binds the disk revision; a range chain checks its
+      // own intermediate revisions. Keep draft spellings for publication.
+      const sources = new Map();
+      for (const kind of ["guard","remove","replace","update"])
+        for (const [path, hash] of draft[kind])
+          if (hash !== null && !sources.has(path)) sources.set(path, hash);
+      const aliases = new Map(Array.from(sources, ([path, hash]) => [pathKey(path), hash]));
+      const creates = new Set(draft.add.map(([path]) => pathKey(path)));
+      const rows = new Map(), endpoints = new Map(), kinds = new Map();
+      const bindings = new Map(draft.guard.filter(row => row.length === 3).map(
+        ([path,,endpoint]) => [path, endpoint]));
+      const claimed = new Set();
+      const originalsByPath = new Map();
+      for (const row of retained) {
+        for (const key of rowKeys(row)) {
+          if (cached && !creates.has(key) && aliases.get(key) !== row.value?.initial?.source_sha256) continue;
           originalsByPath.set(key, originalsByPath.has(key) ? null : row);
         }
       }
@@ -152,7 +162,7 @@ function installPatchPreview({patchPath, patchHash, publishedPathKey, originals}
         const row = rows.get(path), initial = row?.value?.initial;
         if (kind !== "add") {
           if (!initial || initial.git_source || initial.module_resolution)
-            throw new Error("missing live original: " + path + "; pass the complete read_files row for this path");
+            throw missingOriginal(path);
           if (initial.source_sha256 !== hash || sources.get(path) !== hash)
             throw new Error("stale original: " + path + "; reconcile the guarded revision before preview");
           if (kind === "guard" || kind === "remove") checkOriginal(full_read_text(row), hash, path);

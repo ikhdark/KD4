@@ -107,7 +107,7 @@
   const reviewSections = installPatchHunks(hunks);
   // Inverses consume a private publication claim, never a replayable draft.
   const applyInverse = async (options, claims) => {
-    const {body} = await planBuilder.prepare(options, false, claims);
+    const {body} = await planBuilder.prepare(options, undefined, claims);
     return apply(body);
   };
   installScratchFiles(common, applyInverse);

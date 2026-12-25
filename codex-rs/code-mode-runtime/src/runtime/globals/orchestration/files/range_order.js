@@ -1,5 +1,30 @@
-// Edit and guard rows in one plan, shared by the builder, previews and source drafts.
+// Edit and guard rows in one plan, their replacement lines and their order, shared by the
+// builder, previews and source drafts.
 const planRowLimit = 256;
+
+// Replacement text as newline-free lines. A string or an element splits at its LF or CRLF
+// line ends. One final line end closes the last line; it does not add a blank one.
+function replacementLines(value, field) {
+  if (value === "")
+    throw new TypeError(`${field} is an empty string; use [""] for one blank line or [] to delete a range`);
+  const whole = typeof value === "string";
+  if (!whole && !Array.isArray(value))
+    throw new TypeError(field + " requires replacement lines: an array of lines or a multi-line string");
+  let closed = 0;
+  const parts = Array.from(whole ? [value] : value, (part, index) => {
+    const name = whole ? field : `${field}[${index}]`;
+    if (typeof part !== "string") throw new TypeError(name + " must be a string");
+    const invalid = /\r(?!\n)|\0/.exec(part);
+    if (invalid)
+      throw new TypeError(`${name} contains ${JSON.stringify(invalid[0])}; expected LF or CRLF line ends without NUL`);
+    if (part.endsWith("\n")) closed++;
+    return part;
+  });
+  // ["a\n", "b"] can mean two lines or a blank line between them.
+  if (closed && closed !== parts.length)
+    throw new TypeError(field + " has elements with and without a final newline; end all of them with one, or none");
+  return parts.flatMap(part => (closed ? part.replace(/\r?\n$/, "") : part).split(/\r?\n/));
+}
 
 // Publication order of original-coordinate edits, as caller indexes. Each source
 // snapshot or publication hunk keeps its own slots; inside it edits sort by original

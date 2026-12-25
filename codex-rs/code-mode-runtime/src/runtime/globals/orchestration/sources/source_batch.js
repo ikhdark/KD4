@@ -361,12 +361,9 @@ function installSourceBatch({fail, integer, bytes, isLineWindow}, exactLineSpan)
             } else {
               before.push(window(path, start, end));
             }
-            check(Array.isArray(replacement) && (replacement.length || start !== "after"),
-              "expected a line array; [] deletes an inclusive range only");
-            return [start, end, Array.from(replacement, line => {
-              check(typeof line === "string" && !/[\r\n\0]/.test(line), "invalid replacement line");
-              return line;
-            })];
+            const lines = replacementLines(replacement, "newLines");
+            check(lines.length || start !== "after", "[] deletes an inclusive range only");
+            return [start, end, lines];
           });
           // Before and update rows stay aligned with the requests; publication sorts them.
           inSourceOrder(update);

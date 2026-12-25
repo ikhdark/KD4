@@ -114,7 +114,9 @@ function installPatchPlans({
   // once. Publishing the resulting tuples never refreshes their guards.
   const planBuilder = {
     rangeChain,
-    async prepare(options, preview = false, claims) {
+    // `previewText(path, hash)` marks a preview: it supplies the caller's retained original.
+    async prepare(options, previewText, claims) {
+      const preview = previewText !== undefined;
       const { update = [], replace = [], add = [], remove = [], guard = [] } =
         fileOptions("apply_patch_plan", options, ["update", "replace", "add", "remove", "guard"]);
       if (![update, replace, add, remove, guard].every(Array.isArray))
@@ -135,19 +137,7 @@ function installPatchPlans({
       // Capture the actual primitive values used to build the patch, not live
       // caller objects that may change during checksum acquisition or preflight.
       const draft = {guard: [], update: [], replace: [], add: [], remove: []};
-      const plus = (lines, allowEmpty, saved, field) => {
-        if (!Array.isArray(lines) || (!allowEmpty && !lines.length))
-          throw new TypeError(field + " requires an array of replacement lines");
-        return Array.from(lines, (line, index) => {
-          if (typeof line !== "string") throw new TypeError(`${field}[${index}] must be a string`);
-          const invalid = /[\r\n\0]/.exec(line);
-          if (invalid)
-            throw new TypeError(`${field}[${index}] contains ${JSON.stringify(invalid[0])}; ` +
-              "expected newline-free text lines without NUL");
-          saved?.push(line);
-          return "+" + line + "\n";
-        }).join("");
-      };
+      const plus = lines => lines.map(line => "+" + line + "\n").join("");
       const guardText = (path, hash, endpoint, object) => {
         const revision = hash === null ? "absent" : "sha256:" + hash;
         if (object !== undefined && (!endpoint || typeof object !== "string" ||
@@ -192,28 +182,26 @@ function installPatchPlans({
         return group.parts;
       };
       const ranges = [];
+      const addRange = (path, hash, start, end, lines) => {
+        const edit = [path, hash, start, end, lines];
+        draft.update.push(edit);
+        const header = "@@ codex-range " + start + ":" + end + " sha256:" + hash + "\n";
+        ranges.push({edit, parts: openHunk(edit), chunk: header + plus(lines), deleting: !lines.length});
+      };
       for (const [index, row] of update.entries()) {
-        const [path, hash, start, end, lines] = tuple(row, 5);
+        const [path, hash, start, end, text] = tuple(row, 5);
         if (!patchHash(hash) || !Number.isSafeInteger(end) ||
             (start === "after" ? end < 0 : !Number.isSafeInteger(start) || start < 1 || end < start))
           throw new TypeError("expected a full source hash and an inclusive range or 'after' position");
-        const saved = [];
-        const edit = [path, hash, start, end, saved];
-        draft.update.push(edit);
-        const header = "@@ codex-range " + start + ":" + end + " sha256:" + hash + "\n";
-        if (!Array.isArray(lines) || (start === "after" && !lines.length))
-          throw new TypeError("update[" + index + "][4] requires a line array; [] deletes an inclusive range only");
-        const deleting = lines.length === 0;
-        const body = plus(lines, deleting, saved, `update[${index}][4]`);
-        if (!body && !deleting) throw new TypeError("range deletion requires explicit []");
-        ranges.push({edit, parts: openHunk(edit), chunk: header + body, deleting});
+        const lines = replacementLines(text, `update[${index}][4]`);
+        if (start === "after" && !lines.length)
+          throw new TypeError("update[" + index + "][4] needs a line to insert; [] deletes an inclusive range only");
+        addRange(path, hash, start, end, lines);
       }
-      // Native range and literal chunks cannot share a hunk.
-      latest.clear();
       // Do not reinterpret a missing or invalid tuple guard as a fresh edit.
       // Only the distinct object form asks for a checksum at plan execution.
       const acquire = new Set();
-      const literals = Array.from(replace, row => {
+      let literals = Array.from(replace, (row, index) => {
         const fresh = !Array.isArray(row);
         const [path, hash, from, to, count = 1] = fresh
           ? (() => {
@@ -226,15 +214,45 @@ function installPatchPlans({
           throw new TypeError("expected a patch path, guarded tuple or fresh literal object, and nonnegative count");
         if (fresh && preview) throw new TypeError("preview needs guarded literal tuples");
         if (fresh) acquire.add(path);
-        return {path, hash, from, to, count};
+        return {path, hash, from, to, count, index};
       });
+      // Native range and literal chunks cannot share a hunk or a revision. Where both edit one
+      // original, publish the literals as ranges of it. A literal guarded by another revision
+      // stays a literal: it can follow the ranges. Claimed inverses keep their exact form.
+      const mixed = new Map();
+      const sourceKey = path => publishedPathKey(path) ?? path;
+      if (!claims) for (const literal of literals) {
+        const key = sourceKey(literal.path);
+        const own = mixed.get(key)?.own ??
+          Array.from(draft.update.entries()).filter(([, edit]) => sourceKey(edit[0]) === key);
+        if (!own.length || own.some(([, edit]) => edit[1] !== literal.hash)) continue;
+        if (!mixed.has(key)) mixed.set(key, {own, rows: []});
+        mixed.get(key).rows.push(literal);
+      }
+      for (const {own, rows} of mixed.values()) {
+        const [path, hash] = own[0][1];
+        let text;
+        if (preview) text = previewText(path, hash);
+        else {
+          const [row] = await read_files([path], {full:true, source_hashes:{[path]:hash}});
+          if (row.status === BatchStatus.Rejected) throw row.reason;
+          text = full_read_text(row);
+        }
+        const edits = own.map(([index, [, , start, end, lines]]) => ({index, start, end, lines}));
+        for (const range of literalRanges(path, hash, text, rows, edits)) addRange(path, hash, ...range);
+        literals = literals.filter(literal => !rows.includes(literal));
+      }
+      if (draft.update.length + literals.length + add.length + remove.length + guard.length > planRowLimit)
+        throw new RangeError(`replace rows beside update rows need ${draft.update.length} ranges, above the ` +
+          `${planRowLimit}-row plan limit; use one form per file`);
+      latest.clear();
       const additions = Array.from(add, (row, index) => {
         const [path, content] = tuple(row, 2);
-        const saved = typeof content === "string" ? content : draft && [];
-        draft?.add.push([path, saved]);
+        const saved = typeof content === "string" ? content : replacementLines(content, `add[${index}][1]`);
+        draft.add.push([path, saved]);
         return typeof content === "string"
           ? exactTextAdd(path, content)
-          : "*** Add File: " + path + "\n" + plus(content, true, saved, `add[${index}][1]`);
+          : "*** Add File: " + path + "\n" + plus(saved);
       });
       const removals = Array.from(remove, row => {
         const [path, hash] = tuple(row, 2);

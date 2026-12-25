@@ -100,6 +100,7 @@ static ORCHESTRATION: BootstrapScript = BootstrapScript::new(
         include_str!("orchestration/sources/rust_diagnostics.js"), "\n",
         include_str!("../../../../verification/src/runtime/workload.js"), "\n",
         include_str!("orchestration/prototypes.js"), "\n",
+        include_str!("orchestration/files/mixed_edits.js"), "\n",
         include_str!("orchestration/files/patch_plans.js"), "\n",
         include_str!("orchestration/files/patch_drafts.js"), "\n",
         include_str!("orchestration/files/file_bytes.js"), "\n",
