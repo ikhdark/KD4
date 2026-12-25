@@ -6,12 +6,10 @@ use crate::ExecServerError;
 use crate::ExecServerRuntimePaths;
 use crate::ExecutorFileSystem;
 use crate::local_file_system::LocalFileSystem;
-use crate::local_process::LocalProcess;
-use crate::process::ExecBackend;
 
 pub const LOCAL_ENVIRONMENT_ID: &str = "local";
 
-/// Owns the process-local execution and filesystem capabilities.
+/// Owns the process-local filesystem and executable lookup.
 #[derive(Debug)]
 pub struct EnvironmentManager {
     environment: Arc<Environment>,
@@ -22,7 +20,6 @@ impl EnvironmentManager {
         Self {
             environment: Arc::new(Environment {
                 approval_scope_id: Uuid::new_v4().to_string(),
-                exec_backend: Arc::new(LocalProcess::new()),
                 filesystem: Arc::new(LocalFileSystem::unsandboxed()),
                 runtime_paths,
             }),
@@ -34,10 +31,9 @@ impl EnvironmentManager {
     }
 }
 
-/// The local execution and filesystem owners for this runtime.
+/// The local filesystem owner and runtime paths for this runtime.
 pub struct Environment {
     approval_scope_id: String,
-    exec_backend: Arc<dyn ExecBackend>,
     filesystem: Arc<dyn ExecutorFileSystem>,
     runtime_paths: ExecServerRuntimePaths,
 }
@@ -93,11 +89,6 @@ impl Environment {
     pub fn approval_scope_id(&self) -> &str {
         &self.approval_scope_id
     }
-
-    pub fn get_exec_backend(&self) -> Arc<dyn ExecBackend> {
-        Arc::clone(&self.exec_backend)
-    }
-
 
     pub fn get_filesystem(&self) -> Arc<dyn ExecutorFileSystem> {
         Arc::clone(&self.filesystem)

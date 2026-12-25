@@ -1663,7 +1663,6 @@ dependencies = [
  "codex-protocol",
  "codex-utils-absolute-path",
  "codex-utils-path-uri",
- "codex-utils-pty",
  "serde",
  "serde_json",
  "sha2",
@@ -1679,11 +1678,7 @@ dependencies = [
 name = "codex-exec-server-protocol"
 version = "0.0.0"
 dependencies = [
- "base64 0.23.1",
- "codex-file-system",
- "codex-utils-path-uri",
  "serde",
- "serde_json",
 ]
 
 [[package]]

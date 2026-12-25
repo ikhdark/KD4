@@ -13,9 +13,5 @@ doctest = false
 workspace = true
 
 [dependencies]
-base64 = { workspace = true }
-codex-file-system = { workspace = true }
-codex-utils-path-uri = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
-serde_json = { workspace = true }
 

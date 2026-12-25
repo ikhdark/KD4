@@ -4,17 +4,38 @@ use std::io;
 use std::path::Component;
 use std::path::Path;
 
+use codex_file_system::FileSystemSandboxContext;
 use codex_utils_path_uri::PathUri;
 
 use crate::ExecutorFileSystem;
-use crate::protocol::LookupExecutableParams;
-use crate::protocol::LookupExecutableResponse;
 
 const MAX_CANDIDATES: usize = 4096;
 const MAX_CANDIDATE_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_LOOKUP_NAMES: usize = 32;
 pub const MAX_LOOKUP_NAME_BYTES: usize = 4096;
 pub const MAX_LOOKUP_PROBES: usize = 16_384;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LookupExecutablesParams {
+    pub names: Vec<String>,
+    pub cwd: PathUri,
+    pub sandbox: Option<FileSystemSandboxContext>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LookupExecutableParams {
+    pub name: String,
+    pub all_matches: bool,
+    pub cwd: PathUri,
+    pub sandbox: Option<FileSystemSandboxContext>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LookupExecutableResponse {
+    /// Availability at lookup time only, never trust, launch permission or execution proof.
+    pub path: Option<PathUri>,
+    pub matches: Option<Vec<PathUri>>,
+}
 
 fn has_executable_leaf(name: &str) -> bool {
     use std::path::Prefix;
@@ -55,7 +76,7 @@ pub fn is_ambiguous_executable_path(name: &str) -> bool {
 }
 
 /// Resolve files only: never start a shell, inspect shell profiles or launch the result.
-/// Called on the executor so host PATH/PATHEXT cannot leak into remote lookups.
+/// Uses the PATH and PATHEXT of this process.
 fn prepare_lookup(
     params: &LookupExecutableParams,
     max_candidates: usize,
@@ -267,7 +288,7 @@ async fn lookup_all(
 
 pub(crate) async fn lookup_executables(
     filesystem: &dyn ExecutorFileSystem,
-    params: &crate::protocol::LookupExecutablesParams,
+    params: &LookupExecutablesParams,
 ) -> io::Result<Vec<codex_file_system::FileSystemLookupResult>> {
     use codex_file_system::FileSystemLookup;
     use codex_file_system::FileSystemLookupResult;
