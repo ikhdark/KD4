@@ -42,6 +42,16 @@ pub(super) enum AnswerRepair {
     Proceed,
 }
 
+/// Every refused answer owes its next generation to the same cause. `None`
+/// leaves the request to be chosen from that cause.
+fn request_repair_generation(
+    state: &mut TurnLoopState,
+    request: Option<GenerationRequestDisposition>,
+) {
+    state.pending_generation_request = request;
+    state.pending_continuation_cause = Some(ContinuationCause::StopHook);
+}
+
 /// Whether an already launched check still owes its result to the answer.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn recover_pending_validation(
@@ -84,12 +94,11 @@ pub(super) async fn recover_pending_validation(
             ).to_string(),
         ).await?;
         state.output_state.discard_held_answer(turn_context, &mut state.last_agent_message);
-        state.pending_generation_request = Some(GenerationRequestDisposition::repair(
+        request_repair_generation(state, Some(GenerationRequestDisposition::repair(
             turn_execution,
             settled_state.mutation_revision,
             settled_state.tool_exposure_revision,
-        ));
-        state.pending_continuation_cause = Some(ContinuationCause::StopHook);
+        )));
         return Ok(AnswerRepair::Repair);
     }
     Ok(AnswerRepair::Proceed)
@@ -132,12 +141,11 @@ pub(super) async fn repair_rejected_schema(
                         validation,
                     ),
                 ).await?;
-                state.pending_generation_request = Some(GenerationRequestDisposition::repair(
+                request_repair_generation(state, Some(GenerationRequestDisposition::repair(
                     turn_execution,
                     settled_state.mutation_revision,
                     settled_state.tool_exposure_revision,
-                ).require_terminal_completion());
-                state.pending_continuation_cause = Some(ContinuationCause::StopHook);
+                ).require_terminal_completion()));
                 return Ok(AnswerRepair::Repair);
             }
             return Err(turn_context.final_response_validation_error(validation));
@@ -197,8 +205,7 @@ pub(super) async fn repair_missing_answer(
             ).require_terminal_completion();
             state.missing_answer_terminal_repair_revision =
                 Some(repair.relevant_state_fingerprint.clone());
-            state.pending_generation_request = Some(repair);
-            state.pending_continuation_cause = Some(ContinuationCause::StopHook);
+            request_repair_generation(state, Some(repair));
             return Ok(MissingAnswerRepair::Repair);
         }
         // A budget refusal was just reported as the terminal
@@ -301,8 +308,7 @@ pub(super) async fn repair_after_stop_hook(
             .await?;
             sess.note_steering(turn_context, "hook_prompt", "stop_hook").await;
             state.stop_hook_active = true;
-            state.pending_generation_request = None;
-            state.pending_continuation_cause = Some(ContinuationCause::StopHook);
+            request_repair_generation(state, None);
             state.output_state.invalidate_for_repair();
             return Ok(StopHookRepair::Repair);
         }
