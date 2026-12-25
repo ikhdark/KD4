@@ -47,7 +47,7 @@ pub(in crate::tools::code_mode) fn bounded_failed_nested_json(value: &JsonValue)
     let start = bytes.iter().take_while(|byte| (**byte & 0b1100_0000) == 0b1000_0000).count();
     let tail = std::str::from_utf8(&bytes[start..]).unwrap_or_default();
     let (head, _, total) = writer.finish();
-    let head_end = floor_char_boundary(&head, budget.0);
+    let head_end = head.floor_char_boundary(budget.0);
     (format!("{}{ELISION}{tail}", &head[..head_end]), true, total)
 }
 
@@ -59,11 +59,11 @@ pub(in crate::tools::code_mode) fn bounded_failed_nested_text(full: &str) -> (St
     // them. The result is deliberately not valid JSON: it is a diagnostic
     // projection, and the recovery directory remains the structured route.
     let (head_budget, tail_budget) = failure_excerpt_budget(MAX_RETAINED_NESTED_RESULT_BYTES);
-    let head_end = floor_char_boundary(full, head_budget);
-    let tail_start = ceil_char_boundary(full, full.len().saturating_sub(tail_budget));
+    let head_end = full.floor_char_boundary(head_budget);
+    let tail_start = full.ceil_char_boundary(full.len().saturating_sub(tail_budget));
     if tail_start <= head_end {
         return (
-            full[..floor_char_boundary(full, MAX_RETAINED_NESTED_RESULT_BYTES)].to_string(),
+            full[..full.floor_char_boundary(MAX_RETAINED_NESTED_RESULT_BYTES)].to_string(),
             true,
             full.len(),
         );
@@ -82,24 +82,6 @@ fn failure_excerpt_budget(limit: usize) -> (usize, usize) {
 
 /// Marks where the middle of a bounded failure message was removed.
 const ELISION: &str = "… [middle omitted; see nested_result_recovery_directory] …";
-
-/// Clamp `index` to `text` and move it down to a character boundary, so a slice
-/// never splits a multi-byte character.
-pub(super) fn floor_char_boundary(text: &str, index: usize) -> usize {
-    let mut index = index.min(text.len());
-    while index > 0 && !text.is_char_boundary(index) {
-        index -= 1;
-    }
-    index
-}
-
-pub(super) fn ceil_char_boundary(text: &str, index: usize) -> usize {
-    let mut index = index.min(text.len());
-    while index < text.len() && !text.is_char_boundary(index) {
-        index += 1;
-    }
-    index
-}
 
 pub(super) const MAX_RETAINED_NESTED_RESULT_BYTES: usize = 1_024;
 
@@ -187,10 +169,10 @@ fn bounded_nested_preview(text: &str, budget: usize) -> String {
         return text.to_owned();
     }
     if budget < ELISION.len() {
-        return text[..floor_char_boundary(text, budget)].to_owned();
+        return text[..text.floor_char_boundary(budget)].to_owned();
     }
     let (head_budget, tail_budget) = failure_excerpt_budget(budget);
-    let head = floor_char_boundary(text, head_budget);
-    let tail = ceil_char_boundary(text, text.len() - tail_budget);
+    let head = text.floor_char_boundary(head_budget);
+    let tail = text.ceil_char_boundary(text.len() - tail_budget);
     format!("{}{ELISION}{}", &text[..head], &text[tail..])
 }

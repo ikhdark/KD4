@@ -217,10 +217,7 @@ fn cell_recovery_page_end(text: &str, start: usize, end: usize, page_tokens: usi
         let page_end = if candidate >= end {
             end
         } else {
-            let mut boundary = candidate;
-            while boundary > start && !text.is_char_boundary(boundary) {
-                boundary -= 1;
-            }
+            let boundary = text.floor_char_boundary(candidate);
             match text[start..boundary].rfind('\n') {
                 Some(newline) => start + newline + 1,
                 None if boundary > start => boundary,

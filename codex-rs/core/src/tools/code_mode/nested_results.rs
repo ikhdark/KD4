@@ -36,8 +36,6 @@ pub(super) use retention::byte_recovery;
 pub(super) use retention::retain_bulk_settled_result;
 pub(super) use retention::retain_failed_dispatch_result;
 pub(super) use retention::retain_settled_result;
-use preview::ceil_char_boundary;
-use preview::floor_char_boundary;
 use retention::INLINE_RECOVERY_BYTES;
 
 pub(super) fn nested_result_content_items(

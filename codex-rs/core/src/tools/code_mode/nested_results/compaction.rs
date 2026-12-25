@@ -2,8 +2,6 @@ use serde_json::Value as JsonValue;
 use sha2::Digest;
 use sha2::Sha256;
 
-use super::ceil_char_boundary;
-use super::floor_char_boundary;
 
 /// Reference only complete source bodies already present in one admitted item.
 /// Metadata and unprinted siblings remain explicit; raw JS and canonical nested
@@ -112,10 +110,10 @@ pub(in crate::tools::code_mode) fn compact_emitted_packet_recovery(
         for field in ["stdout", "stderr", "output"] {
             let Some(body) = presentation[field].as_str() else { continue; };
             if body.len() < 512 { continue; }
-            let probe_end = ceil_char_boundary(body, 256);
+            let probe_end = body.ceil_char_boundary(256);
             let Some(start) = emitted.find(&body[..probe_end]) else { continue; };
             let available = &emitted[start..];
-            let length = floor_char_boundary(body, body.bytes().zip(available.bytes())
+            let length = body.floor_char_boundary(body.bytes().zip(available.bytes())
                 .take_while(|(left, right)| left == right).count());
             let projected = emitted_command_prefix(start, &body[..length], &body[length..]);
             if projected.to_string().len() < serde_json::to_string(body).map_or(0, |s| s.len()) {
@@ -193,7 +191,7 @@ fn exact_emitted_offset(expected: &str, emitted: &str) -> Option<usize> {
     if expected.len() < 32 {
         return None;
     }
-    let probe = &expected[..floor_char_boundary(expected, 32)];
+    let probe = &expected[..expected.floor_char_boundary(32)];
     emitted.match_indices(probe).take(32).find_map(|(start, _)| {
         (emitted.as_bytes().get(start..start.saturating_add(expected.len()))
             == Some(expected.as_bytes())).then_some(start)

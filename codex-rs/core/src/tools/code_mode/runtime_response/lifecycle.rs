@@ -94,10 +94,7 @@ pub(in crate::tools::code_mode) fn bounded_failed_cell_error(error: &str) -> Str
 
     let content_limit =
         MAX_FAILED_CELL_ERROR_BYTES.saturating_sub(FAILED_CELL_ERROR_TRUNCATION_MARKER.len());
-    let mut end = content_limit.min(error.len());
-    while end > 0 && !error.is_char_boundary(end) {
-        end -= 1;
-    }
+    let end = error.floor_char_boundary(content_limit);
     format!("{}{}", &error[..end], FAILED_CELL_ERROR_TRUNCATION_MARKER)
 }
 
