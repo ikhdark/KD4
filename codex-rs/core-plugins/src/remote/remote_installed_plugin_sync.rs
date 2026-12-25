@@ -8,7 +8,6 @@ use crate::store::PluginStoreError;
 use codex_login::CodexAuth;
 use codex_protocol::auth::AuthMode;
 use std::collections::HashMap;
-use std::future::poll_fn;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -17,9 +16,7 @@ use std::sync::MutexGuard;
 use std::sync::OnceLock;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
-use std::task::Poll;
 use tokio::sync::Notify;
-use tokio::sync::oneshot;
 use tracing::info;
 use tracing::warn;
 
@@ -86,28 +83,19 @@ struct SyncRequest {
 
 #[derive(Default)]
 struct SyncListeners {
-    background: bool,
     on_local_cache_changed: Option<LocalCacheChanged>,
     on_installed_snapshot: Option<InstalledSnapshotAccepted>,
-    completions: Vec<oneshot::Sender<RemoteInstalledPluginBundleSyncResult>>,
 }
 
 impl SyncListeners {
-    // Keep the latest manager callback (it can carry a newer manager-side
-    // fence), but never replace another caller's explicit completion.
-    fn append(&mut self, mut newer: Self) {
-        self.background |= newer.background;
+    // Keep the latest manager callback (it can carry a newer manager-side fence).
+    fn append(&mut self, newer: Self) {
         if newer.on_local_cache_changed.is_some() {
             self.on_local_cache_changed = newer.on_local_cache_changed;
         }
         if newer.on_installed_snapshot.is_some() {
             self.on_installed_snapshot = newer.on_installed_snapshot;
         }
-        self.completions.append(&mut newer.completions);
-    }
-
-    fn wanted(&self) -> bool {
-        self.background || self.completions.iter().any(|sender| !sender.is_closed())
     }
 }
 
@@ -167,9 +155,6 @@ impl RemotePluginCacheRoot {
             return None;
         }
         let request = state.requested.take()?;
-        if !request.listeners.wanted() {
-            return None;
-        }
         let wake = Arc::new(Notify::new());
         state.active = Some(ActiveSync {
             generation: state.generation,
@@ -197,20 +182,20 @@ struct ReadySync {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct RemoteInstalledPluginBundleSyncOutcome {
-    pub installed_plugin_ids: Vec<String>,
-    pub removed_cache_plugin_ids: Vec<String>,
-    pub failed_remote_plugin_ids: Vec<String>,
+struct RemoteInstalledPluginBundleSyncOutcome {
+    installed_plugin_ids: Vec<String>,
+    removed_cache_plugin_ids: Vec<String>,
+    failed_remote_plugin_ids: Vec<String>,
 }
 
 impl RemoteInstalledPluginBundleSyncOutcome {
-    pub fn changed_local_cache(&self) -> bool {
+    fn changed_local_cache(&self) -> bool {
         !self.installed_plugin_ids.is_empty() || !self.removed_cache_plugin_ids.is_empty()
     }
 }
 
 #[derive(Debug, thiserror::Error)]
-pub enum RemoteInstalledPluginBundleSyncError {
+enum RemoteInstalledPluginBundleSyncError {
     #[error("{source}")]
     Partial {
         outcome: RemoteInstalledPluginBundleSyncOutcome,
@@ -231,9 +216,6 @@ pub enum RemoteInstalledPluginBundleSyncError {
 
     #[error("remote plugin bundle sync was superseded before completion")]
     Superseded,
-
-    #[error("{0}")]
-    Shared(#[source] Arc<Self>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -273,10 +255,8 @@ pub(crate) fn maybe_start_remote_installed_plugin_bundle_sync(
             runtime: tokio::runtime::Handle::current(),
         },
         listeners: SyncListeners {
-            background: true,
             on_local_cache_changed,
             on_installed_snapshot,
-            ..Default::default()
         },
     });
 }
@@ -288,25 +268,15 @@ fn change_authority(
     state.authority = authority;
     state.authority_epoch = state.authority_epoch.wrapping_add(1);
     state.generation = state.generation.wrapping_add(1);
-    let superseded = state.requested.take();
-    supersede_listeners(superseded.map_or_else(SyncListeners::default, |request| request.listeners));
+    state.requested = None;
     if let Some(active) = state.active.as_mut() {
         active.accepting = false;
-        supersede_listeners(std::mem::take(&mut active.listeners));
+        active.listeners = SyncListeners::default();
         active.wake.notify_one();
     }
 }
 
-fn supersede_listeners(listeners: SyncListeners) {
-    for sender in listeners.completions {
-        let _ = sender.send(Err(RemoteInstalledPluginBundleSyncError::Superseded));
-    }
-}
-
 fn enqueue_remote_installed_plugin_bundle_sync(mut request: SyncRequest) {
-    if !request.listeners.wanted() {
-        return;
-    }
     let root = cache_root_state(&request.inputs.codex_home);
     let authority = RemoteInstalledPluginBundleSyncAuthority {
         chatgpt_base_url: request.inputs.config.chatgpt_base_url.clone(),
@@ -318,9 +288,6 @@ fn enqueue_remote_installed_plugin_bundle_sync(mut request: SyncRequest) {
     };
     let ready = {
         let mut state = root.lock_state();
-        if !request.listeners.wanted() {
-            return;
-        }
         if !authority.identified() || state.authority.as_ref() != Some(&authority) {
             change_authority(&mut state, Some(authority));
         }
@@ -354,26 +321,6 @@ fn spawn_remote_installed_plugin_bundle_sync(ready: ReadySync) {
     let runtime = inputs.runtime.clone();
     runtime.spawn(async move {
         notify_pending_local_cache_change(&registration);
-        let cancelled = async {
-            tokio::select! {
-                _ = registration.wake.notified() => (),
-                _ = poll_fn(|cx| {
-                    let mut state = registration.root.lock_state();
-                    let Some(active) = state.active.as_mut() else {
-                        unreachable!("registered bundle sync");
-                    };
-                    if active.listeners.background
-                        || active.listeners.completions.iter_mut().any(|sender| sender.poll_closed(cx).is_pending())
-                    {
-                        return Poll::Pending;
-                    }
-                    // Close admission atomically with the last listener leaving;
-                    // an equivalent newcomer must create a pass, not join this one.
-                    active.accepting = false;
-                    Poll::Ready(())
-                }) => (),
-            }
-        };
         let sync = sync_remote_installed_plugin_bundles_with_registration(
             inputs.codex_home.clone(),
             &inputs.config,
@@ -382,17 +329,14 @@ fn spawn_remote_installed_plugin_bundle_sync(ready: ReadySync) {
         );
         let result = tokio::select! {
             biased;
-            _ = cancelled => {
+            _ = registration.wake.notified() => {
                 let stale = {
                     let state = registration.root.lock_state();
-                    if state.authority_epoch == registration.authority_epoch
+                    state.authority_epoch == registration.authority_epoch
                         && state.generation != registration.generation
-                    {
-                        state.active.as_ref().is_some_and(|active| active.listeners.wanted())
-                    } else { false }
                 };
                 if stale {
-                    // Transfer live listeners before the blocking publication
+                    // Transfer the callbacks before the blocking publication
                     // owner releases the active registration.
                     finish_remote_installed_plugin_bundle_sync(
                         inputs, &registration, Err(RemoteInstalledPluginBundleSyncError::Superseded),
@@ -467,7 +411,7 @@ fn finish_remote_installed_plugin_bundle_sync(
         }
         if state.generation != registration.generation {
             // An independent mutation invalidated this observation while it was
-            // active. Keep all waiters for the first post-mutation observation.
+            // active. Keep the callbacks for the first post-mutation observation.
             let mut trailing = std::mem::take(&mut listeners);
             if let Some(request) = state.requested.as_mut() {
                 trailing.append(std::mem::take(&mut request.listeners));
@@ -491,50 +435,6 @@ fn finish_remote_installed_plugin_bundle_sync(
         }
         Err(err) => warn!(error = %err, "remote installed plugin bundle sync failed"),
     }
-    complete_listeners(listeners.completions, result);
-}
-
-fn complete_listeners(
-    mut listeners: Vec<oneshot::Sender<RemoteInstalledPluginBundleSyncResult>>,
-    result: RemoteInstalledPluginBundleSyncResult,
-) {
-    listeners.retain(|sender| !sender.is_closed());
-    if let Some(last) = listeners.pop() {
-        if listeners.is_empty() {
-            let _ = last.send(result);
-        } else {
-            let shared = result.map_err(Arc::new);
-            for sender in listeners.into_iter().chain([last]) {
-                let _ = sender.send(
-                    shared.clone().map_err(RemoteInstalledPluginBundleSyncError::Shared),
-                );
-            }
-        }
-    }
-}
-
-pub async fn sync_remote_installed_plugin_bundles_once(
-    codex_home: PathBuf,
-    config: &RemotePluginServiceConfig,
-    auth: Option<&CodexAuth>,
-) -> Result<RemoteInstalledPluginBundleSyncOutcome, RemoteInstalledPluginBundleSyncError> {
-    let auth = ensure_chatgpt_auth(auth)?.clone();
-    let (completion, result) = oneshot::channel();
-    enqueue_remote_installed_plugin_bundle_sync(SyncRequest {
-        inputs: SyncInputs {
-            codex_home,
-            config: config.clone(),
-            auth,
-            runtime: tokio::runtime::Handle::current(),
-        },
-        listeners: SyncListeners {
-            completions: vec![completion],
-            ..Default::default()
-        },
-    });
-    result.await.map_err(|_| {
-        PluginStoreError::Invalid("remote plugin bundle sync ended without a result".to_string())
-    })?
 }
 
 impl RemoteInstalledPluginBundleSyncGuard {
