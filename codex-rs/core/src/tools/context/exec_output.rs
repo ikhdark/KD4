@@ -456,11 +456,7 @@ impl ToolOutput for ExecCommandToolOutput {
                 .as_ref()
                 .filter(|_| !recovery_selectors.is_empty())
                 .map(|artifact_id| {
-                    serde_json::json!({
-                        "tool":"read_tool_output", "arguments": {
-                            "artifact_id":artifact_id, "selectors":recovery_selectors
-                        }
-                    })
+                    crate::tools::command_output_artifact::recovery_recipe(artifact_id, recovery_selectors)
                 }),
             error: self
                 .error

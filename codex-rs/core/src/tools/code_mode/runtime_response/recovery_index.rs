@@ -62,7 +62,7 @@ fn packed_read(entry: &Value, prefix: &str) -> Option<Value> {
     if id.is_empty() || digest.len() != 64 || bytes == 0
         || outcome.as_object()?.len() != 4 + usize::from(summary.is_some())
         || summary.is_some_and(|s| !s.is_object())
-        || outcome["recovery"] != super::super::nested_results::byte_recovery(Some(id), bytes)
+        || outcome["recovery"] != crate::tools::command_output_artifact::byte_recovery_recipe(id, bytes)
     {
         return None;
     }

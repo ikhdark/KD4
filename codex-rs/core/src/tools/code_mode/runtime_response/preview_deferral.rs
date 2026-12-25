@@ -51,7 +51,7 @@ pub(super) fn defer_inline_preview(
     }
     if script_failed
         && entry["failed"] == false
-        && entry["outcome"]["recovery"]["tool"] == "read_tool_output"
+        && entry["outcome"]["recovery"]["tool"] == crate::tools::command_output_artifact::READ_TOOL_OUTPUT_TOOL_NAME
         && entry["outcome"]["recovery"]["arguments"]["artifact_id"]
             == entry["outcome"]["artifact_id"]
         && entry["outcome"]["artifact_id"].is_string()

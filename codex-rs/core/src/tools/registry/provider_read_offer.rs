@@ -70,11 +70,9 @@ pub(super) fn exact_read_offer(output: &ResponseInputItem, receipt: &Value) -> O
     if selectors.is_empty() || selectors.len() > 64 {
         return None;
     }
-    let recovery = serde_json::json!({
-        "tool":"read_tool_output",
-        "arguments":{"artifact_id":artifact_id, "selectors":selectors},
-        "selection_complete":false, "file_complete":false,
-    });
+    let mut recovery = codex_tool_artifacts::recovery_recipe(artifact_id, selectors);
+    recovery["selection_complete"] = false.into();
+    recovery["file_complete"] = false.into();
     packet["complete"] = Value::Bool(false);
     packet["file_complete"] = Value::Bool(false);
     packet["delivered_selection_complete"] = Value::Bool(false);

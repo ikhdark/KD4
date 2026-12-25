@@ -129,11 +129,7 @@ impl ExecCommandToolOutput {
                     if let Some(selector) = self.missing_output_selector(
                         raw_output, displayed_output, None, raw_output_artifact_bytes,
                     ) {
-                        metadata["recovery"] = serde_json::json!({
-                            "tool":"read_tool_output", "arguments": {
-                                "artifact_id":raw_output_artifact_id, "selectors":[selector]
-                            }
-                        });
+                        metadata["recovery"] = crate::tools::command_output_artifact::recovery_recipe(raw_output_artifact_id, [selector]);
                     }
                 }
                 if let Some(validation) = self.declared_validation_metadata() {
@@ -241,11 +237,7 @@ impl ExecCommandToolOutput {
                 }
                 fields.insert(
                     "recovery".into(),
-                    serde_json::json!({
-                        "tool":"read_tool_output", "arguments": {
-                            "artifact_id":id.to_string(), "selectors":selectors
-                        }
-                    }),
+                    crate::tools::command_output_artifact::recovery_recipe(id.to_string(), selectors),
                 );
             }
         }

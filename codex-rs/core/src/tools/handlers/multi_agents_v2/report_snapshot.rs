@@ -53,13 +53,7 @@ impl ReportSnapshot {
             Self::Agents => ("/agents", None),
             Self::Receipts(count) => ("/receipts", Some(count)),
         };
-        let mut recovery = serde_json::json!({
-            "tool": "read_tool_output",
-            "arguments": {
-                "artifact_id": artifact_id,
-                "selectors": [{"kind": "json_pointer", "pointer": pointer}],
-            },
-        });
+        let mut recovery = crate::tools::command_output_artifact::pointer_recovery_recipe(artifact_id, pointer);
         if let Some(count) = count {
             recovery["receipt_count"] = count.into();
         }

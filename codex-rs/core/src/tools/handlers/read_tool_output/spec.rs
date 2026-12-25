@@ -12,7 +12,7 @@ mod selectors;
 
 pub(crate) use output::read_tool_output_output_schema;
 
-pub(crate) const READ_TOOL_OUTPUT_TOOL_NAME: &str = "read_tool_output";
+pub(crate) use crate::tools::command_output_artifact::READ_TOOL_OUTPUT_TOOL_NAME;
 pub(crate) const READ_TOOL_OUTPUT_MAX_BYTES: usize = 16_384;
 pub(crate) use codex_protocol::artifact::script_pages::PAGE_BYTES as READ_TOOL_OUTPUT_SCRIPT_MAX_BYTES;
 

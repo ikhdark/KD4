@@ -171,12 +171,7 @@ impl RawOutputArtifact {
             };
         }
         if let Some(id) = id {
-            reference["recovery"] = serde_json::json!({
-                "tool":"read_tool_output", "arguments":{
-                    "artifact_id":id.to_string(),
-                    "selectors":[{"kind":"tail","lines":200,"max_bytes":4096}]
-                }
-            });
+            reference["recovery"] = crate::command_log_recovery_recipe(id.to_string());
         }
         reference
     }

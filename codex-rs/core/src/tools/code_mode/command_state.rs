@@ -137,12 +137,7 @@ pub(crate) fn command_result_state(result: &JsonValue) -> Option<JsonValue> {
     } else if let Some(artifact_id) = result.get("raw_output_artifact_id")
         && let Some(selector) = result.get("recovery_selector")
     {
-        state["recovery"] = serde_json::json!({
-            "tool": "read_tool_output", "arguments": {
-                "artifact_id": artifact_id,
-                "selectors": [selector]
-            }
-        });
+        state["recovery"] = crate::tools::command_output_artifact::recovery_recipe(artifact_id, [selector]);
     }
     Some(state)
 }

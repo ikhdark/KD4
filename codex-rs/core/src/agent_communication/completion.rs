@@ -84,9 +84,9 @@ pub(crate) async fn inter_agent_completion_communication_with_diagnostics(
         && artifact.retained_bytes == canonical.exact_bytes && artifact.unavailable_ranges.is_empty())
         .ok_or_else(|| format!("Full child result retention failed; no lossy completion was published: {}",
             artifact.error.as_deref().unwrap_or("incomplete artifact")))?;
-    let mut recovery = serde_json::json!({"tool":"read_tool_output", "arguments":{
-        "artifact_id":artifact_id, "selectors":[{"kind":"json_pointer", "pointer":""}],
-    }, "canonical_sha256":canonical.sha256, "canonical_bytes":canonical.exact_bytes});
+    let mut recovery = crate::tools::command_output_artifact::pointer_recovery_recipe(&artifact_id, "");
+    recovery["canonical_sha256"] = canonical.sha256.as_str().into();
+    recovery["canonical_bytes"] = canonical.exact_bytes.into();
     // The retained report has a text locator at /receipt, not the sealed
     // object in agent_task/get. Distinguish them before any pointer read.
     if binding.is_some() {

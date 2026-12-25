@@ -85,19 +85,16 @@ pub(crate) async fn deliver_exact_or_retain(
             "The read completed, but its result did not fit and exact retention was unavailable. No recovery artifact was published.".into(),
         ));
     };
+    let mut recovery = crate::tools::command_output_artifact::byte_recovery_recipe(
+        &artifact_id, canonical.exact_bytes,
+    );
+    recovery["arguments"]["max_bytes"] = 2048.into();
     let receipt = codex_tools::JsonToolOutput::new(serde_json::json!({
         "retained_result": true,
         "artifact_id": artifact_id,
         "canonical_sha256": canonical.sha256,
         "canonical_bytes": canonical.exact_bytes,
-        "recovery": {
-            "tool": "read_tool_output",
-            "arguments": {
-                "artifact_id": artifact_id,
-                "selectors": [{"kind": "bytes", "start": 0, "end": canonical.exact_bytes}],
-                "max_bytes": 2048
-            }
-        }
+        "recovery": recovery,
     }));
     ensure_exact_model_delivery(&receipt, invocation)?;
     Ok(boxed_tool_output(receipt))

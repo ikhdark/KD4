@@ -47,9 +47,7 @@ impl CellGap<'_> {
             }
             selector
         };
-        serde_json::json!({"tool":"read_tool_output", "arguments":{
-            "artifact_id":id, "selectors":[selector],
-        }})
+        crate::tools::command_output_artifact::recovery_recipe(id, [selector])
     }
 }
 

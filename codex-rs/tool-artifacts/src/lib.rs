@@ -33,6 +33,7 @@ mod json_pointers;
 mod logical_transaction;
 mod raw_output;
 mod raw_write;
+mod recovery_recipe;
 mod retention;
 mod rollout_durability;
 mod selector;
@@ -70,6 +71,11 @@ pub use history_remint::remint_tool_history_artifact_for_thread;
 pub use json_pointers::raw_json_pointer_index;
 pub use raw_output::{CommandLogCeilingGap, RawOutputArtifact};
 pub use raw_write::{create_raw_output_artifact, replace_raw_output_artifact};
+pub use recovery_recipe::READ_TOOL_OUTPUT_TOOL_NAME;
+pub use recovery_recipe::byte_recovery_recipe;
+pub use recovery_recipe::command_log_recovery_recipe;
+pub use recovery_recipe::pointer_recovery_recipe;
+pub use recovery_recipe::recovery_recipe;
 pub use rollout_durability::{
     acquire_artifact_residency, artifact_residency_file, retain_external_rollout_ownership,
     sync_tool_output_artifacts,

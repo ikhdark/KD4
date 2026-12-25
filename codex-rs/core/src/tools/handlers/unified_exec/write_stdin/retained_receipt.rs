@@ -28,9 +28,7 @@ pub(in crate::tools::handlers::unified_exec::write_stdin) fn completed_process_o
                 .min(bytes);
             let selector = serde_json::json!({"kind": "bytes", "start": 0, "end": cap});
             result["recovery_selector"] = selector.clone();
-            result["recovery"] = serde_json::json!({"tool": "read_tool_output", "arguments": {
-                "artifact_id": artifact_id, "selectors": [selector],
-            }});
+            result["recovery"] = crate::tools::command_output_artifact::recovery_recipe(artifact_id, [selector]);
         }
         if args.quiet_on_success && success == Some(true) && result["exit_code"] == 0
             && result["output_drained"] == true && result["retained_artifact_complete"] == true

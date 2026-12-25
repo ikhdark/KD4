@@ -244,7 +244,7 @@ pub(crate) fn is_clipped_selection(packet: &Value) -> bool {
         && packet["retained_artifact_complete"] == true
         && packet["retained_bytes"] == bytes
         && packet["source_sha256"].is_string()
-        && packet["recovery"]["tool"] == "read_tool_output"
+        && packet["recovery"]["tool"] == crate::tools::command_output_artifact::READ_TOOL_OUTPUT_TOOL_NAME
         && packet["recovery"]["arguments"]["artifact_id"] == id
         && packet["recovery"]["snapshot"]["canonical_sha256"] == packet["source_sha256"]
         && packet["recovery"]["snapshot"]["canonical_bytes"] == bytes

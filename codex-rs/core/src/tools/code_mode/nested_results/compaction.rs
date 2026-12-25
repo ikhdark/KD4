@@ -353,9 +353,7 @@ fn retained_artifact_reference(result: &JsonValue) -> Option<JsonValue> {
         .collect::<Option<Vec<_>>>()?;
     let mut reference = serde_json::json!({
         "artifact_id": artifact_id,
-        "recovery": {"tool": "read_tool_output", "arguments": {
-            "artifact_id": artifact_id, "selectors": selectors,
-        }},
+        "recovery": crate::tools::command_output_artifact::recovery_recipe(artifact_id, selectors),
     });
     // A descendant's artifact stays in that descendant's store. Compacting
     // its packet must not turn the same recovery into a current-thread lookup.

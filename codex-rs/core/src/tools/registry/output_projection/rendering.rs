@@ -258,11 +258,7 @@ pub(super) fn render_projection_with_exact_metrics(envelope: &mut ToolProjection
                 ProjectionRecoveryScope::OmittedSections
             };
             fields.insert("recovery_scope".into(), serde_json::json!(scope));
-            fields.insert("recovery".into(), serde_json::json!({
-                "tool":"read_tool_output", "arguments": {
-                    "artifact_id":artifact_id, "selectors":selectors
-                }
-            }));
+            fields.insert("recovery".into(), crate::tools::command_output_artifact::recovery_recipe(artifact_id, selectors));
         }
         if !envelope.omitted_sections.is_empty() {
             fields.insert(

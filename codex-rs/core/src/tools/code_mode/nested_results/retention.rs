@@ -20,6 +20,7 @@ use super::super::ExecContext;
 use super::super::operation_evidence;
 use super::super::packet_admission::InlineResult;
 use crate::tool_history::SourceDependencyV1;
+use crate::tools::command_output_artifact::byte_recovery_recipe;
 
 pub(super) const INLINE_RECOVERY_BYTES: u64 = 2 * 1024;
 
@@ -176,7 +177,7 @@ pub(in crate::tools::code_mode) async fn retain_bulk_settled_result(exec: &ExecC
         "artifact_id": id,
         "canonical_sha256": canonical.sha256,
         "canonical_bytes": canonical.exact_bytes,
-        "recovery": byte_recovery(Some(&id), canonical.exact_bytes),
+        "recovery": byte_recovery_recipe(&id, canonical.exact_bytes),
     });
 }
 
@@ -192,16 +193,10 @@ pub(in crate::tools::code_mode) enum RecoveryView {
     Transport,
 }
 
-pub(in crate::tools::code_mode) fn byte_recovery(id: Option<&str>, bytes: u64) -> JsonValue {
-    serde_json::json!({"tool":"read_tool_output","arguments":{
-        "artifact_id":id, "selectors":[{"kind":"bytes", "start":0, "end":bytes}]
-    }})
-}
-
 pub(in crate::tools::code_mode) fn artifact_reference(id: &str, sha256: &str, bytes: u64) -> JsonValue {
     serde_json::json!({
         "artifact_id":id, "canonical_sha256":sha256, "canonical_bytes":bytes,
-        "recovery":byte_recovery(Some(id), bytes),
+        "recovery":byte_recovery_recipe(id, bytes),
     })
 }
 
@@ -214,7 +209,7 @@ pub(in crate::tools::code_mode) fn pending_reference(id: Option<&str>, bytes: u6
     }
     reference["canonical_retention"] = serde_json::json!(CanonicalRetention::Pending);
     reference["retry_safe"] = false.into();
-    reference["recovery"] = byte_recovery(id, bytes);
+    reference["recovery"] = byte_recovery_recipe(id, bytes);
     reference
 }
 
@@ -346,7 +341,7 @@ pub(in crate::tools::code_mode) async fn retain_settled_result(
             Some((id, sha256, bytes)) => serde_json::json!({
                 "artifact_id":id, "canonical_sha256":sha256, "canonical_bytes":bytes,
                 "canonical_retention":CanonicalRetention::Complete,
-                "recovery":byte_recovery(Some(id), *bytes),
+                "recovery":byte_recovery_recipe(id, bytes),
             }),
             None => pending_reference(
                 pending_id.as_deref(), result_bytes as u64, RecoveryView::Transport,

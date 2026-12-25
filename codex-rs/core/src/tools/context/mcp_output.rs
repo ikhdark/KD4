@@ -163,8 +163,7 @@ impl McpToolOutput {
                         if registered { serde_json::json!({
                         "completeness":"preview", "retention_status":"retained", "artifact_id":id,
                         "canonical_sha256":canonical.sha256, "canonical_bytes":canonical.exact_bytes,
-                        "recovery":{"tool":"read_tool_output","arguments":{
-                            "artifact_id":id,"selectors":[{"kind":"json_pointer","pointer":""}]}}
+                        "recovery":crate::tools::command_output_artifact::pointer_recovery_recipe(id, "")
                         }).to_string() } else {
                             "Original MCP result retention unavailable: recovery ownership could not be registered; do not repeat an effectful call.".into()
                         }

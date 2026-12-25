@@ -136,9 +136,7 @@ impl ToolHistoryState {
                 "agent_path": path, "source_thread_id": thread,
                 "handoff": handoff, "full_report_retrieval": retrieval,
                 "integration": "not_established_by_retrieval",
-                "recovery": {"tool":"read_tool_output", "arguments": {
-                    "artifact_id": id, "selectors":[{"kind":"bytes", "start":0, "end":origin.1}],
-                }},
+                "recovery": codex_tool_artifacts::byte_recovery_recipe(id, origin.1),
                 "canonical_bytes":origin.1, "canonical_sha256":origin.2,
             }))
         }).collect()

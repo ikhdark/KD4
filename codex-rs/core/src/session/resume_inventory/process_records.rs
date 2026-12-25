@@ -509,9 +509,7 @@ impl Session {
             result["tool_failure"] = json!(crate::tools::context::executor_sandbox_denial_failure());
         }
         if let Some(id) = artifact_id.as_str() {
-            let recovery = json!({"tool": "read_tool_output", "arguments": {
-                "artifact_id": id, "selectors": [{"kind": "tail", "lines": 200, "max_bytes": 4096}]
-            }});
+            let recovery = crate::tools::command_output_artifact::command_log_recovery_recipe(id);
             result["output_reference"]["recovery"] = recovery.clone();
             result["recovery"] = recovery;
         } else {

@@ -39,9 +39,7 @@ pub(super) async fn retain_capture(invocation: &ToolInvocation, stream: &str, by
             Ok(()) => {
                 receipt["retention_status"] = json!(CaptureRetention::Retained);
                 receipt["artifact_id"] = json!(id);
-                receipt["recovery"] = json!({"tool":"read_tool_output","arguments":{
-                    "artifact_id":id,"selectors":[{"kind":"bytes","start":0,
-                        "end":canonical.exact_bytes.min(4096)}]}});
+                receipt["recovery"] = crate::tools::command_output_artifact::byte_recovery_recipe(id, canonical.exact_bytes.min(4096));
             }
             Err(error) => receipt["error"] = json!(error.to_string()),
         }

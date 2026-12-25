@@ -90,12 +90,7 @@ pub(super) fn retain_nested_failure_output(
     });
     super::append_notice(&mut output.repair_notice, "\n", format!(
         "Recovery storage pending for {scope}; this is separate from the process log. Do not rerun or resend input. {}",
-        serde_json::json!({
-            "tool": "read_tool_output", "arguments": {
-                "artifact_id": id.to_string(),
-                "selectors": [{"kind": "bytes", "start": 0, "end": length}]
-            }
-        }),
+        crate::tools::command_output_artifact::byte_recovery_recipe(id.to_string(), length),
     ));
 }
 

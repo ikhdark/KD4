@@ -32,7 +32,6 @@ pub(super) use retention::CanonicalRetention;
 pub(super) use retention::SettledResult;
 pub(super) use retention::StoredResult;
 pub(super) use retention::artifact_reference;
-pub(super) use retention::byte_recovery;
 pub(super) use retention::retain_bulk_settled_result;
 pub(super) use retention::retain_failed_dispatch_result;
 pub(super) use retention::retain_settled_result;

@@ -120,9 +120,7 @@ impl CommandExecutionLedger {
         }
         if let (Some(id), Some(bytes)) = (artifact_id, bytes) {
             let selector = serde_json::json!({"kind":"bytes", "start":0, "end":bytes.min(4096)});
-            result["recovery"] = serde_json::json!({"tool":"read_tool_output", "arguments": {
-                "artifact_id":id.to_string(), "selectors":[selector]
-            }});
+            result["recovery"] = crate::tools::command_output_artifact::recovery_recipe(id.to_string(), [&selector]);
             result["recovery_selector"] = selector;
         }
         let streams = if recover_streams && process_exited

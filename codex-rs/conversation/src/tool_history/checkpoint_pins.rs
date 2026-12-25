@@ -145,10 +145,7 @@ impl ToolHistoryCandidate {
                 "source_dependencies":self.source_dependencies,
                 "consumption":"historical provider exposure, not review or future irrelevance",
             },
-            "recovery":{"tool":"read_tool_output", "arguments":{
-                "artifact_id":self.artifact_id,
-                "selectors":[{"kind":"bytes", "start":0, "end":self.artifact_bytes}],
-            }},
+            "recovery":codex_tool_artifacts::byte_recovery_recipe(&self.artifact_id, self.artifact_bytes),
         })
     }
 }

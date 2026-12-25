@@ -150,7 +150,7 @@ async fn refit_selection(
         }
         if let (Some(id), Some(next)) = (&*artifact_id, next) {
             projected["continuation"] = json!(next);
-            projected["recovery"] = json!({"tool":"read_tool_output", "arguments":{"artifact_id":id, "selectors":[next]}});
+            projected["recovery"] = crate::tools::command_output_artifact::recovery_recipe(id, [next]);
         }
         if let Some(id) = &*artifact_id && let Some(recipe) = file_recovery_recipe(projected, id, READ_TOOL_OUTPUT_MAX_SELECTORS) {
             projected["recovery"] = recipe;

@@ -118,7 +118,7 @@ pub(in crate::tools::code_mode) fn command_control_receipts(
                 // its artifact. Keep the standalone locator for fallback-only
                 // receipts or when the recipe names something different.
                 let route_names_artifact = state.get("recovery").is_some_and(|recovery| {
-                    recovery["tool"] == "read_tool_output"
+                    recovery["tool"] == crate::tools::command_output_artifact::READ_TOOL_OUTPUT_TOOL_NAME
                         && recovery.pointer("/arguments/artifact_id").and_then(JsonValue::as_str)
                             == Some(artifact_id)
                         && recovery.pointer("/arguments/selectors").and_then(JsonValue::as_array)
