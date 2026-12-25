@@ -23,7 +23,6 @@ use crate::unified_exec::UnifiedExecProcessManager;
 use crate::unified_exec::async_watcher::start_streaming_output;
 use crate::unified_exec::clamp_initial_yield_time;
 use crate::unified_exec::cold_start_yield_allowance;
-use crate::unified_exec::generate_chunk_id;
 use crate::unified_exec::process::OutputHandles;
 use crate::unified_exec::process::UnifiedExecProcess;
 pub(crate) use codex_code_mode::command_outcome::NESTED_POLL_MARGIN;
@@ -55,6 +54,7 @@ use crate::unified_exec::process_manager::startup_cleanup::cleanup_pending_proce
 use crate::unified_exec::process_manager::startup_cleanup::enqueue_pending_process_cleanup;
 use crate::unified_exec::process_manager::startup_cleanup::run_pending_process_cleanup;
 use completion::finish_exited_process_result;
+use completion::process_response;
 pub(crate) use deadlines::nested_poll_bound;
 pub(super) use cleanup::PendingProcessCleanupOwners;
 pub(super) use cleanup::PendingProcessOwner;
@@ -423,7 +423,6 @@ impl UnifiedExecProcessManager {
         let wall_time = Instant::now().saturating_duration_since(start);
 
         let text = String::from_utf8_lossy(&collected).into_owned();
-        let chunk_id = generate_chunk_id();
         let failure = process.failure_message();
         if process_started_alive && let Some(message) = failure.as_ref() {
             return Err(self
@@ -471,74 +470,72 @@ impl UnifiedExecProcessManager {
         };
 
         let original_token_count = approx_token_count(&text);
-        let response = ExecCommandToolOutput {
-            stream_chunks: if !process_started_alive {
-                if let Some((snapshot, _)) = &nested_direct_output {
-                    snapshot.stream_chunks(stream_ranges.as_ref())
-                } else {
-                    tokio::time::timeout_at(deadline, process.stream_chunks(stream_ranges.as_ref(), request.tty))
-                        .await
-                        .ok()
-                        .flatten()
-                }
+        let stream_chunks = if !process_started_alive {
+            if let Some((snapshot, _)) = &nested_direct_output {
+                snapshot.stream_chunks(stream_ranges.as_ref())
             } else {
-                None
-            },
-            process_output: if !process_started_alive {
-                if let Some((snapshot, _)) = &nested_direct_output {
-                    Some(Arc::clone(snapshot))
-                } else {
-                    tokio::time::timeout_at(deadline, process.snapshot_tool_output(request.tty))
-                        .await
-                        .ok()
-                }
+                tokio::time::timeout_at(deadline, process.stream_chunks(stream_ranges.as_ref(), request.tty))
+                    .await
+                    .ok()
+                    .flatten()
+            }
+        } else {
+            None
+        };
+        let process_output = if !process_started_alive {
+            if let Some((snapshot, _)) = &nested_direct_output {
+                Some(Arc::clone(snapshot))
             } else {
-                None
-            },
+                tokio::time::timeout_at(deadline, process.snapshot_tool_output(request.tty))
+                    .await
+                    .ok()
+            }
+        } else {
+            None
+        };
+        // Observe the process before waiting for its artifact.
+        let mut response = ExecCommandToolOutput {
+            stream_chunks,
+            process_output,
             error: failure.clone(),
-            sandbox_denied: false,
-            validation: process.validation(),
-            environment_receipt: process.environment_receipt(),
-            event_call_id: context.call_id.clone(),
-            chunk_id,
-            wall_time: start.elapsed(),
             raw_output: collected,
             output_ranges,
             collector_complete,
             stream_ranges,
-            truncation_policy: context.turn.model_info.truncation_policy.into(),
-            max_output_tokens: request.max_output_tokens,
-            quiet_on_success: false,
             process_id: response_process_id,
-            session_capabilities: response_process_id
-                .map(|_| process.session_capabilities(request.tty)),
-            exit_code,
-            process_exited,
-            search_no_match: classified_search && exit_code == Some(1),
             original_token_count: Some(original_token_count),
             search_scope,
             hook_command: Some(request.hook_command.clone()),
             tool_cwd: hook_cwd,
-            raw_output_artifact: if let Some((_, artifact)) = nested_direct_output {
-                artifact
-            } else {
-                let artifact_bound = if process_started_alive {
-                    deadline - OUTPUT_FINALIZATION_RESERVE / 2
-                } else {
-                    deadline
-                };
-                tokio::time::timeout_at(artifact_bound, process.raw_output_artifact())
-                    .await
-                    .ok()
-                    .flatten()
-                    .or_else(|| process.try_raw_output_artifact())
-            },
             repair_notice: completion_pending.then(|| {
                 "Process exited; command completion is still being recorded. Do not rerun the command.".into()
             }),
-            validation_receipt_id: None,
-            criterion_evidence: None,
-            pending_deferred_completions: Vec::new(),
+            ..process_response(
+                &process,
+                context.call_id.clone(),
+                start.elapsed(),
+                context.turn.model_info.truncation_policy.into(),
+                request.max_output_tokens,
+                exit_code,
+                process_exited,
+                classified_search,
+            )
+        };
+        response.session_capabilities =
+            response_process_id.map(|_| process.session_capabilities(request.tty));
+        response.raw_output_artifact = if let Some((_, artifact)) = nested_direct_output {
+            artifact
+        } else {
+            let artifact_bound = if process_started_alive {
+                deadline - OUTPUT_FINALIZATION_RESERVE / 2
+            } else {
+                deadline
+            };
+            tokio::time::timeout_at(artifact_bound, process.raw_output_artifact())
+                .await
+                .ok()
+                .flatten()
+                .or_else(|| process.try_raw_output_artifact())
         };
 
         if process_started_alive

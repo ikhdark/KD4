@@ -18,12 +18,12 @@ use crate::tools::context::BoundSearch;
 use crate::tools::context::ExecCommandToolOutput;
 use crate::unified_exec::UnifiedExecError;
 use crate::unified_exec::UnifiedExecProcessManager;
-use crate::unified_exec::generate_chunk_id;
 use crate::unified_exec::process::OutputBuffer;
 use crate::unified_exec::process::UnifiedExecProcess;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use super::FailureOutputContext;
+use super::completion::process_response;
 use super::INITIAL_OUTPUT_QUIET_PERIOD;
 use super::OUTPUT_FINALIZATION_RESERVE;
 use super::failure_handback_bound;
@@ -277,7 +277,6 @@ impl UnifiedExecProcessManager {
         let wall_time = Instant::now().saturating_duration_since(start);
 
 
-        let chunk_id = generate_chunk_id();
         if let Some(message) = process.failure_message() {
             return Err(self
                 .fail_process_with_message(
@@ -306,49 +305,43 @@ impl UnifiedExecProcessManager {
         let text = String::from_utf8_lossy(&collected).into_owned();
         let original_token_count = approx_token_count(&text);
 
-        let response = ExecCommandToolOutput {
-            stream_chunks: None,
-            process_output: if process_exited && process_id.is_none() {
-                tokio::time::timeout_at(deadline, process.snapshot_tool_output(tty)).await.ok()
-            } else {
-                None
-            },
-            error: None,
-            sandbox_denied: false,
-            environment_receipt: process.environment_receipt(),
-            validation: process.validation(),
-            event_call_id: call_id,
-            chunk_id,
-            wall_time,
+        let process_output = if process_exited && process_id.is_none() {
+            tokio::time::timeout_at(deadline, process.snapshot_tool_output(tty)).await.ok()
+        } else {
+            None
+        };
+        // Observe the process before waiting for its artifact.
+        let mut response = ExecCommandToolOutput {
+            process_output,
             raw_output: collected,
             output_ranges,
             collector_complete,
             stream_ranges,
-            truncation_policy: request.truncation_policy,
-            max_output_tokens: request.max_output_tokens,
-            quiet_on_success: false,
             process_id,
-            session_capabilities: process_id.map(|_| process.session_capabilities(tty)),
-            exit_code,
-            process_exited,
-            search_no_match: search_exit_one_is_no_match && exit_code == Some(1),
             original_token_count: Some(original_token_count),
             search_scope,
             hook_command: Some(hook_command),
             tool_cwd: hook_cwd,
-            raw_output_artifact: tokio::time::timeout_at(
-                deadline - OUTPUT_FINALIZATION_RESERVE / 2,
-                process.raw_output_artifact(),
+            ..process_response(
+                &process,
+                call_id,
+                wall_time,
+                request.truncation_policy,
+                request.max_output_tokens,
+                exit_code,
+                process_exited,
+                search_exit_one_is_no_match,
             )
-            .await
-            .ok()
-            .flatten()
-            .or_else(|| process.try_raw_output_artifact()),
-            repair_notice: None,
-            validation_receipt_id: None,
-            criterion_evidence: None,
-            pending_deferred_completions: Vec::new(),
         };
+        response.session_capabilities = process_id.map(|_| process.session_capabilities(tty));
+        response.raw_output_artifact = tokio::time::timeout_at(
+            deadline - OUTPUT_FINALIZATION_RESERVE / 2,
+            process.raw_output_artifact(),
+        )
+        .await
+        .ok()
+        .flatten()
+        .or_else(|| process.try_raw_output_artifact());
 
         // Retire and cache the command's own verdict first. A rejected
         // interaction belongs only to the caller that attempted it.

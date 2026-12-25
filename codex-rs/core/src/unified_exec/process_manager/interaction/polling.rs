@@ -1,12 +1,12 @@
 //! Preparing the handles or the not-admitted receipt for one interaction.
 
 use crate::tools::context::ExecCommandToolOutput;
-use crate::unified_exec::generate_chunk_id;
 use crate::unified_exec::process::OutputHandles;
 use crate::unified_exec::process::UnifiedExecProcess;
 use crate::unified_exec::ProcessStore;
 use crate::unified_exec::UnifiedExecError;
 use crate::unified_exec::UnifiedExecProcessManager;
+use crate::unified_exec::process_manager::completion::process_response;
 use crate::unified_exec::process_manager::interaction::WriteStdinRequest;
 use std::sync::Arc;
 use super::PreparedProcessHandles;
@@ -64,36 +64,24 @@ impl UnifiedExecProcessManager {
             )
         };
         ExecCommandToolOutput {
-            stream_chunks: None,
-            stream_ranges: None,
-            output_ranges: None,
-            collector_complete: None,
-            process_output: None,
-            environment_receipt: handles.process.environment_receipt(),
             error,
-            sandbox_denied: false,
-            validation: handles.process.validation(),
-            event_call_id: handles.call_id.clone(),
-            chunk_id: generate_chunk_id(),
-            wall_time: wait_time,
-            raw_output: Vec::new(),
-            truncation_policy: request.truncation_policy,
-            max_output_tokens: request.max_output_tokens,
-            quiet_on_success: false,
             process_id: Some(handles.process_id),
             session_capabilities: Some(handles.process.session_capabilities(handles.tty)),
-            exit_code,
-            process_exited,
-            search_no_match: handles.search_exit_one_is_no_match && exit_code == Some(1),
             original_token_count: Some(0),
-            search_scope: None,
             hook_command: Some(handles.hook_command.clone()),
             tool_cwd: handles.hook_cwd.clone(),
             raw_output_artifact: handles.process.try_raw_output_artifact(),
             repair_notice: Some(notice),
-            validation_receipt_id: None,
-            criterion_evidence: None,
-            pending_deferred_completions: Vec::new(),
+            ..process_response(
+                &handles.process,
+                handles.call_id.clone(),
+                wait_time,
+                request.truncation_policy,
+                request.max_output_tokens,
+                exit_code,
+                process_exited,
+                handles.search_exit_one_is_no_match,
+            )
         }
     }
 

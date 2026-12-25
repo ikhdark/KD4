@@ -15,6 +15,54 @@ use tokio::time::Duration;
 use tokio::time::Instant;
 use uuid::Uuid;
 
+/// What a response takes from the process itself, and nothing collected yet.
+/// Each path adds what it collected and whether a handle remains.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn process_response(
+    process: &UnifiedExecProcess,
+    event_call_id: String,
+    wall_time: Duration,
+    truncation_policy: codex_utils_output_truncation::TruncationPolicy,
+    max_output_tokens: Option<usize>,
+    exit_code: Option<i32>,
+    process_exited: bool,
+    // Exit 1 of a search means that it found nothing.
+    classified_search: bool,
+) -> ExecCommandToolOutput {
+    ExecCommandToolOutput {
+        environment_receipt: process.environment_receipt(),
+        validation: process.validation(),
+        event_call_id,
+        chunk_id: generate_chunk_id(),
+        wall_time,
+        truncation_policy,
+        max_output_tokens,
+        exit_code,
+        process_exited,
+        search_no_match: classified_search && exit_code == Some(1),
+        process_id: None,
+        session_capabilities: None,
+        search_scope: None,
+        process_output: None,
+        sandbox_denied: false,
+        error: None,
+        raw_output: Vec::new(),
+        output_ranges: None,
+        collector_complete: None,
+        stream_ranges: None,
+        stream_chunks: None,
+        quiet_on_success: false,
+        original_token_count: None,
+        hook_command: None,
+        tool_cwd: None,
+        raw_output_artifact: None,
+        repair_notice: None,
+        validation_receipt_id: None,
+        criterion_evidence: None,
+        pending_deferred_completions: Vec::new(),
+    }
+}
+
 pub(super) async fn finish_exited_process_result(
     process: Option<&Arc<UnifiedExecProcess>>,
     mut result: Result<ExecCommandToolOutput, UnifiedExecError>,
@@ -251,21 +299,22 @@ impl UnifiedExecProcessManager {
         let mut response = ExecCommandToolOutput {
             stream_chunks: snapshot.stream_chunks(stream_ranges.as_ref()),
             process_output: Some(snapshot), error: process.failure_message(),
-            sandbox_denied: false,
-            environment_receipt: process.environment_receipt(),
-            validation: process.validation(), event_call_id: entry.call_id,
-            chunk_id: generate_chunk_id(), wall_time,
             original_token_count: Some(approx_token_count(&String::from_utf8_lossy(&raw_output))),
-            raw_output, output_ranges, stream_ranges, truncation_policy, max_output_tokens,
+            raw_output, output_ranges, stream_ranges,
             collector_complete: buffer.pending_output().map(|report| report.output_is_exact()),
-            quiet_on_success: false,
-            process_id: None, session_capabilities: process.shutdown_status().map(|_| process.session_capabilities(entry.tty)), exit_code, process_exited: true,
-            search_no_match: entry.search_exit_one_is_no_match && exit_code == Some(1),
+            session_capabilities: process.shutdown_status().map(|_| process.session_capabilities(entry.tty)),
             search_scope: entry.search_scope.clone(),
-            hook_command: None, tool_cwd: None, raw_output_artifact: artifact, repair_notice: None,
-            validation_receipt_id: None,
-            criterion_evidence: None,
-            pending_deferred_completions: Vec::new(),
+            raw_output_artifact: artifact,
+            ..process_response(
+                process,
+                entry.call_id,
+                wall_time,
+                truncation_policy,
+                max_output_tokens,
+                exit_code,
+                /*process_exited*/ true,
+                entry.search_exit_one_is_no_match,
+            )
         };
         buffer.acknowledge_pending_output();
         process.attach_native_validation_proof(&mut response);

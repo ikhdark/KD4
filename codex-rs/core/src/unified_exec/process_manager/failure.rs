@@ -10,9 +10,9 @@ use crate::unified_exec::UnifiedExecContext;
 use crate::tools::context::ExecCommandToolOutput;
 use crate::unified_exec::UnifiedExecError;
 use crate::unified_exec::UnifiedExecProcessManager;
-use crate::unified_exec::generate_chunk_id;
 use crate::unified_exec::process::UnifiedExecProcess;
 use crate::unified_exec::process_manager::OUTPUT_FINALIZATION_RESERVE;
+use crate::unified_exec::process_manager::completion::process_response;
 use crate::unified_exec::process_manager::terminal_append::note_background_termination;
 use crate::unified_exec::process_manager::interaction::PreparedProcessHandles;
 use crate::unified_exec::process_manager::interaction::WriteStdinRequest;
@@ -121,36 +121,22 @@ impl UnifiedExecProcessManager {
             .or_else(|| process.try_raw_output_artifact());
         let process_exited = process.has_exited();
         let mut output = ExecCommandToolOutput {
-            stream_chunks: None,
-            stream_ranges: None,
-            environment_receipt: process.environment_receipt(),
-            output_ranges: None,
-            collector_complete: None,
             process_output,
-            error: None,
-            sandbox_denied: false,
-            validation: process.validation(),
-            event_call_id: metadata.call_id,
-            chunk_id: generate_chunk_id(),
-            wall_time: started.elapsed(),
-            raw_output: Vec::new(),
-            truncation_policy: metadata.truncation_policy,
-            max_output_tokens: metadata.max_output_tokens,
-            quiet_on_success: false,
             process_id: Some(process_id),
-            session_capabilities: None,
-            exit_code: process_exited.then(|| process.exit_code()).flatten(),
-            process_exited,
-            search_no_match: false,
-            original_token_count: None,
-            search_scope: None,
             hook_command: Some(metadata.hook_command),
             tool_cwd: metadata.hook_cwd,
             raw_output_artifact,
-            repair_notice: None,
-            validation_receipt_id: None,
-            criterion_evidence: None,
-            pending_deferred_completions: Vec::new(),
+            ..process_response(
+                process,
+                metadata.call_id,
+                started.elapsed(),
+                metadata.truncation_policy,
+                metadata.max_output_tokens,
+                process_exited.then(|| process.exit_code()).flatten(),
+                process_exited,
+                // A failed command never reports a mere search miss.
+                /*classified_search*/ false,
+            )
         };
         let handles = process.output_handles();
         // If either lock contends until the handback bound, report no newly
