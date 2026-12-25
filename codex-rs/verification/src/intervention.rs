@@ -7,6 +7,27 @@ use std::sync::Mutex;
 use std::time::Duration;
 use std::time::Instant;
 
+const USER_STEERING: &str = concat!(
+    "<user_steering>\n",
+    "Apply the user's latest message before the next step it affects.\n",
+    "</user_steering>",
+);
+const RAPID_REFILL: &str = concat!(
+    "<rapid_refill>\n",
+    "Context refilled within three rounds of compaction; read smaller ranges, but still all required evidence.\n",
+    "</rapid_refill>",
+);
+const TIME_REFRESH: &str = concat!(
+    "<time_refresh>\n",
+    "A command ran for five minutes or more; recheck anything time-sensitive.\n",
+    "</time_refresh>",
+);
+const POPULATION_GAP: &str = concat!(
+    "<population_gap>\n",
+    "The command reported a partial or inconsistent population; check its denominators.\n",
+    "</population_gap>",
+);
+
 const SLOW_BATCH: Duration = Duration::from_secs(15);
 const REMINDER_INTERVAL: Duration = Duration::from_secs(60);
 const LONG_COMMAND: Duration = Duration::from_secs(300);
@@ -43,27 +64,11 @@ impl Notice {
 
     pub fn text(self) -> &'static str {
         match self {
-            Self::UserSteering => concat!(
-                "<user_steering>\n",
-                "Apply the user's latest message before the next step it affects.\n",
-                "</user_steering>",
-            ),
-            Self::RapidRefill => concat!(
-                "<rapid_refill>\n",
-                "Context refilled within three rounds of compaction; read smaller ranges, but still all required evidence.\n",
-                "</rapid_refill>",
-            ),
-            Self::TimeRefresh => concat!(
-                "<time_refresh>\n",
-                "A command ran for five minutes or more; recheck anything time-sensitive.\n",
-                "</time_refresh>",
-            ),
+            Self::UserSteering => USER_STEERING,
+            Self::RapidRefill => RAPID_REFILL,
+            Self::TimeRefresh => TIME_REFRESH,
             Self::SlowCommand => REMINDER,
-            Self::PopulationGap => concat!(
-                "<population_gap>\n",
-                "The command reported a partial or inconsistent population; check its denominators.\n",
-                "</population_gap>",
-            ),
+            Self::PopulationGap => POPULATION_GAP,
         }
     }
 }

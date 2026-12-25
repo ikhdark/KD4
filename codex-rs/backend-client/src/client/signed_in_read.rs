@@ -12,6 +12,9 @@ use std::time::Duration;
 use tokio::time::Instant;
 use tokio::time::timeout_at;
 
+const READ_TIMED_OUT: &str = "ChatGPT read timed out";
+const BODY_READ_TIMED_OUT: &str = " [body read timed out]";
+
 const OAI_PRODUCT_SKU_HEADER: &str = "OAI-Product-Sku";
 const CODEX_PRODUCT_SKU: &str = "codex";
 const MAX_ERROR_BODY_BYTES: usize = 8 * 1024;
@@ -56,7 +59,7 @@ pub async fn get_json_with_recovery<T: DeserializeOwned>(
             codex_http_client::with_dispatch_guard(provider.dispatch_guard(), request.send()),
         )
         .await
-        .context("ChatGPT read timed out")?
+        .context(READ_TIMED_OUT)?
         .map_err(codex_http_client::RouteAwareRequestError::without_url)
         .context("Failed to send request")?;
 
@@ -64,7 +67,7 @@ pub async fn get_json_with_recovery<T: DeserializeOwned>(
         if status.is_success() {
             let body = timeout_at(deadline, response.bytes())
                 .await
-                .context("ChatGPT read timed out")?
+                .context(READ_TIMED_OUT)?
                 .map_err(codex_http_client::HttpError::without_url)
                 .context("Failed to read ChatGPT response body")?;
             // Serde errors can quote rejected values in the error chain.
@@ -91,7 +94,7 @@ pub async fn get_json_with_recovery<T: DeserializeOwned>(
                 break " [body read limit reached]";
             }
             if Instant::now() >= body_deadline {
-                break " [body read timed out]";
+                break BODY_READ_TIMED_OUT;
             }
             match timeout_at(body_deadline, response.chunk()).await {
                 Ok(Ok(Some(chunk))) => {
@@ -100,7 +103,7 @@ pub async fn get_json_with_recovery<T: DeserializeOwned>(
                 }
                 Ok(Ok(None)) => break "",
                 Ok(Err(error)) if !error.is_timeout() => break " [body read failed]",
-                Ok(Err(_)) | Err(_) => break " [body read timed out]",
+                Ok(Err(_)) | Err(_) => break BODY_READ_TIMED_OUT,
             }
         };
         drop(response);

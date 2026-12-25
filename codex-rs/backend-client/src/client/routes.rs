@@ -2,6 +2,8 @@
 
 use anyhow::Result;
 
+const INVALID_BASE_URL: &str = "Invalid backend base URL";
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum PathStyle {
     /// /api/codex/…
@@ -34,7 +36,7 @@ fn has_backend_api_path(url: &url::Url) -> bool {
 
 pub(super) fn backend_request_base(base_url: &str) -> std::result::Result<url::Url, &'static str> {
     let mut url =
-        url::Url::parse(base_url.trim_end_matches('/')).map_err(|_| "Invalid backend base URL")?;
+        url::Url::parse(base_url.trim_end_matches('/')).map_err(|_| INVALID_BASE_URL)?;
     if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
         return Err("Backend base URL must have an HTTP(S) origin");
     }
@@ -71,7 +73,7 @@ pub(super) fn backend_route_url<'route>(
 ) -> Result<url::Url> {
     let mut url = base_url.clone();
     url.path_segments_mut()
-        .map_err(|_| anyhow::anyhow!("Invalid backend base URL"))?
+        .map_err(|_| anyhow::anyhow!(INVALID_BASE_URL))?
         .pop_if_empty()
         .extend(style.segments().iter().copied())
         .extend(route);

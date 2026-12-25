@@ -8,6 +8,8 @@ use serde::Deserialize;
 use serde::Serialize;
 use std::collections::HashSet;
 
+const INVALID_RESPONSE: &str = "Invalid task usage response.";
+
 pub(super) const TASK_USAGE_ROUTE: &str = "usage/thread_usage/query_v2";
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -122,7 +124,7 @@ pub(super) fn decode_task_usage(
     body: &str,
 ) -> Result<TaskUsageResponse, RequestError> {
     let response: TaskUsageResponse = serde_json::from_str(body)
-        .map_err(|_| RequestError::Other(anyhow::anyhow!("Invalid task usage response.")))?;
+        .map_err(|_| RequestError::Other(anyhow::anyhow!(INVALID_RESPONSE)))?;
     let roots: HashSet<_> = threads
         .iter()
         .map(|thread| thread.thread_id.as_str())
@@ -144,7 +146,7 @@ pub(super) fn decode_task_usage(
                 })
     }) {
         return Err(RequestError::Other(anyhow::anyhow!(
-            "Invalid task usage response."
+            INVALID_RESPONSE
         )));
     }
     Ok(response)

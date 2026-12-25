@@ -3,6 +3,9 @@
 use serde::Deserialize;
 use serde::Serialize;
 
+const DELIVERY_IS_NOT_ACCEPTANCE: &str =
+    "Delivery does not establish substantive examination or final acceptance.";
+
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 pub struct ReceiptScope {
     pub report_only: usize,
@@ -18,7 +21,7 @@ impl std::fmt::Display for ReceiptScope {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "Receipt delivery only. Criteria reported passed: {} report-only, {} source acquisition, {} check-only, {} other execution ({} historical). Prior attempts excluded: {}. Delivery does not establish substantive examination or final acceptance.",
+            "Receipt delivery only. Criteria reported passed: {} report-only, {} source acquisition, {} check-only, {} other execution ({} historical). Prior attempts excluded: {}. {DELIVERY_IS_NOT_ACCEPTANCE}",
             self.report_only,
             self.source_acquisition,
             self.check_only,

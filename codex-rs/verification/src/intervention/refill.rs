@@ -2,6 +2,9 @@
 //! nested reads and the packet that displayed their reduction.
 use std::collections::BTreeMap;
 
+const PROJECTIONS_ARE_BOUNDED: &str =
+    "Default high-volume projections are bounded; use retained output or an explicit budget for required detail.";
+
 #[derive(Clone, Copy, Debug, Ord, PartialOrd, Eq, PartialEq)]
 pub enum PacketKind {
     Read,
@@ -59,6 +62,6 @@ impl Projection {
 
     pub(super) fn summary(&self) -> Option<String> {
         (!self.refill.is_empty()).then(||format!(
-            "Projected Code Mode text bytes since the previous compaction (not total context): {:?}. Default high-volume projections are bounded; use retained output or an explicit budget for required detail.", self.refill))
+            "Projected Code Mode text bytes since the previous compaction (not total context): {:?}. {PROJECTIONS_ARE_BOUNDED}", self.refill))
     }
 }

@@ -15,6 +15,8 @@ use std::sync::Weak;
 use std::time::Instant;
 use tokio::sync::Notify;
 
+const COMMAND_ALREADY_OBSERVED: &str = "the original command already has an observer";
+
 #[derive(Default)]
 pub struct Ledger(Mutex<Inner>);
 
@@ -204,7 +206,7 @@ impl Ledger {
         let mut state = self.lock();
         let run = state.armed.get_mut(cell).ok_or("no armed command")?;
         if run.collecting {
-            return Err("the original command already has an observer".into());
+            return Err(COMMAND_ALREADY_OBSERVED.into());
         }
         if run.call.is_none() && run.capture.is_none() {
             run.capture = Some(Err("no matching admitted launch for armed workload".into()));
@@ -229,7 +231,7 @@ impl Ledger {
     pub(crate) fn abandon(&self, cell: &str) -> Result<Session, String> {
         let mut state = self.lock();
         if state.armed.get(cell).is_some_and(|run| run.collecting) {
-            return Err("the original command already has an observer".into());
+            return Err(COMMAND_ALREADY_OBSERVED.into());
         }
         state
             .armed
