@@ -4,6 +4,10 @@ use codex_protocol::models::FunctionCallOutputBody;
 use codex_protocol::models::ResponseInputItem;
 use serde_json::Value;
 
+use crate::tools::context::ToolCallSource;
+use crate::tools::registry::output_projection::projection_is_provider_visible;
+use crate::tools::registry::result::AnyToolResult;
+
 /// The response and artifact still settle normally. Only a matching immutable
 /// provider input may replace this exact body with the recovery-only view.
 #[derive(Debug)]
@@ -14,6 +18,16 @@ pub(crate) struct ProviderReadOffer {
     pub(crate) offer: String,
     pub(crate) receipt: Value,
     pub(crate) history: Option<Value>,
+}
+
+/// A hook that changed the input or saw the output ends the result's claim to be exact.
+pub(super) fn settle_offer_eligibility(result: &mut AnyToolResult, source: &ToolCallSource, hook_involved: bool) {
+    if projection_is_provider_visible(source) && !hook_involved
+        && let Some(signal) = result.result.sampling_request_signal()
+    {
+        result.provider_read_offer_eligible = signal["provider_exact_read_offer_eligible"] == true
+            || signal["provider_terminal_read_eligible"] == true;
+    }
 }
 
 pub(super) fn exact_read_offer(output: &ResponseInputItem, receipt: &Value) -> Option<(String, String)> {

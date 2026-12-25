@@ -1,5 +1,11 @@
-//! The output wrapper that carries PostToolUse feedback.
+//! What a PostToolUse verdict leaves on a completed call: its contexts and its feedback wrapper.
 
+use std::time::Instant;
+
+use crate::hook_runtime::post_tool_rejection_context_items;
+use crate::hook_runtime::prepare_additional_context_items;
+use crate::tools::context::ToolCallSource;
+use crate::tools::context::ToolInvocation;
 use crate::tools::context::FunctionToolOutput;
 use crate::tools::context::ToolOutput;
 use crate::tools::context::ToolPayload;
@@ -15,6 +21,8 @@ use serde_json::Value;
 use super::AnyToolResult;
 pub(crate) use crate::tools::registry::unavailable_delivery::model_delivery_unavailable_receipt;
 use crate::tools::registry::host_notice::with_model_delivery_notice;
+use crate::tools::registry::phase_timing::LifecyclePhase;
+use crate::tools::registry::phase_timing::record_lifecycle_phase;
 pub(super) use crate::tools::registry::unavailable_delivery::cell_recovery_receipt;
 
 pub(super) struct PostToolUseFeedbackOutput {
@@ -24,7 +32,58 @@ pub(super) struct PostToolUseFeedbackOutput {
     pub(super) accounting_error: Option<String>,
 }
 
-pub(super) fn apply_post_tool_use_outcome(
+pub(super) async fn deliver_post_tool_use_outcome(
+    invocation: &ToolInvocation,
+    result: &mut AnyToolResult,
+    outcome: PostToolUseOutcome,
+) {
+    let phase_started = Instant::now();
+    let should_block = outcome.should_block;
+    let additional_contexts = apply_post_tool_use_outcome(result, outcome);
+    let contexts = if should_block {
+        post_tool_rejection_context_items(additional_contexts)
+    } else {
+        prepare_additional_context_items(
+            &invocation.session,
+            &invocation.step_context.turn,
+            additional_contexts,
+        )
+        .await
+    };
+    if matches!(&invocation.source, ToolCallSource::Direct) {
+        invocation
+            .step_context
+            .turn
+            .queue_post_tool_contexts(&invocation.call_id, contexts)
+            .await;
+    } else if !contexts.is_empty()
+        && let Err(error) = invocation
+            .session
+            .record_conversation_items_ordered(&invocation.step_context.turn, &contexts)
+            .await
+    {
+        let message = format!(
+            "Tool completed; post-tool context publication failed: {error}. Stop continuation. Its effects remain applied; do not repeat the tool. Durable context recovery is unavailable."
+        );
+        result
+            .code_mode_feedback
+            .push(FunctionCallOutputContentItem::InputText {
+                text: message.clone(),
+            });
+        result.result = Box::new(PostToolUseFeedbackOutput {
+            original: std::mem::replace(
+                &mut result.result,
+                Box::new(FunctionToolOutput::from_text(String::new(), None)),
+            ),
+            model_visible: FunctionToolOutput::from_text(message.clone(), Some(true)),
+            context_error: Some(message),
+            accounting_error: None,
+        });
+    }
+    record_lifecycle_phase(invocation, LifecyclePhase::AdditionalContext, phase_started);
+}
+
+fn apply_post_tool_use_outcome(
     result: &mut AnyToolResult,
     outcome: PostToolUseOutcome,
 ) -> Vec<String> {

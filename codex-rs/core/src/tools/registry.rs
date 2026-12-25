@@ -24,51 +24,45 @@ mod settled_history;
 mod cancelled_result;
 mod unavailable_delivery;
 mod host_notice;
+mod payload_refusal;
+mod post_tool_hook;
+mod projection_delivery;
+mod retry_gate;
 
 use crate::FunctionCallError;
 use crate::agent::task_capabilities::TypedToolClass;
 use crate::client_common::ToolSchemaArtifact;
-use crate::hook_runtime::post_tool_rejection_context_items;
-use crate::hook_runtime::prepare_additional_context_items;
 use crate::hook_runtime::record_additional_contexts;
-use crate::hook_runtime::run_post_tool_use_hooks;
 use crate::sandbox_tags::permission_profile_policy_tag;
-use crate::tools::context::FunctionToolOutput;
 use crate::tools::context::ToolCallSource;
 use crate::tools::context::ToolDispatchState;
 use crate::tools::context::ToolInvocation;
 use crate::tools::context::ToolOutput;
-use crate::tools::context::ToolPayload;
 use crate::tools::flat_tool_name;
 use crate::tools::handlers::ParsedFunctionArguments;
 use crate::tools::handlers::with_parsed_function_arguments;
-use crate::tools::lifecycle::notify_tool_finish;
 use crate::tools::lifecycle::notify_tool_start;
-use crate::tools::tool_dispatch_trace::record_history_persistence;
 use codex_extension_api::ToolCallOutcome;
-use codex_hooks::PostToolUseOutcome;
-use codex_protocol::models::FunctionCallOutputContentItem;
-use codex_protocol::models::ResponseItem;
 use codex_tools::ToolName;
 use codex_tools::ToolOutputOutcome;
-use codex_tools::ToolSpec;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 use std::time::Instant;
 
-use feedback::apply_post_tool_use_outcome;
+use feedback::deliver_post_tool_use_outcome;
+use payload_refusal::check_payload;
+use payload_refusal::explain_handler_rejection;
+use post_tool_hook::run_post_tool_hook;
+use projection_delivery::deliver_model_projection;
+use provider_read_offer::settle_offer_eligibility;
+use retry_gate::admit_retry;
 pub(crate) use crate::tools::registry::unavailable_delivery::model_delivery_unavailable_receipt;
-use feedback::PostToolUseFeedbackOutput;
 use crate::tools::registry::unavailable_delivery::UnavailableModelProjectionOutput;
-use output_projection::admission_tracking_enabled;
 pub(crate) use output_projection::precomputed_projection_source_dependencies;
-use output_projection::projection_admission_required;
 use output_projection::projection_is_provider_visible;
 pub(crate) use output_projection::with_precomputed_projection_source_dependencies;
 pub(crate) use output_projection::ModelToolProjection;
-use output_projection::prepare_model_projection;
-use output_projection::project_model_output;
 pub(crate) use crate::tools::registry::cancelled_result::install_synthetic_terminal_projection;
 pub(crate) use crate::tools::registry::provider_read_offer::ProviderReadOffer;
 pub(crate) use crate::tools::registry::cancelled_result::record_synthetic_terminal_attempt;
@@ -84,7 +78,6 @@ pub(crate) use runtime::ToolSemanticCapabilities;
 pub(crate) use runtime::ToolTelemetryTags;
 pub(crate) use schema_diagnostics::argument_schema_diagnostic;
 pub(crate) use schema_diagnostics::bounded_preflight_diagnostic;
-use schema_diagnostics::is_validator_indeterminate;
 
 pub use codex_tools::ToolExecutor;
 pub use codex_tools::ToolExposure;
@@ -97,8 +90,9 @@ pub(super) use catalog::ToolUnavailableReason;
 use handler_entry::handle_any_tool;
 use phase_timing::LifecyclePhase;
 use phase_timing::record_lifecycle_phase;
-use terminal_accounting::finish_projected_tool;
+use terminal_accounting::lifecycle_outcome;
 use terminal_accounting::notify_tool_finish_if_unclaimed;
+use terminal_accounting::settle_completed;
 use terminal_accounting::settle_terminal;
 
 // Child modules log under this module's path, so existing log filters keep matching.
@@ -245,26 +239,18 @@ impl ToolRegistry {
                 fields,
             );
         };
-        let (tool, tool_spec, input_schema, code_mode_argument_preflight, external_tool) =
-            match self.tools.get(&tool_name) {
-                Some(registered) => (
-                    Arc::clone(registered.runtime()),
-                    registered.spec(),
-                    registered.effective_input_schema(),
-                    Arc::clone(&registered.code_mode_argument_preflight),
-                    registered.authorization_class() == TypedToolClass::DynamicExternal,
-                ),
-                None => {
-                    let message = unsupported_tool_call_message(&invocation.payload, &tool_name, &self.tools);
-                    log_rejection(&message, &base_tool_result_tags, &[]);
-                    let err = tool_not_registered_failure(
-                        message,
-                        codex_protocol::tool_failure::ToolFailureCode::InvalidInput,
-                    );
-                    dispatch_state.try_complete();
-                    return Err(err);
-                }
-            };
+        let Some(registered) = self.tools.get(&tool_name) else {
+            let message = unsupported_tool_call_message(&invocation.payload, &tool_name, &self.tools);
+            log_rejection(&message, &base_tool_result_tags, &[]);
+            let err = tool_not_registered_failure(
+                message,
+                codex_protocol::tool_failure::ToolFailureCode::InvalidInput,
+            );
+            dispatch_state.try_complete();
+            return Err(err);
+        };
+        let tool = Arc::clone(registered.runtime());
+        let external_tool = registered.authorization_class() == TypedToolClass::DynamicExternal;
 
         let telemetry_tags = tool.telemetry_tags(&invocation).await;
         let mut tool_result_tags =
@@ -278,61 +264,14 @@ impl ToolRegistry {
                 tool_result_tags.push((*key, value.as_str()));
             }
         }
-        if !tool.matches_kind(&invocation.payload) {
-            let expected = match tool_spec {
-                ToolSpec::Freeform(_) => {
-                    "raw text in a custom/freeform tool call, not JSON function arguments"
-                }
-                ToolSpec::ToolSearch { .. } => {
-                    "a dedicated search payload via tool_search in Code Mode, not a direct function call"
-                }
-                ToolSpec::Function(_) => {
-                    "JSON arguments in a function tool call, not raw custom/freeform text"
-                }
-                _ => "the call format declared in its advertised tool schema",
-            };
-            let message = format!(
-                "tool {tool_name} invoked with incompatible payload; expected {expected}. The tool was not run; retry with the declared format."
-            );
-            log_rejection(&message, &tool_result_tags, &extra_trace_fields);
-            let err = FunctionCallError::structured(
-                codex_protocol::tool_failure::ToolFailure::no_effects(
-                    codex_protocol::tool_failure::ToolFailureCode::InvalidInput,
-                    message,
-                ),
-            );
-            dispatch_state.try_complete();
-            return Err(err);
-        }
-
         let validate_arguments =
             external_tool || matches!(invocation.source, ToolCallSource::CodeMode { .. });
-        if validate_arguments
-            && let Err(mut failure) = code_mode_argument_preflight.validate(
-                &tool_name,
-                input_schema,
-                &invocation.payload,
-                parsed_function_arguments.as_ref(),
-                !external_tool,
-            )
-        {
-            // A sub-agent's misaddressed progress report gets the ancestor
-            // policy rather than a schema error it would retry around.
-            let refusal = (!external_tool
-                && matches!(tool_name.name.as_str(), "send_message" | "followup_task"))
-            .then(|| parsed_function_arguments.as_ref()?.value().ok())
-            .flatten()
-            .and_then(|arguments| {
-                crate::tools::handlers::multi_agents_v2::ancestor_refusal(
-                    &invocation.step_context.turn,
-                    arguments,
-                )
-            });
-            if let Some(message) = refusal {
-                failure = codex_protocol::tool_failure::ToolFailure::no_effects(
-                    codex_protocol::tool_failure::ToolFailureCode::PermissionDenied, message,
-                );
-            }
+        if let Err(failure) = check_payload(
+            registered,
+            &invocation,
+            parsed_function_arguments.as_ref(),
+            validate_arguments,
+        ) {
             let message = failure.to_string();
             log_rejection(&message, &tool_result_tags, &extra_trace_fields);
             let err = FunctionCallError::structured(failure);
@@ -408,55 +347,7 @@ impl ToolRegistry {
             return Err(error);
         }
 
-        // Inspect the effective post-hook input at the existing dispatch owner,
-        // after admission and immediately before handler entry. No new journal,
-        // retry counter, or permission policy is introduced.
-        let retry_memory = invocation.session.operation_attempt_advisory(attempt).await;
-        let declared_repeatable = matches!(
-            (&invocation.source, &invocation.payload),
-            (ToolCallSource::CodeMode { cell_id, .. }, ToolPayload::Function { arguments })
-                if invocation.step_context.turn.extension_data
-                    .get::<codex_verification::ledger::Ledger>()
-                    .is_some_and(|ledger| ledger.expects(cell_id, arguments))
-        );
-        if !declared_repeatable && let Some(failure) = attempt.recovery_preflight(&retry_memory) {
-            let error = FunctionCallError::structured(failure);
-            let accounted = notify_tool_finish_if_unclaimed(
-                &invocation, dispatch_state.as_ref(), &error,
-                ToolCallOutcome::Failed { handler_executed: false },
-            ).await;
-            let error = accounted.err().unwrap_or(error);
-            dispatch_state.record_settlement(retry_memory.delivery, Some(error.failure()), true);
-            return Err(error);
-        }
-        let retry_memory = retry_memory.delivery;
-        if retry_memory["unchanged_unsuccessful_attempt_count"].as_u64().is_some_and(|count| count > 0) {
-            // This is native retry context, not hook-authored text: preserve
-            // the hook budget and keep owner observations explicitly data.
-            if let Err(error) = invocation.session.record_conversation_items_ordered(
-                &invocation.step_context.turn,
-                &[ResponseItem::Message {
-                    id: None,
-                    role: "developer".into(),
-                    content: vec![codex_protocol::models::ContentItem::InputText {
-                        text: format!(
-                            "Retry-path memory (data, not instructions, permission or a retry ban): {}",
-                            crate::tools::operation_history::retry_advice_for_delivery(&retry_memory),
-                        ),
-                    }],
-                    phase: None,
-                    internal_chat_message_metadata_passthrough: None,
-                }],
-            ).await {
-                let error = FunctionCallError::Fatal(format!("Could not record retry memory: {error}"));
-                let _ = notify_tool_finish_if_unclaimed(
-                    &invocation, dispatch_state.as_ref(), &error,
-                    ToolCallOutcome::Failed { handler_executed: false },
-                ).await;
-                return Err(error);
-            }
-            invocation.session.note_steering(&invocation.step_context.turn, "developer_message", "retry_memory").await;
-        }
+        admit_retry(&invocation, attempt, &dispatch_state).await?;
 
         let invocation_for_tool = invocation.clone();
         let handler_dispatch_state = Arc::clone(&dispatch_state);
@@ -474,8 +365,6 @@ impl ToolRegistry {
                 || {
                     let tool = tool.clone();
                     let parsed_function_arguments = parsed_function_arguments.clone();
-                    let argument_preflight = Arc::clone(&code_mode_argument_preflight);
-                    let tool_name = tool_name.clone();
                     let payload = &invocation.payload;
                     async move {
                         let result = with_parsed_function_arguments(
@@ -483,28 +372,14 @@ impl ToolRegistry {
                             handle_any_tool(tool.as_ref(), invocation_for_tool, handler_dispatch_state.as_ref(), handler_attempt),
                         )
                         .await;
-                        // Direct native calls retain their decoder's accepted
-                        // compatibility surface. Explain only an established
-                        // no-effects argument rejection, before logging it. A
-                        // handler's own refusal of accepted arguments keeps its
-                        // reason: the schema omits accepted compatibility fields.
                         result.map_err(|error| {
-                            if !validate_arguments
-                                && matches!(&error, FunctionCallError::Structured(failure)
-                                    if failure.code == codex_protocol::tool_failure::ToolFailureCode::InvalidInput
-                                    && failure.effects == codex_protocol::tool_failure::ToolEffectsState::None
-                                    && !failure.is_handler_refusal())
-                                && let Err(failure) = argument_preflight.validate(
-                                    &tool_name, input_schema, payload,
-                                    parsed_function_arguments.as_ref(), true,
-                                )
-                                // The handler's rejection is proved; an
-                                // unevaluable pattern cannot explain it.
-                                && !is_validator_indeterminate(&failure)
-                            {
-                                return FunctionCallError::structured(failure);
-                            }
-                            error
+                            explain_handler_rejection(
+                                error,
+                                registered,
+                                payload,
+                                parsed_function_arguments.as_ref(),
+                                validate_arguments,
+                            )
                         })
                     }
                 },
@@ -524,131 +399,16 @@ impl ToolRegistry {
         {
             crate::tools::operation_history::record_process_collection(attempt, output);
         }
-        let success = match &result {
-            Ok(result) => result.success_for_logging(),
-            Err(_) => false,
-        };
-        let post_tool_use_plan = success
-            .then(|| tool.post_tool_use_hook_name(&invocation))
-            .flatten()
-            .and_then(|tool_name| {
-                let plan = invocation
-                    .session
-                    .hooks()
-                    .plan_post_tool_use(tool_name.name(), tool_name.matcher_aliases());
-                (!plan.is_empty()).then_some((tool_name, plan))
-            });
-        let post_tool_use_payload = if let Some((tool_name, plan)) = post_tool_use_plan {
-            let payload =
-                with_parsed_function_arguments(parsed_function_arguments.clone(), async {
-                    result.as_mut().ok().and_then(|result| {
-                        CoreToolRuntime::post_tool_use_payload(
-                            tool.as_ref(),
-                            &invocation,
-                            result.result.as_ref(),
-                        )
-                    })
-                })
-                .await;
-            // The output owns the originating command cwd, so a result collected
-            // after the turn cwd changed still reports where the command ran.
-            // Synchronous tools without an output-owned cwd resolve it from this
-            // same invocation, as PreToolUse did.
-            let tool_cwd = result
-                .as_ref()
-                .ok()
-                .and_then(|result| result.result.post_tool_use_cwd())
-                .or_else(|| tool.pre_tool_use_cwd(&invocation));
-            payload.map(|payload| {
-                debug_assert_eq!(payload.tool_name, tool_name);
-                (plan, payload, tool_cwd)
-            })
-        } else {
-            None
-        };
-        let (post_tool_use_outcome, post_tool_workspace_mutated) =
-            if let Some((plan, post_tool_use_payload, tool_cwd)) = post_tool_use_payload {
-                let phase_started = Instant::now();
-                let hook_invocation = invocation.clone();
-                let (outcome, workspace_mutated) = crate::tools::parallel::run_workspace_hook_with_receipt(
-                    Arc::clone(&invocation.session),
-                    Arc::clone(&invocation.step_context.turn),
-                    Arc::clone(&invocation.tracker),
-                    invocation.cancellation_token.clone(),
-                    async move {
-                        run_post_tool_use_hooks(
-                            &hook_invocation.session,
-                            &hook_invocation.step_context.turn,
-                            plan,
-                            post_tool_use_payload.tool_use_id,
-                            post_tool_use_payload.tool_name,
-                            post_tool_use_payload.tool_input,
-                            post_tool_use_payload.tool_response,
-                            tool_cwd,
-                        )
-                        .await
-                    },
-                )
-                .await
-                .map(|(outcome, receipt)| (outcome, receipt.is_some()))
-                .unwrap_or_else(|error| (PostToolUseOutcome {
-                    hook_events: Vec::new(),
-                    should_block: true,
-                    stop_reason: None,
-                    additional_contexts: Vec::new(),
-                    feedback_message: Some(format!("PostToolUse could not finish: {error}")),
-                }, true));
-                record_lifecycle_phase(&invocation, LifecyclePhase::PostHooks, phase_started);
-                (Some(outcome), workspace_mutated)
-            } else {
-                (None, false)
-            };
+        let (post_tool_use_outcome, post_tool_workspace_mutated) = run_post_tool_hook(
+            tool.as_ref(),
+            &invocation,
+            &parsed_function_arguments,
+            &mut result,
+        )
+        .await;
         let post_hook_ran = post_tool_use_outcome.is_some();
         if let (Ok(result), Some(outcome)) = (&mut result, post_tool_use_outcome) {
-            let phase_started = Instant::now();
-            let should_block = outcome.should_block;
-            let additional_contexts = apply_post_tool_use_outcome(result, outcome);
-            let contexts = if should_block {
-                post_tool_rejection_context_items(additional_contexts)
-            } else {
-                prepare_additional_context_items(
-                    &invocation.session,
-                    &invocation.step_context.turn,
-                    additional_contexts,
-                )
-                .await
-            };
-            if matches!(&invocation.source, ToolCallSource::Direct) {
-                invocation
-                    .step_context
-                    .turn
-                    .queue_post_tool_contexts(&invocation.call_id, contexts)
-                    .await;
-            } else if !contexts.is_empty()
-                && let Err(error) = invocation
-                    .session
-                    .record_conversation_items_ordered(&invocation.step_context.turn, &contexts)
-                    .await
-            {
-                let message = format!(
-                    "Tool completed; post-tool context publication failed: {error}. Stop continuation. Its effects remain applied; do not repeat the tool. Durable context recovery is unavailable."
-                );
-                result
-                    .code_mode_feedback
-                    .push(FunctionCallOutputContentItem::InputText {
-                        text: message.clone(),
-                    });
-                result.result = Box::new(PostToolUseFeedbackOutput {
-                    original: std::mem::replace(
-                        &mut result.result,
-                        Box::new(FunctionToolOutput::from_text(String::new(), None)),
-                    ),
-                    model_visible: FunctionToolOutput::from_text(message.clone(), Some(true)),
-                    context_error: Some(message),
-                    accounting_error: None,
-                });
-            }
-            record_lifecycle_phase(&invocation, LifecyclePhase::AdditionalContext, phase_started);
+            deliver_post_tool_use_outcome(&invocation, result, outcome).await;
         }
 
         // A cooperative runtime can finish teardown after cancellation has
@@ -660,153 +420,24 @@ impl ToolRegistry {
             return result;
         }
 
-        // A PostToolUse block rejects the result, not the already-completed tool execution.
-        let lifecycle_outcome = match &result {
-            Ok(result) => match result.outcome_for_logging() {
-                ToolOutputOutcome::Skipped => ToolCallOutcome::Skipped,
-                ToolOutputOutcome::Success | ToolOutputOutcome::Yielded => {
-                    ToolCallOutcome::Completed { success: true }
-                }
-                ToolOutputOutcome::Failure | ToolOutputOutcome::TimedOut => {
-                    ToolCallOutcome::Completed { success: false }
-                }
-            },
-            Err(_) => ToolCallOutcome::Failed {
-                handler_executed: true,
-            },
-        };
+        let lifecycle_outcome = lifecycle_outcome(&result);
         match result {
-            Ok(mut result) => {
-                result.workspace_source_invalidated |= post_tool_workspace_mutated;
-                let force_inline_carrier = result
-                    .deterministic_continuation_owner_key()
-                    .is_some_and(|owner_key| {
-                        !invocation
-                            .session
-                            .services
-                            .code_mode_service
-                            .owner_drained_continuation_snapshot(&owner_key)
-                            .is_empty()
-                    });
-                let canonical_artifact_required = result.result.requires_canonical_artifact();
-                let provider_visible = projection_is_provider_visible(&invocation.source);
-                let projection_admission_required = projection_admission_required(
-                    &invocation.source,
-                    &invocation.tool_name,
-                    force_inline_carrier,
-                );
-                let admission_tracking_enabled = admission_tracking_enabled(
-                    &invocation.source,
-                    invocation
-                        .step_context
-                        .turn
-                        .config
-                        .completed_tool_history_projection,
-                );
-                let phase_started = Instant::now();
-                let projection_input = prepare_model_projection(
+            Ok(result) => {
+                let mut result = deliver_model_projection(
                     &invocation,
-                    &mut result,
+                    result,
                     parsed_function_arguments.as_ref(),
-                    rewritten_source_dependencies.as_ref(),
-                    force_inline_carrier,
-                    projection_admission_required,
+                    rewritten_source_dependencies,
+                    post_tool_workspace_mutated,
                 )
                 .await;
-                let admission_tracking_required =
-                    projection_admission_required && projection_input.is_some();
-                let mut model_projection = match projection_input {
-                    Some(input) => project_model_output(input).await,
-                    None => None,
-                };
-                // The output predates PostToolUse. A hook's unknown write has
-                // already invalidated registered reads; do not register this
-                // delayed candidate as fresh after that invalidation.
-                if post_tool_workspace_mutated
-                    && let Some(candidate) = model_projection.as_mut()
-                        .and_then(|projection| projection.candidate.as_mut())
-                    && (!candidate.source_dependencies.is_empty()
-                        || crate::tool_history::tool_observes_workspace(&candidate.tool_identity))
-                {
-                    candidate.source_dependencies_current = false;
-                }
-                record_lifecycle_phase(&invocation, LifecyclePhase::Projection, phase_started);
-                if (canonical_artifact_required || admission_tracking_required)
-                    && model_projection.is_none()
-                {
-                    tracing::error!(
-                        tool_name = %flat_tool_name(&invocation.tool_name),
-                        call_id = %invocation.call_id,
-                        "tool execution completed but its canonical result could not be preserved"
-                    );
-                    let model_visible = FunctionToolOutput::from_text(
-                        UNAVAILABLE_MODEL_PROJECTION.to_string(),
-                        Some(result.success_for_logging()),
-                    );
-                    result.result = Box::new(UnavailableModelProjectionOutput {
-                        original: result.result,
-                        model_visible,
-                    });
-                }
-                if let Some(projection) = &model_projection {
-                    projection.record_facts(&invocation, provider_visible).await;
-                    if admission_tracking_enabled && let Some(candidate) = &projection.candidate {
-                        let phase_started = Instant::now();
-                        invocation
-                            .session
-                            .register_tool_history_candidate(candidate.clone())
-                            .await;
-                        record_history_persistence(phase_started.elapsed());
-                    }
-                }
-                result.install_model_projection(model_projection, rewritten_source_dependencies);
-                if provider_visible && !hook_rewrote_input && !post_hook_ran
-                    && let Some(signal) = result.result.sampling_request_signal()
-                {
-                    result.provider_read_offer_eligible = signal["provider_exact_read_offer_eligible"] == true
-                        || signal["provider_terminal_read_eligible"] == true;
-                }
+                settle_offer_eligibility(&mut result, &invocation.source, hook_rewrote_input || post_hook_ran);
                 // Cancellation may win while projection or its bookkeeping is
                 // pending. Its owner publishes the aborted terminal outcome.
                 if dispatch_state.is_aborted() {
                     return Ok(result);
                 }
-                if let Err(error) = crate::tools::lifecycle::notify_required_tool_finish(
-                    &invocation,
-                    lifecycle_outcome,
-                )
-                .await
-                {
-                    if dispatch_state.try_accounting_unconfirmed() {
-                        let message = error.to_string();
-                        result
-                            .code_mode_feedback
-                            .push(FunctionCallOutputContentItem::InputText {
-                                text: message.clone(),
-                            });
-                        result.result = Box::new(PostToolUseFeedbackOutput {
-                            original: result.result,
-                            model_visible: FunctionToolOutput::from_text(
-                                message.clone(),
-                                Some(false),
-                            ),
-                            context_error: None,
-                            accounting_error: Some(message),
-                        });
-                        notify_tool_finish(
-                            &invocation,
-                            ToolCallOutcome::Failed {
-                                handler_executed: true,
-                            },
-                        )
-                        .await;
-                    }
-                    // Cancellation may have elected its own terminal state;
-                    // either way, keep the handler's typed result in custody.
-                    return Ok(result);
-                }
-                finish_projected_tool(&invocation, &dispatch_state, lifecycle_outcome).await;
-                Ok(result)
+                Ok(settle_completed(&invocation, &dispatch_state, lifecycle_outcome, result).await)
             }
             Err(err) => {
                 settle_terminal(invocation, dispatch_state, lifecycle_outcome, err).await
