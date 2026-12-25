@@ -1,5 +1,4 @@
 use std::collections::HashMap;
-use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -11,6 +10,7 @@ use codex_protocol::protocol::ToolLifecycleTimerWait;
 use codex_protocol::protocol::ToolLifecycleWakeReason;
 use codex_utils_absolute_path::AbsolutePathBuf;
 
+use crate::git_workspace::nearest_git_marker;
 use crate::scoped_workspace_gate::NativeAdditions;
 use crate::scoped_workspace_gate::ScopedWorkspaceGate;
 use crate::scoped_workspace_gate::WorkspaceLease;
@@ -106,7 +106,7 @@ pub(crate) async fn acquire_patch_additions_with_timeout(
         let canonical_cwd = tokio::fs::canonicalize(native_cwd.as_path())
             .await
             .map_err(patch_identity_error)?;
-        let repo = local_repository_root(&canonical_cwd).await?;
+        let repo = local_repository_root(canonical_cwd.clone()).await?;
         let footprint = match additions {
             Some(paths) => NativeAdditions::resolve(
                 repo.as_deref().unwrap_or(&canonical_cwd),
@@ -208,18 +208,16 @@ fn patch_identity_error(error: impl std::fmt::Display) -> String {
     format!("apply_patch: could not identify the local workspace: {error}. No files were changed by this attempt.")
 }
 
-/// Walk canonical ancestors, propagating probe errors other than absence.
 /// Treating a failed marker lookup as a non-repository could open a second
 /// lock namespace for a repository with active owners.
-async fn local_repository_root(cwd: &Path) -> Result<Option<PathBuf>, String> {
-    for root in cwd.ancestors() {
-        match tokio::fs::symlink_metadata(root.join(".git")).await {
-            Ok(_) => return Ok(Some(root.to_path_buf())),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(patch_identity_error(error)),
-        }
-    }
-    Ok(None)
+async fn local_repository_root(cwd: PathBuf) -> Result<Option<PathBuf>, String> {
+    tokio::task::spawn_blocking(move || {
+        let marker = nearest_git_marker(&cwd, |_| {})?;
+        Ok(marker.map(|(root, _)| root.to_path_buf()))
+    })
+    .await
+    .unwrap_or_else(|_| Err(std::io::Error::other("background task failed")))
+    .map_err(patch_identity_error)
 }
 
 fn patch_gate(identity: WorkspaceIdentity) -> Arc<ScopedWorkspaceGate> {
