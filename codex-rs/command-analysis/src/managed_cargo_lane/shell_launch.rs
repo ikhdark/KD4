@@ -11,6 +11,9 @@ use super::rejection::rejected_build;
 use super::visible_build::shell_visibly_builds;
 use super::visible_build::visibly_builds_argv;
 
+const SHELL_STATE_UNRESOLVED: &str =
+    "Cannot resolve Cargo's effective shell state; use standalone literal argv.";
+
 /// `command` is the whole shell launch and `args` are the shell's arguments.
 pub(super) fn check_shell_launch(
     command: &[String],
@@ -86,7 +89,7 @@ pub(super) fn check_shell_launch(
         })
     {
         return Err(rejected_build(
-            "Cannot resolve Cargo's effective shell state; use standalone literal argv.",
+            SHELL_STATE_UNRESOLVED,
             launch.cwd,
             launch.allow_native_filesystem_reads,
         ));

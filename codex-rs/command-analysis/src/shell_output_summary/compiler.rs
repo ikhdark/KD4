@@ -7,6 +7,12 @@ use super::MAX_DIAGNOSTIC_GROUPS;
 use super::SUMMARY_MAX_BYTES;
 use super::summarize_oversized_line;
 
+const BUILD_RECEIPT_PROJECTION: &str =
+    "Recognized clean Cargo build records only; not evidence that tests ran. Recover exact records from the retained output.";
+const DIAGNOSTICS_PROJECTION: &str =
+    "Redundant rendered text, code explanations and build artifacts omitted. Identical bodies share bounded occurrences; occurrence_count includes unlisted_occurrences, recoverable through occurrence_recovery_selector. details_omitted marks abbreviated prose/excerpts or omitted children without locations or fixes. Omitted whole diagnostics may include locations and fixes; recover them with recovery_selector against the retained aggregate bytes.";
+const ABORT_SUMMARY_OPENING: &str = "aborting due to ";
+
 struct CompilerSourceLine<'a> {
     text: &'a str,
     recovery_range: Option<(usize, usize)>,
@@ -128,7 +134,7 @@ pub(super) fn structured_compiler_summary_with_streams(
                 let diagnostic = &item["diagnostic"];
                 let summary = diagnostic["message"]
                     .as_str()
-                    .is_some_and(|message| message.starts_with("aborting due to "));
+                    .is_some_and(|message| message.starts_with(ABORT_SUMMARY_OPENING));
                 let priority = match DiagnosticLevel::of(diagnostic) {
                     Some(DiagnosticLevel::Error) if !summary => 0,
                     Some(DiagnosticLevel::Warning) => 1,
@@ -207,7 +213,7 @@ pub(super) fn structured_compiler_summary_with_streams(
         };
         let level = DiagnosticLevel::of(diagnostic)?;
         let message = diagnostic["message"].as_str()?;
-        let is_abort_summary = message.starts_with("aborting due to ")
+        let is_abort_summary = message.starts_with(ABORT_SUMMARY_OPENING)
             && (message.contains(" previous error") || message.contains(" previous warning"))
             && diagnostic["spans"].as_array().is_some_and(Vec::is_empty);
         errors += usize::from(level == DiagnosticLevel::Error && !is_abort_summary);
@@ -318,7 +324,7 @@ pub(super) fn structured_compiler_summary_with_streams(
             "build_script_count": build_script_count, "target_sample": build_targets,
             "target_sample_limit": 16, "original_lines": original_lines,
             "original_bytes": output.len(), "diagnostic_stream": diagnostic_stream,
-            "projection": "Recognized clean Cargo build records only; not evidence that tests ran. Recover exact records from the retained output.",
+            "projection": BUILD_RECEIPT_PROJECTION,
             "recovery_selector": {"kind":"bytes", "start":0, "end":output.len()},
         }).to_string();
         return (summary.len() < output.len() && summary.len() <= SUMMARY_MAX_BYTES
@@ -354,7 +360,7 @@ pub(super) fn structured_compiler_summary_with_streams(
             "stderr_complete": stderr.map(|text| stderr_preview.as_deref() == Some(text)),
             "stderr_recovery_selector": stderr.filter(|text| stderr_preview.as_deref() != Some(*text))
                 .map(|_| serde_json::json!({"kind":"bytes", "start":0, "end":output.len()})),
-            "projection": "Redundant rendered text, code explanations and build artifacts omitted. Identical bodies share bounded occurrences; occurrence_count includes unlisted_occurrences, recoverable through occurrence_recovery_selector. details_omitted marks abbreviated prose/excerpts or omitted children without locations or fixes. Omitted whole diagnostics may include locations and fixes; recover them with recovery_selector against the retained aggregate bytes.",
+            "projection": DIAGNOSTICS_PROJECTION,
             "recovery_selector": (omitted > 0).then(|| serde_json::json!({"kind":"bytes", "start":0, "end":output.len()})),
             "diagnostics": null,
         });

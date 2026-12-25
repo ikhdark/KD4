@@ -44,6 +44,9 @@ use rg_leaf_glob::powershell_invocation;
 use rg_leaf_glob::repair_powershell_rg_leaf_glob;
 use rg_leaf_glob::resolve_rg_leaf_glob;
 
+const CORRECT_FLAG_IN_PLACE: &str =
+    "Correct the flag in the original invocation, preserving its shell and all stages.";
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommandPreflightOutcome {
     pub invocation: CommandInvocation,
@@ -265,7 +268,7 @@ fn preflight_invocation_with_equivalent_repair_detailed(
         // own remediation.
         if issue.retry.take().is_some() {
             issue.guidance = Some(
-                "Correct the flag in the original invocation, preserving its shell and all stages."
+                CORRECT_FLAG_IN_PLACE
                     .into(),
             );
         }

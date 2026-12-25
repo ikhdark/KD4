@@ -11,6 +11,11 @@ use std::sync::Arc;
 use super::rejected;
 use super::target_options::TargetOptions;
 
+const BUILD_DIR_TEMPLATE_UNRESOLVED: &str =
+    "Cannot resolve a build.build-dir template; use a literal directory.";
+const MEMBERSHIP_UNPROVEN: &str =
+    "Cannot prove this package's Cargo workspace membership; use an explicit target directory.";
+
 pub(super) fn env_value<'a>(env: &'a HashMap<String, String>, key: &str) -> Option<&'a str> {
     env.iter()
         .find(|(name, _)| {
@@ -82,7 +87,7 @@ impl ConfigDirectory {
         // real expanded path. A literal override can resolve this uncertainty.
         if value.contains(['{', '}']) {
             return Err(rejected(
-                "Cannot resolve a build.build-dir template; use a literal directory.",
+                BUILD_DIR_TEMPLATE_UNRESOLVED,
             ));
         }
         Ok(self.base.join(value))
@@ -547,7 +552,7 @@ pub(super) fn workspace_root<D: std::borrow::Borrow<toml::Value>>(
             // Cargo can infer members through path dependencies. Without the
             // dependency graph, an unmatched nested package is not proof that
             // the ancestor owns its default target directory.
-            return Err(rejected("Cannot prove this package's Cargo workspace membership; use an explicit target directory."));
+            return Err(rejected(MEMBERSHIP_UNPROVEN));
         }
     }
     Ok(directory.to_path_buf())

@@ -8,6 +8,9 @@ use super::Launch;
 use super::check;
 use super::rejection::rejected;
 
+const UNSUPPORTED_WRAPPER: &str = "Unsupported execution wrapper; use literal Cargo argv.";
+const UNSUPPORTED_ENV_WRAPPER: &str = "Unsupported env wrapper; use literal Cargo argv.";
+
 pub(super) fn check_wrapped_launch(
     binary: &str,
     args: &[String],
@@ -23,7 +26,7 @@ pub(super) fn check_wrapped_launch(
                 .iter()
                 .any(|arg| arg.to_ascii_lowercase().contains("cargo"))
             {
-                return Err(rejected("Unsupported execution wrapper; use literal Cargo argv."));
+                return Err(rejected(UNSUPPORTED_WRAPPER));
             }
             return Ok(());
         }
@@ -99,7 +102,7 @@ pub(super) fn check_wrapped_launch(
             child.insert(key.to_string(), value.to_string());
             index += 1;
         } else if arg.starts_with('-') {
-            return Err(rejected("Unsupported env wrapper; use literal Cargo argv."));
+            return Err(rejected(UNSUPPORTED_ENV_WRAPPER));
         } else {
             break;
         }

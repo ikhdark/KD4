@@ -46,6 +46,13 @@ use target_options::read_target_options;
 use visible_build::visibly_builds;
 use wrapped_launch::check_wrapped_launch;
 
+const SHELL_LAUNCH_UNRESOLVED: &str =
+    "Cannot resolve Cargo's target through a process-launching shell builtin; use standalone argv.";
+const READ_PERMISSION_REQUIRED: &str =
+    "Cargo target admission requires unrestricted host filesystem read permissions; no configuration was read and no command was started.";
+const RESERVE_THROUGH_ENTRYPOINT: &str =
+    "Use that workspace's documented managed build/test entrypoint to reserve it before launching Cargo.";
+
 #[derive(Debug)]
 pub enum CargoAdmissionError {
     Refused(String),
@@ -122,7 +129,7 @@ fn check(command: &[String], launch: Launch<'_>, config: &mut AdmissionConfig) -
     ) && visibly_builds(&args.join(" "))
     {
         return Err(rejected(
-            "Cannot resolve Cargo's target through a process-launching shell builtin; use standalone argv.",
+            SHELL_LAUNCH_UNRESOLVED,
         ));
     }
     if let Some(shell) = direct_shell_syntax(command) {
@@ -158,7 +165,7 @@ fn check(command: &[String], launch: Launch<'_>, config: &mut AdmissionConfig) -
     // use native reads. Refuse rather than skipping mandatory lane admission
     // or treating a sandboxed command as a grant for host-side inspection.
     if !allow_native_filesystem_reads {
-        return Err(rejected("Cargo target admission requires unrestricted host filesystem read permissions; no configuration was read and no command was started."));
+        return Err(rejected(READ_PERMISSION_REQUIRED));
     }
     let options = read_target_options(args, subcommand_index, subcommand, cwd, aliases.is_some())?;
     let cwd = &options.cwd;
@@ -222,7 +229,7 @@ fn check(command: &[String], launch: Launch<'_>, config: &mut AdmissionConfig) -
     {
         if let Some(managed) = managed_target(path)? {
             return Err(rejected(&format!(
-                "Effective {kind} directory: {}. It belongs to managed Cargo directory {}. Use that workspace's documented managed build/test entrypoint to reserve it before launching Cargo.{}",
+                "Effective {kind} directory: {}. It belongs to managed Cargo directory {}. {RESERVE_THROUGH_ENTRYPOINT}{}",
                 path.display(),
                 managed.display(),
                 lane_entrypoint(cwd),

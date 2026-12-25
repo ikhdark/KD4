@@ -4,6 +4,9 @@ use std::borrow::Cow;
 
 use codex_shell_command::is_safe_command::RIPGREP_PROGRAMS;
 
+const SEARCH_NOT_PARSEABLE: &str =
+    "`rg` search rejected because the shell command could not be parsed precisely enough to verify its search scope. Use direct argv or a statically parseable shell command.";
+
 pub(super) fn extract_cmd_command(command: &[String]) -> Option<Cow<'_, str>> {
     for (index, arg) in command.iter().skip(1).enumerate() {
         let trimmed = arg.trim();
@@ -72,7 +75,7 @@ pub fn rg_argv_commands(command: &[String]) -> Result<Vec<Vec<String>>, String> 
     match argv_commands(command, direct_shell_syntax(command)) {
         Some(commands) => Ok(commands),
         None if command_may_invoke_rg(command) => Err(
-            "`rg` search rejected because the shell command could not be parsed precisely enough to verify its search scope. Use direct argv or a statically parseable shell command."
+            SEARCH_NOT_PARSEABLE
                 .to_string(),
         ),
         None => Ok(Vec::new()),

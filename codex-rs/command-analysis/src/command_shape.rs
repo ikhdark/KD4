@@ -8,6 +8,17 @@ use std::path::Path;
 
 use codex_tools::FunctionCallError;
 
+const ALTERNATIVE_COMMAND_SHAPES: &str =
+    " Alternatively use `program` with optional `args`, or `script_body`, without `kind`.";
+const ENCODED_SCRIPT_TOO_LONG: &str =
+    "powershell_script exceeds Windows' 32767-character command-line limit after UTF-16/base64 encoding; split the script into smaller calls or save it to a .ps1 file and invoke PowerShell with -File.";
+const MEASURE_OBJECT_HINT: &str =
+    "Hint: Measure-Object rejected the -Property ScriptBlock. Pipe computed numbers first, for example `... | ForEach-Object { <number> } | Measure-Object -Sum`.";
+const SCRIPT_SYNTAX_HINT: &str =
+    "Hint: correct the PowerShell script syntax at the reported location; script_body encoding does not repair invalid source.";
+const PARAMETER_BINDING_HINT: &str =
+    "Hint: check PowerShell parameter binding and quoting; use script_body only when nested shell quoting changed the intended script.";
+
 /// The shell a [`CommandInvocation`] is projected onto. codex-core implements
 /// it for its session shell; script commands keep that shell's argv rules.
 pub trait CommandShell {
@@ -103,7 +114,7 @@ impl CommandInvocation {
                     return Err(missing_field(
                         "script",
                         script_field,
-                        " Alternatively use `program` with optional `args`, or `script_body`, without `kind`.",
+                        ALTERNATIVE_COMMAND_SHAPES,
                     ));
                 };
                 Ok(Self::Script(script.to_string()))
@@ -327,7 +338,7 @@ impl CommandInvocation {
                 > 32_767
         {
             return Err(FunctionCallError::RespondToModel(
-                "powershell_script exceeds Windows' 32767-character command-line limit after UTF-16/base64 encoding; split the script into smaller calls or save it to a .ps1 file and invoke PowerShell with -File.".to_string(),
+                ENCODED_SCRIPT_TOO_LONG.to_string(),
             ));
         }
         Ok(command)
@@ -436,7 +447,7 @@ pub fn powershell_script_failure_advisory(
         && contains("property");
     if looks_like_measure_object_failure {
         return Some(
-            "Hint: Measure-Object rejected the -Property ScriptBlock. Pipe computed numbers first, for example `... | ForEach-Object { <number> } | Measure-Object -Sum`.",
+            MEASURE_OBJECT_HINT,
         );
     }
 
@@ -453,12 +464,12 @@ pub fn powershell_script_failure_advisory(
 
     if looks_like_syntax_failure {
         return Some(
-            "Hint: correct the PowerShell script syntax at the reported location; script_body encoding does not repair invalid source.",
+            SCRIPT_SYNTAX_HINT,
         );
     }
     (!is_powershell_script && (contains("positionalparameternotfound")
         || contains("parameter cannot be processed"))).then_some(
-        "Hint: check PowerShell parameter binding and quoting; use script_body only when nested shell quoting changed the intended script.",
+        PARAMETER_BINDING_HINT,
     )
 }
 

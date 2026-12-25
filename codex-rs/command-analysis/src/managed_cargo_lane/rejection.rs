@@ -5,6 +5,11 @@ use std::path::Path;
 
 use super::configuration::managed_target;
 
+const NO_SPECIFIC_RUNNER: &str =
+    "ordinary Rust workspaces do not require a repository-specific runner.";
+const OWNERSHIP_UNREADABLE: &str =
+    "Cannot inspect managed target ownership under restricted filesystem read permissions.";
+
 fn rejection_with_guidance(detail: &str, guidance: impl std::fmt::Display) -> String {
     format!(
         "Raw Cargo launch rejected; no build started. {detail} Cargo admission resolves the command's effective target/build directories; {guidance}"
@@ -14,7 +19,7 @@ fn rejection_with_guidance(detail: &str, guidance: impl std::fmt::Display) -> St
 pub(super) fn rejected(detail: &str) -> String {
     rejection_with_guidance(
         detail,
-        "ordinary Rust workspaces do not require a repository-specific runner.",
+        NO_SPECIFIC_RUNNER,
     )
 }
 
@@ -24,7 +29,7 @@ pub(super) fn rejected(detail: &str) -> String {
 /// marker instead and let the caller consult its documented runner.
 pub(super) fn rejected_build(detail: &str, cwd: &Path, allow_native_filesystem_reads: bool) -> String {
     if !allow_native_filesystem_reads {
-        return rejected("Cannot inspect managed target ownership under restricted filesystem read permissions.");
+        return rejected(OWNERSHIP_UNREADABLE);
     }
     match managed_target(cwd) {
         Ok(Some(root)) => rejection_with_guidance(

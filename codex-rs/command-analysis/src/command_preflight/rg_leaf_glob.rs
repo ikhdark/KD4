@@ -12,6 +12,10 @@ use super::lints;
 use super::read_only_repair_notice;
 use super::rg_glob_repair_is_safe;
 
+const NO_MATCHING_LEAF: &str =
+    "\nNo matching leaf in the inspected directory. Do not drop that root silently.";
+const KEEP_OTHER_ROOTS: &str = "Keep other roots and flags intact. No command was run.";
+
 pub(super) fn repair_powershell_rg_leaf_glob(
     invocation: &CommandInvocation,
     command: &[String],
@@ -172,7 +176,7 @@ pub(super) fn resolve_rg_leaf_glob(
     }
     if matches.is_empty() {
         return Some(LeafResolution::Advice(
-            "\nNo matching leaf in the inspected directory. Do not drop that root silently.".into(),
+            NO_MATCHING_LEAF.into(),
         ));
     }
     matches.sort();
@@ -183,7 +187,7 @@ pub(super) fn resolve_rg_leaf_glob(
         let paths = serde_json::to_string(&matches).ok()?;
         if paths.len() > 2048 { return None; }
         return Some(LeafResolution::Advice(format!(
-            "\nObserved paths for the wildcard: {paths}. Keep other roots and flags intact. No command was run."
+            "\nObserved paths for the wildcard: {paths}. {KEEP_OTHER_ROOTS}"
         )));
     }
     let mut repaired_argv = argv[..*operand_index].to_vec();

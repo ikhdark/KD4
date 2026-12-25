@@ -1,5 +1,10 @@
 //! Owns the typed preflight issue with its model text.
 
+const SCRIPT_UNCHANGED: &str =
+    " The script is unchanged. Inspect this search's exit status and stderr; ";
+const KEEP_OTHER_RESULTS: &str =
+    " Preserve successful results from other commands and correct only the failed search.";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CommandPreflightIssueCode {
     CargoRegistryHome,
@@ -80,9 +85,9 @@ impl CommandPreflightIssue {
             rendered.push_str(" To search it, ");
             rendered.push_str(guidance);
         }
-        rendered.push_str(" The script is unchanged. Inspect this search's exit status and stderr; ");
+        rendered.push_str(SCRIPT_UNCHANGED);
         rendered.push_str(crate::command_search::RG_PATH_ERROR_NOTE);
-        rendered.push_str(" Preserve successful results from other commands and correct only the failed search.");
+        rendered.push_str(KEEP_OTHER_RESULTS);
         rendered
     }
 }

@@ -15,6 +15,15 @@ use crate::command_syntax::matches_ignore_ascii_case;
 use crate::command_syntax::program_name;
 use crate::command_syntax::rg_option_consumes_next;
 
+const CORRECT_SCRIPT_SYNTAX: &str =
+    "Correct the script syntax. Changing to script_body cannot repair invalid source.";
+const MOVE_OPTIONS_AHEAD: &str =
+    "move the options written after `--` ahead of it, for example `rg --glob \"*.md\" -- PATTERN PATH`.";
+const RESOLVE_ONE_OF_SEVERAL_ROOTS: &str =
+    "keep the other roots unchanged. Resolve the wildcard to explicit paths; a shared --glob would filter the other roots too.";
+const RESOLVE_ONLY_ROOT: &str =
+    "resolve the wildcard to explicit paths. Only for a recursive search, use the parent with --glob, e.g. `rg --files src --glob \"**/*.rs\"`.";
+
 pub(super) fn preflight_command_issue(command: &[String]) -> Result<(), CommandPreflightIssue> {
     preflight_command_issues(command, /*literal_glob_advisories*/ None).map(drop)
 }
@@ -37,7 +46,7 @@ pub(super) fn preflight_command_issues(
                 "PowerShell reported invalid script syntax; no command was started.\n{diagnostic}"
             ),
             Some(
-                "Correct the script syntax. Changing to script_body cannot repair invalid source."
+                CORRECT_SCRIPT_SYNTAX
                     .into(),
             ),
             None,
@@ -162,7 +171,7 @@ fn lint_rg_literal_glob_paths(
                 "`rg` stops reading options at `--`; `{option}` after it is read as a literal path, not as an option."
             ),
             Some(
-                "move the options written after `--` ahead of it, for example `rg --glob \"*.md\" -- PATTERN PATH`."
+                MOVE_OPTIONS_AHEAD
                     .to_string(),
             ),
             moved.and_then(|moved| retry_argv_from_command(&moved)),
@@ -189,9 +198,9 @@ fn lint_rg_literal_glob_paths(
                 CommandPreflightRejected::Argv(argv.to_vec()),
                 detail,
                 Some(if operands.len() > 1 {
-                    "keep the other roots unchanged. Resolve the wildcard to explicit paths; a shared --glob would filter the other roots too.".to_string()
+                    RESOLVE_ONE_OF_SEVERAL_ROOTS.to_string()
                 } else {
-                    "resolve the wildcard to explicit paths. Only for a recursive search, use the parent with --glob, e.g. `rg --files src --glob \"**/*.rs\"`.".to_string()
+                    RESOLVE_ONLY_ROOT.to_string()
                 }),
                 None,
             ));

@@ -18,6 +18,9 @@ use compilation_retry::compilation_inputs_changed;
 use compilation_retry::revision_with_retry_checkpoint;
 use compilation_retry::same_compilation_retry_inputs;
 
+const VALIDATION_ALREADY_ADMITTED: &str =
+    "validation already admitted and no relevant input change or available owner-confirmed retry was established; retain its result or resume its live process. Unsupported or unavailable input evidence is not proof of unchanged source.";
+
 /// Shared launch ownership and duplicate suppression for one root turn.
 #[derive(Debug, Default)]
 pub struct FullSuiteBudget(
@@ -387,7 +390,7 @@ impl FullSuiteBudget {
             ).ok_or("unable to checkpoint the interrupted compilation retry")?;
             (revision, CompilationRetry::Ineligible)
         } else if previous.is_some() {
-            return Err("validation already admitted and no relevant input change or available owner-confirmed retry was established; retain its result or resume its live process. Unsupported or unavailable input evidence is not proof of unchanged source.".into());
+            return Err(VALIDATION_ALREADY_ADMITTED.into());
         } else {
             let retry = match (compilation_inputs.as_ref(), retry_command) {
                 (Some(_), Some(command)) => CompilationRetry::Original(command.to_vec()),
