@@ -1,5 +1,8 @@
 use super::ContextualUserFragment;
 
+const PERSONALITY_RETIRED: &str =
+    "The previous personality no longer applies. No personality-specific communication style is currently active.";
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct PersonalitySpecInstructions {
     body: String,
@@ -15,7 +18,7 @@ impl PersonalitySpecInstructions {
 
     pub fn reset() -> Self {
         Self {
-            body: "The previous personality no longer applies. No personality-specific communication style is currently active."
+            body: PERSONALITY_RETIRED
                 .to_string(),
         }
     }

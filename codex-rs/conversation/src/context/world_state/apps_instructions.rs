@@ -5,6 +5,9 @@ use super::PreviousSectionState;
 use super::WorldStateSection;
 use crate::context::ContextualUserFragment;
 
+const APPS_GUIDANCE_RETIRED: &str =
+    "\n## Apps (Connectors)\nApps usage guidance is not active. Previously provided Apps guidance no longer applies. Use only capabilities available in the current tool surface.\n";
+
 /// Retraction for retained history only. No current Apps guidance can be published.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct AppsInstructionsState;
@@ -27,7 +30,7 @@ impl ContextualUserFragment for AppsInstructionsUnavailable {
 
     fn body(&self) -> std::borrow::Cow<'_, str> {
         std::borrow::Cow::Borrowed(
-            "\n## Apps (Connectors)\nApps usage guidance is not active. Previously provided Apps guidance no longer applies. Use only capabilities available in the current tool surface.\n",
+            APPS_GUIDANCE_RETIRED,
         )
     }
 }

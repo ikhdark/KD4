@@ -5,6 +5,7 @@ use serde::Deserialize;
 use serde_json::value::RawValue;
 use sha2::Digest;
 use sha2::Sha256;
+use crate::context_manager::IMAGE_CHECKPOINT_CANNOT_FAIL;
 
 /// byte_div_4_image_budget_v1: retain JSON envelopes and text, replace image
 /// URLs with empty strings and add the history owner's detail-aware image
@@ -27,7 +28,7 @@ pub fn content_aware_serialized_tokens(serialized: &[u8]) -> u64 {
 /// detail-aware image token contribution. Used by both whole-prompt and
 /// independently decoded, composable prompt fragments.
 pub fn strip_prompt_image_urls(value: &mut serde_json::Value) -> u64 {
-    strip_prompt_image_urls_with_checkpoint(value, &|| Ok(())).unwrap_or_else(|error| panic!("the image checkpoint cannot fail: {error:?}"))
+    strip_prompt_image_urls_with_checkpoint(value, &|| Ok(())).unwrap_or_else(|error| panic!("{IMAGE_CHECKPOINT_CANNOT_FAIL}: {error:?}"))
 }
 
 fn strip_prompt_image_urls_with_checkpoint(

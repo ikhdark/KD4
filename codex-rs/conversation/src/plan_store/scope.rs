@@ -11,6 +11,7 @@ use serde::Deserialize;
 use serde::Serialize;
 use crate::plan_store::scope_reduction::APPROVE_REDUCTION_INDEX;
 use crate::plan_store::scope_reduction::APPROVE_REDUCTION_LABEL;
+use crate::user_decision::USER_DECISION_ITEM_ID_PREFIX;
 
 impl PlanScopeInputs {
     pub fn from_history(items: &[ResponseItem]) -> Self {
@@ -156,7 +157,7 @@ impl PlanScopeInputs {
         retained: Option<&PlanInputReference>,
     ) -> bool {
         crate::event_mapping::is_user_input_item_id(source.input_id())
-            && !source.input_id().starts_with("msg_user_decision_")
+            && !source.input_id().starts_with(USER_DECISION_ITEM_ID_PREFIX)
             && self.references.iter().position(|reference| reference == source)
                 .is_some_and(|index| index < self.history_reference_count || retained == Some(source))
     }
@@ -170,7 +171,7 @@ impl PlanScopeInputs {
         // Retained native decisions still require review after any compaction.
         (index < self.history_reference_count
             && self.latest.as_deref() == Some(reference.input_id.as_str())
-            && !(self.compacted && reference.input_id.starts_with("msg_user_decision_")))
+            && !(self.compacted && reference.input_id.starts_with(USER_DECISION_ITEM_ID_PREFIX)))
             || reviewed == Some(self.revision.as_str())
     }
 

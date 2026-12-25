@@ -1,6 +1,9 @@
 use super::ContextualUserFragment;
 use super::escape_fragment_delimiters;
 
+pub(crate) const INSTRUCTIONS_BODY_TAG: &str = "<INSTRUCTIONS>";
+pub(crate) const INSTRUCTIONS_BODY_OPEN: &str = "<INSTRUCTIONS>\n";
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct UserInstructions {
     pub directory: Option<String>,
@@ -27,7 +30,7 @@ impl ContextualUserFragment for UserInstructions {
             .map(|directory| format!(" for {}", escape_instruction_delimiters(directory)))
             .unwrap_or_default();
         std::borrow::Cow::Owned(format!(
-            "{directory}\n\n<INSTRUCTIONS>\n{}\n",
+            "{directory}\n\n{INSTRUCTIONS_BODY_OPEN}{}\n",
             escape_instruction_delimiters(&self.text),
         ))
     }
@@ -52,7 +55,7 @@ fn escape_instruction_delimiters(text: &str) -> String {
 }
 
 const INSTRUCTION_DELIMITERS: &[&str] = &[
-    "<INSTRUCTIONS>",
+    INSTRUCTIONS_BODY_TAG,
     UserInstructions::CLOSE_MARKER,
     "<AGENTS_MD_OBSERVATION>",
     "</AGENTS_MD_OBSERVATION>",

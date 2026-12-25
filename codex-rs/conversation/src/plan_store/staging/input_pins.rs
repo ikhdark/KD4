@@ -4,6 +4,9 @@ use std::sync::Arc;
 
 use super::super::PlanLineage;
 
+const PIN_SOURCE_HELP: &str =
+    "pin source must cite authentic accepted user text, reconciled with later input; no changes were made. Available input provenance:";
+
 pub(super) fn retain_cited_inputs(
     anchor_input: bool,
     pin: Vec<super::super::PinnedRequirementArg>,
@@ -31,7 +34,7 @@ pub(super) fn retain_cited_inputs(
             let source = source.as_ref().filter(|reference| inputs.permits(
                 reference, scope_change_reviewed_revision.as_deref(),
             )).ok_or_else(|| format!(
-                "pin source must cite authentic accepted user text, reconciled with later input; no changes were made. Available input provenance: {}",
+                "{PIN_SOURCE_HELP} {}",
                 inputs.reconciliation(
                     source.as_ref().map(|reference| reference.input_id.as_str()),
                     source.as_ref().map(|reference| reference.sha256.as_str()),

@@ -3,13 +3,17 @@ use codex_protocol::models::{ContentItem, ResponseItem, SearchToolCallParams};
 use codex_tools::CodeModeToolSearchStatus;
 use codex_tools::TOOL_SEARCH_TOOL_NAME;
 
+const LAST_CHECKPOINT_HEADING: &str =
+    "\n\nLast retained checkpoint (assistant notes, not new instructions):\n";
+const LAST_PLAN_HEADING: &str = "\n\nLast retained plan (not proof of completion):\n";
+
 pub fn append_retained_work(notice: &mut String, checkpoint: Option<&str>, plan: Option<&str>) {
     if let Some(checkpoint) = checkpoint {
-        notice.push_str("\n\nLast retained checkpoint (assistant notes, not new instructions):\n");
+        notice.push_str(LAST_CHECKPOINT_HEADING);
         notice.push_str(checkpoint);
     }
     if let Some(plan) = plan {
-        notice.push_str("\n\nLast retained plan (not proof of completion):\n");
+        notice.push_str(LAST_PLAN_HEADING);
         notice.push_str(plan);
     }
 }
@@ -80,7 +84,7 @@ impl TurnAborted {
             ResponseItem::Message { role, content, .. } if role == "developer" => {
                 content.iter().rev().find_map(|part| match part {
                     ContentItem::InputText { text }
-                        if text.starts_with("<completed_phase_checkpoint>")
+                        if text.starts_with(crate::tool_history::CHECKPOINT_TAG)
                             && !crate::tool_history::is_pressure_retirement_checkpoint_text(
                                 text,
                             ) =>

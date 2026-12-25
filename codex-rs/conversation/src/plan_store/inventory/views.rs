@@ -23,6 +23,24 @@ use super::super::PlanLineage;
 use super::super::PlanRequirement;
 use super::super::mapped_requirement_ids;
 
+const FOLLOWUP_CANNOT_SETTLE: &str =
+    "Original follow-up cannot settle by waiting. Report the open dispatch and reconcile remaining work separately; successor work cannot certify this attempt.";
+const FOLLOWUP_NEEDS_GATE_REVIEW: &str =
+    "Inspect the exact completed attempt and decide the gates listed in pending_gates before native settlement.";
+const FOLLOWUP_SETTLEMENT: &str = "exact native follow-up settlement";
+const FOLLOWUP_STATUS_UNAVAILABLE: &str =
+    "native follow-up status unavailable; recover the original dispatch";
+const DISPATCH_OWNERSHIP_UNAVAILABLE: &str =
+    "dispatch ownership unavailable; recover the original dispatch";
+const DELEGATED_WORK_EVIDENCE: &str =
+    "reconcile assigned and remaining work; native follow-ups require owner settlement";
+const VALIDATION_EVIDENCE: &str =
+    "succeeded with matching validation_receipt_id for this check only, not behavioral verification";
+const WORKER_PROOF_EVIDENCE: &str =
+    "verified with matching worker_proof for source acquisition only";
+const DISPOSITION_EVIDENCE: &str = "verified or no_defect with evidence";
+const CHECKLIST_EVIDENCE: &str = "completed requirement and all mapped descendants";
+
 impl InventoryItem {
     /// Direct, compact, pending and conflict receipts must agree, including
     /// after replay. Never derive authority from requirement or evidence prose.
@@ -78,15 +96,15 @@ impl PlanLineage {
                     let followup = followup.filter(|status| status.observed());
                     let (evidence, operation) = match followup {
                         Some(status) if status.requires_handoff() => (
-                            "Original follow-up cannot settle by waiting. Report the open dispatch and reconcile remaining work separately; successor work cannot certify this attempt.",
+                            FOLLOWUP_CANNOT_SETTLE,
                             NextOperation::ReportGap,
                         ),
                         Some(status) if status.needs_gate_review() => (
-                            "Inspect the exact completed attempt and decide the gates listed in pending_gates before native settlement.",
+                            FOLLOWUP_NEEDS_GATE_REVIEW,
                             NextOperation::ReviewGates,
                         ),
-                        Some(_) => ("exact native follow-up settlement", NextOperation::AwaitOwner),
-                        None => ("native follow-up status unavailable; recover the original dispatch", NextOperation::RecoverHistory),
+                        Some(_) => (FOLLOWUP_SETTLEMENT, NextOperation::AwaitOwner),
+                        None => (FOLLOWUP_STATUS_UNAVAILABLE, NextOperation::RecoverHistory),
                     };
                     if let Some(status) = followup {
                         detail["followup"] = serde_json::json!(status);
@@ -94,15 +112,15 @@ impl PlanLineage {
                     let owner = if operation == NextOperation::ReviewGates { Owner::Parent } else { Owner::NativeFollowup };
                     (Kind::Delegation, owner, evidence, operation)
                 } else if external.starts_with(DELEGATION_ID_PREFIX) && followups.is_none() {
-                    (Kind::Delegation, Owner::PlanStore, "dispatch ownership unavailable; recover the original dispatch", NextOperation::RecoverHistory)
+                    (Kind::Delegation, Owner::PlanStore, DISPATCH_OWNERSHIP_UNAVAILABLE, NextOperation::RecoverHistory)
                 } else if external.starts_with(DELEGATION_ID_PREFIX) {
-                    (Kind::Delegation, Owner::Parent, "reconcile assigned and remaining work; native follow-ups require owner settlement", NextOperation::InventoryDispositions)
+                    (Kind::Delegation, Owner::Parent, DELEGATED_WORK_EVIDENCE, NextOperation::InventoryDispositions)
                 } else if item.validation_argv.is_some() {
-                    (Kind::Inventory, Owner::Agent, "succeeded with matching validation_receipt_id for this check only, not behavioral verification", NextOperation::InventoryDispositions)
+                    (Kind::Inventory, Owner::Agent, VALIDATION_EVIDENCE, NextOperation::InventoryDispositions)
                 } else if item.worker_evidence.is_some() {
-                    (Kind::Inventory, Owner::Agent, "verified with matching worker_proof for source acquisition only", NextOperation::InventoryDispositions)
+                    (Kind::Inventory, Owner::Agent, WORKER_PROOF_EVIDENCE, NextOperation::InventoryDispositions)
                 } else {
-                    (Kind::Inventory, Owner::Agent, "verified or no_defect with evidence", NextOperation::InventoryDispositions)
+                    (Kind::Inventory, Owner::Agent, DISPOSITION_EVIDENCE, NextOperation::InventoryDispositions)
                 };
                 detail["kind"] = serde_json::json!(kind);
                 detail["owner"] = serde_json::json!(owner);
@@ -125,7 +143,7 @@ impl PlanLineage {
                 };
                 serde_json::json!({
                     "kind": kind, "owner": Owner::Agent, "source": row.source, "requirement": row.text,
-                    "required_evidence": "completed requirement and all mapped descendants",
+                    "required_evidence": CHECKLIST_EVIDENCE,
                     "next_operation": operation,
                 })
             };

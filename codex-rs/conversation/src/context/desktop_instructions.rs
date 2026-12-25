@@ -2,6 +2,12 @@
 
 use std::borrow::Cow;
 
+const DESKTOP_CONTEXT_HEADING: &str = "# Codex desktop context";
+const UNDISCOVERABLE_DESKTOP_TOOLS: &str =
+    "These names cannot be discovered with tool_search in this inventory; report unavailable capabilities rather than searching for them.";
+const DESKTOP_GUIDANCE_READ_FIRST: &str =
+    "Before using any of these features, read its guidance there. Availability does not authorize actions.";
+
 pub const LOCATOR: &str = "context:desktop";
 
 pub(crate) const OPEN: &str = "<app-context>";
@@ -76,7 +82,7 @@ pub fn unavailable_tools(
         return String::new();
     }
     format!(
-        "Deferred Desktop guidance references tools absent from the current inventory (including deferred tools): {}. These names cannot be discovered with tool_search in this inventory; report unavailable capabilities rather than searching for them.",
+        "Deferred Desktop guidance references tools absent from the current inventory (including deferred tools): {}. {UNDISCOVERABLE_DESKTOP_TOOLS}",
         notes.join("; ")
     )
 }
@@ -97,7 +103,7 @@ fn supported_body(instructions: &str) -> Option<(&str, &str)> {
             .trim_start()
             .lines()
             .next()
-            .is_some_and(|line| line == "# Codex desktop context")
+            .is_some_and(|line| line == DESKTOP_CONTEXT_HEADING)
         || block.contains("```")
         || block.contains("~~~")
     {
@@ -114,7 +120,7 @@ fn supported_body(instructions: &str) -> Option<(&str, &str)> {
     // is safe and leaves the original guidance intact.
     if body
         .lines()
-        .skip_while(|line| line.trim() != "# Codex desktop context")
+        .skip_while(|line| line.trim() != DESKTOP_CONTEXT_HEADING)
         .skip(1)
         .any(|line| {
             let trimmed = line.trim();
@@ -155,7 +161,7 @@ pub fn project(instructions: &str) -> Cow<'_, str> {
     // Keep the choice independent of the request, and keep short guidance
     // eager when loading it by locator would add bytes to the prefix.
     let locator = format!(
-        "\n\nAdditional Desktop guidance ({}) is retained at `read_file(path=\"{LOCATOR}\")`. Before using any of these features, read its guidance there. Availability does not authorize actions.\n",
+        "\n\nAdditional Desktop guidance ({}) is retained at `read_file(path=\"{LOCATOR}\")`. {DESKTOP_GUIDANCE_READ_FIRST}\n",
         deferred.join(", ")
     );
     if locator.len() >= removed_bytes {

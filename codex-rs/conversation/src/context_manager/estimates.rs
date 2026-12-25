@@ -10,6 +10,7 @@ use codex_protocol::models::ResponseItem;
 use codex_utils_output_truncation::approx_tokens_from_byte_count_i64;
 use serde::Serialize;
 use std::io::Write;
+pub(crate) use image::IMAGE_CHECKPOINT_CANNOT_FAIL;
 pub use image::estimate_image_bytes;
 use image::RESIZED_IMAGE_BYTES_ESTIMATE;
 

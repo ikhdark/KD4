@@ -19,6 +19,9 @@ use codex_agent_task_store::AssignmentId;
 use serde::Deserialize;
 use serde::Serialize;
 
+const PARENT_OWNS_REMAINDER: &str =
+    "the parent still owns unassigned work and any work left by failed, partial, or canceled attempts.";
+
 fn delegation_id(turn_id: &str, call_id: &str) -> Result<String, serde_json::Error> {
     let dispatch = serde_json::to_vec(&(turn_id, call_id))?;
     Ok(format!("{DELEGATION_ID_PREFIX}{}", hex::encode(Sha256::digest(dispatch))))
@@ -294,7 +297,7 @@ impl PlanStore {
         let retired = next.lineage.authorized_supersession(&key).is_some();
         let requirement = Arc::make_mut(&mut next.lineage).requirements.entry(key).or_insert_with(|| PlanRequirement {
             text: format!(
-                "Reconcile delegation from call {call_id:?}: the parent still owns unassigned work and any work left by failed, partial, or canceled attempts."
+                "Reconcile delegation from call {call_id:?}: {PARENT_OWNS_REMAINDER}"
             ),
             status: StepStatus::Pending,
             source: None,

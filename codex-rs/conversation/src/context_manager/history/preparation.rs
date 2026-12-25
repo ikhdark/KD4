@@ -28,6 +28,8 @@ use crate::context_manager::history::plan_receipt_projection::project_update_pla
 use crate::context_manager::history::restored_images::project_restored_user_images;
 use crate::context_manager::history::sampling_continuation::apply_tool_history_projection;
 
+const PROJECTION_SELECTED: &str = "selected provider-bound tool history projection";
+
 const PREPARED_HISTORY_POLICY_VERSION: u16 = 8;
 
 impl ContextManager {
@@ -231,14 +233,14 @@ impl ContextManager {
             Some((projection, anchor)) => {
                 tracing::debug!(target: "codex_core::context_manager::history",
                     tool_history_projection_policy = "stable_sampling_continuation",
-                    "selected provider-bound tool history projection"
+                    "{PROJECTION_SELECTED}"
                 );
                 (projection, Some(anchor))
             }
             None => {
                 tracing::debug!(target: "codex_core::context_manager::history",
                     tool_history_projection_policy = "sampling_checkpoints",
-                    "selected provider-bound tool history projection"
+                    "{PROJECTION_SELECTED}"
                 );
                 (tool_history.project_sampling(Arc::clone(&items)), None)
             }

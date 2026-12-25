@@ -22,6 +22,9 @@ use super::super::source_locator_key;
 use super::super::textual_output_body;
 use codex_tool_artifacts::normalize_byte_ranges_with_fit;
 
+const COVERAGE_MEANING: &str =
+    "obtained snapshot bytes, not model-visible or semantic read coverage; missing history is unknown; no freshness check performed";
+
 #[derive(serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 enum ReadCoverage { Full, Partial }
@@ -335,5 +338,5 @@ fn render_page(
             "snapshots":snapshots, "omitted_snapshots":total.saturating_sub(query.snapshot_offset.saturating_add(8)),
             "next_snapshot_offset":(total > query.snapshot_offset.saturating_add(8)).then(|| query.snapshot_offset.saturating_add(8))})
     }).collect::<Vec<_>>();
-    serde_json::json!({"paths":rows, "scope":"obtained snapshot bytes, not model-visible or semantic read coverage; missing history is unknown; no freshness check performed"})
+    serde_json::json!({"paths":rows, "scope":COVERAGE_MEANING})
 }

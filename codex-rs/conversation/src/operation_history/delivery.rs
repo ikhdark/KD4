@@ -8,6 +8,8 @@ use serde_json::Value;
 
 use super::Remaining;
 
+const PREVIOUS_ATTEMPT_LOOKUP: &str = "use the previous thread, turn and call identifiers";
+
 const MAX_OWNER_FAILURE_BYTES: usize = 2048;
 
 fn owner_failure_summary(owner: &serde_json::Map<String, Value>) -> Value {
@@ -18,7 +20,7 @@ fn owner_failure_summary(owner: &serde_json::Map<String, Value>) -> Value {
         "message": &message[..end],
         "message_truncated": end != message.len(),
         "diagnostics_omitted": true,
-        "original_record": "use the previous thread, turn and call identifiers",
+        "original_record": PREVIOUS_ATTEMPT_LOOKUP,
         "live_operation_count": owner.get("live_operations")
             .and_then(Value::as_array).map_or(0, Vec::len),
     });

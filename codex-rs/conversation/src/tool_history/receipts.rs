@@ -32,6 +32,11 @@ pub use tool_search::TOOL_SEARCH_RECEIPT_VERSION;
 pub use tool_search::ToolSearchReceiptV1;
 pub use tool_search::tool_search_receipt_id;
 
+const SELECTOR_HELP: &str =
+    "search lines bytes section json_pointer; continuation or child_selectors";
+const STALE_SNAPSHOT: &str =
+    "STALE: historical snapshot only; revalidate before using as current evidence.";
+
 const RECEIPT_VERSION: u8 = 2;
 const LEGACY_RECEIPT_VERSION: u8 = 1;
 const RECEIPT_MAX_TOKENS: usize = 256;
@@ -180,7 +185,7 @@ impl ToolHistoryCandidate {
             "sha256": self.artifact_sha256,
             "retrieval": {
                 "tool": "read_tool_output",
-                "instruction": "search lines bytes section json_pointer; continuation or child_selectors"
+                "instruction": SELECTOR_HELP
             }
         }))
     }
@@ -258,7 +263,7 @@ impl ToolHistoryCandidate {
             }
             if !self.source_dependencies_current {
                 receipt.digest = format!(
-                    "STALE: historical snapshot only; revalidate before using as current evidence. {}",
+                    "{STALE_SNAPSHOT} {}",
                     receipt.digest
                 );
             }

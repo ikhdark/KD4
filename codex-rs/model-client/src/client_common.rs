@@ -20,6 +20,8 @@ use codex_api::ResponsesInput;
 use codex_conversation::context::PromptProvenanceSidecar;
 use codex_conversation::stable_context::StableContextManifest;
 use codex_conversation::tool_history::ToolHistorySubstitution;
+use codex_conversation::tool_history::phase_checkpoint_body;
+use codex_conversation::tool_history::phase_checkpoint_text;
 use codex_protocol::items::is_hook_prompt_message_id;
 use codex_protocol::items::project_hook_prompt_messages_for_model;
 use codex_protocol::models::ContentItem;
@@ -263,14 +265,14 @@ impl Prompt {
                 && role == "developer"
                 && let [ContentItem::InputText { text }] = content.as_slice()
                 && codex_conversation::tool_history::is_pressure_retirement_checkpoint_text(text)
-                && let Some(body) = codex_conversation::tool_history::phase_checkpoint_body(text)
+                && let Some(body) = phase_checkpoint_body(text)
                 && let Ok(mut payload) = serde_json::from_str::<serde_json::Value>(body)
                 && payload.as_object_mut().and_then(|p|p.remove("lifecycle")).is_some()
             {
                 let mut lean = item.clone();
                 if let ResponseItem::Message { content, .. } = &mut lean {
                     content[0] = ContentItem::InputText {
-                        text: codex_conversation::tool_history::phase_checkpoint_text(&payload),
+                        text: phase_checkpoint_text(&payload),
                     };
                 }
                 overrides.insert(index, Arc::new(lean));

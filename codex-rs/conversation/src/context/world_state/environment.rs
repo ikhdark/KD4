@@ -10,6 +10,10 @@ use serde::Serialize;
 use std::sync::Arc;
 use std::sync::OnceLock;
 
+const STATUS_AVAILABLE_LINE: &str = "  <status>available</status>";
+const CARGO_TARGET_DIR_OPEN: &str = "  <CARGO_TARGET_DIR>";
+const CARGO_TARGET_DIR_UNSET: &str = "  <CARGO_TARGET_DIR state=\"unset\" />";
+
 /// The single native execution environment visible to the model.
 #[derive(Clone, Debug, Default)]
 pub struct EnvironmentsState {
@@ -108,8 +112,8 @@ impl WorldStateSection for EnvironmentsState {
         text.lines()
             .nth(1)
             .is_some_and(|line| line == ENVIRONMENT_REPLACEMENT)
-            && (!text.contains("  <status>available</status>")
-                || text.contains("  <CARGO_TARGET_DIR>") || text.contains("  <CARGO_TARGET_DIR state=\"unset\" />"))
+            && (!text.contains(STATUS_AVAILABLE_LINE)
+                || text.contains(CARGO_TARGET_DIR_OPEN) || text.contains(CARGO_TARGET_DIR_UNSET))
     }
 
     fn snapshot(&self) -> Self::Snapshot {

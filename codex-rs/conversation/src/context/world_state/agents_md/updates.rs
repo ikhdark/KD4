@@ -4,12 +4,15 @@ use super::instruction_body;
 use super::REPLACEMENT_NOTICE;
 use codex_protocol::models::ResponseItem;
 use crate::context::ContextualUserFragment;
+use crate::context::INSTRUCTIONS_BODY_OPEN;
 use crate::context::InternalContextSource;
 use crate::context::InternalModelContextFragment;
 use crate::context::UserInstructions;
 use crate::instruction_snapshot::AgentsMdFreshness;
 use sha2::Digest;
 use sha2::Sha256;
+
+const UPDATE_RESULT: &str = ", result ";
 
 /// A line diff is hidden context, not the repository slot: retiring superseded
 /// slots must keep the complete body it applies to.
@@ -164,7 +167,7 @@ impl AgentsMdState {
         let update = InternalModelContextFragment::new(
             InternalContextSource::from_static(UPDATE_SOURCE),
             format!(
-                "{INTRO}{scope}{GUIDANCE}{diff}\n{UPDATE_IDENTITY}{}, result {})",
+                "{INTRO}{scope}{GUIDANCE}{diff}\n{UPDATE_IDENTITY}{}{UPDATE_RESULT}{})",
                 state_digest(previous.directory.as_deref(), old),
                 state_digest(current.directory.as_deref(), new),
             ),
@@ -295,7 +298,7 @@ pub(super) fn parse_update(text: &str) -> Option<(&str, &str)> {
     identity
         .strip_prefix(UPDATE_IDENTITY)?
         .strip_suffix(')')?
-        .split_once(", result ")
+        .split_once(UPDATE_RESULT)
 }
 
 /// Whether retained line diffs lead from a retained complete body to
@@ -336,10 +339,10 @@ pub(super) fn retained_diff_allowance<'a>(
 
 /// A retained complete body as rendered without its replacement notice.
 fn without_replacement_notice(text: &str) -> std::borrow::Cow<'_, str> {
-    text.split_once("<INSTRUCTIONS>\n")
+    text.split_once(INSTRUCTIONS_BODY_OPEN)
         .and_then(|(header, body)| {
             let body = body.strip_prefix(REPLACEMENT_NOTICE)?.strip_prefix("\n\n")?;
-            Some(std::borrow::Cow::Owned(format!("{header}<INSTRUCTIONS>\n{body}")))
+            Some(std::borrow::Cow::Owned(format!("{header}{INSTRUCTIONS_BODY_OPEN}{body}")))
         })
         .unwrap_or(std::borrow::Cow::Borrowed(text))
 }

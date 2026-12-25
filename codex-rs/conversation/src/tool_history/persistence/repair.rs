@@ -9,6 +9,7 @@ use crate::tool_history::persistence::rename_tool_history_for_quarantine;
 use crate::tool_history::persistence::replay::ToolHistoryRecoverySource;
 use crate::tool_history::persistence::replay::read_tool_history_source_digest;
 use crate::tool_history::persistence::sync_tool_history_ledger_directory;
+use super::NO_PARENT_DIRECTORY;
 
 pub(in crate::tool_history::persistence) fn repair_tool_history_snapshot(
     ledger_path: &Path,
@@ -33,7 +34,7 @@ pub(in crate::tool_history::persistence) fn repair_tool_history_snapshot(
                         .and_then(|()| {
                             let original = std::mem::replace(path, quarantine_path);
                             let directory = path.parent().ok_or_else(|| {
-                                "tool-history ledger has no parent directory".to_string()
+                                NO_PARENT_DIRECTORY.to_string()
                             })?;
                             sync_tool_history_ledger_directory(directory)?;
                             *error = format!(

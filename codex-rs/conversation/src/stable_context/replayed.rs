@@ -8,6 +8,22 @@ use super::item_identity::is_trusted_stable_context_item;
 use codex_context_fragments::user_context::Markers;
 use crate::stable_context::classification::marked;
 
+const SAVED_EXTENSION_SKILLS_OPEN: &str = "<extension_skills_instructions>";
+const SAVED_EXTENSION_SKILLS_CLOSE: &str = "</extension_skills_instructions>";
+const SAVED_SKILL_SELECTION_INCOMPLETE: &str =
+    "Selected skill resolution is incomplete. No selected skill instructions from this attempt were admitted. Do not substitute a host-only match for an unresolved or ambiguous merged selection; discover and read the intended source before following it.";
+/// Frozen: the plugin hint of saved sessions, from the time it still listed skills.
+const SAVED_PLUGIN_HINT_OPEN: &str = "Capabilities from the `";
+const SAVED_PLUGIN_HINT_OPEN_END: &str = "` plugin:";
+const SAVED_PLUGIN_SKILLS_LISTED: &str =
+    "- This plugin supplies skills in the active skills catalog.";
+const SAVED_PLUGIN_SKILL_PREFIX: &str = "- Skills from this plugin are prefixed with `";
+const SAVED_PLUGIN_SERVERS: &str = "- MCP servers from this plugin available in this session: `";
+const SAVED_PLUGIN_CONNECTORS: &str =
+    "- This plugin declares app connectors. Check the current app catalog for availability and authorization; the declaration alone grants neither.\n";
+const SAVED_PLUGIN_HINT_CLOSE: &str =
+    "Use relevant plugin capabilities only when available and authorized.";
+
 // The contribution envelope as older builds saved it around skill instructions.
 // Independent of today's wording: a new wording must not lose these records.
 const SAVED_SKILLS_CONTRIBUTION_OPEN: &str = "<turn_context_contribution index=\"";
@@ -101,7 +117,7 @@ pub(in crate::stable_context) fn retired_instructions(text: &str) -> bool {
     const RETIRED: &[Markers] = &[
         ("<skills_instructions>", "</skills_instructions>"),
         ("<skills_usage_instructions>", "</skills_usage_instructions>"),
-        ("<extension_skills_instructions>", "</extension_skills_instructions>"),
+        (SAVED_EXTENSION_SKILLS_OPEN, SAVED_EXTENSION_SKILLS_CLOSE),
         ("<environment_skills_instructions>", "</environment_skills_instructions>"),
         ("<environment_skills_discovery>", "</environment_skills_discovery>"),
         ("<environment_skills_partial>", "</environment_skills_partial>"),
@@ -114,7 +130,7 @@ pub(in crate::stable_context) fn retired_instructions(text: &str) -> bool {
 }
 
 pub(in crate::stable_context) fn retired_developer_notice(text: &str) -> bool {
-    if text == "Selected skill resolution is incomplete. No selected skill instructions from this attempt were admitted. Do not substitute a host-only match for an unresolved or ambiguous merged selection; discover and read the intended source before following it." {
+    if text == SAVED_SKILL_SELECTION_INCOMPLETE {
         return true;
     }
     // The skills extension supplied a developer capability. Match exactly
@@ -127,8 +143,8 @@ pub(in crate::stable_context) fn retired_developer_notice(text: &str) -> bool {
     };
     index.parse::<usize>().is_ok_and(|n| n.to_string() == index)
         && body.strip_suffix(SAVED_SKILLS_CONTRIBUTION_CLOSE).is_some_and(|body| {
-            body.starts_with("<extension_skills_instructions>")
-                && body.ends_with("</extension_skills_instructions>")
+            body.starts_with(SAVED_EXTENSION_SKILLS_OPEN)
+                && body.ends_with(SAVED_EXTENSION_SKILLS_CLOSE)
         })
 }
 
@@ -139,22 +155,22 @@ pub(in crate::stable_context) fn retired_plugin_hint(text: &str) -> Option<std::
         !value.contains(['`', '\u{2028}', '\u{2029}']) && !value.chars().any(char::is_control)
     }
     let (heading, rest) = text.split_once('\n')?;
-    let label = heading.strip_prefix("Capabilities from the `")?.strip_suffix("` plugin:")?;
+    let label = heading.strip_prefix(SAVED_PLUGIN_HINT_OPEN)?.strip_suffix(SAVED_PLUGIN_HINT_OPEN_END)?;
     let (hint, capabilities) = rest.split_once('\n')?;
-    if !inline(label) || !(hint == "- This plugin supplies skills in the active skills catalog."
-        || hint.strip_prefix("- Skills from this plugin are prefixed with `")
+    if !inline(label) || !(hint == SAVED_PLUGIN_SKILLS_LISTED
+        || hint.strip_prefix(SAVED_PLUGIN_SKILL_PREFIX)
             .and_then(|value| value.strip_suffix(":`.")).is_some_and(inline))
     {
         return None;
     }
-    let capabilities = capabilities.strip_suffix("Use relevant plugin capabilities only when available and authorized.")?;
+    let capabilities = capabilities.strip_suffix(SAVED_PLUGIN_HINT_CLOSE)?;
     if capabilities.is_empty() {
         return Some(0..text.len());
     }
-    let servers = capabilities.strip_suffix("- This plugin declares app connectors. Check the current app catalog for availability and authorization; the declaration alone grants neither.\n")
+    let servers = capabilities.strip_suffix(SAVED_PLUGIN_CONNECTORS)
         .unwrap_or(capabilities);
     if !servers.is_empty() {
-        let names = servers.strip_prefix("- MCP servers from this plugin available in this session: `")?.strip_suffix("`.\n")?;
+        let names = servers.strip_prefix(SAVED_PLUGIN_SERVERS)?.strip_suffix("`.\n")?;
         if !names.split("`, `").all(inline) {
             return None;
         }

@@ -3,6 +3,9 @@
 use codex_protocol::models::ContentItem;
 use codex_protocol::models::ResponseItem;
 
+const RESTORED_IMAGE_UNAVAILABLE: &str =
+    "[This restored image is not available to the current text-only model. Switch to an image-capable model if the image is needed.]";
+
 pub(super) fn project_restored_user_images(items: &mut [ResponseItem]) -> bool {
     let mut omitted = false;
     for item in items {
@@ -39,7 +42,7 @@ pub fn restored_user_image_projection(item: &ResponseItem) -> Option<ResponseIte
         content: content.iter().map(|part| {
             if optional_image(part) {
                 ContentItem::InputText {
-                    text: "[This restored image is not available to the current text-only model. Switch to an image-capable model if the image is needed.]".to_string(),
+                    text: RESTORED_IMAGE_UNAVAILABLE.to_string(),
                 }
             } else {
                 part.clone()

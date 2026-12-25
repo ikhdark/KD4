@@ -3,6 +3,11 @@ use codex_protocol::protocol::PLUGINS_INSTRUCTIONS_OPEN_TAG;
 
 use super::ContextualUserFragment;
 
+const PLUGINS_GUIDANCE: &str =
+    "\n## Plugins\nPlugins contribute MCP tools or apps; use the contributed capability, not the bundle. Prefer a named plugin's relevant capability, loading or discovering it through its existing route when needed. If unavailable, explain the limitation; use a fallback only if it preserves the requested source and scope.\n";
+const PLUGINS_GUIDANCE_RETIRED: &str =
+    "\n## Plugins\nPreviously provided plugin guidance no longer applies. The current model or available capabilities no longer supply it; do not assume earlier tools remain available.\n";
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct AvailablePluginsInstructions;
 
@@ -27,7 +32,7 @@ impl ContextualUserFragment for AvailablePluginsInstructions {
 
     fn body(&self) -> std::borrow::Cow<'_, str> {
         std::borrow::Cow::Borrowed(
-            "\n## Plugins\nPlugins contribute MCP tools or apps; use the contributed capability, not the bundle. Prefer a named plugin's relevant capability, loading or discovering it through its existing route when needed. If unavailable, explain the limitation; use a fallback only if it preserves the requested source and scope.\n",
+            PLUGINS_GUIDANCE,
         )
     }
 }
@@ -50,7 +55,7 @@ impl ContextualUserFragment for PluginsInstructionsUnavailable {
 
     fn body(&self) -> std::borrow::Cow<'_, str> {
         std::borrow::Cow::Borrowed(
-            "\n## Plugins\nPreviously provided plugin guidance no longer applies. The current model or available capabilities no longer supply it; do not assume earlier tools remain available.\n",
+            PLUGINS_GUIDANCE_RETIRED,
         )
     }
 }

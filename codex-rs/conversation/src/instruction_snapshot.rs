@@ -2,6 +2,16 @@
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
+const INSTRUCTIONS_REFRESHED: &str =
+    "Result provenance: active_instruction_snapshot; freshness: global_snapshot_retained_project_files_refreshed_for_this_sampling_step.";
+const INSTRUCTIONS_INCOMPLETE_READ: &str =
+    "Result provenance: direct_file_read; freshness: incomplete_read_may_omit_instructions.";
+const INSTRUCTIONS_CACHED: &str =
+    "Result provenance: cached_observation; freshness: cached_may_be_stale.";
+/// Frozen: the former session-snapshot claim that saved sessions carry.
+const SAVED_SESSION_SNAPSHOT: &str =
+    "Result provenance: active_instruction_snapshot; freshness: complete_session_snapshot_for_current_scope; project_files_not_rechecked_each_sampling_step.";
+
 /// Freshness of the AGENTS.md observation attached to one sampling request.
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -16,13 +26,13 @@ impl AgentsMdFreshness {
     pub const fn model_visible_description(self) -> &'static str {
         match self {
             Self::Refreshed => {
-                "Result provenance: active_instruction_snapshot; freshness: global_snapshot_retained_project_files_refreshed_for_this_sampling_step."
+                INSTRUCTIONS_REFRESHED
             }
             Self::IncompleteRead => {
-                "Result provenance: direct_file_read; freshness: incomplete_read_may_omit_instructions."
+                INSTRUCTIONS_INCOMPLETE_READ
             }
             Self::CachedFallback => {
-                "Result provenance: cached_observation; freshness: cached_may_be_stale."
+                INSTRUCTIONS_CACHED
             }
         }
     }
@@ -33,7 +43,7 @@ impl AgentsMdFreshness {
         text.strip_prefix(self.model_visible_description())
             .or_else(|| {
                 (self == Self::Refreshed)
-                    .then(|| text.strip_prefix("Result provenance: active_instruction_snapshot; freshness: complete_session_snapshot_for_current_scope; project_files_not_rechecked_each_sampling_step."))
+                    .then(|| text.strip_prefix(SAVED_SESSION_SNAPSHOT))
                     .flatten()
             })
             .and_then(|text| text.strip_prefix("\n\n"))

@@ -2,6 +2,7 @@
 
 use codex_protocol::models::ResponseItem;
 
+pub(crate) const CHECKPOINT_TAG: &str = "<completed_phase_checkpoint>";
 const CHECKPOINT_START: &str = "<completed_phase_checkpoint>\n";
 const CHECKPOINT_END: &str = "\n</completed_phase_checkpoint>";
 

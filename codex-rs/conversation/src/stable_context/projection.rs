@@ -14,6 +14,7 @@ use codex_protocol::models::ContentItem;
 use codex_protocol::models::ResponseItem;
 use std::collections::HashMap;
 use std::collections::HashSet;
+use crate::context::INSTRUCTIONS_BODY_TAG;
 
 pub(super) fn project_items(
     items: &[ResponseItem],
@@ -56,7 +57,7 @@ pub(super) fn project_items(
             occurrence
                 .text(items)
                 .trim()
-                .split_once("<INSTRUCTIONS>")
+                .split_once(INSTRUCTIONS_BODY_TAG)
                 .is_some_and(|(_, body)| {
                     body.strip_suffix(REPOSITORY_CLOSE_TAG)
                         .is_some_and(|body| body.trim() == REPOSITORY_REMOVAL_NOTICE)

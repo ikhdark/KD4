@@ -10,6 +10,7 @@ use super::replay::load_tool_history_snapshot;
 use crate::tool_history::persistence::repair::repair_failure;
 use crate::tool_history::persistence::repair::repair_tool_history_snapshot;
 use super::super::ToolHistoryState;
+use super::ARTIFACT_SYNC_FAILED;
 
 #[derive(Debug)]
 pub enum ToolHistoryLoadOutcome {
@@ -163,7 +164,7 @@ async fn load_tool_history_state(
             && let Err(error) =
                 codex_tool_artifacts::sync_tool_output_artifacts(codex_home, thread_id).await
         {
-            return repair_failure(outcome, format!("failed to sync checkpoint artifacts: {error}"));
+            return repair_failure(outcome, format!("{ARTIFACT_SYNC_FAILED}: {error}"));
         }
 
         let repaired = tokio::task::spawn_blocking({

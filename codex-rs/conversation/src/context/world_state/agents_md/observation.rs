@@ -8,6 +8,9 @@ use super::AgentsMdSnapshot;
 use super::AgentsMdState;
 use super::instruction_body;
 
+const NOT_A_REMOVAL: &str =
+    "This is not an instruction removal. Previously accepted instructions retain";
+
 pub(super) const GLOBAL_SUPERSESSION_NOTICE: &str = "The current host/global snapshot supersedes any global instructions in the retained aggregate, including when the current snapshot supplies no global instructions. Retained project restrictions keep their original scope.";
 
 pub(super) fn observation_text(snapshot: &AgentsMdSnapshot) -> String {
@@ -23,7 +26,7 @@ pub(super) fn observation_text(snapshot: &AgentsMdSnapshot) -> String {
     }
     if snapshot.text.is_none() && snapshot.freshness != AgentsMdFreshness::Refreshed {
         return format!(
-            "{open}\nAGENTS.md observation unavailable: {} This is not an instruction removal. Previously accepted instructions retain their original scope; applicability to a new scope is unverified. {NO_RETRY}\n{close}",
+            "{open}\nAGENTS.md observation unavailable: {} {NOT_A_REMOVAL} their original scope; applicability to a new scope is unverified. {NO_RETRY}\n{close}",
             snapshot.freshness.model_visible_description(),
         );
     }
@@ -36,7 +39,7 @@ pub(super) fn observation_text(snapshot: &AgentsMdSnapshot) -> String {
         String::new()
     };
     format!(
-        "{open}\nAGENTS.md observation: {} Body/scope sha256: {}. This is not an instruction removal. Previously accepted instructions retain their stated scope.{global_supersession} {NO_RETRY}\n{close}",
+        "{open}\nAGENTS.md observation: {} Body/scope sha256: {}. {NOT_A_REMOVAL} their stated scope.{global_supersession} {NO_RETRY}\n{close}",
         snapshot.freshness.model_visible_description(),
         hex::encode(Sha256::digest(identity)),
     )

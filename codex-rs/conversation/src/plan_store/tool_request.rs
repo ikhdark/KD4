@@ -18,6 +18,13 @@ use super::scope::PlanScopeInputs;
 use crate::plan_store::PlanState;
 use crate::plan_store::same_steps;
 
+const INVENTORY_SEPARATE_FROM_RESOLVE: &str =
+    "inventory reconciliation is separate from checklist resolve; no changes were made";
+const RESOLVE_ONLY_FIELDS: &str =
+    "resolve-only cannot edit the explanation or use expected_step_revisions; no changes were made";
+const ONE_PLAN_FORM: &str =
+    "provide exactly one of plan, set, a nonempty pin or inventory, or use resolve with the current expected_revision; no changes were made";
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PlanStatusUpdate {
@@ -96,16 +103,16 @@ impl PlanToolArgs {
     pub fn validate_operation(&self) -> Result<(), String> {
         match self.primary_action_count() {
             1 if self.inventory.is_some() && !self.resolve.is_empty() => {
-                Err("inventory reconciliation is separate from checklist resolve; no changes were made".into())
+                Err(INVENTORY_SEPARATE_FROM_RESOLVE.into())
             }
             1 => Ok(()),
             0 if !self.resolve.is_empty() => {
                 if self.explanation.is_some() || self.expected_step_revisions.is_some() {
-                    return Err("resolve-only cannot edit the explanation or use expected_step_revisions; no changes were made".into());
+                    return Err(RESOLVE_ONLY_FIELDS.into());
                 }
                 Ok(())
             }
-            _ => Err("provide exactly one of plan, set, a nonempty pin or inventory, or use resolve with the current expected_revision; no changes were made".into()),
+            _ => Err(ONE_PLAN_FORM.into()),
         }
     }
 

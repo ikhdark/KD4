@@ -15,6 +15,7 @@ use super::RetainedSectionContext;
 use super::WorldStateSection;
 use crate::instruction_snapshot::AgentsMdFreshness;
 use crate::context::ContextualUserFragment;
+use crate::context::INSTRUCTIONS_BODY_OPEN;
 use crate::context::UserInstructions;
 use codex_protocol::models::ResponseItem;
 use serde::Deserialize;
@@ -27,6 +28,12 @@ use retained_history::is_substantive_delivery;
 use retained_history::retained_deliveries;
 use retained_history::retained_parts;
 use retained_history::retains_full_instructions;
+
+const UNRESOLVED_CONTRIBUTIONS: &str =
+    "Incomplete repository observation: retained contributions have unresolved source membership and retain only their original scopes, not the current cwd.";
+const CURRENT_CONTRIBUTIONS_SUPERSEDE: &str =
+    "Known current contributions below supersede matching earlier sources, not other retained constraints.";
+const SCOPES_IN_BODY: &str = "source scopes stated in the body";
 
 const REPLACEMENT_NOTICE: &str =
     "These AGENTS.md instructions replace all previously provided AGENTS.md instructions.";
@@ -190,18 +197,18 @@ impl AgentsMdState {
         }
         use std::fmt::Write as _;
         let mut text = format!(
-            "Incomplete repository observation: retained contributions have unresolved source membership and retain only their original scopes, not the current cwd. {GLOBAL_SUPERSESSION_NOTICE} Known current contributions below supersede matching earlier sources, not other retained constraints."
+            "{UNRESOLVED_CONTRIBUTIONS} {GLOBAL_SUPERSESSION_NOTICE} {CURRENT_CONTRIBUTIONS_SUPERSEDE}"
         );
         for retained in &self.retained_contributions {
             let _ = write!(
                 text, "\n\nRetained instructions (scope: {}):\n{}",
-                retained.directory.as_deref().unwrap_or("source scopes stated in the body"),
+                retained.directory.as_deref().unwrap_or(SCOPES_IN_BODY),
                 retained.text,
             );
         }
         let _ = write!(
             text, "\n\nKnown current contributions (scope: {}):\n{}",
-            current.directory.as_deref().unwrap_or("source scopes stated in the body"),
+            current.directory.as_deref().unwrap_or(SCOPES_IN_BODY),
             current.text,
         );
         Some(Cow::Owned(UserInstructions { directory: None, text }))
@@ -260,7 +267,7 @@ impl WorldStateSection for AgentsMdState {
             .rfind(|(index, _)| crate::stable_context::is_trusted_stable_context_item(&items[*index]))
             .is_some_and(|(_, text)| {
                 parse_update(text).is_some()
-                    || text.split_once("<INSTRUCTIONS>\n").is_some_and(|(_, body)| {
+                    || text.split_once(INSTRUCTIONS_BODY_OPEN).is_some_and(|(_, body)| {
                         body.trim_end()
                             .strip_suffix(UserInstructions::CLOSE_MARKER)
                             .is_some_and(|body| body.trim() != Self::REMOVAL_NOTICE)

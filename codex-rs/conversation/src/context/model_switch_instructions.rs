@@ -1,5 +1,8 @@
 use super::ContextualUserFragment;
 
+const MODEL_SWITCHED: &str =
+    "\nThe user was previously using a different model. Use the active instructions and tool declarations in this request. Preserve the task state and applicable user constraints.\n";
+
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct ModelSwitchInstructions;
 
@@ -24,7 +27,7 @@ impl ContextualUserFragment for ModelSwitchInstructions {
 
     fn body(&self) -> std::borrow::Cow<'_, str> {
         std::borrow::Cow::Borrowed(
-            "\nThe user was previously using a different model. Use the active instructions and tool declarations in this request. Preserve the task state and applicable user constraints.\n",
+            MODEL_SWITCHED,
         )
     }
 }

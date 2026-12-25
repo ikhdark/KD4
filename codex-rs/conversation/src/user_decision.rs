@@ -12,9 +12,11 @@ use serde::Deserialize;
 use serde::Serialize;
 use std::collections::BTreeMap;
 
+const USER_DECISION_ITEM_ID_BASE: &str = "msg_user_decision";
+pub(crate) const USER_DECISION_ITEM_ID_PREFIX: &str = "msg_user_decision_";
+
 const OPEN: &str = "<codex_accepted_user_decision>";
 const CLOSE: &str = "</codex_accepted_user_decision>";
-const ID_PREFIX: &str = "msg_user_decision_";
 // Keep the v1 replay bound stable if live question limits change.
 const V1_MAX_QUESTIONS: usize = 3;
 
@@ -67,7 +69,7 @@ impl AcceptedUserDecision {
         };
         let body = serde_json::to_string(&decision).map_err(|error| error.to_string())?;
         let mut item = ResponseItem::Message {
-            id: Some(ResponseItemId::new("msg_user_decision")),
+            id: Some(ResponseItemId::new(USER_DECISION_ITEM_ID_BASE)),
             role: "developer".into(),
             content: vec![ContentItem::InputText { text: format!("{OPEN}{body}{CLOSE}") }],
             phase: None,
@@ -82,7 +84,7 @@ impl AcceptedUserDecision {
         let ResponseItem::Message { id: Some(id), role, content, .. } = item else {
             return None;
         };
-        if role != "developer" || !id.as_str().starts_with(ID_PREFIX) {
+        if role != "developer" || !id.as_str().starts_with(USER_DECISION_ITEM_ID_PREFIX) {
             return None;
         }
         let [ContentItem::InputText { text }] = content.as_slice() else {
@@ -104,6 +106,6 @@ impl AcceptedUserDecision {
 
     pub fn is_native_snapshot(item: &ResponseItem) -> bool {
         matches!(item, ResponseItem::Message { id: Some(id), role, .. }
-            if role == "developer" && id.as_str().starts_with(ID_PREFIX))
+            if role == "developer" && id.as_str().starts_with(USER_DECISION_ITEM_ID_PREFIX))
     }
 }

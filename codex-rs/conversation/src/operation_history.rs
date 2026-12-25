@@ -13,6 +13,9 @@ pub use delivery::annotate_failure;
 pub use delivery::retry_advice_for_delivery;
 use delivery::bounded_owner_failure;
 
+const RETRY_NOT_STARTED: &str =
+    "Retry was not started: recover the originating invocation's uncertain effects or live operation first.";
+
 /// Older and future journal labels round-trip without counting as a known outcome.
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(untagged, from = "String")]
@@ -314,7 +317,7 @@ impl OperationAttempt {
             return None;
         }
         let mut failure = ToolFailure::no_effects(ToolFailureCode::UncertainEffects,
-            "Retry was not started: recover the originating invocation's uncertain effects or live operation first.");
+            RETRY_NOT_STARTED);
         failure.safe_next_actions.clone_from(&owner.safe_next_actions);
         failure.live_operations.clone_from(&owner.live_operations);
         failure.details = Some(serde_json::json!({

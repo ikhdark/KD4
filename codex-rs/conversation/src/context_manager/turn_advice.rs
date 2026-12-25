@@ -6,9 +6,22 @@ use codex_protocol::models::ContentItem;
 use codex_protocol::models::ResponseItem;
 use std::collections::HashSet;
 
+pub const TURN_ADVICE_ITEM_ID_BASE: &str = "msg_turn_advice";
+pub(crate) const TURN_ADVICE_ITEM_ID_PREFIX: &str = "msg_turn_advice_";
+const EARLIER_ADVICE_EXPIRED: &str = concat!(
+    "Turn-scoped advice from earlier turns has expired. ",
+    "Do not follow it in any later turn.",
+);
+const ADVICE_FROM_OTHER_TURN: &str = concat!(
+    "The immediately preceding turn-scoped advice is from a different turn. ",
+    "It is historical only; do not follow it.",
+);
+const PERSISTENT_CONTEXT_UNCHANGED: &str =
+    "Persistent developer instructions and tool availability are unchanged.";
+
 pub(crate) fn is_turn_local_advice(item: &ResponseItem) -> bool {
     matches!(item, ResponseItem::Message { id: Some(id), role, .. }
-        if role == "developer" && id.as_str().starts_with("msg_turn_advice_"))
+        if role == "developer" && id.as_str().starts_with(TURN_ADVICE_ITEM_ID_PREFIX))
 }
 
 fn turn_advice_expired(
@@ -55,20 +68,14 @@ pub(super) fn append_turn_advice_expiry_notices(items: &mut Vec<ResponseItem>) {
                 let previous_count = advice_owners.len();
                 advice_owners.retain(|owner| *owner == turn);
                 if advice_owners.len() != previous_count {
-                    notices.push((index, concat!(
-                        "Turn-scoped advice from earlier turns has expired. ",
-                        "Do not follow it in any later turn.",
-                    )));
+                    notices.push((index, EARLIER_ADVICE_EXPIRED));
                 }
             }
         } else if is_turn_local_advice(item)
             && let Some(owner) = item.turn_id()
         {
             if current_turn.is_some_and(|turn| owner != turn) {
-                notices.push((index + 1, concat!(
-                    "The immediately preceding turn-scoped advice is from a different turn. ",
-                    "It is historical only; do not follow it.",
-                )));
+                notices.push((index + 1, ADVICE_FROM_OTHER_TURN));
             } else {
                 advice_owners.insert(owner);
             }
@@ -86,7 +93,7 @@ pub(super) fn append_turn_advice_expiry_notices(items: &mut Vec<ResponseItem>) {
             id: None,
             role: "developer".into(),
             content: vec![ContentItem::InputText {
-                text: format!("{text} Persistent developer instructions and tool availability are unchanged."),
+                text: format!("{text} {PERSISTENT_CONTEXT_UNCHANGED}"),
             }],
             phase: None,
             internal_chat_message_metadata_passthrough: None,

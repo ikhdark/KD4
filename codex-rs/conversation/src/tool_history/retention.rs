@@ -9,6 +9,14 @@ use super::ArtifactOrigin;
 use super::ToolHistoryState;
 use super::output_call_id;
 
+pub const CONTEXT_ORIGIN_PREFIX: &str = "context:";
+pub const ARTIFACT_DIRECTORY_SOURCE: &str = "artifact_directory";
+pub const ADDITIONAL_CONTEXT_DIRECTORY_SOURCE: &str = "additional_context_directory";
+pub const INTERRUPTED_INPUT_SOURCE: &str = "interrupted_input";
+const INTERRUPTED_INPUT_ORIGIN: &str = "context:interrupted_input";
+pub const ADDITIONAL_CONTEXT_RECOVERY_SOURCE: &str = "__codex_additional_context_recovery__";
+pub const INCOMPLETE_INLINE_CONTEXT: &str = "INCOMPLETE INLINE CONTEXT:";
+
 #[derive(Clone, Copy)]
 pub(super) enum DirectoryKind {
     Pins,
@@ -18,14 +26,14 @@ pub(super) enum DirectoryKind {
 impl DirectoryKind {
     pub(super) fn for_source(source: &str) -> Option<Self> {
         match source {
-            "artifact_directory" | "additional_context_directory" => Some(Self::Pins),
-            "interrupted_input" => Some(Self::InterruptedInput),
+            ARTIFACT_DIRECTORY_SOURCE | ADDITIONAL_CONTEXT_DIRECTORY_SOURCE => Some(Self::Pins),
+            INTERRUPTED_INPUT_SOURCE => Some(Self::InterruptedInput),
             _ => None,
         }
     }
 
     pub(super) fn for_origin(origin: &str) -> Option<Self> {
-        Self::for_source(origin.strip_prefix("context:")?)
+        Self::for_source(origin.strip_prefix(CONTEXT_ORIGIN_PREFIX)?)
     }
 }
 
@@ -33,10 +41,10 @@ impl DirectoryKind {
 // interrupted user's prompt. A collision can suffix the reserved key.
 pub(super) fn interrupted_input_members(context: &serde_json::Value) -> BTreeSet<String> {
     context.as_object().into_iter().flatten().filter_map(|(key, entry)| {
-        if !key.starts_with("__codex_additional_context_recovery__") {
+        if !key.starts_with(ADDITIONAL_CONTEXT_RECOVERY_SOURCE) {
             return None;
         }
-        let notice = entry["value"].as_str()?.strip_prefix("INCOMPLETE INLINE CONTEXT:")?;
+        let notice = entry["value"].as_str()?.strip_prefix(INCOMPLETE_INLINE_CONTEXT)?;
         let reference = serde_json::from_str::<serde_json::Value>(&notice[notice.find('{')?..]).ok()?;
         reference["artifact_id"].as_str().map(str::to_owned)
     }).collect()
@@ -52,7 +60,7 @@ impl ToolHistoryState {
     ) {
         for id in self.internal_artifact_references(notices) {
             if let Some(ArtifactOrigin(source, _, _, _)) = self.internal_artifact_origins.get(&id)
-                && source == "context:interrupted_input"
+                && source == INTERRUPTED_INPUT_ORIGIN
             {
                 self.interrupted_steer_artifacts.insert(id);
             }
@@ -78,7 +86,7 @@ impl ToolHistoryState {
     pub fn for_artifact_directory(&self, items: &[ResponseItem]) -> Self {
         let mut retained = self.clone();
         retained.interrupted_steer_artifacts.retain(|id| {
-            self.internal_artifact_origins.get(id).is_some_and(|origin| origin.0 == "context:interrupted_input")
+            self.internal_artifact_origins.get(id).is_some_and(|origin| origin.0 == INTERRUPTED_INPUT_ORIGIN)
         });
         retained.retain_for_history(items);
         retained
@@ -108,7 +116,7 @@ impl ToolHistoryState {
                 .into_iter()
                 .flatten()
             {
-                if self.internal_artifact_origins.get(&id).is_some_and(|origin| origin.0 == "context:interrupted_input")
+                if self.internal_artifact_origins.get(&id).is_some_and(|origin| origin.0 == INTERRUPTED_INPUT_ORIGIN)
                     && !self.internal_artifact_origins.get(member).is_some_and(|origin| {
                         matches!(origin.0.as_str(), "context:additional_context" | "context:additional_context_directory")
                     })
@@ -216,7 +224,7 @@ impl ToolHistoryState {
             .retain(|id, ArtifactOrigin(call_id, _, _, _)| {
                 artifacts.contains(id)
                     || nested_references.contains(id)
-                    || (!call_id.starts_with("context:") && live.contains(call_id))
+                    || (!call_id.starts_with(CONTEXT_ORIGIN_PREFIX) && live.contains(call_id))
             });
         artifact_directory_members
             .retain(|id, _| internal_artifact_origins.contains_key(id));

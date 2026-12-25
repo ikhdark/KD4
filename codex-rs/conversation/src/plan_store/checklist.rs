@@ -13,6 +13,14 @@ use std::collections::HashSet;
 use crate::plan_store::repair_rows::quoted_step;
 use crate::plan_store::repair_rows::PlanRepairRows;
 
+const ONE_STEP_IN_PROGRESS: &str =
+    "Keep exactly one and mark every other in_progress step completed if finished or pending if unfinished. Check the submitted plan for omitted rows:";
+const STEP_ADDRESSING: &str =
+    "Use step_id for stable addressing. When changing the status of a versioned step, also supply its current expected_step_revisions entry or expected_revision; an unchanged status may be idempotent. No changes were made.";
+const STEP_ID_HELP: &str = "use a full ID or a unique prefix of at least 8 characters.";
+const ONE_STEP_IN_PROGRESS_UPDATE: &str =
+    "In the corrected call, mark each other step completed only if finished or pending to pause it. Consult the latest full_v1 plan receipt and the submitted set for omitted rows.";
+
 const IN_PROGRESS_CONFLICT: &str =
     "update_plan permits at most one in_progress step at a time; no changes were made.";
 
@@ -29,7 +37,7 @@ impl PlanToolArgs {
             repair.push_lazy(|| serde_json::json!({"index": index, "step_preview": quoted_step(&item.step)}));
         }
         Err(format!(
-            "{IN_PROGRESS_CONFLICT} Keep exactly one and mark every other in_progress step completed if finished or pending if unfinished. Check the submitted plan for omitted rows: {}",
+            "{IN_PROGRESS_CONFLICT} {ONE_STEP_IN_PROGRESS} {}",
             serde_json::json!(repair)
         ))
     }
@@ -56,7 +64,7 @@ impl PlanStore {
         // proves an index refers to the plan the caller read.
         if !revision_checked && updates.iter().any(|update| update.index.is_some()) {
             return Err(format!(
-                "index-based status updates require expected_revision once the plan changed since this sampling step began, other than by this step's own status updates; current revision is {revision}. Use step_id for stable addressing. When changing the status of a versioned step, also supply its current expected_step_revisions entry or expected_revision; an unchanged status may be idempotent. No changes were made."
+                "index-based status updates require expected_revision once the plan changed since this sampling step began, other than by this step's own status updates; current revision is {revision}. {STEP_ADDRESSING}"
             ));
         }
         let mut seen = HashSet::new();
@@ -103,7 +111,7 @@ impl PlanStore {
                             }
                         }
                         return Err(format!(
-                            "unknown, too short, or ambiguous plan step ID {}; use a full ID or a unique prefix of at least 8 characters. No changes were made. Current repair rows at revision {revision} (consult the latest full_v1 plan receipt for omitted rows): {}",
+                            "unknown, too short, or ambiguous plan step ID {}; {STEP_ID_HELP} No changes were made. Current repair rows at revision {revision} (consult the latest full_v1 plan receipt for omitted rows): {}",
                             quoted_step(id), serde_json::json!(repair)
                         ));
                     }
@@ -194,7 +202,7 @@ fn in_progress_conflict(
         push(index, item, StepStatus::Pending);
     }
     format!(
-        "{IN_PROGRESS_CONFLICT} In the corrected call, mark each other step completed only if finished or pending to pause it. Consult the latest full_v1 plan receipt and the submitted set for omitted rows. Repair rows at revision {revision}: {}",
+        "{IN_PROGRESS_CONFLICT} {ONE_STEP_IN_PROGRESS_UPDATE} Repair rows at revision {revision}: {}",
         serde_json::json!(repair)
     )
 }

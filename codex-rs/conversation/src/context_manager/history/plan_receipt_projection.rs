@@ -5,6 +5,8 @@ use std::collections::BTreeSet;
 use codex_protocol::models::FunctionCallOutputBody;
 use codex_protocol::models::ResponseItem;
 
+const PLAN_IN_TOOL_OUTPUT: &str = "authoritative current plan is in the tool output";
+
 pub(super) fn project_update_plan_history(items: &mut Vec<ResponseItem>) {
     let counterparts = crate::tool_occurrence::pairs(items);
     let update_calls = items
@@ -75,7 +77,7 @@ pub(super) fn project_update_plan_history(items: &mut Vec<ResponseItem>) {
         return;
     };
     *arguments = serde_json::json!({
-        "projected": "authoritative current plan is in the tool output"
+        "projected": PLAN_IN_TOOL_OUTPUT
     })
     .to_string();
     let mut projected_output = items[latest_output_index].clone();

@@ -17,6 +17,22 @@ use crate::plan_store::PlanStore;
 use crate::plan_store::SupersededStep;
 use crate::plan_store::digest_plan_wire;
 use crate::plan_store::scope::PlanScopeInputs;
+use crate::user_decision::USER_DECISION_ITEM_ID_PREFIX;
+
+const RETIREMENT_EFFECT: &str =
+    "These original obligations will be retired without being performed or verified. All other obligations remain unchanged:\n";
+const RETIREMENT_TOO_LARGE: &str =
+    "scope reduction is too large to display in full; narrow the proposed reduction; all other work stays open";
+const RETIREMENT_QUESTION: &str =
+    "Should these original obligations be removed from the authorized scope?";
+const KEEP_SCOPE_OPTION: &str =
+    "Continue under the existing scope; none of the listed obligations are retired.";
+const RETIRE_OPTION: &str =
+    "Retire exactly the listed obligations without counting them as completed.";
+const RETIREMENT_NOT_FREE_FORM: &str =
+    "free-form instructions cannot reduce scope; use explicit request_user_input scope_reduction approval; no changes were made";
+const RETIREMENT_NEEDS_USER_CHOICE: &str =
+    "scope retirement requires the latest explicit user choice approving the exact current revision and target IDs through request_user_input scope_reduction; no changes were made";
 
 pub const SCOPE_REDUCTION_QUESTION_PREFIX: &str = "kd4_scope_reduction_";
 
@@ -34,7 +50,7 @@ impl PlanLineage {
         let value = self.accepted_supersessions.get(id)?;
         // Legacy free-text input references never proved a structured decision.
         let receipt = ScopeReductionReceipt::deserialize(value).ok()?;
-        (receipt.source.input_id.starts_with("msg_user_decision_")
+        (receipt.source.input_id.starts_with(USER_DECISION_ITEM_ID_PREFIX)
             && receipt.question_id.strip_prefix(SCOPE_REDUCTION_QUESTION_PREFIX)
                 .is_some_and(codex_utils_string::is_sha256_hex))
             .then_some(value)
@@ -122,31 +138,31 @@ impl PlanStore {
             }
         }
         let mut effect = String::from(
-            "These original obligations will be retired without being performed or verified. All other obligations remain unchanged:\n"
+            RETIREMENT_EFFECT
         );
         for (id, text) in &targets {
             // Never send only a preview or secure approval for concealed scope.
             // Quote original user/model text so it cannot imitate the two options.
             let text = serde_json::to_string(text).map_err(|error| error.to_string())?;
             if effect.len().saturating_add(id.len()).saturating_add(text.len()).saturating_add(6) > 12_000 {
-                return Err("scope reduction is too large to display in full; narrow the proposed reduction; all other work stays open".into());
+                return Err(RETIREMENT_TOO_LARGE.into());
             }
             effect.push_str(&format!("\n[{id}] {text}"));
         }
         Ok(RequestUserInputQuestion {
             id: scope_reduction_question_id(expected_revision, &selectors, &targets),
             header: "Change scope".into(),
-            question: format!("Should these original obligations be removed from the authorized scope?\n\n{effect}"),
+            question: format!("{RETIREMENT_QUESTION}\n\n{effect}"),
             is_other: false,
             is_secret: false,
             options: Some(vec![
                 RequestUserInputQuestionOption {
                     label: KEEP_SCOPE_LABEL.into(),
-                    description: "Continue under the existing scope; none of the listed obligations are retired.".into(),
+                    description: KEEP_SCOPE_OPTION.into(),
                 },
                 RequestUserInputQuestionOption {
                     label: APPROVE_REDUCTION_LABEL.into(),
-                    description: "Retire exactly the listed obligations without counting them as completed.".into(),
+                    description: RETIRE_OPTION.into(),
                 },
             ]),
         })
@@ -164,10 +180,10 @@ impl PlanStore {
             return Ok(None);
         }
         if !instructions.is_empty() {
-            return Err("free-form instructions cannot reduce scope; use explicit request_user_input scope_reduction approval; no changes were made".into());
+            return Err(RETIREMENT_NOT_FREE_FORM.into());
         }
         let refusal = || String::from(
-            "scope retirement requires the latest explicit user choice approving the exact current revision and target IDs through request_user_input scope_reduction; no changes were made"
+            RETIREMENT_NEEDS_USER_CHOICE
         );
         let selectors: BTreeSet<_> = superseded.iter().map(|entry| entry.step_id.clone()).collect();
         let targets = lineage.reduction_targets(&selectors)?;

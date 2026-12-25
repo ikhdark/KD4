@@ -45,6 +45,7 @@ use std::collections::HashMap;
 use std::collections::HashSet;
 use std::sync::Arc;
 pub use envelope_shared::envelope_shared_context_indices;
+pub use item_identity::UNSETTLED_TOOLS_ITEM_ID_BASE;
 pub use item_identity::is_trusted_stable_context_item;
 pub use item_identity::is_unsettled_tool_recovery_notice;
 pub use item_identity::mark_trusted_stable_context_item;
@@ -59,6 +60,8 @@ pub use turn_contribution::turn_contribution_text;
 pub(crate) use replayed::is_empty_replayed_context;
 pub(crate) use replayed::is_retired_user_context;
 use slots::StableContextSlot;
+
+const OCCURRENCES_ARE_MESSAGES: &str = "stable context occurrences only reference messages";
 
 pub(crate) const PERMISSIONS_REMOVED: &str = "<permissions instructions state=\"removed\" />";
 pub(crate) const ENVIRONMENT_REMOVED: &str = "<environment_context state=\"removed\" />";
@@ -133,7 +136,7 @@ impl Occurrence {
 
     fn role<'a>(&self, items: &'a [ResponseItem]) -> &'a str {
         let ResponseItem::Message { role, .. } = &items[self.item_index] else {
-            unreachable!("stable context occurrences only reference messages");
+            unreachable!("{OCCURRENCES_ARE_MESSAGES}");
         };
         role
     }
@@ -150,7 +153,7 @@ impl Occurrence {
 
     fn text<'a>(&self, items: &'a [ResponseItem]) -> &'a str {
         let ResponseItem::Message { content, .. } = &items[self.item_index] else {
-            unreachable!("stable context occurrences only reference messages");
+            unreachable!("{OCCURRENCES_ARE_MESSAGES}");
         };
         let content_index = self.payload_content_index.unwrap_or(self.content_index);
         let ContentItem::InputText { text } = &content[content_index] else {

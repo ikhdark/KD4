@@ -15,6 +15,10 @@ use super::phase_checkpoint_ids;
 use super::read_evidence::FORGOTTEN_COVERAGE;
 use super::read_evidence::recovered_byte_range;
 
+const HISTORY_COVERAGE_MEANING: &str =
+    "canonical history and historical acquisition only; current model visibility and necessity remain unknown";
+pub const CHILD_REPORT_ORIGIN_PREFIX: &str = "context:child_report:";
+
 #[derive(serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 enum ReportRetrieval {
@@ -104,7 +108,7 @@ impl ToolHistoryState {
                 self.failure_resolution(candidate, &FailureResolutionIndex::default()).is_some().into();
         }
         evidence["same_evidence_already_model_visible"] = serde_json::Value::Null;
-        evidence["availability_scope"] = "canonical history and historical acquisition only; current model visibility and necessity remain unknown".into();
+        evidence["availability_scope"] = HISTORY_COVERAGE_MEANING.into();
         evidence
     }
 
@@ -112,7 +116,7 @@ impl ToolHistoryState {
     /// not. Reuse immutable origins and the persisted recovery-range ledger.
     pub fn child_report_retrieval(&self) -> Vec<serde_json::Value> {
         self.internal_artifact_origins.iter().filter_map(|(id, origin)| {
-            let report = origin.0.strip_prefix("context:child_report:")?;
+            let report = origin.0.strip_prefix(CHILD_REPORT_ORIGIN_PREFIX)?;
             let mut parts = report.rsplitn(3, ':');
             let handoff = parts.next()?;
             let thread = parts.next()?;

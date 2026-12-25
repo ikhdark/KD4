@@ -22,6 +22,22 @@ use checked_delivery::certify_checked_delivery;
 use input_pins::retain_cited_inputs;
 use step_revisions::advance_step_revisions;
 
+const RESOLVE_NEEDS_REVISION: &str = "resolve-only requires the exact current expected_revision";
+const REQUIREMENT_NEEDS_REVISION: &str =
+    "resolving original requirements requires expected_revision when no unchanged sampling fence is available";
+const INVENTORY_NEEDS_REVISION: &str =
+    "inventory updates require expected_revision when the plan changed since sampling or no sampling fence is available";
+const REPLACEMENT_NEEDS_REVISION: &str =
+    "plan replacements require expected_revision when the plan changed since sampling or no sampling fence is available";
+const RETIRED_BY_USER: &str =
+    "User approved retirement of this exact obligation via request_user_input";
+const REQUIREMENT_ID_HELP: &str =
+    "use the current plan's unresolved requirement IDs, not checklist indices; no changes were made";
+const LEAVE_UNRESOLVED_HELP: &str =
+    "leave it unresolved until their work is complete; no changes were made";
+const RESTORE_COVERAGE_HELP: &str =
+    "restore its coverage before resolving it; no changes were made";
+
 pub const DELEGATION_ROWS_NOT_RESOLVED: &str = "delegation rows are not settled by resolve. A follow-up settles through its own receipt; settle a spawned worker's row through inventory.dispositions.";
 
 impl PlanStore {
@@ -169,13 +185,13 @@ impl PlanStore {
                 inventory.as_ref(), &resolve, &superseded,
             );
             let reason = if resolve_only && missing_resolve_revision {
-                "resolve-only requires the exact current expected_revision"
+                RESOLVE_NEEDS_REVISION
             } else if missing_resolve_revision {
-                "resolving original requirements requires expected_revision when no unchanged sampling fence is available"
+                REQUIREMENT_NEEDS_REVISION
             } else if missing_revision && inventory.is_some() {
-                "inventory updates require expected_revision when the plan changed since sampling or no sampling fence is available"
+                INVENTORY_NEEDS_REVISION
             } else if missing_revision {
-                "plan replacements require expected_revision when the plan changed since sampling or no sampling fence is available"
+                REPLACEMENT_NEEDS_REVISION
             } else {
                 "stale plan revision"
             };
@@ -265,7 +281,7 @@ impl PlanStore {
                     let receipt = serde_json::to_value(receipt).map_err(|error| error.to_string())?;
                     for id in targets.into_keys() {
                         if let Some(requirement) = lineage.requirements.get_mut(&id) {
-                            requirement.superseded_reason = Some("User approved retirement of this exact obligation via request_user_input".into());
+                            requirement.superseded_reason = Some(RETIRED_BY_USER.into());
                         }
                         lineage.resolved_requirements.remove(&id);
                         lineage.accepted_supersessions.insert(id, receipt.clone());
@@ -321,7 +337,7 @@ impl PlanStore {
                 let pinned = !id.starts_with(APPROVED_PLAN_ID_PREFIX)
                     && lineage.requirements.get(&id).is_some_and(|r| r.source.is_some());
                 if !lineage.requirements.contains_key(&id) {
-                    return Err(format!("unknown requirement {id:?}; use the current plan's unresolved requirement IDs, not checklist indices; no changes were made"));
+                    return Err(format!("unknown requirement {id:?}; {REQUIREMENT_ID_HELP}"));
                 }
                 match descendants_completed.get(id.as_str()) {
                     Some(false) => {
@@ -332,10 +348,10 @@ impl PlanStore {
                                 .is_some_and(|ids| ids.iter().any(|candidate| candidate == &id)))
                             .take(8)
                             .collect::<Vec<_>>();
-                        return Err(format!("requirement {id:?} still has unfinished descendant steps (first eight) {open:?} after the proposed update; leave it unresolved until their work is complete; no changes were made"));
+                        return Err(format!("requirement {id:?} still has unfinished descendant steps (first eight) {open:?} after the proposed update; {LEAVE_UNRESOLVED_HELP}"));
                     }
                     None if !pinned => {
-                        return Err(format!("requirement {id:?} is not pinned and has no mapped checklist steps; restore its coverage before resolving it; no changes were made"));
+                        return Err(format!("requirement {id:?} is not pinned and has no mapped checklist steps; {RESTORE_COVERAGE_HELP}"));
                     }
                     _ => {}
                 }

@@ -15,6 +15,8 @@ use commands::PlainCommandDependencies;
 use commands::dependencies_for_command;
 use commands::plain_command_source_dependencies;
 
+pub const UNSETTLED_TOOLS_LOCATOR_PREFIX: &str = "context:unsettled-tools/";
+
 /// No tool has this name any more. Stored history still holds its results, and
 /// their unknown scope must keep ending with the next edit.
 const RETIRED_CARGO_TEST_TOOL: &str = "cargo_test";
@@ -217,7 +219,7 @@ fn write_stdin_is_poll(arguments: &serde_json::Value) -> bool {
 // Only known host-owned sources bypass workspace observation. Unknown locators
 // remain conservative even when they start with "context:".
 fn is_non_workspace_locator(path: &str) -> bool {
-    path.starts_with("context:unsettled-tools/")
+    path.starts_with(UNSETTLED_TOOLS_LOCATOR_PREFIX)
         || path == crate::RESUME_STATE_LOCATOR
         || path == crate::context::desktop_instructions::LOCATOR
         || path == crate::context::IMAGE_WORKFLOW_LOCATOR

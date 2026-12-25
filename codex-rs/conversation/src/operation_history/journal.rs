@@ -12,6 +12,8 @@ use std::hash::Hash;
 use std::sync::Arc;
 use std::sync::OnceLock;
 
+const INDEX_INITIALIZED: &str = "operation index was initialized";
+
 /// Share untouched operations across copy-on-write tool-history snapshots.
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(transparent)]
@@ -173,7 +175,7 @@ impl OperationAttempts {
         }
         let archive = Arc::make_mut(&mut self.0);
         let Some(index) = archive.index.get_mut() else {
-            unreachable!("operation index was initialized");
+            unreachable!("{INDEX_INITIALIZED}");
         };
         index.insert_identity(attempt);
         if let Some(resolved) = index.record_input(attempt, archive.attempts.len) {
@@ -220,7 +222,7 @@ impl OperationAttempts {
         }
         let archive = Arc::make_mut(&mut self.0);
         let Some(index) = archive.index.get_mut() else {
-            unreachable!("operation index was initialized");
+            unreachable!("{INDEX_INITIALIZED}");
         };
         for position in matching {
             let origin = archive.attempts.get(position);

@@ -14,6 +14,9 @@ use sha2::Sha256;
 
 use super::super::history::ContextManager;
 
+const CHECKPOINT_REJECTED: &str = "image measurement checkpoint rejected";
+pub(crate) const IMAGE_CHECKPOINT_CANNOT_FAIL: &str = "the image checkpoint cannot fail";
+
 /// Approximate model-visible byte cost for one image input.
 ///
 /// The estimator later converts bytes to tokens using a 4-bytes/token heuristic
@@ -130,12 +133,12 @@ fn estimate_original_image_bytes(
         let rejected = std::cell::RefCell::new(None);
         let checkpoint_io = || match checkpoint() {
             Ok(()) if rejected.borrow().is_none() => Ok(()),
-            Ok(()) => Err(std::io::Error::other("image measurement checkpoint rejected")),
+            Ok(()) => Err(std::io::Error::other(CHECKPOINT_REJECTED)),
             Err(error) => {
                 if rejected.borrow().is_none() {
                     rejected.replace(Some(error));
                 }
-                Err(std::io::Error::other("image measurement checkpoint rejected"))
+                Err(std::io::Error::other(CHECKPOINT_REJECTED))
             }
         };
         let dimensions = codex_utils_image::prompt_image_dimensions_with_checkpoint(&bytes, &checkpoint_io);
@@ -169,7 +172,7 @@ fn estimate_original_image_bytes(
 
 pub fn estimate_image_bytes(image_url: &str, detail: Option<ImageDetail>) -> i64 {
     ContextManager::estimate_image_bytes_with_checkpoint(image_url, detail, &|| Ok(()))
-        .unwrap_or_else(|error| panic!("the image checkpoint cannot fail: {error:?}"))
+        .unwrap_or_else(|error| panic!("{IMAGE_CHECKPOINT_CANNOT_FAIL}: {error:?}"))
 }
 
 impl ContextManager {

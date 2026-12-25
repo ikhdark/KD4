@@ -36,6 +36,11 @@ pub(super) use crate::stable_context::replayed::retired_instructions;
 pub(super) use crate::stable_context::replayed::retired_plugin_hint;
 pub(super) use crate::stable_context::replayed::retired_selection;
 
+/// Frozen: opens the AGENTS.md observation that saved sessions carry beside the unchanged-body notice.
+const SAVED_OBSERVATION_OPEN: &str = "\n\n<AGENTS_MD_OBSERVATION>\n";
+/// Frozen: closes `SAVED_OBSERVATION_OPEN`.
+const SAVED_OBSERVATION_CLOSE: &str = "\n</AGENTS_MD_OBSERVATION>";
+
 const USER_WRAPPERS: &[(Markers, StableContextSlot)] = &[
     (user_context::ENVIRONMENT, StableContextSlot::Environment),
     (user_context::SUBAGENTS, StableContextSlot::Subagents),
@@ -194,9 +199,9 @@ pub(super) fn is_legacy_repository_observation(role: &str, text: &str) -> bool {
         return false;
     };
     let heading = if let Some((heading, observation)) =
-        envelope.split_once("\n\n<AGENTS_MD_OBSERVATION>\n")
+        envelope.split_once(SAVED_OBSERVATION_OPEN)
     {
-        let Some(observation) = observation.strip_suffix("\n</AGENTS_MD_OBSERVATION>") else {
+        let Some(observation) = observation.strip_suffix(SAVED_OBSERVATION_CLOSE) else {
             return false;
         };
         if observation.contains(['<', '>']) {

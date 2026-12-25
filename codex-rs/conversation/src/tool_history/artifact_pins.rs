@@ -14,6 +14,10 @@ use super::canonical_textual_output_identity;
 use super::receipts::json_object_matches_artifact_reference;
 use super::sha256;
 
+const ARTIFACT_PINS_HELP: &str =
+    "Follow each reference_check and its recovery route; unavailable or mismatched references are not usable evidence. Checks are point-in-time and deliver no content. Recovered selectors record historical delivery, not semantic examination. Use read_tool_output with original selectors only when needed; preserve continuations and never replay producers to recover output.";
+const ARTIFACT_DIRECTORY_ORIGIN: &str = "context:artifact_directory";
+
 pub const COMPACTION_ARTIFACT_PIN_TOKEN_BUDGET: usize = 2_000;
 const COMPACTION_ARTIFACT_PIN_MAX_ITEMS: usize = 32;
 
@@ -332,7 +336,7 @@ impl ToolHistoryState {
         // Every member still has its ordinary history owner. Flatten prior
         // directories instead of chaining superseded recovery artifacts.
         for (id, ArtifactOrigin(call_id, bytes, sha, _)) in &self.internal_artifact_origins {
-            if call_id != "context:artifact_directory" {
+            if call_id != ARTIFACT_DIRECTORY_ORIGIN {
                 add_pin(
                     (id.clone(), *bytes, sha.clone()),
                     serde_json::json!({"artifact_id":id,"call_id":call_id,"bytes":bytes,"sha256":sha}),
@@ -393,7 +397,7 @@ impl ToolHistoryState {
         let mut payload = serde_json::json!({
             "version": 1,
             "kind": "tool_history_artifact_pins",
-            "instruction": "Follow each reference_check and its recovery route; unavailable or mismatched references are not usable evidence. Checks are point-in-time and deliver no content. Recovered selectors record historical delivery, not semantic examination. Use read_tool_output with original selectors only when needed; preserve continuations and never replay producers to recover output.",
+            "instruction": ARTIFACT_PINS_HELP,
             "omitted_artifact_count": total,
             "omitted_detail_count": 0,
             "artifacts": [],

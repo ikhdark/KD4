@@ -29,6 +29,10 @@ use quarantine::corrupt_ledger_quarantine_path;
 use quarantine::rename_tool_history_for_quarantine;
 use journal_tail::repair_torn_tail;
 
+const NO_PARENT_DIRECTORY: &str = "tool-history ledger has no parent directory";
+const ARTIFACT_SYNC_FAILED: &str = "failed to sync checkpoint artifacts";
+const WRITES_DISABLED: &str = "tool-history writes disabled";
+
 const JOURNAL_VERSION: u8 = 2;
 const LEDGER_VERSION: u8 = 2;
 
@@ -126,7 +130,7 @@ pub async fn persist_tool_history_state_with_writer(
 ) -> Result<(), String> {
     codex_tool_artifacts::sync_tool_output_artifacts(codex_home, thread_id)
         .await
-        .map_err(|error| format!("failed to sync checkpoint artifacts: {error}"))?;
+        .map_err(|error| format!("{ARTIFACT_SYNC_FAILED}: {error}"))?;
     let path = ledger_path(codex_home, thread_id);
     let journal_path = journal_path(codex_home, thread_id);
     tokio::task::spawn_blocking(move || {
@@ -189,7 +193,7 @@ fn commit_tool_history_checkpoint(
 ) -> Result<(), String> {
     let directory = path
         .parent()
-        .ok_or_else(|| "tool-history ledger has no parent directory".to_string())?;
+        .ok_or_else(|| NO_PARENT_DIRECTORY.to_string())?;
     let mut temp = tempfile::NamedTempFile::new_in(directory)
         .map_err(|err| format!("failed to create tool-history ledger temporary: {err}"))?;
     {
@@ -327,7 +331,7 @@ pub async fn persist_tool_history_mutations_with_writer(
             sources.sequences
         } else {
             let mut sequences = read_checkpoint_sequences(&ledger, !checkpoint_already_validated)
-                .map_err(|error| format!("tool-history writes disabled: {error:?}"))?;
+                .map_err(|error| format!("{WRITES_DISABLED}: {error:?}"))?;
             replay_tool_history_journal(&path, &mut sequences, |source, sequence, checksum| {
                 if source == writer_id.as_str()
                     && records.get(matched_records).is_some_and(|record| {
@@ -337,7 +341,7 @@ pub async fn persist_tool_history_mutations_with_writer(
                     matched_records += 1;
                 }
             })
-            .map_err(|error| format!("tool-history writes disabled: {error:?}"))?;
+            .map_err(|error| format!("{WRITES_DISABLED}: {error:?}"))?;
             sequences
         };
         let Some(first_new) = records.get(matched_records) else {

@@ -4,6 +4,14 @@ use codex_context_fragments::is_trusted_stable_context_id;
 use codex_protocol::ResponseItemId;
 use codex_protocol::models::ResponseItem;
 
+use crate::context_manager::TURN_ADVICE_ITEM_ID_PREFIX;
+
+const PROVIDER_ITEM_ID_BASE: &str = "msg_provider";
+const PROVIDER_ITEM_ID_PREFIX: &str = "msg_provider_";
+/// Identifies a notice of tool calls that have no durable result.
+pub const UNSETTLED_TOOLS_ITEM_ID_BASE: &str = "msg_sctx_unsettled_tools";
+const UNSETTLED_TOOLS_ITEM_ID_PREFIX: &str = "msg_sctx_unsettled_tools_";
+
 const TRUSTED_STABLE_CONTEXT_ITEM_ID_BASE: &str = "msg_sctx";
 
 /// Marks a message as stable context emitted by a trusted core producer.
@@ -32,7 +40,7 @@ pub fn normalize_provider_context_item_id(item: &mut ResponseItem) {
         return;
     }
     if let ResponseItem::Message { id: Some(id), .. } = item {
-        *id = ResponseItemId::with_suffix("msg_provider", id.as_str());
+        *id = ResponseItemId::with_suffix(PROVIDER_ITEM_ID_BASE, id.as_str());
     }
 }
 
@@ -42,8 +50,8 @@ pub fn provider_context_item_id_needs_normalization(item: &ResponseItem) -> bool
             || codex_context_fragments::is_code_mode_notification_id(id)
             || crate::event_mapping::is_user_input_item_id(id)
             || codex_rollout::is_rollout_reconstruction_notice_id(id)
-            || id.as_str().starts_with("msg_turn_advice_")
-            || id.as_str().starts_with("msg_provider_"))
+            || id.as_str().starts_with(TURN_ADVICE_ITEM_ID_PREFIX)
+            || id.as_str().starts_with(PROVIDER_ITEM_ID_PREFIX))
     {
         true
     } else {
@@ -59,5 +67,5 @@ pub fn is_trusted_stable_context_item(item: &ResponseItem) -> bool {
 /// The enclosing stable-context namespace is already reserved at provider ingress.
 pub fn is_unsettled_tool_recovery_notice(item: &ResponseItem) -> bool {
     matches!(item, ResponseItem::Message { id: Some(id), role, .. }
-        if role == "developer" && id.as_str().starts_with("msg_sctx_unsettled_tools_"))
+        if role == "developer" && id.as_str().starts_with(UNSETTLED_TOOLS_ITEM_ID_PREFIX))
 }

@@ -3,6 +3,7 @@ mod history;
 mod normalize;
 mod turn_advice;
 
+pub(crate) use estimates::IMAGE_CHECKPOINT_CANNOT_FAIL;
 pub use estimates::estimate_image_bytes;
 pub use estimates::estimate_item_token_count;
 pub use history::CONTEXT_PRESSURE_KEPT_GENERATIONS;
@@ -15,4 +16,6 @@ pub use history::is_user_turn_boundary;
 pub use history::restored_user_image_projection;
 pub use history::truncate_function_output_payload;
 pub use normalize::missing_call_outputs;
+pub use turn_advice::TURN_ADVICE_ITEM_ID_BASE;
+pub(crate) use turn_advice::TURN_ADVICE_ITEM_ID_PREFIX;
 pub use turn_advice::current_turn_advice_items;

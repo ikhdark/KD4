@@ -12,6 +12,15 @@ use crate::plan_store::SupersededStep;
 use crate::plan_store::repair_rows::PlanRepairRows;
 use crate::plan_store::repair_rows::quoted_step;
 
+const ALREADY_CARRIED_HELP: &str =
+    "omit it from continues. If it is still unresolved, use resolve once its work is complete. No changes were made.";
+const CONTINUES_ID_HELP: &str =
+    "use returned step_ids or unresolved orphan IDs from retained plan obligations. No changes were made.";
+const ORPHAN_NEEDS_ONE_OUTCOME: &str =
+    "an orphan must be continued or superseded with one non-empty reason, not both; no changes were made";
+const REMOVED_STEPS_UNACCOUNTED: &str =
+    "every unfinished step a plan revision removes must be carried forward or superseded; no changes were made. Add each ID to `continues` on the step that carries its obligations, or list it in `superseded` with the user-authorized reason. Compare with the latest full_v1 plan receipt for omitted rows:";
+
 pub(in crate::plan_store) fn account_for_removed_steps(
     previous: Option<&UpdatePlanArgs>,
     lineage: &PlanLineage,
@@ -46,12 +55,12 @@ pub(in crate::plan_store) fn account_for_removed_steps(
                     let step = previous_by_id.get(carrier.as_str())
                         .map(|item| format!(" {}", quoted_step(&item.step))).unwrap_or_default();
                     return Err(format!(
-                        "step {} continues {id}, which step {carrier}{step} already carries; omit it from continues. If it is still unresolved, use resolve once its work is complete. No changes were made.",
+                        "step {} continues {id}, which step {carrier}{step} already carries; {ALREADY_CARRIED_HELP}",
                         quoted_step(&item.step)
                     ));
                 }
                 return Err(format!(
-                    "step {} continues unknown step or unresolved orphan ID {id}; use returned step_ids or unresolved orphan IDs from retained plan obligations. No changes were made.",
+                    "step {} continues unknown step or unresolved orphan ID {id}; {CONTINUES_ID_HELP}",
                     quoted_step(&item.step)
                 ));
             }
@@ -70,7 +79,7 @@ pub(in crate::plan_store) fn account_for_removed_steps(
                 || !dropped.insert(entry.step_id.as_str())
                 || continued.contains(entry.step_id.as_str())
             {
-                return Err("an orphan must be continued or superseded with one non-empty reason, not both; no changes were made".into());
+                return Err(ORPHAN_NEEDS_ONE_OUTCOME.into());
             }
             records.push(retirement(&orphan.text, reason));
             continue;
@@ -107,7 +116,7 @@ pub(in crate::plan_store) fn account_for_removed_steps(
     }
     if !unaccounted.rows.is_empty() || unaccounted.omitted != 0 {
         return Err(format!(
-            "every unfinished step a plan revision removes must be carried forward or superseded; no changes were made. Add each ID to `continues` on the step that carries its obligations, or list it in `superseded` with the user-authorized reason. Compare with the latest full_v1 plan receipt for omitted rows: {}",
+            "{REMOVED_STEPS_UNACCOUNTED} {}",
             serde_json::json!(unaccounted)
         ));
     }

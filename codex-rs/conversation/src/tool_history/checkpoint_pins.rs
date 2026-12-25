@@ -15,6 +15,8 @@ use super::ToolHistoryState;
 use super::is_sha256_hex;
 use super::sha256;
 
+pub const AUTHORIZED_REQUEST_PREFIX: &str = "authorized-v1:";
+
 const MINIMUM_RAW_TOKENS: u64 = 256;
 const MINIMUM_SAVED_TOKENS: u64 = 64;
 const MINIMUM_RELATIVE_SAVINGS_PERCENT: u64 = 25;
@@ -186,7 +188,7 @@ impl ToolHistoryState {
                         *best = replacement;
                     }
                 }).or_insert(replacement);
-                if identity.starts_with("authorized-v1:")
+                if identity.starts_with(AUTHORIZED_REQUEST_PREFIX)
                     && let Some(&rank) = index.turn_rank.get(later.turn_id.as_str())
                 {
                     index.authorized.entry((tool, action)).and_modify(|best| {
@@ -204,7 +206,7 @@ impl ToolHistoryState {
         {
             return Some(later);
         }
-        if identity.starts_with("authorized-v1:")
+        if identity.starts_with(AUTHORIZED_REQUEST_PREFIX)
             && let Some(&rank) = index.turn_rank.get(consumed.turn_id.as_str())
             && let Some(&(later_rank, replacement)) = index.authorized.get(&(tool, action))
             && later_rank > rank

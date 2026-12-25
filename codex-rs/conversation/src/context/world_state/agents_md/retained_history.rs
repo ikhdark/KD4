@@ -4,6 +4,7 @@ use codex_protocol::models::ContentItem;
 use codex_protocol::models::ResponseItem;
 
 use crate::context::ContextualUserFragment;
+use crate::context::INSTRUCTIONS_BODY_OPEN;
 use crate::context::UserInstructions;
 use super::AgentsMdSnapshot;
 use super::AgentsMdState;
@@ -19,12 +20,12 @@ pub(super) fn retains_full_instructions(previous: &AgentsMdSnapshot, retained: &
         text: String::new(),
     }
     .render();
-    let Some((header, suffix)) = frame.split_once("<INSTRUCTIONS>\n") else {
+    let Some((header, suffix)) = frame.split_once(INSTRUCTIONS_BODY_OPEN) else {
         return false;
     };
     let Some(actual) = retained
         .strip_prefix(header)
-        .and_then(|text| text.strip_prefix("<INSTRUCTIONS>\n"))
+        .and_then(|text| text.strip_prefix(INSTRUCTIONS_BODY_OPEN))
         .and_then(|text| text.strip_suffix(suffix))
     else {
         return false;
@@ -40,7 +41,7 @@ pub(super) fn retains_full_instructions(previous: &AgentsMdSnapshot, retained: &
             text: expected.to_owned(),
         }
         .render();
-        let Some((_, body)) = expected_rendered.split_once("<INSTRUCTIONS>\n") else {
+        let Some((_, body)) = expected_rendered.split_once(INSTRUCTIONS_BODY_OPEN) else {
             return false;
         };
         let Some(body) = body.strip_suffix(suffix) else {

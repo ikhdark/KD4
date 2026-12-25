@@ -59,6 +59,8 @@ pub use recommended_plugins_instructions::RecommendedPluginsInstructions;
 pub use subagent_notification::SubagentNotification;
 pub use task_capsule::TaskCapsuleFragment;
 pub use turn_aborted::{TurnAborted, append_retained_work};
+pub(crate) use user_instructions::INSTRUCTIONS_BODY_OPEN;
+pub(crate) use user_instructions::INSTRUCTIONS_BODY_TAG;
 pub use user_instructions::UserInstructions;
 pub use user_shell_command::UserShellCommand;
 
