@@ -256,49 +256,64 @@ pub struct ConfigRequirementsWithSources {
 impl ConfigRequirementsWithSources {
     /// Whether removing source annotations would yield empty requirements.
     pub fn is_empty(&self) -> bool {
-        self.allowed_approval_policies.is_none()
-            && self.allowed_sandbox_modes.is_none()
-            && self.allowed_permission_profiles.is_none()
-            && self.default_permissions.is_none()
-            && self.allow_managed_hooks_only.is_none()
-            && self.allow_appshots.is_none()
-            && self.allow_remote_control.is_none()
-            && self.allow_chatgpt_login.is_none()
-            && self
-                .computer_use
+        let Self {
+            allowed_approval_policies,
+            allowed_sandbox_modes,
+            allowed_permission_profiles,
+            default_permissions,
+            allow_managed_hooks_only,
+            allow_appshots,
+            allow_remote_control,
+            allow_chatgpt_login,
+            computer_use,
+            windows,
+            feature_requirements,
+            hooks,
+            mcp_servers,
+            plugins,
+            marketplaces,
+            apps,
+            rules,
+            enforce_residency,
+            network,
+            permissions,
+            models,
+        } = self;
+        allowed_approval_policies.is_none()
+            && allowed_sandbox_modes.is_none()
+            && allowed_permission_profiles.is_none()
+            && default_permissions.is_none()
+            && allow_managed_hooks_only.is_none()
+            && allow_appshots.is_none()
+            && allow_remote_control.is_none()
+            && allow_chatgpt_login.is_none()
+            && computer_use
                 .as_deref()
                 .is_none_or(ComputerUseRequirementsToml::is_empty)
-            && self
-                .windows
+            && windows
                 .as_deref()
                 .is_none_or(WindowsRequirementsToml::is_empty)
-            && self
-                .feature_requirements
+            && feature_requirements
                 .as_deref()
                 .is_none_or(FeatureRequirementsToml::is_empty)
-            && self
-                .hooks
+            && hooks
                 .as_deref()
                 .is_none_or(ManagedHooksRequirementsToml::is_empty)
-            && self.mcp_servers.is_none()
-            && self
-                .plugins
+            && mcp_servers.is_none()
+            && plugins
                 .as_deref()
                 .is_none_or(|plugins| plugins.values().all(PluginRequirementsToml::is_empty))
-            && self
-                .marketplaces
+            && marketplaces
                 .as_deref()
                 .is_none_or(MarketplaceRequirementsToml::is_empty)
-            && self
-                .apps
+            && apps
                 .as_deref()
                 .is_none_or(AppsRequirementsToml::is_empty)
-            && self.rules.is_none()
-            && self.enforce_residency.is_none()
-            && self.network.is_none()
-            && self.permissions.is_none()
-            && self
-                .models
+            && rules.is_none()
+            && enforce_residency.is_none()
+            && network.is_none()
+            && permissions.is_none()
+            && models
                 .as_deref()
                 .is_none_or(ModelsRequirementsToml::is_empty)
     }
@@ -362,50 +377,66 @@ pub enum ResidencyRequirement {
 
 impl ConfigRequirementsToml {
     pub fn is_empty(&self) -> bool {
-        self.allowed_approval_policies.is_none()
-            && self.allowed_sandbox_modes.is_none()
-            && self.allowed_permission_profiles.is_none()
-            && self.default_permissions.is_none()
-            && self.remote_sandbox_config.is_none()
-            && self.allow_managed_hooks_only.is_none()
-            && self.allow_appshots.is_none()
-            && self.allow_remote_control.is_none()
-            && self.allow_chatgpt_login.is_none()
-            && self
-                .computer_use
+        let Self {
+            allowed_approval_policies,
+            allowed_sandbox_modes,
+            allowed_permission_profiles,
+            default_permissions,
+            remote_sandbox_config,
+            allow_managed_hooks_only,
+            allow_appshots,
+            allow_remote_control,
+            allow_chatgpt_login,
+            computer_use,
+            windows,
+            feature_requirements,
+            hooks,
+            mcp_servers,
+            plugins,
+            marketplaces,
+            apps,
+            rules,
+            enforce_residency,
+            network,
+            permissions,
+            models,
+        } = self;
+        allowed_approval_policies.is_none()
+            && allowed_sandbox_modes.is_none()
+            && allowed_permission_profiles.is_none()
+            && default_permissions.is_none()
+            && remote_sandbox_config.is_none()
+            && allow_managed_hooks_only.is_none()
+            && allow_appshots.is_none()
+            && allow_remote_control.is_none()
+            && allow_chatgpt_login.is_none()
+            && computer_use
                 .as_ref()
                 .is_none_or(ComputerUseRequirementsToml::is_empty)
-            && self
-                .windows
+            && windows
                 .as_ref()
                 .is_none_or(WindowsRequirementsToml::is_empty)
-            && self
-                .feature_requirements
+            && feature_requirements
                 .as_ref()
                 .is_none_or(FeatureRequirementsToml::is_empty)
-            && self
-                .hooks
+            && hooks
                 .as_ref()
                 .is_none_or(ManagedHooksRequirementsToml::is_empty)
-            && self.mcp_servers.is_none()
-            && self
-                .plugins
+            && mcp_servers.is_none()
+            && plugins
                 .as_ref()
                 .is_none_or(|plugins| plugins.values().all(PluginRequirementsToml::is_empty))
-            && self
-                .marketplaces
+            && marketplaces
                 .as_ref()
                 .is_none_or(MarketplaceRequirementsToml::is_empty)
-            && self
-                .apps
+            && apps
                 .as_ref()
                 .is_none_or(AppsRequirementsToml::is_empty)
-            && self.rules.is_none()
-            && self.enforce_residency.is_none()
-            && self.network.is_none()
-            && self.permissions.is_none()
-            && self
-                .models
+            && rules.is_none()
+            && enforce_residency.is_none()
+            && network.is_none()
+            && permissions.is_none()
+            && models
                 .as_ref()
                 .is_none_or(ModelsRequirementsToml::is_empty)
     }
