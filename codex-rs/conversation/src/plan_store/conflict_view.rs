@@ -39,16 +39,11 @@ impl PlanStore {
         let activates = statuses.iter().any(|row| row.status == StepStatus::InProgress);
         let mut steps = PlanRepairRows::default();
         let mut other_steps = PlanRepairRows::default();
-        let mut represented = HashSet::new();
+        let represented = state.plan.as_ref()
+            .map(|plan| state.lineage.represented_requirement_ids(plan))
+            .unwrap_or_default();
         for (index, row) in state.plan.iter().flat_map(|plan| &plan.plan).enumerate() {
             let id = state.lineage.step_id(&row.step);
-            for requirement_id in state.lineage.step_requirements.get(&id).into_iter().flatten() {
-                if state.lineage.requirements.get(requirement_id)
-                    .is_some_and(|requirement| requirement.text == row.step)
-                {
-                    represented.insert(requirement_id.as_str());
-                }
-            }
             let is_requested = requested_steps.contains(id.as_str())
                 || requested_indices.contains(&index)
                 || requested_ids.contains(id.as_str())

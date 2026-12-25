@@ -94,7 +94,8 @@ impl PlanLineage {
         remaining
     }
 
-    fn represented_requirement_ids(&self, plan: &UpdatePlanArgs) -> HashSet<&str> {
+    /// Obligations that a checklist row already shows with their exact text.
+    pub(super) fn represented_requirement_ids(&self, plan: &UpdatePlanArgs) -> HashSet<&str> {
         let mut represented = HashSet::new();
         for step in &plan.plan {
             let id = self.step_id(&step.step);
