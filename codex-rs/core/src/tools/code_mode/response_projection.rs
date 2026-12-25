@@ -14,12 +14,12 @@ use crate::session::turn_execution::SamplingToolOutcomeKind;
 use crate::tools::context::FunctionToolOutput;
 use crate::tools::parallel::required_terminal::RequiredToolTerminalCause;
 
-use super::CodeModeNestedResultEvidence;
 use super::CodeModeNestedTerminal;
 use super::command_control::command_control_receipts;
 use super::nested_results::nested_result_already_emitted;
 use super::nested_results::nested_result_content_items;
 use super::response_adapter::into_function_call_output_content_items;
+use super::runtime_response::retained_results::RetainedResults;
 
 use crate::turn_timing::BudgetDecision;
 
@@ -97,12 +97,8 @@ pub(super) fn format_runtime_response(
     original_image_detail_supported: bool,
     started_at: std::time::Instant,
     post_tool_use_feedback: Vec<FunctionCallOutputContentItem>,
-    nested_results: Vec<CodeModeNestedResultEvidence>,
+    retained: RetainedResults,
     reported_failure: Option<usize>,
-    nested_presentations: std::collections::BTreeMap<usize, (String, bool)>,
-    nested_recovery_preview: Option<(usize, String)>,
-    covered_commands: &[usize],
-    preserve_emitted_prefix_offsets: bool,
     required_terminal: Option<CodeModeNestedTerminal>,
     recovery_whole_limit: Option<usize>,
     command_states: &[JsonValue],
@@ -111,6 +107,14 @@ pub(super) fn format_runtime_response(
     no_nested_calls: bool,
     all_nested_calls_without_effects: bool,
 ) -> (FunctionToolOutput, BudgetDecision) {
+    let RetainedResults {
+        nested_results,
+        nested_presentations,
+        nested_recovery_preview,
+        covered_commands,
+        preserve_emitted_prefix_offsets,
+        ..
+    } = retained;
     let continuation_owner_key = response.cell_id().to_string();
     let observed_terminal_result = !execution_unknown && matches!(&response, RuntimeResponse::Result { .. });
     let script_status = format_script_status(&response, execution_unknown);

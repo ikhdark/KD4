@@ -1,4 +1,4 @@
-//! Runtime observation, packet assembly, and cell lifecycle history.
+//! Owns the sequence that packages a cell response for the model.
 
 use codex_code_mode::CellId;
 use codex_code_mode::RuntimeResponse;
@@ -7,36 +7,40 @@ use codex_tools::can_request_original_image_detail;
 use serde_json::Value as JsonValue;
 
 use crate::tools::context::FunctionToolOutput;
-use crate::tools::context::HandlerDisposition;
 
 use super::ExecContext;
-use super::MAX_LISTED_UNSETTLED_NESTED_CALLS;
 use super::VISIBLE_OUTPUT_TRUNCATED_KEY;
-use codex_code_mode::command_outcome::{CommandOutcome, ExecutionState};
 use super::command_control::refresh_ready_command_states;
 use super::delivery::ValidatedDelivery;
-use super::nested_results::bounded_serialized_json;
-use super::nested_results::compact_emitted_native_read;
-use super::nested_results::compact_emitted_packet_recovery;
-use super::nested_results::compact_escaped_command_display;
-use super::nested_results::compact_exact_failed_command_streams;
-use super::nested_results::is_complete_structured_read;
-use super::nested_results::is_complete_text_read;
-use super::nested_results::retain_bulk_settled_result;
+use super::nested_results::already_shown::reported_failure_ordinal;
 use super::response_projection::format_runtime_response;
 use super::response_projection::merge_code_mode_signal;
 
+mod cancelled_calls;
+mod command_notices;
+mod directory_display;
 mod edit_draft;
+mod effect_notices;
 mod lifecycle;
+mod plan_status;
+mod preview_deferral;
+mod recovery_directory;
 mod recovery_index;
+pub(super) mod retained_results;
 
 pub(super) use lifecycle::bounded_failed_cell_error;
 pub(super) use lifecycle::emit_failed_code_mode_cell_item;
 pub(super) use lifecycle::failed_code_mode_cell_item;
 pub(super) use lifecycle::observation_error_response;
 pub(super) use lifecycle::publish_code_mode_cell_item;
-use crate::tools::code_mode::nested_results::already_shown::reported_failure_ordinal;
+use cancelled_calls::cancelled_call_dispositions;
+use command_notices::push_command_notices;
 use edit_draft::retain_edit_draft;
+use effect_notices::push_call_transitions;
+use effect_notices::push_unobserved_settlements;
+use effect_notices::push_unsettled_calls;
+use retained_results::RetainedResults;
+use retained_results::collect_retained_results;
 
 /// Packaged exec output, the nested call ids it delivered, and the delivery
 /// decision consumed by `attach_delivery`.
@@ -141,376 +145,41 @@ pub(super) async fn handle_runtime_response(
         }
         _ => None,
     };
-    let mut post_tool_use_feedback = packet.post_tool_use_feedback;
-    if !packet.nested_call_transitions.is_empty() {
-        let notice = if observation_failed {
-            "Cell state is unknown. Inspect the existing cell and operation handles; do not replay the cell."
-        } else if terminal
-            && packet.nested_call_transitions.iter().all(super::no_effects)
-        {
-            "These invocations had no external effects. Reuse retained results and address only work still needed."
-        } else {
-            macro_rules! dispatch_notice {
-                ($action:literal) => {
-                    concat!("Invocation state from the dispatch owner; terminal does not prove child-process exit or rollback. ", $action)
-                };
-            }
-            if terminal {
-                dispatch_notice!("The cell has ended. Inspect retained results and independently issued live handles; do not resume or replay the cell.")
-            } else {
-                dispatch_notice!("Resume this cell through its existing handle; do not relaunch its work.")
-            }
-        };
-        post_tool_use_feedback.push(FunctionCallOutputContentItem::InputText {
-            text: serde_json::json!({"nested_call_transitions": packet.nested_call_transitions,
-                "notice": notice}).to_string(),
-        });
-    }
-    let pending_effects_possible = !packet.unsettled_nested_calls.iter().all(super::no_effects);
-    let cancelled_nested_calls = matches!(&response, RuntimeResponse::Terminated { .. }).then(|| {
-        let mut pending = packet.unsettled_nested_calls.iter()
-            .filter_map(|call| Some((call["call_id"].as_str()?, call)))
-            .collect::<std::collections::BTreeMap<_, _>>();
-        let mut calls = packet.nested_recovery.values().map(|entry| {
-            // Reuse the existing exact-artifact index instead of placing a
-            // second full successful read into non-spillable native metadata.
-            let mut entry = entry.clone();
-            let _ = compact_emitted_packet_recovery(&mut entry, "");
-            // Recovery can precede callback completion. Preserve the evidence
-            // but do not report a second, settled disposition for a pending call.
-            if let Some(call) = entry["call_id"].as_str().and_then(|id| pending.remove(id)) {
-                if let (Some(row), Some(identity)) = (entry.as_object_mut(), call.as_object()) {
-                    for (key, value) in identity {
-                        row.entry(key.clone()).or_insert_with(|| value.clone());
-                    }
-                }
-                entry["disposition"] = serde_json::json!(HandlerDisposition::Unresolved);
-                return entry;
-            }
-            let failed = entry["failed"].as_bool().or_else(|| packet.nested_results.iter()
-                .find(|result| Some(result.call_id.as_str()) == entry["call_id"].as_str())
-                .map(|result| result.failed));
-            let aborted = entry["dispatch_aborted"] == true
-                || entry["call_id"].as_str().is_some_and(|id| aborted_call_ids.contains(id))
-                || entry.pointer("/outcome/result/status").and_then(JsonValue::as_str)
-                    == Some(crate::tools::context::AbortedToolOutput::STATUS);
-            entry["disposition"] = serde_json::json!(match failed.filter(|_| !aborted) {
-                Some(false) => HandlerDisposition::SettledSuccess,
-                Some(true) => HandlerDisposition::SettledFailure,
-                None => HandlerDisposition::Unresolved,
-            });
-            entry
-        }).collect::<Vec<_>>();
-        calls.extend(packet.unsettled_nested_calls.iter().filter(|entry| {
-            entry["call_id"].as_str().is_none_or(|id| pending.contains_key(id))
-        }).map(|entry| {
-            let mut entry = entry.clone();
-            entry["disposition"] = serde_json::json!(HandlerDisposition::Unresolved);
-            entry
-        }));
-        serde_json::json!({"calls":calls,"retry_safe":false})
-    });
+    let mut post_tool_use_feedback = std::mem::take(&mut packet.post_tool_use_feedback);
+    push_call_transitions(&packet, observation_failed, terminal, &mut post_tool_use_feedback);
+    let pending_effects_possible = packet.pending_effects_possible();
+    let cancelled_nested_calls = matches!(&response, RuntimeResponse::Terminated { .. })
+        .then(|| cancelled_call_dispositions(&packet, &aborted_call_ids));
     // Progress and synthetic activity are not acknowledgment of nested
     // effects. Hand their receipts to the model before draining the packet.
     let needs_retained_results = !completed_cleanly || response.content_items().is_empty();
-    let mut nested_presentations = std::collections::BTreeMap::new();
-    let mut nested_recovery_preview = None;
-    let mut directory_identity = None;
-    let mut covered_commands = Vec::new();
-    let mut preserve_emitted_prefix_offsets = false;
-    let nested_results = if needs_retained_results {
-        let content_items = response.content_items();
-        let script_error = match &response {
-            RuntimeResponse::Result { error_text, .. } => error_text.as_deref(),
-            _ => None,
-        };
-        let mut emitted_text = content_items
-            .iter()
-            .filter_map(|item| match item {
-                codex_code_mode::FunctionCallOutputContentItem::InputText { text }
-                | codex_code_mode::FunctionCallOutputContentItem::AttributedText { text, .. } => {
-                    Some(text.as_str())
-                }
-                _ => None,
-            })
-            .collect::<Vec<_>>();
-        // The projection moves this attachment to the end of the canonical
-        // artifact. It cannot back an earlier-cell-output byte reference.
-        if let Some(error) = script_error
-            && let Some(helper) = super::response_projection::helper_failure_receipt(error)
-            && let Some(prefix) = helper["evidence_prefix"].as_str()
-            && let Some(bytes) = helper["evidence_bytes"].as_u64()
-            && let Some(index) = emitted_text.iter().rposition(|text| {
-                text.starts_with(prefix) && text.len() as u64 == bytes
-            })
-        {
-            emitted_text.remove(index);
-        }
-        for (ordinal, entry) in &mut packet.nested_recovery {
-            if let Some(presentation) = compact_emitted_native_read(entry, &emitted_text) {
-                let (text, truncated, _) = bounded_serialized_json(&presentation);
-                nested_presentations.insert(*ordinal, (text, truncated));
-                entry["outcome"]["result"] = presentation;
-            }
-        }
-        // A clean, silent plan cell needs a status receipt, not a failed-cell
-        // recovery dump of the request and checklist. Keep the original packet
-        // for every error, interruption, inventory and non-inline result.
-        if completed_cleanly && !observation_failed && packet.omitted_nested_result_count == 0 {
-            for result in &packet.nested_results {
-                if result.failed || !result.output_truncated || result.tool_name != "update_plan" {
-                    continue;
-                }
-                let Some(raw) = packet.nested_recovery.get(&result.ordinal)
-                    .and_then(|entry| entry.pointer("/outcome/result")) else { continue };
-                if !raw["revision"].is_string() || !raw["unresolved"].is_array()
-                    || raw.get("inventory").is_some() || raw.get("remaining_requirements").is_some()
-                    || raw.get("step_revisions").is_some() || raw.get("tool_failure").is_some()
-                {
-                    continue;
-                }
-                let mut summary = serde_json::json!({"view":"plan_status"});
-                for key in ["revision", "effect", "changed", "step_ids", "unresolved", "completion_authority", "candidate_review"] {
-                    if let Some(value) = raw.get(key) {
-                        summary[key] = value.clone();
-                    }
-                }
-                if let Some(pending) = raw.get("pending").and_then(JsonValue::as_object) {
-                    for (id, row) in pending {
-                        // Never replace the exact dispatch binding or recovery
-                        // guidance with a lossy summary marked as complete. If
-                        // this does not fit, retain the normal directory below.
-                        summary["pending"][id] = if row["kind"] == serde_json::json!(
-                            codex_protocol::plan_tool::pending::Kind::Delegation
-                        ) {
-                            row.clone()
-                        } else {
-                            serde_json::json!({"kind":row["kind"], "next_operation":row["next_operation"]})
-                        };
-                    }
-                }
-                let (text, truncated, _) = bounded_serialized_json(&summary);
-                if !truncated {
-                    nested_presentations.insert(result.ordinal, (text, false));
-                }
-            }
-        }
-        if packet.omitted_nested_result_count > 0
-            || packet
-                .nested_results
-                .iter()
-                .any(|result| result.output_truncated
-                    && !(result.tool_name == "update_plan" && nested_presentations.contains_key(&result.ordinal)))
-        {
-            let emitted = emitted_text.join("\n");
-            let script_failed = script_error.is_some();
-            // An intact, call-bound failure also identifies itself directly.
-            let reported = script_error.and_then(super::nested_results::script_error_body)
-                .and_then(|body| body.lines().next())
-                .and_then(|line| serde_json::from_str::<JsonValue>(line).ok());
-            let projected_call = reported_failure
-                .and_then(|ordinal| packet.nested_results.iter().find(|r| r.ordinal == ordinal))
-                .map(|result| result.call_id.as_str());
-            let mut directory = Vec::with_capacity(packet.nested_recovery.len());
-            for (ordinal, mut entry) in packet.nested_recovery {
-                // A retained text or structured selection already has an exact recovery
-                // recipe. Keep its source identity, not a truncated graph preview.
-                let read_summary = if script_failed
-                    && entry["failed"] == false
-                    && entry["tool_name"] == "read_file"
-                    && let Some(result) = entry.pointer("/outcome/result")
-                    && result["retained_artifact_complete"] == true
-                    && (is_complete_structured_read(result) || is_complete_text_read(result))
-                {
-                    Some(serde_json::json!({
-                        "path": result["path"],
-                        "environment_id": result["environment_id"],
-                        "source_sha256": result["source_sha256"],
-                        "complete": result["complete"],
-                        "file_complete": result["file_complete"],
-                        "canonical_bytes": result["canonical_bytes"],
-                        "total_lines": result["total_lines"],
-                    }))
-                } else {
-                    None
-                };
-                let original = compact_emitted_packet_recovery(&mut entry, &emitted);
-                if let Some(result) = entry.pointer("/outcome/result") {
-                    let has_emitted_prefix = ["stdout", "stderr", "output"]
-                        .iter()
-                        .any(|key| result[*key].get("emitted_prefix").is_some());
-                    // A yield can interrupt a batch after large commands have
-                    // settled. Keep their bounded previews and exact recovery
-                    // instead of clipping a second copy of the command streams.
-                    // Never spill a live handle or an unsettled transition.
-                    let settled_command = entry["failed"] == false
-                        && entry["tool_name"].as_str().is_some_and(codex_code_mode::is_command_name)
-                        && entry["call_id"].as_str().is_some_and(|id| {
-                            !packet.unsettled_nested_calls.iter().any(|call| call["call_id"] == id)
-                        });
-                    if (script_failed || settled_command) && (!has_emitted_prefix || original.is_some()) {
-                        // Never persist a reference into a potentially clipped
-                        // display as the standalone native result.
-                        let projected = original.map(|raw| {
-                            std::mem::replace(&mut entry["outcome"]["result"], raw)
-                        });
-                        retain_bulk_settled_result(exec, &mut entry).await;
-                        if let Some(projected) = projected
-                            && let Some(result) = entry.pointer_mut("/outcome/result")
-                        {
-                            *result = projected;
-                        }
-                    }
-                    preserve_emitted_prefix_offsets |= has_emitted_prefix
-                        && entry.pointer("/outcome/result").is_some();
-                }
-                if script_failed && !nested_presentations.contains_key(&ordinal)
-                    && packet.nested_results.iter().any(|preview| preview.ordinal == ordinal
-                        && super::nested_results::directory_covers_command(preview, &entry))
-                {
-                    covered_commands.push(ordinal);
-                }
-                if script_failed
-                    && entry["failed"] == false
-                    && entry["outcome"]["recovery"]["tool"] == "read_tool_output"
-                    && entry["outcome"]["recovery"]["arguments"]["artifact_id"]
-                        == entry["outcome"]["artifact_id"]
-                    && entry["outcome"]["artifact_id"].is_string()
-                {
-                    if let Some(summary) = read_summary {
-                        entry["outcome"]["summary"] = summary;
-                    }
-                    if entry["outcome"]["summary"].is_object() {
-                        nested_presentations.entry(ordinal).or_insert_with(|| (
-                            serde_json::json!({"see":"nested_result_recovery_directory: matching call_id, outcome.summary and outcome.recovery"}).to_string(),
-                            true,
-                        ));
-                    }
-                }
-                // Don't print a truncated success preview or a settled raw
-                // read twice. The inline result must reproduce the preview
-                // for this exact call; a locator alone is not equivalent.
-                if let Some(preview) = packet.nested_results.iter().find(|r| r.ordinal == ordinal)
-                    && !preview.failed
-                    && entry["call_id"].as_str() == Some(preview.call_id.as_str())
-                    && entry["tool_name"].as_str() == Some(preview.tool_name.as_str())
-                    && entry["failed"] == false
-                    && let Some(full) = entry.pointer("/outcome/result")
-                    && (preview.output_truncated
-                        || (script_failed && preview.tool_name == "read_file"
-                            && full["read_mode"] == "byte_ranges"))
-                    && (!codex_code_mode::is_read_name(&preview.tool_name)
-                        || full["complete"] == true)
-                    && !nested_presentations.contains_key(&ordinal)
-                    && bounded_serialized_json(full).0 == preview.output
-                {
-                    nested_presentations.insert(ordinal, (
-                        serde_json::json!({"see":"nested_result_recovery_directory: matching call_id, outcome.result"}).to_string(),
-                        true,
-                    ));
-                }
-                directory.push(entry);
-            }
-            let mut directory = serde_json::json!({
-                "nested_result_recovery_directory": directory,
-                "omitted_inline_result_count": packet.omitted_nested_result_count,
-                "notice": "Inline diagnostics retain at most two results. Recover settled outcomes through this directory; do not rerun successful siblings. Artifact bytes are historical evidence, not fresh execution.",
-            });
-            let canonical_text = directory.to_string();
-            directory_identity = Some(recovery_index::DirectoryIdentity::new(&canonical_text));
-            let mut compacted = false;
-            if let Some(entries) = directory["nested_result_recovery_directory"].as_array_mut() {
-                for entry in entries {
-                    let compacted_escaped = compact_escaped_command_display(entry, &emitted);
-                    preserve_emitted_prefix_offsets |= compacted_escaped;
-                    compacted |= compacted_escaped;
-                    compacted |= compact_exact_failed_command_streams(entry);
-                    // The launch and every observation can carry the same
-                    // empty retry advisory. Compact only this display copy;
-                    // the canonical directory above retains each exact result.
-                    if entry["tool_name"].as_str().is_some_and(codex_code_mode::is_command_name)
-                        && let Some(id) = entry["call_id"].as_str()
-                        && entry.pointer("/outcome/result/operation_history/instance/call_id")
-                            .and_then(serde_json::Value::as_str) == Some(id)
-                        && let Some(result) = entry.pointer_mut("/outcome/result")
-                            .and_then(serde_json::Value::as_object_mut)
-                    {
-                        compacted |= codex_code_mode::omit_first_attempt_history(result);
-                    }
-                    // Keep the full record in canonical_text. Failure fitting
-                    // reserves the diagnostic before this display copy.
-                    if entry["failed"] == true
-                        && let Some(call_id) = entry["call_id"].as_str()
-                        && let Some(failure) = entry.pointer("/outcome/result/tool_failure")
-                        && failure.pointer("/details/operation_history/parameters_and_original_result/call_id")
-                            .and_then(JsonValue::as_str) == Some(call_id)
-                        && super::no_effects(failure)
-                        && failure["live_operations"].as_array().is_some_and(Vec::is_empty)
-                        && (reported.as_ref().and_then(|v| v.get("tool_failure")) == Some(failure)
-                            || projected_call == Some(call_id))
-                    {
-                        entry["outcome"]["result"]["tool_failure"] =
-                            serde_json::json!({"see":"Script error: tool_failure for this call_id"});
-                        compacted = true;
-                    }
-                }
-            }
-            if script_failed {
-                compacted |= recovery_index::compact(&mut directory);
-            }
-            if compacted {
-                nested_recovery_preview =
-                    Some((post_tool_use_feedback.len(), directory.to_string()));
-            }
-            post_tool_use_feedback.push(FunctionCallOutputContentItem::InputText {
-                text: canonical_text,
-            });
-        }
-        packet.nested_results
+    let mut retained = if needs_retained_results {
+        collect_retained_results(
+            exec,
+            &response,
+            &mut packet,
+            completed_cleanly,
+            observation_failed,
+            reported_failure,
+            &mut post_tool_use_feedback,
+        )
+        .await
     } else {
-        Vec::new()
+        RetainedResults::default()
     };
+    let directory_identity = retained.directory_identity.take();
     // The script handled what it observed. A cancelled wait observed only an
     // error, so the owner's settled outcome must still reach the model. Cells
     // that keep retained results already carry it in those results.
     if !needs_retained_results {
-        post_tool_use_feedback.extend(packet.unobserved_settlements);
-        if packet.omitted_unobserved_settlement_count > 0 {
-            post_tool_use_feedback.push(FunctionCallOutputContentItem::InputText {
-                text: serde_json::json!({
-                    "omitted_unobserved_nested_settlements": packet.omitted_unobserved_settlement_count,
-                    "retry_safe": false,
-                })
-                .to_string(),
-            });
-        }
+        push_unobserved_settlements(&mut packet, &mut post_tool_use_feedback);
     }
-    // A finished script is not the outcome of nested calls it stopped waiting
-    // for. Name them so the model inspects their effects instead of replaying.
-    if terminal && !packet.unsettled_nested_calls.is_empty() {
-        post_tool_use_feedback.push(FunctionCallOutputContentItem::InputText {
-            text: serde_json::json!({"unsettled_nested_calls": {
-                "count": packet.unsettled_nested_calls.len(),
-                "calls": packet
-                    .unsettled_nested_calls
-                    .iter()
-                    .take(MAX_LISTED_UNSETTLED_NESTED_CALLS)
-                    .collect::<Vec<_>>(),
-                "retry_safe": false,
-                "notice": if observation_failed {
-                    "These calls were unsettled at observation. The cell may still own them; inspect the existing handles before any further work. Do not replay the cell."
-                } else if pending_effects_possible {
-                    "Some nested calls had not settled when the cell ended and may have effects. Inspect current state for calls not marked effects:none before retrying, and do not replay the cell."
-                } else {
-                    "These read-only calls had not returned when the cell ended. They had no external effects; reissue only reads still needed."
-                },
-            }})
-            .to_string(),
-        });
-    }
+    push_unsettled_calls(
+        &packet, observation_failed, terminal, pending_effects_possible, &mut post_tool_use_feedback,
+    );
     // Host lifecycle state stays in the canonical record. Only live handles
     // need a separate inline receipt when the script did not print them.
-    let mut canonical_states = packet.command_states;
+    let mut canonical_states = std::mem::take(&mut packet.command_states);
     let mut observations = Vec::new();
     for state in &mut canonical_states {
         if let Some(JsonValue::Array(prior)) = state.as_object_mut()
@@ -529,87 +198,17 @@ pub(super) async fn handle_runtime_response(
         && packet.settled_no_effect_calls == packet.nested_calls_admitted;
     let mut draft_available = false;
     if settled_without_effects
-        && let Some(source) = packet.edit_draft
+        && let Some(source) = packet.edit_draft.take()
         && matches!(&response, RuntimeResponse::Result { output_loss: None, .. })
         && let Some(notice) = retain_edit_draft(exec, cell_id, source).await
     {
         post_tool_use_feedback.push(notice);
         draft_available = true;
     }
-    for state in observations.iter().chain(&canonical_states) {
-        // A script printing only result.output must not hide a crashed or
-        // unstarted command behind later successful output.
-        let facts = CommandOutcome::from_receipt(state);
-        if facts.closed() && !facts.failure
-            && (facts.drained == Some(false) || facts.shutdown_pending()
-                || (!facts.cancelled() && state["completion_recovered"] == true && state["success"].is_null()))
-        {
-            post_tool_use_feedback.push(FunctionCallOutputContentItem::InputText {
-                text: serde_json::json!({"nested_command_unverified": {
-                    "call_id": state["call_id"], "exit_code": state["exit_code"],
-                    "completion_recovered": state["completion_recovered"],
-                    "success": state["success"], "shutdown": facts.shutdown,
-                    "output_drained": facts.drained,
-                }}).to_string(),
-            });
-        } else if facts.failure
-            || (facts.closed() && !facts.control_succeeded())
-            || matches!(state["execution_state"].as_str().and_then(ExecutionState::from_wire),
-                Some(ExecutionState::Unknown | ExecutionState::NotStarted))
-        {
-            let mut failure = serde_json::json!({
-                "call_id": state["call_id"],
-                "exit_code": state["exit_code"],
-                "execution_state": state["execution_state"],
-            });
-            super::command_state::copy_workspace_timeout(state, &mut failure);
-            if let Some(outcome) = facts.result {
-                failure["outcome"] = outcome.as_str().into();
-            }
-            // The owner can reject a command independently of its exit status.
-            if state["success"] == false && state["exit_code"] == 0 {
-                failure["success"] = false.into();
-            }
-            // Never abbreviate an unknown or contradictory lifecycle fact.
-            if !facts.exited {
-                failure["process_exited"] = state["process_exited"].clone();
-            }
-            if let Some(error) = state.get("error").filter(|error| !error.is_null()) {
-                failure["error"] = serde_json::json!(
-                    error.as_str().map(|error| codex_utils_string::truncate_middle_chars(error, 1_024))
-                );
-            }
-            // A script may emit only the combined display text, without
-            // the exact per-pipe evidence collected by the command owner.
-            if let Some(diagnostic) = state.get("mixed_search") {
-                let mut summary = diagnostic.clone();
-                if let Some(fields) = summary.as_object_mut() {
-                    fields.remove("stdout_ref");
-                }
-                failure["mixed_search"] = summary;
-                if let Some(id) = state.get("raw_output_artifact_id").filter(|id| id.is_string()) {
-                    failure["raw_output_artifact_id"] = id.clone();
-                }
-            }
-            post_tool_use_feedback.push(FunctionCallOutputContentItem::InputText {
-                text: serde_json::json!({"nested_command_failure": failure}).to_string(),
-            });
-        }
-    }
-    // A `cell_recovery` read may have raised the cell's recorded budget.
-    let requested = max_output_tokens
-        .unwrap_or(codex_code_mode::DEFAULT_MAX_OUTPUT_TOKENS_PER_EXEC_CALL)
-        .max(packet.output_budget.unwrap_or_default())
-        .min(hard_limit);
-    // This changes only the soft display target. The canonical body, explicit
-    // budgets and exact recovery paths keep the original limits.
-    let requested = if completed_cleanly && explicit_limit.is_none()
-        && !packet.output_budget_explicit && packet.tool_output_recovery_count == 0
-        && packet.process_handles.is_empty() && !pending_effects_possible
-        && canonical_states.iter().all(|s| !super::command_owns_work(s))
-    {
-        exec.turn.interventions.projection_limit(packet_kind, requested)
-    } else { requested };
+    push_command_notices(&observations, &canonical_states, &mut post_tool_use_feedback);
+    let requested = exec.display_token_limit(
+        &packet, packet_kind, &canonical_states, completed_cleanly, (max_output_tokens, explicit_limit), hard_limit,
+    );
     // Keep earlier call-specific evidence in the canonical record as well
     // as the visible controls, without restoring superseded live handles.
     if !observations.is_empty() {
@@ -625,12 +224,8 @@ pub(super) async fn handle_runtime_response(
         original_image_detail_supported,
         started_at,
         post_tool_use_feedback,
-        nested_results,
+        retained,
         reported_failure,
-        nested_presentations,
-        nested_recovery_preview,
-        &covered_commands,
-        preserve_emitted_prefix_offsets,
         packet.first_required_terminal,
         (packet.tool_output_recovery_count > 0 && !packet.output_budget_explicit)
             .then_some(hard_limit),

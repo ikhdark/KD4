@@ -51,7 +51,6 @@ use crate::session::turn_context::TurnContext;
 use bounded_json::BoundedJsonWriter;
 use delegate::CodeModeDispatchBroker;
 use nested_dispatch::call_nested_tool;
-use packet_admission::MAX_LISTED_UNSETTLED_NESTED_CALLS;
 
 pub(crate) use command_state::command_owns_work;
 pub(crate) use command_state::command_result_state;

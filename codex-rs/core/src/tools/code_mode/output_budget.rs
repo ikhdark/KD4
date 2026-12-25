@@ -3,7 +3,11 @@
 use crate::session::turn_context::TurnContext;
 use super::ExecContext;
 use codex_code_mode::CellId;
+use codex_verification::intervention::PacketKind;
+use serde_json::Value as JsonValue;
 use crate::tools::code_mode::CodeModeService;
+use crate::tools::code_mode::command_state::command_owns_work;
+use crate::tools::code_mode::packet::CodeModePacketReceipt;
 
 pub(crate) const CELL_RECOVERY_NOTICE_RESERVE_TOKENS: usize = 192;
 
@@ -15,6 +19,32 @@ pub(crate) fn packet_output_limit(turn: &TurnContext) -> usize {
 impl ExecContext {
     pub(super) fn packet_output_limit(&self) -> usize {
         packet_output_limit(&self.turn)
+    }
+
+    /// The soft target for showing this packet.
+    pub(super) fn display_token_limit(
+        &self,
+        packet: &CodeModePacketReceipt,
+        packet_kind: PacketKind,
+        canonical_states: &[JsonValue],
+        completed_cleanly: bool,
+        (max_output_tokens, explicit_limit): (Option<usize>, Option<usize>),
+        hard_limit: usize,
+    ) -> usize {
+        // A `cell_recovery` read may have raised the cell's recorded budget.
+        let requested = max_output_tokens
+            .unwrap_or(codex_code_mode::DEFAULT_MAX_OUTPUT_TOKENS_PER_EXEC_CALL)
+            .max(packet.output_budget.unwrap_or_default())
+            .min(hard_limit);
+        // This changes only the soft display target. The canonical body, explicit
+        // budgets and exact recovery paths keep the original limits.
+        if completed_cleanly && explicit_limit.is_none()
+            && !packet.output_budget_explicit && packet.tool_output_recovery_count == 0
+            && packet.process_handles.is_empty() && !packet.pending_effects_possible()
+            && canonical_states.iter().all(|s| !command_owns_work(s))
+        {
+            self.turn.interventions.projection_limit(packet_kind, requested)
+        } else { requested }
     }
 }
 

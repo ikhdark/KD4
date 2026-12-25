@@ -12,6 +12,7 @@ use super::delivery::CodeModeDeliveryIntent;
 use super::delivery::DeliveryObservation;
 use super::delivery::RetainedDeliveryAnswer;
 use super::delivery_recovery::DeliveryArtifactCoverage;
+use super::receipt_status::no_effects;
 
 #[derive(Default)]
 pub(super) struct CodeModePacketAdmission {
@@ -162,4 +163,10 @@ pub(super) struct CodeModePacketReceipt {
     /// Nested calls this cell has admitted so far; zero proves none ever started.
     pub(super) nested_calls_admitted: usize,
     pub(super) settled_no_effect_calls: usize,
+}
+
+impl CodeModePacketReceipt {
+    pub(super) fn pending_effects_possible(&self) -> bool {
+        !self.unsettled_nested_calls.iter().all(no_effects)
+    }
 }
