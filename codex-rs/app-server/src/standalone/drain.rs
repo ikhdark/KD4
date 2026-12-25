@@ -7,6 +7,7 @@ use crate::connection::OutboundControlEvent;
 use crate::connection::retire_standalone_connection;
 use crate::shutdown::ShutdownSignal;
 use crate::shutdown::ShutdownState;
+use crate::thread_attachment::ThreadAttachments;
 use crate::transport::TransportEvent;
 use codex_app_server_protocol_types::JSONRPCMessage;
 use codex_rollout::state_integration::StateDbHandle;
@@ -16,7 +17,6 @@ use std::pin::Pin;
 use std::sync::Arc;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
-use tokio::task::JoinSet;
 use tracing::warn;
 
 pub(super) struct ProcessorDrain<'a> {
@@ -26,7 +26,7 @@ pub(super) struct ProcessorDrain<'a> {
     pub(super) graceful_signal_restart_enabled: bool,
     pub(super) live: &'a mut LiveConnections,
     pub(super) transport_event_rx: &'a mut mpsc::Receiver<TransportEvent>,
-    pub(super) thread_attachment_tasks: &'a mut JoinSet<bool>,
+    pub(super) thread_attachments: &'a mut ThreadAttachments,
     pub(super) client_output_writer: &'a mut JoinHandle<()>,
     pub(super) backfill_state_db: Option<&'a StateDbHandle>,
     pub(super) single_client_mode: bool,
@@ -42,7 +42,7 @@ impl ProcessorDrain<'_> {
             graceful_signal_restart_enabled,
             live,
             transport_event_rx,
-            thread_attachment_tasks,
+            thread_attachments,
             client_output_writer,
             backfill_state_db,
             single_client_mode,
@@ -58,7 +58,7 @@ impl ProcessorDrain<'_> {
         let drain_output = shutdown_state.requested();
         let prepare_cleanup = async {
             processor.clear_runtime_references().await;
-            thread_attachment_tasks.shutdown().await;
+            thread_attachments.shutdown().await;
         };
         let graceful_preparation = if receive_cleanup_replies {
             Some(prepare_cleanup)

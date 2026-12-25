@@ -18,6 +18,8 @@ use crate::shutdown::ShutdownAction;
 use crate::shutdown::ShutdownSignal;
 use crate::shutdown::ShutdownState;
 use crate::shutdown::shutdown_signal;
+use crate::thread_attachment::ThreadAttachmentEvent;
+use crate::thread_attachment::ThreadAttachments;
 use crate::transport::ConnectionState;
 use crate::transport::TransportEvent;
 use codex_app_server_handlers::MessageProcessor;
@@ -98,7 +100,7 @@ impl ProcessorTask<'_> {
             shutdown_observation_tx,
             normal_drain_tx,
         } = self;
-        let mut thread_created_rx = processor.subscribe_thread_created();
+        let mut thread_attachments = ThreadAttachments::new(&processor);
         let mut running_turn_count_rx = processor.subscribe_running_turn_count();
         let connections = HashMap::<ConnectionId, Arc<ConnectionState>>::new();
         let mut connection_cleanup_tasks = ConnectionCleanupTasks::new();
@@ -126,10 +128,6 @@ impl ProcessorTask<'_> {
             transport_shutdown_token,
         };
         tokio::spawn(async move {
-            let mut listen_for_threads = true;
-            // One ordered lifecycle worker; the bounded broadcast coalesces
-            // overflow into the existing lag/resync path instead of blocking ingress.
-            let mut thread_attachment_tasks = tokio::task::JoinSet::new();
             let mut shutdown_state = ShutdownState::default();
             // Keep the registered listener across unrelated select branches so a pending
             // SIGTERM is not lost when transport traffic wins the race.
@@ -235,28 +233,23 @@ impl ProcessorTask<'_> {
                         }
                     }
                     _ = live.connection_cleanup_tasks.reap_next() => {}
-                    result = thread_attachment_tasks.join_next(), if !thread_attachment_tasks.is_empty() => {
-                        match result {
-                            Some(Ok(keep_listening)) => listen_for_threads = keep_listening,
-                            Some(Err(error)) => warn!(target: APP_SERVER_LOG_TARGET, %error, "thread listener attachment worker failed"),
-                            None => {}
+                    event = thread_attachments.next() => match event {
+                        ThreadAttachmentEvent::Created(created) => {
+                            let initialized_connection_ids = live
+                                .connections
+                                .iter()
+                                .filter_map(|(connection_id, connection_state)| {
+                                    connection_state
+                                        .session
+                                        .initialized()
+                                        .then_some(*connection_id)
+                                })
+                                .collect();
+                            thread_attachments.attach(&live.processor, created, initialized_connection_ids);
                         }
-                    }
-                    created = thread_created_rx.recv(), if listen_for_threads && thread_attachment_tasks.is_empty() => {
-                        let initialized_connection_ids = live
-                            .connections
-                            .iter()
-                            .filter_map(|(connection_id, connection_state)| {
-                                connection_state
-                                    .session
-                                    .initialized()
-                                    .then_some(*connection_id)
-                            })
-                            .collect();
-                        let processor = Arc::clone(&live.processor);
-                        thread_attachment_tasks.spawn(async move {
-                            processor.handle_thread_created_event(created, initialized_connection_ids).await
-                        });
+                        ThreadAttachmentEvent::WorkerFailed(error) => {
+                            warn!(target: APP_SERVER_LOG_TARGET, %error, "thread listener attachment worker failed");
+                        }
                     }
                 }
             };
@@ -271,7 +264,7 @@ impl ProcessorTask<'_> {
                 graceful_signal_restart_enabled,
                 live: &mut live,
                 transport_event_rx: &mut transport_event_rx,
-                thread_attachment_tasks: &mut thread_attachment_tasks,
+                thread_attachments: &mut thread_attachments,
                 client_output_writer: &mut client_output_writer,
                 backfill_state_db: backfill_state_db.as_ref(),
                 single_client_mode,

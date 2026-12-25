@@ -6,6 +6,8 @@ use super::IN_PROCESS_CONNECTION_ID;
 use super::TRACE_TARGET;
 use super::negotiated_output::NegotiatedOutput;
 use crate::outgoing_message::ConnectionId;
+use crate::thread_attachment::ThreadAttachmentEvent;
+use crate::thread_attachment::ThreadAttachments;
 use codex_app_server_handlers::MessageProcessor;
 use codex_app_server_handlers::MessageProcessorArgs;
 use codex_app_server_protocol_types::ClientNotification;
@@ -38,10 +40,9 @@ pub(super) async fn run_processor(
     .unwrap_or_else(|error| {
         panic!("embedded message processor construction failed: {error:?}")
     });
-    let mut thread_created_rx = processor.subscribe_thread_created();
+    let mut thread_attachments = ThreadAttachments::new(&processor);
     let session = Arc::new(ConnectionSessionState::new());
-    let mut listen_for_threads = true;
-    let mut thread_attachment_tasks = tokio::task::JoinSet::new();
+
 
     loop {
         tokio::select! {
@@ -76,29 +77,24 @@ pub(super) async fn run_processor(
                     }
                 }
             }
-            result = thread_attachment_tasks.join_next(), if !thread_attachment_tasks.is_empty() => {
-                match result {
-                    Some(Ok(keep_listening)) => listen_for_threads = keep_listening,
-                    Some(Err(error)) => warn!(target: TRACE_TARGET, %error, "thread listener attachment worker failed"),
-                    None => {}
+            event = thread_attachments.next() => match event {
+                ThreadAttachmentEvent::Created(created) => {
+                    let connection_ids = if session.initialized() {
+                        vec![IN_PROCESS_CONNECTION_ID]
+                    } else {
+                        Vec::<ConnectionId>::new()
+                    };
+                    thread_attachments.attach(&processor, created, connection_ids);
                 }
-            }
-            created = thread_created_rx.recv(), if listen_for_threads && thread_attachment_tasks.is_empty() => {
-                let connection_ids = if session.initialized() {
-                    vec![IN_PROCESS_CONNECTION_ID]
-                } else {
-                    Vec::<ConnectionId>::new()
-                };
-                let processor = Arc::clone(&processor);
-                thread_attachment_tasks.spawn(async move {
-                    processor.handle_thread_created_event(created, connection_ids).await
-                });
+                ThreadAttachmentEvent::WorkerFailed(error) => {
+                    warn!(target: TRACE_TARGET, %error, "thread listener attachment worker failed");
+                }
             }
         }
     }
 
     processor.clear_runtime_references().await;
-    thread_attachment_tasks.shutdown().await;
+    thread_attachments.shutdown().await;
     processor.cancel_active_login().await;
     processor
         .connection_closed(IN_PROCESS_CONNECTION_ID, &session)

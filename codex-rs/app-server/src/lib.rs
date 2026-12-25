@@ -74,6 +74,7 @@ mod stall_capture;
 mod standalone;
 mod startup;
 mod stderr_log;
+mod thread_attachment;
 mod transport;
 
 pub use crate::error_code::INPUT_TOO_LARGE_ERROR_CODE;

@@ -52,6 +52,7 @@ const OWNER_SOURCE_FNV1A64: u64 = owner_source_fingerprint(&[
     include_bytes!("main.rs"),
     include_bytes!("stall_capture.rs"),
     include_bytes!("stderr_log.rs"),
+    include_bytes!("thread_attachment.rs"),
     include_bytes!("analytics.rs"),
 ]);
 
