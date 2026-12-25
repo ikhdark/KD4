@@ -115,17 +115,18 @@ pub(super) async fn group(invocation: ToolInvocation) -> Result<Box<dyn ToolOutp
     Ok(boxed_tool_output(output))
 }
 
+const GROUP_FINDINGS: &str = concat!(
+    "Group identical findings from exact worker partial-result versions. ",
+    "Every original report stays intact in reports, indexed by the group members. ",
+    "Findings that share defect, trigger and remedy but differ in evidence, locations or limitations are only candidates to verify, never a reason to drop a report or occurrence. ",
+    "Counts sum reported occurrences, not unique defects. ",
+    "A missing, unauthorized or duplicate selection fails the whole call. ",
+    "Grouping verifies nothing and changes no gate, receipt or obligation.",
+);
+
 pub(super) fn group_spec() -> ToolSpec {
     function_spec(GROUP_TOOL,
-        "Losslessly group findings from exact immutable worker partial-result versions. \
-         Only identical defect, trigger, remedy, locations, repository/workspace, source identities/hashes, finding and report evidence, and report limitations form a group; \
-         each original report, finding ID, location, evidence and occurrence count remains in reports, indexed by group members. \
-         Counts sum reported occurrences, not unique physical defects. \
-         Matching defect/trigger/remedy with distinct evidence, locations or limitations remains a verification candidate, not permission to discard a report or skip any occurrence. \
-         Provisional claims are not independently verified by grouping. \
-         Missing, unauthorized or duplicate report selections fail the whole call instead of silently narrowing coverage. \
-         Reports without structured findings remain intact. \
-         This read-only tool does not change acceptance, receipts, gates or work obligations.",
+        GROUP_FINDINGS,
         object_schema([("results", JsonSchema::array(object_schema([
             ("assignment_id", assignment_id_schema()),
             ("attempt_id", JsonSchema::string(None)),

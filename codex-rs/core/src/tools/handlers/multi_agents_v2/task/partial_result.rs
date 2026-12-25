@@ -287,23 +287,27 @@ fn publish_spec() -> ToolSpec {
     )
 }
 
+const GET_PARTIAL_RESULT: &str = concat!(
+    "Read a worker's provisional evidence, with its source identities and limitations. ",
+    "Give attempt_id and version for an exact publication. ",
+    "Without attempt_id you get the current attempt; without version its latest publication (numbered from 1) or, if there is none, the latest host checkpoint (1000001 or higher), which is not worker analysis. ",
+    "Null means no publication, not success. ",
+    "Partial results never establish acceptance or completion.",
+);
+const RECONSTRUCT_STATUSES: &str = concat!(
+    "Require reconstructed_statuses for an exact attempt_id and version 2, or an explicit refusal. ",
+    "Without it they are included when the version-1 baseline is valid and the result fits.",
+);
+
 fn get_spec() -> ToolSpec {
     function_spec(
         GET_TOOL,
-        "Retrieve durable PROVISIONAL evidence. \
-         Supply attempt_id and version for an exact immutable publication. \
-         Omit both for the current attempt. \
-         Without version, get the latest worker publication (numbered from 1 per attempt) or, if none, the latest host checkpoint (1000001 or higher), not worker analysis. \
-         Null means no matching publication, not successful completion. \
-         Evidence, source identities and limitations are retained here, independently of worker-private artifacts; \
-         oversized delivery uses the caller's ordinary read_tool_output recovery. \
-         Partial results never establish acceptance or terminal completion. \
-         Team read restrictions are identical to agent_task/get.",
+        GET_PARTIAL_RESULT,
         object_schema([
             ("assignment_id", assignment_id_schema()),
             ("attempt_id", JsonSchema::string(Some("Optional exact producer attempt; omitted selects the current attempt.".into()))),
             ("version", JsonSchema::integer(Some("Optional exact version (>=1); omitted prefers the latest worker publication over host checkpoints.".into()))),
-            ("reconstruct_statuses", JsonSchema::boolean(Some("Recognized version-2 status reports automatically include reconstructed_statuses beside the unchanged report when the same attempt has a valid F00–F99 pass/fail/unknown version-1 baseline and the combined result fits delivery. Set true only to require reconstruction or an explicit refusal for an exact attempt_id and version 2. The original baseline remains available by exact version-1 lookup.".into()))),
+            ("reconstruct_statuses", JsonSchema::boolean(Some(RECONSTRUCT_STATUSES.into()))),
         ], &["assignment_id"]),
     )
 }

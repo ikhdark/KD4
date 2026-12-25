@@ -1,3 +1,5 @@
+//! Owns the specs of the agent task operations.
+
 use codex_agent_task_store::AgentStatusClaim;
 use codex_agent_task_store::CriterionEvidenceKind;
 use codex_agent_task_store::CriterionStatus;
@@ -16,20 +18,23 @@ use super::SET_AGENT_GATE_TOOL;
 use super::SUBMIT_AGENT_RECEIPT_TOOL;
 use super::WAIVE_AGENT_GATE_TOOL;
 
+const GET_AGENT_TASK: &str = concat!(
+    "Read a durable task of this team: result.task.current_attempt.state, result.task.receipt, gates, evidence and recent observations. ",
+    "With attempt_id you get that exact result.attempt and its sealed result.receipt; this is history, not acceptance or current gate state. ",
+    "Recover omitted fields with read_tool_output, the top-level artifact_id and the supplied JSON pointers; bootstrap_recovery does the same for a worker's own launch capsule. ",
+    "A null receipt means unavailable. ",
+    "task.delegation_coverage separates delivery from your verdicts on that attempt; neither proves integrated correctness, and worker statements are not proof.",
+);
+const AMEND_AGENT_TASK: &str = concat!(
+    "Create the one allowed correction attempt for a sealed scoped write after its review gate recorded changes_requested. ",
+    "It adds to the original contract and cannot revise an original criterion or its evidence policy. ",
+    "It does not notify or start the worker: send followup_task with the new attempt_id.",
+);
+
 pub(super) fn get_agent_task_spec() -> ToolSpec {
     function_spec(
         GET_AGENT_TASK_TOOL,
-        "Read a durable task. In the full result, use result.task.current_attempt.state, result.task.receipt, and result.task for gates, evidence and recent observations. \
-         task.delegation_coverage separates delivery from root verdicts on that attempt; neither establishes integrated correctness. \
-         With attempt_id, recover that exact result.attempt and its sealed result.receipt at the top level, even after a follow-up; this historical result is not acceptance or current gate state. \
-         For compact results, recover only needed contract, receipt or evidence fields with read_tool_output. \
-         Use the top-level artifact_id (also in recovery.arguments.artifact_id when supplied) and the supplied JSON pointers. \
-         A typed worker reading its own task may get the original launch capsule separately: use \
-         read_tool_output with bootstrap_recovery.artifact_id and its json_pointer to read it exactly. \
-         The assignment and current attempt remain the effective contract inputs. \
-         Summaries and worker declarations are not proof or workspace-freshness claims; null \
-         receipts mean unavailable. Current attempts are separate from pinned admission provenance. \
-         Handoffs include no transcripts. Root and active subagents may read tasks in this team.",
+        GET_AGENT_TASK,
         object_schema(
             [
                 (
@@ -229,11 +234,7 @@ pub(super) fn amend_agent_task_spec() -> ToolSpec {
     );
     function_spec(
         AMEND_AGENT_TASK_TOOL,
-        "Create the one allowed correction attempt for an initial sealed scoped write \
-         after its review gate records changes_requested. A typed correction adds to the original \
-         contract; it cannot revise an original criterion or its evidence policy. This updates \
-         the durable binding but does not notify or start the worker. Use followup_task to request \
-         the correction; the worker must recover its current attempt and effective contract before acting.",
+        AMEND_AGENT_TASK,
         object_schema(
             [
                 ("assignment_id", assignment_id_schema()),

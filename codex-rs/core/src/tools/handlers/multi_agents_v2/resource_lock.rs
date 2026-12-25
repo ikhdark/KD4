@@ -6,6 +6,20 @@ use std::collections::BTreeMap;
 use uuid::Uuid;
 
 const TOOL: &str = "agent_lock";
+const DESCRIPTION: &str = concat!(
+    "Cooperative named locks between the live agents of this root; they do not restrict ordinary writes and end with this process. ",
+    "Start protected work only on status `acquired` for that resource, and keep lock.token for release. ",
+    "After a lost acquire response, call acquire again. ",
+    "Acquire several resources in ascending case-sensitive name order, or release what you hold first. ",
+    "recover is root-only and refuses active holders; a finished turn alone does not end a holder. ",
+    "list is a snapshot, not proof that you hold a lock.",
+);
+const RESOURCE: &str = "Case-sensitive name of 1..256 UTF-8 bytes, without surrounding whitespace or control characters; not a filesystem path or write permission.";
+const WAIT: &str = concat!(
+    "Default false: a busy lock returns at once and queues nothing. ",
+    "True waits for a release until the call deadline, or 30 seconds without one; cancelled and timed_out give no ownership. ",
+    "Never wait while holding a resource the owner needs.",
+);
 
 pub(crate) struct Handler;
 
@@ -47,7 +61,7 @@ impl ToolExecutor<ToolInvocation> for Handler {
             if operation != "list" {
                 properties.insert("resource".into(), JsonSchema {
                     min_length: Some(1), max_length: Some(256),
-                    ..JsonSchema::string(Some("Exact opaque name, 1..256 UTF-8 bytes, no surrounding whitespace or control characters. Case-sensitive; not a filesystem path or write permission.".into()))
+                    ..JsonSchema::string((operation == "acquire").then(|| RESOURCE.into()))
                 });
                 required.push("resource".into());
             }
@@ -56,7 +70,7 @@ impl ToolExecutor<ToolInvocation> for Handler {
                 required.push("token".into());
             }
             if operation == "acquire" {
-                properties.insert("wait".into(), JsonSchema::boolean(Some("Default false (nonblocking; busy queues nothing). If true, register with the resource owner and wait for a targeted release wakeup, then retry atomic acquisition. While the wait is pending, acquisition of a different new resource returns order_violation; reacquisition of a lock this runtime already holds stays idempotent. Other wait:true calls for the same resource share its wakeups but have independent cancellation and deadlines. Cancellation or the enclosing call deadline removes the waiter and returns cancelled/timed_out without ownership. With no enclosing deadline, the wait expires after 30 seconds; never wait while holding a resource the owner needs.".into())));
+                properties.insert("wait".into(), JsonSchema::boolean(Some(WAIT.into())));
             }
             variants.push(JsonSchema::object(
                 properties,
@@ -66,22 +80,7 @@ impl ToolExecutor<ToolInvocation> for Handler {
         }
         schema::function_spec(
             TOOL,
-            concat!(
-                "Cooperative named locks within this live root-agent tree, not filesystem isolation: ",
-                "ordinary write tools remain unrestricted. Acquire is atomic. Acquire multiple resources ",
-                "in strictly increasing case-sensitive UTF-8 order, or release held locks first. ",
-                "Same-runtime reacquire is idempotent, not counted. Release requires the acquiring ",
-                "runtime and current token. Shutdown fences acquisition; confirmed drained termination ",
-                "cleans that runtime's locks and wakes waiters. Recover is root-only, token-fenced and ",
-                "never forces shutdown: active holders are refused, uncertain/stalled shutdown returns ",
-                "recovery_blocked and retains ownership. A completed/error/interrupted turn alone is not ",
-                "termination. List shows a snapshot of recorded locks and tokens; it does not verify that the current runtime holds a lock. No cross-process or restart isolation.\n\n",
-                "Start protected work only on status `acquired` for the requested resource; retain `lock.token`. ",
-                "After a lost acquire response, call acquire again: the same runtime receives the held token if it still owns the lock; otherwise normal acquisition rules apply. Tool-call success, a busy result, and a wakeup do not grant ownership. ",
-                "Waited acquisitions may report `wait.admission_wait_ms` and `wait.last_observed_holder` ",
-                "(resource, owner, acquisition token). That owner-verified snapshot is historical, not ",
-                "current ownership, execution time, or queue rank. The terminal status and lock are authoritative.",
-            ),
+            DESCRIPTION,
             JsonSchema {
                 one_of: Some(variants),
                 ..JsonSchema::object(BTreeMap::new(), None, None)

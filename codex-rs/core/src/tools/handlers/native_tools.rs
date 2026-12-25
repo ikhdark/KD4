@@ -284,9 +284,7 @@ impl NativeToolGroup {
         }
         let function = ResponsesApiTool {
             name: name.name.clone(),
-            description: format!(
-                "{description} Select operation and pass its unchanged input object as arguments. Only operations available in this session are listed. Each operation retains its own permission, backend, limits, cancellation, persistence and result contract; grouping grants no authority."
-            ),
+            description: description.to_string(),
             strict: false,
             defer_loading: None,
             parameters: serde_json::from_value(group_schema(direct)?).ok()?,

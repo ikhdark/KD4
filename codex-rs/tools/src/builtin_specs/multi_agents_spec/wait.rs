@@ -16,6 +16,30 @@ use crate::builtin_specs::multi_agents_spec::ChildCompletionReason;
 use crate::builtin_specs::multi_agents_spec::output::report_recovery_arguments;
 use serde_json::Value;
 
+const WAIT_AGENT: &str = concat!(
+    "Wait in this turn; a wait never cancels a worker.\n",
+    "With targets (task names or thread IDs of your descendants) it returns when any (default), ready or all of them have finished: durable terminal outcomes, not acceptance. ",
+    "Use the sealed receipt in outcome.receipt. ",
+    "For omitted receipts pass receipt_batch_recovery.arguments to read_tool_output (all of them under /receipts, by assignment_id and attempt_id), or follow one outcome's result_recovery. ",
+    "Remove returned workers from the next target set. ",
+    "pending means not returned by this call, not necessarily still running.\n",
+    "Without targets it returns at the first progress event or new input, or at once when the owned assignments have settled. ",
+    "Process new input first; its content arrives with your next request. ",
+    "Empty typed_deltas alone is no reason to wait again.\n",
+    "acceptance and dependencies_only report readiness instead; pass the returned cursor to wait for a change. ",
+    "Cancellation or a deadline returns the partial result.",
+);
+const WAIT_ACCEPTANCE: &str = concat!(
+    "Report whether these criteria are satisfied; each needs an evidence policy. ",
+    "Attempts are your own, a descendant's or a declared dependency's; stale ones are rejected. ",
+    "The first call observes; pass typed_deltas[0].acceptance_readiness.cursor as acceptance_cursor to wait for a change. ",
+    "Never implies whole-task completion.",
+);
+const WAIT_DEPENDENCIES: &str = concat!(
+    "Report whether this worker's declared prerequisites are ready, not child completion. ",
+    "The first call returns ready and blockers; pass typed_deltas[0].dependency_readiness.cursor as dependency_cursor to wait for a change.",
+);
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CompletionMode {
@@ -77,8 +101,7 @@ impl WaitAgentTimeoutOptions {
 pub fn create_wait_agent_tool_v2(options: WaitAgentTimeoutOptions) -> ToolSpec {
     ToolSpec::Function(ResponsesApiTool {
         name: "wait_agent".to_string(),
-        description: "Wait in-turn. Supply nonempty targets (bound descendant task names or thread IDs) for selected-child completion subscriptions; completion_mode is any (default), ready, or all. Pins current assignment attempts and returns durable terminal outcomes with exact agent_task/get recovery by assignment_id and attempt_id, not deliverable acceptance. Use the complete sealed receipt in outcome.receipt when present; for multiple omitted receipts use receipt_batch_recovery on the first receipt_available outcome lacking a receipt when provided. Pass its arguments to read_tool_output (/receipts), check coverage and match assignment_id and attempt_id. Use result_recovery for individual gaps, not to refetch the same evidence. For repeated any or ready waits, remove returned terminal attempts from the next target set; pending means not returned by this call, not necessarily still running. Repeating an already-terminal target may return immediately again; include it again only for a newly opened attempt or intentional recovery. No status polling, mailbox consumption, cursor advancement or worker cancellation; cancellation/deadline returns partial outcomes and pending obligations. Independent of unrelated mail; omit targets for the existing progress/input wait. mailbox_only:true waits for mailbox, deferred-result or new user input even when descendants settled. Default progress mode returns at the first event, not necessarily completion, or immediately when owned assignments settled. On input wake process the new input. Empty typed_deltas alone is not a reason to wait again. Default-mode admission bookkeeping and delivered completion events are folded internally. Acceptance and dependency waits return a distinct readiness delta when observed; input or deadlines may wake them first. Omit cursor to continue from the automatically retained position; supply one only to replay. Message content arrives on your next request."
-            .to_string(),
+        description: WAIT_AGENT.to_string(),
         strict: false,
         defer_loading: None,
         parameters: wait_agent_tool_parameters_v2(options),
@@ -100,7 +123,7 @@ fn wait_agent_tool_parameters_v2(options: WaitAgentTimeoutOptions) -> JsonSchema
                         ..JsonSchema::array(nonblank_text_schema(), None)
                     }),
                 ]), Some(vec!["assignment_id".into(), "attempt_id".into(), "criterion_ids".into()]), Some(false.into())),
-                Some("Explicit criterion selections for current caller, descendant or declared dependency attempts. Each criterion must have an explicit evidence policy. Initial call observes status; pass typed_deltas[0].acceptance_readiness.cursor as acceptance_cursor to wait for distinct satisfaction. Reuses lifecycle subscriptions, rejects stale attempts, and never cancels other work or implies whole-task completion. Only timeout_ms and acceptance_cursor may accompany this mode, except for explicit false mode flags.".into()))
+                Some(WAIT_ACCEPTANCE.into()))
             },
         ),
         (
@@ -109,7 +132,7 @@ fn wait_agent_tool_parameters_v2(options: WaitAgentTimeoutOptions) -> JsonSchema
         ),
         (
             "dependencies_only".to_string(),
-            JsonSchema::boolean(Some("Observe this worker's declared prerequisite authority, not child completion. Initial call returns ready/blockers; pass typed_deltas[0].dependency_readiness.cursor as dependency_cursor to wait for a change. Cannot combine with targets, completion_mode, mailbox_only:true or cursor. Stale worker attempts are rejected; input, cancellation and deadlines still wake the wait.".into())),
+            JsonSchema::boolean(Some(WAIT_DEPENDENCIES.into())),
         ),
         (
             "dependency_cursor".to_string(),

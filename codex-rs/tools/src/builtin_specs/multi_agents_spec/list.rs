@@ -12,6 +12,22 @@ use crate::builtin_specs::multi_agents_spec::output::agent_status_output_schema;
 use crate::builtin_specs::multi_agents_spec::output::report_recovery_arguments;
 use serde_json::Value;
 
+const LIST_AGENTS: &str = concat!(
+    "List live agents of this root, including /root and possibly yourself. ",
+    "status_only:true with since_revision is enough for polling; finished reports are delivered automatically. ",
+    "Recover an omitted report with its completed_report_recovery arguments through read_tool_output instead of waking the worker. ",
+    "When interrupting, pass only the agents you mean to agent_control/interrupt, never every row. ",
+    "A completed status proves neither task completion nor fresh sources.",
+);
+const LIST_STATUS_ONLY: &str = concat!(
+    "Omit task previews and the bodies of completed reports; ",
+    "completed_report_recovery recovers them. Default false.",
+);
+const LIST_SINCE_REVISION: &str = concat!(
+    "Revision from an earlier list with the same path_prefix, compact and status_only. ",
+    "unchanged:true comes with empty arrays: keep the earlier list. Otherwise the new list replaces it.",
+);
+
 pub fn create_list_agents_tool() -> ToolSpec {
     let mut properties = BTreeMap::from([(
         "path_prefix".to_string(),
@@ -24,17 +40,15 @@ pub fn create_list_agents_tool() -> ToolSpec {
         "Omit repeated task-message previews; terminal reports exceeding the aggregate budget have exact recovery. Default false.".into(),
     )));
     properties.insert("status_only".into(), JsonSchema::boolean(Some(
-        "Opt in to liveness polling without task previews or completed report/surfaced-result bodies. Completed statuses become distinct completed/completed_with_surface strings with exact immutable completed_report_recovery arguments. If report retention fails, full reports remain inline. Errors and stopped reports keep their classification; report offloading depends on aggregate size. Default false.".into(),
+        LIST_STATUS_ONLY.into(),
     )));
     properties.insert("since_revision".into(), JsonSchema::string(Some(
-        "Prior visible-view revision for the same root, prefix, compact and status_only modes. An exact match returns unchanged:true with empty arrays (retain the previous visible snapshot); otherwise a replacement snapshot includes additions and deletions. Omitted task previews do not affect this revision. Omitted reports have a separate canonical completed_report_recovery identity, returned even when the visible view is unchanged.".into(),
+        LIST_SINCE_REVISION.into(),
     )));
 
     ToolSpec::Function(ResponsesApiTool {
         name: "list_agents".to_string(),
-        description:
-            "List live agents in the current root thread tree, including /root and possibly the caller. For subagent cancellation, select only the intended active descendants; do not forward every returned row to agent_control/interrupt. For routine liveness polling use status_only:true and reuse since_revision; terminal reports are delivered automatically. Full views can offload terminal reports for exact recovery when their aggregate exceeds the budget. Recover omitted reports with completed_report_recovery through the advertised read_tool_output entrypoint; for a current snapshot request status_only:false with a targeted path_prefix and no since_revision before waking the worker just to resend text. Revisions and completed lifecycle statuses do not certify source freshness or task completion."
-                .to_string(),
+        description: LIST_AGENTS.to_string(),
         strict: false,
         defer_loading: None,
         parameters: JsonSchema::object(properties, /*required*/ None, Some(false.into())),
