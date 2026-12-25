@@ -1,3 +1,10 @@
+pub(crate) mod admission_window;
+pub(crate) mod config_warnings;
+pub(crate) mod effective_config;
+pub(crate) mod local_listener;
+pub(crate) mod remote_admission;
+pub(crate) mod tracing_layers;
+
 use crate::APP_SERVER_LOG_TARGET;
 use crate::config_manager::ConfigManager;
 use codex_app_server_protocol_types::ConfigWarningNotification;
@@ -29,7 +36,7 @@ pub(super) fn emit_startup_warning(warning: &ConfigWarningNotification) {
 #[cfg(debug_assertions)]
 const TEST_USER_CONFIG_FILE_ENV_VAR: &str = "CODEX_APP_SERVER_TEST_USER_CONFIG_FILE";
 
-pub(super) async fn install_config_loaders_from_config(
+async fn install_config_loaders_from_config(
     config_manager: &ConfigManager,
     config: &Config,
 ) -> Arc<AuthManager> {
@@ -45,7 +52,7 @@ pub(super) async fn install_config_loaders_from_config(
     auth_manager
 }
 
-pub(super) async fn finish_startup_config_loaders(
+async fn finish_startup_config_loaders(
     config_manager: &ConfigManager,
     config: &Config,
     bootstrap: Option<(Config, Arc<AuthManager>)>,

@@ -5,6 +5,7 @@ use std::io::Result as IoResult;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
+use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tracing::info;
@@ -319,4 +320,26 @@ pub(super) async fn finish_runtime_task_groups(
     // Retire all task owners before exposing an infrastructure failure to the
     // caller. run_main also shuts down telemetry before propagating this result.
     first_error.map_or(Ok(()), Err)
+}
+
+/// Whether the drain finished and the stdio peer, if any, received all output.
+pub(super) async fn normal_drain_completed(
+    normal_drain_rx: oneshot::Receiver<Option<NormalDrain>>,
+    stdio_transport_drain_rx: Option<oneshot::Receiver<ConnectionId>>,
+    stdio_outbound_drain_rx: oneshot::Receiver<ConnectionId>,
+) -> bool {
+    match normal_drain_rx.await.ok().flatten() {
+        Some(NormalDrain::Restart) => true,
+        Some(NormalDrain::Stdio(connection_id)) => {
+            // The owners have joined, so these positive-only receipts cannot
+            // wait for another producer. Match this runtime's native generation.
+            if let Some(transport_drain) = stdio_transport_drain_rx {
+                transport_drain.await.ok() == Some(connection_id)
+                    && stdio_outbound_drain_rx.await.ok() == Some(connection_id)
+            } else {
+                false
+            }
+        }
+        None => false,
+    }
 }

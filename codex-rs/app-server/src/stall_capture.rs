@@ -19,6 +19,10 @@ use std::time::Instant;
 
 use tokio::task::JoinHandle;
 
+use crate::AppServerRuntimeOptions;
+use crate::transport::AppServerTransport;
+use crate::transport::RemoteControlStartupMode;
+
 const CHECK_INTERVAL: Duration = Duration::from_millis(100);
 const STALL_MS: u64 = 2_000;
 const CAPTURE_WINDOW: Duration = Duration::from_secs(90);
@@ -35,6 +39,12 @@ const OWNER_SOURCE_FNV1A64: u64 = owner_source_fingerprint(&[
     include_bytes!("standalone.rs"),
     include_bytes!("standalone/remote_status.rs"),
     include_bytes!("startup.rs"),
+    include_bytes!("startup/admission_window.rs"),
+    include_bytes!("startup/config_warnings.rs"),
+    include_bytes!("startup/effective_config.rs"),
+    include_bytes!("startup/local_listener.rs"),
+    include_bytes!("startup/remote_admission.rs"),
+    include_bytes!("startup/tracing_layers.rs"),
     include_bytes!("main.rs"),
     include_bytes!("stall_capture.rs"),
     include_bytes!("stderr_log.rs"),
@@ -151,6 +161,37 @@ impl Capture {
             .store((self.state.now_ms() << 8) | phase as u64, Relaxed);
         Wait(&self.state)
     }
+}
+
+/// The sample is only private with one stdio client and a private database.
+pub(crate) fn start_if_requested(
+    runtime_options: &AppServerRuntimeOptions,
+    transport: &AppServerTransport,
+    codex_home: &Path,
+) -> io::Result<Option<Capture>> {
+    if runtime_options.dev_stall_capture {
+        if !matches!(transport, AppServerTransport::Stdio)
+            || runtime_options.remote_control_startup_mode != RemoteControlStartupMode::DisabledEphemeral
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "dev stall capture requires stdio and disabled remote control",
+            ));
+        }
+        Ok(Some(Capture::start(codex_home)?))
+    } else {
+        Ok(None)
+    }
+}
+
+pub(crate) fn require_private_sqlite_home(sqlite_home: &Path, codex_home: &Path) -> io::Result<()> {
+    if sqlite_home.canonicalize()? != codex_home.canonicalize()? {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "dev stall capture requires SQLite state in the private CODEX_HOME",
+        ));
+    }
+    Ok(())
 }
 
 impl Drop for Capture {
