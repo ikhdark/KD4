@@ -15,6 +15,8 @@ use crate::is_openai_curated_marketplace_name;
 use crate::loader::tree_comparison::installed_tree_matches;
 use crate::marketplace::MarketplacePluginSource;
 use crate::marketplace::load_marketplace_with_declared_names;
+use crate::startup_sync::curated_plugins_api_marketplace_path;
+use crate::startup_sync::curated_plugins_marketplace_path;
 use crate::store::PluginStore;
 
 const CONFIG_TOML_FILE: &str = "config.toml";
@@ -129,17 +131,11 @@ pub fn refresh_curated_plugin_cache(
 fn curated_marketplace_paths_for_cache_refresh(
     codex_home: &Path,
 ) -> Result<Vec<AbsolutePathBuf>, String> {
-    let curated_marketplace_path = AbsolutePathBuf::try_from(
-        codex_home
-            .join(".tmp/plugins")
-            .join(".agents/plugins/marketplace.json"),
-    )
+    let curated_marketplace_path = AbsolutePathBuf::try_from(curated_plugins_marketplace_path(codex_home))
     .map_err(|_| "local curated marketplace is not available".to_string())?;
     let mut paths = vec![curated_marketplace_path];
 
-    let api_marketplace_path = codex_home
-        .join(".tmp/plugins")
-        .join(".agents/plugins/api_marketplace.json");
+    let api_marketplace_path = curated_plugins_api_marketplace_path(codex_home);
     if api_marketplace_path.is_file() {
         paths.push(
             AbsolutePathBuf::try_from(api_marketplace_path)

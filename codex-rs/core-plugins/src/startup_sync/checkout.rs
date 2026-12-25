@@ -24,12 +24,20 @@ pub(super) const CURATED_PLUGINS_PUBLICATION_LOCK_FILE: &str = ".tmp/plugins.pub
 
 pub(super) const CURATED_PLUGINS_LOCK_POLL_INTERVAL: Duration = Duration::from_millis(100);
 
+const CURATED_MARKETPLACE_MANIFEST: &str = ".agents/plugins/marketplace.json";
+
+const CURATED_API_MARKETPLACE_MANIFEST: &str = ".agents/plugins/api_marketplace.json";
+
 pub fn curated_plugins_repo_path(codex_home: &Path) -> PathBuf {
     codex_home.join(CURATED_PLUGINS_RELATIVE_DIR)
 }
 
+pub(crate) fn curated_plugins_marketplace_path(codex_home: &Path) -> PathBuf {
+    curated_plugins_repo_path(codex_home).join(CURATED_MARKETPLACE_MANIFEST)
+}
+
 pub fn curated_plugins_api_marketplace_path(codex_home: &Path) -> PathBuf {
-    curated_plugins_repo_path(codex_home).join(".agents/plugins/api_marketplace.json")
+    curated_plugins_repo_path(codex_home).join(CURATED_API_MARKETPLACE_MANIFEST)
 }
 
 pub(super) const CURATED_TREE_REVISION: &str = ".codex-curated-revision";
@@ -127,7 +135,7 @@ pub(super) fn lock_snapshot_until(codex_home: &Path, deadline: Deadline) -> Resu
 }
 
 pub(super) fn marketplace_manifest_present(repo_path: &Path) -> Result<bool, SyncError> {
-    let manifest_path = repo_path.join(".agents/plugins/marketplace.json");
+    let manifest_path = repo_path.join(CURATED_MARKETPLACE_MANIFEST);
     match std::fs::metadata(&manifest_path) {
         Ok(metadata) => Ok(metadata.is_file()
             && crate::marketplace::validate_marketplace_root(repo_path)
@@ -178,7 +186,7 @@ pub(super) fn ensure_marketplace_manifest_exists(repo_path: &Path) -> Result<(),
     }
     Err(SyncError::Archive(format!(
         "curated plugins archive missing or has an invalid marketplace manifest at {}",
-        repo_path.join(".agents/plugins/marketplace.json").display()
+        repo_path.join(CURATED_MARKETPLACE_MANIFEST).display()
     )))
 }
 
