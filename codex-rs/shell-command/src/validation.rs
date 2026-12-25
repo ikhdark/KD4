@@ -53,7 +53,8 @@ pub use typescript::typescript_references;
 
 use serde::Deserialize;
 use serde::Serialize;
-pub use observation_wait::is_build_or_discovery;
+use observation_wait::is_build_or_discovery;
+pub use observation_wait::argv_prefers_long_observation_wait;
 pub use observation_wait::script_prefers_long_observation_wait;
 pub use powershell::classify_powershell_script_with_runners;
 use powershell::classify_powershell_redirection_candidates;

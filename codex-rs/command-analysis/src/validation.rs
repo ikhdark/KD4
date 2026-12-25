@@ -293,21 +293,16 @@ pub fn classify_validation_script(script: &str) -> ValidationClassification {
     codex_shell_command::validation::classify_script(script)
 }
 
-/// Observation policy, not evidence that tests executed. Build and discovery
-/// commands can compile for minutes without proving a validation contract.
+/// Selects the observation policy for this kind of invocation. A script counts
+/// as well when it validates only as a whole.
 pub fn prefers_long_observation_wait(invocation: &CommandInvocation) -> bool {
-    if matches!(
-        classify_validation(invocation),
-        ValidationClassification::Validation { .. }
-    ) {
-        return true;
-    }
     match invocation {
         CommandInvocation::Argv { program, args } => {
-            codex_shell_command::validation::is_build_or_discovery(program, args)
+            codex_shell_command::validation::argv_prefers_long_observation_wait(program, args)
         }
         CommandInvocation::Script(script) | CommandInvocation::PowerShellScript(script) => {
-            codex_shell_command::validation::script_prefers_long_observation_wait(script)
+            matches!(classify_validation(invocation), ValidationClassification::Validation { .. })
+                || codex_shell_command::validation::script_prefers_long_observation_wait(script)
         }
     }
 }

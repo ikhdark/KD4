@@ -89,10 +89,13 @@ pub fn script_prefers_long_observation_wait(script: &str) -> bool {
         let Some(index) = words.iter().position(|word| !is_shell_assignment(word)) else {
             return false;
         };
-        is_build_or_discovery(&words[index], &words[index + 1..])
-            || matches!(
-                classify_argv(&words[index], &words[index + 1..]),
-                ValidationClassification::Validation { .. }
-            )
+        argv_prefers_long_observation_wait(&words[index], &words[index + 1..])
     })
+}
+
+/// Observation policy, not evidence that tests executed. Build and discovery
+/// commands can compile for minutes without proving a validation contract.
+pub fn argv_prefers_long_observation_wait(program: &str, args: &[String]) -> bool {
+    is_build_or_discovery(program, args)
+        || matches!(classify_argv(program, args), ValidationClassification::Validation { .. })
 }
