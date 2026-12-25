@@ -124,6 +124,7 @@ pub(super) fn compress_rollout_if_cold_blocking(path: &Path) -> io::Result<Compr
         .suffix(TEMP_SUFFIX)
         .tempfile_in(temp_dir)?;
     let mut source = super::super::open_regular_rollout_identity_file(path)?;
+    super::super::require_rollout_identity(&source)?;
     let encoded_source_bytes = encode_zstd_to_writer(&mut source, temp_file.as_file_mut())?;
     temp_file.as_file_mut().flush()?;
     if encoded_source_bytes != before.len || !same_file_state(path, &before)? {

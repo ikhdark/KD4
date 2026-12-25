@@ -19,6 +19,7 @@ use super::locks::lock_rollout_for_write_blocking;
 use super::metrics;
 use crate::compression::representation_identity::open_rollout_duplicate;
 use crate::compression::representation_identity::remove_owned_rollout_file;
+use crate::compression::representation_identity::require_rollout_identity;
 use super::path::plain_rollout_path;
 use super::path;
 use super::representation_identity::reconcile_append_representations;
@@ -57,6 +58,7 @@ pub(crate) fn materialize_rollout_for_append_locked(path: &Path) -> io::Result<P
     }
     let result: io::Result<()> = (|| {
         let input = open_rollout_duplicate(&compressed_path)?;
+        require_rollout_identity(&input)?;
         let compressed_metadata = input.metadata()?;
         let modified = compressed_metadata.modified()?;
         let permissions = compressed_metadata.permissions();

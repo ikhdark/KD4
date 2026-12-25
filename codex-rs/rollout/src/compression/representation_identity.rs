@@ -5,6 +5,8 @@ use std::io;
 use std::path::Path;
 use std::path::PathBuf;
 
+use codex_file_system::file_identity;
+
 use super::path;
 
 /// Preflight is advisory; repeat under the physical lock before staging.
@@ -167,39 +169,13 @@ fn validate_regular_identity_file(file: &File) -> io::Result<()> {
 }
 
 pub(in crate::compression) fn rollout_handles_same_identity(first: &File, second: &File) -> io::Result<bool> {
-    #[cfg(windows)]
-    {
-        use std::os::windows::io::AsRawHandle;
-        use windows_sys::Win32::Storage::FileSystem::BY_HANDLE_FILE_INFORMATION;
-        use windows_sys::Win32::Storage::FileSystem::GetFileInformationByHandle;
-        let identity = |file: &File| -> io::Result<(u32, u32, u32)> {
-            let mut info = std::mem::MaybeUninit::<BY_HANDLE_FILE_INFORMATION>::uninit();
-            // SAFETY: the live file owns the handle; the API initializes info on success.
-            if unsafe { GetFileInformationByHandle(file.as_raw_handle() as _, info.as_mut_ptr()) }
-                == 0
-            {
-                return Err(io::Error::last_os_error());
-            }
-            let info = unsafe { info.assume_init() };
-            Ok((
-                info.dwVolumeSerialNumber,
-                info.nFileIndexHigh,
-                info.nFileIndexLow,
-            ))
-        };
-        Ok(identity(first)? == identity(second)?)
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        let first = first.metadata()?;
-        let second = second.metadata()?;
-        Ok((first.dev(), first.ino()) == (second.dev(), second.ino()))
-    }
-    #[cfg(not(any(windows, unix)))]
-    {
-        Err(io::Error::other("filesystem identity is unavailable"))
-    }
+    Ok(file_identity(first)? == file_identity(second)?)
+}
+
+/// Some filesystems report no file ID. Ask before publishing a second
+/// representation: without an ID the first one could not be removed again.
+pub(in crate::compression) fn require_rollout_identity(file: &File) -> io::Result<()> {
+    file_identity(file).map(drop)
 }
 
 /// Settle only the object this compressor published, never a substituted name.

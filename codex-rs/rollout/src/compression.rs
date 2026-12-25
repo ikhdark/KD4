@@ -15,6 +15,7 @@ pub use movement::move_rollout_to_directory_with_owner;
 pub use crate::compression::representation_identity::open_regular_rollout_identity_file;
 use crate::compression::representation_identity::open_rollout_duplicate;
 use crate::compression::representation_identity::remove_owned_rollout_file;
+use crate::compression::representation_identity::require_rollout_identity;
 pub use movement::restore_staged_rollout_no_replace;
 pub use crate::compression::representation_identity::rollout_files_same_identity;
 use crate::compression::representation_identity::rollout_handles_same_identity;

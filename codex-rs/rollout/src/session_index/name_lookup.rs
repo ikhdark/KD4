@@ -57,7 +57,7 @@ pub async fn find_thread_names_by_ids(
 
 #[derive(Clone, PartialEq)]
 struct IndexVersion {
-    identity: (u64, u64),
+    identity: (u64, [u8; 16]),
     length: u64,
     modified: std::time::SystemTime,
 }
@@ -65,25 +65,7 @@ struct IndexVersion {
 impl IndexVersion {
     pub(super) fn read(file: &File) -> Option<Self> {
         let metadata = file.metadata().ok()?;
-        #[cfg(unix)]
-        let identity = {
-            use std::os::unix::fs::MetadataExt;
-            (metadata.dev(), metadata.ino())
-        };
-        #[cfg(windows)]
-        let identity = {
-            use std::os::windows::io::AsRawHandle;
-            let mut info = std::mem::MaybeUninit::uninit();
-            // The opened handle remains live across the identity query/cache.
-            if unsafe { windows_sys::Win32::Storage::FileSystem::GetFileInformationByHandle(
-                file.as_raw_handle().cast(), info.as_mut_ptr(),
-            ) } == 0 { return None; }
-            let info = unsafe { info.assume_init() };
-            (u64::from(info.dwVolumeSerialNumber),
-                (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow))
-        };
-        #[cfg(not(any(unix, windows)))]
-        let identity = return None;
+        let identity = codex_file_system::file_identity(file).ok()?;
         Some(Self { identity, length: metadata.len(), modified: metadata.modified().ok()? })
     }
 }

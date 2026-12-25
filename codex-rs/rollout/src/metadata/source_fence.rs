@@ -62,45 +62,17 @@ pub(crate) async fn prepare_request_source_fence(
 /// mtime, and length can all survive an atomic replacement.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub(super) struct RolloutFileStamp {
-    identity: (u64, u64),
+    identity: (u64, [u8; 16]),
     created: Option<SystemTime>,
-    #[cfg(unix)]
-    changed: (i64, i64),
     len: u64,
     modified: SystemTime,
 }
 
 impl RolloutFileStamp {
-    fn from_file(_file: &File, metadata: &std::fs::Metadata) -> Option<Self> {
-        #[cfg(unix)]
-        use std::os::unix::fs::MetadataExt;
-        #[cfg(unix)]
-        let identity = (metadata.dev(), metadata.ino());
-        #[cfg(windows)]
-        let identity = {
-            use std::os::windows::io::AsRawHandle;
-            use windows_sys::Win32::Storage::FileSystem::BY_HANDLE_FILE_INFORMATION;
-            use windows_sys::Win32::Storage::FileSystem::GetFileInformationByHandle;
-            let mut info = std::mem::MaybeUninit::<BY_HANDLE_FILE_INFORMATION>::uninit();
-            // SAFETY: the live file owns the handle; success initializes info.
-            if unsafe { GetFileInformationByHandle(_file.as_raw_handle().cast(), info.as_mut_ptr()) }
-                == 0
-            {
-                return None;
-            }
-            let info = unsafe { info.assume_init() };
-            (
-                u64::from(info.dwVolumeSerialNumber),
-                (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow),
-            )
-        };
-        #[cfg(not(any(unix, windows)))]
-        let identity = return None;
+    fn from_file(file: &File, metadata: &std::fs::Metadata) -> Option<Self> {
         Some(Self {
-            identity,
+            identity: codex_file_system::file_identity(file).ok()?,
             created: metadata.created().ok(),
-            #[cfg(unix)]
-            changed: (metadata.ctime(), metadata.ctime_nsec()),
             len: metadata.len(),
             modified: metadata.modified().ok()?,
         })
