@@ -295,7 +295,7 @@ impl UnifiedExecProcessManager {
         }
 
         let entry = {
-            let mut store = self.process_store.lock().await;
+            let store = self.process_store.lock().await;
             let Some(entry) = store.processes.get(&process_id) else {
                 return true;
             };
@@ -305,13 +305,22 @@ impl UnifiedExecProcessManager {
             if entry.initial_exec_command_active.load(Ordering::Acquire) {
                 return true;
             }
-            let Some(entry) = store.remove(process_id) else {
-                return false;
-            };
-            entry
+            entry.clone()
         };
 
+        // As in the retirement above, an abort must find the process until its
+        // command is settled.
         entry.finish_cleanup_accounting().await;
+        let removed = {
+            let mut store = self.process_store.lock().await;
+            store
+                .processes
+                .get(&process_id)
+                .is_some_and(|current| Arc::ptr_eq(&current.process, &process))
+                .then(|| store.remove(process_id))
+                .flatten()
+        };
+        drop(removed);
         true
     }
 }
