@@ -42,6 +42,43 @@ pub(crate) struct RetentionUsage {
     pub(crate) global_bytes: u64,
 }
 
+/// One retention quota. Both numbers include what the caller reserves.
+#[derive(Clone, Copy)]
+struct QuotaLimit {
+    scope: pressure::EvictionScope,
+    artifacts: usize,
+    bytes: u64,
+}
+
+impl QuotaLimit {
+    fn thread() -> Self {
+        Self {
+            scope: pressure::EvictionScope::Thread,
+            artifacts: max_retained_artifacts_per_thread(),
+            bytes: MAX_RETAINED_ARTIFACT_BYTES_PER_THREAD,
+        }
+    }
+
+    fn global() -> Self {
+        Self {
+            scope: pressure::EvictionScope::Global,
+            artifacts: max_retained_artifacts_total(),
+            bytes: MAX_RETAINED_ARTIFACT_BYTES_TOTAL,
+        }
+    }
+
+    /// Why something must be evicted; `None` while both limits hold.
+    fn exceeded(self, artifacts: usize, bytes: u64) -> Option<pressure::EvictionReason> {
+        let artifact_count_limit = artifacts > self.artifacts;
+        let logical_storage_byte_limit = bytes > self.bytes;
+        (artifact_count_limit || logical_storage_byte_limit).then_some(pressure::EvictionReason {
+            scope: self.scope,
+            artifact_count_limit,
+            logical_storage_byte_limit,
+        })
+    }
+}
+
 /// Bounds one hold of the shared retention lock by an eviction pass. The first
 /// eviction is always allowed, so every pass makes progress. When a pass stops
 /// with a limit still exceeded it records which one; the remainder belongs to
@@ -129,17 +166,11 @@ pub(crate) fn enforce_indexed_thread_retention_blocking(
                 return false;
             };
             let (thread_bytes, thread_unprotected) = index.thread_cache_totals(&directory);
-            if thread_unprotected.saturating_add(reserved_artifacts)
-                <= max_retained_artifacts_per_thread()
-                && thread_bytes.saturating_add(reserved_bytes)
-                    <= MAX_RETAINED_ARTIFACT_BYTES_PER_THREAD
-            {
+            let Some(reason) = QuotaLimit::thread().exceeded(
+                thread_unprotected.saturating_add(reserved_artifacts),
+                thread_bytes.saturating_add(reserved_bytes),
+            ) else {
                 return true;
-            }
-            let reason = pressure::EvictionReason {
-                scope: pressure::EvictionScope::Thread,
-                artifact_count_limit: thread_unprotected.saturating_add(reserved_artifacts) > max_retained_artifacts_per_thread(),
-                logical_storage_byte_limit: thread_bytes.saturating_add(reserved_bytes) > MAX_RETAINED_ARTIFACT_BYTES_PER_THREAD,
             };
             index.threads.get(&directory).and_then(|thread| {
                 use std::ops::Bound::{Excluded, Unbounded};
@@ -194,17 +225,11 @@ pub(crate) fn enforce_indexed_global_retention_blocking(
             let RetentionRootMode::Indexed(index) = &state.mode else {
                 return false;
             };
-            if index.unprotected.saturating_add(reserved_artifacts)
-                <= max_retained_artifacts_total()
-                && index.unprotected_bytes.saturating_add(reserved_bytes)
-                    <= MAX_RETAINED_ARTIFACT_BYTES_TOTAL
-            {
+            let Some(reason) = QuotaLimit::global().exceeded(
+                index.unprotected.saturating_add(reserved_artifacts),
+                index.unprotected_bytes.saturating_add(reserved_bytes),
+            ) else {
                 return true;
-            }
-            let reason = pressure::EvictionReason {
-                scope: pressure::EvictionScope::Global,
-                artifact_count_limit: index.unprotected.saturating_add(reserved_artifacts) > max_retained_artifacts_total(),
-                logical_storage_byte_limit: index.unprotected_bytes.saturating_add(reserved_bytes) > MAX_RETAINED_ARTIFACT_BYTES_TOTAL,
             };
             use std::ops::Bound::{Excluded, Unbounded};
             let lower = cursor.as_ref().map_or(Unbounded, Excluded);
@@ -312,18 +337,17 @@ fn enforce_retention_scan_locked_blocking(
     paths.sort_unstable_by(|(left, ..), (right, ..)| left.cmp(right));
     budget.listed();
 
-    let mut remove_count = paths
+    let mut artifacts = paths
         .iter()
         .filter(|(_, _, protected)| !protected)
         .count()
-        .saturating_add(reserved_artifacts)
-        .saturating_sub(max_retained_artifacts_per_thread());
+        .saturating_add(reserved_artifacts);
     for (path, bytes, protected) in paths {
-        if remove_count == 0
-            && total_bytes.saturating_add(reserved_bytes) <= MAX_RETAINED_ARTIFACT_BYTES_PER_THREAD
-        {
+        let Some(reason) = QuotaLimit::thread()
+            .exceeded(artifacts, total_bytes.saturating_add(reserved_bytes))
+        else {
             break;
-        }
+        };
         if path == keep_path || protected {
             continue;
         }
@@ -332,15 +356,10 @@ fn enforce_retention_scan_locked_blocking(
             break;
         }
         budget.attempted += 1;
-        let reason = pressure::EvictionReason {
-            scope: pressure::EvictionScope::Thread,
-            artifact_count_limit: remove_count > 0,
-            logical_storage_byte_limit: total_bytes.saturating_add(reserved_bytes) > MAX_RETAINED_ARTIFACT_BYTES_PER_THREAD,
-        };
         match remove_inactive_output_path_blocking(path, reason, &mut budget.family_inventory) {
             InactiveRemovalOutcome::RemovedOrAbsent => {
                 budget.removed += 1;
-                remove_count = remove_count.saturating_sub(1);
+                artifacts = artifacts.saturating_sub(1);
                 total_bytes = total_bytes.saturating_sub(bytes);
             }
             InactiveRemovalOutcome::Active => {}
@@ -414,34 +433,28 @@ fn enforce_global_retention_scan_locked_blocking(
             .then_with(|| left_path.cmp(right_path))
     });
     budget.listed();
-    let mut remove_count = paths
+    let mut artifacts = paths
         .iter()
         .filter(|(_, _, _, protected)| !protected)
         .count()
-        .saturating_add(reserved_artifacts)
-        .saturating_sub(max_retained_artifacts_total());
+        .saturating_add(reserved_artifacts);
     for (_, path, bytes, protected) in paths {
-        if remove_count == 0
-            && usage.global_bytes.saturating_add(reserved_bytes) <= MAX_RETAINED_ARTIFACT_BYTES_TOTAL
-        {
+        let Some(reason) = QuotaLimit::global()
+            .exceeded(artifacts, usage.global_bytes.saturating_add(reserved_bytes))
+        else {
             break;
-        }
+        };
         if !protected && path != keep_path {
             if budget.spent() {
                 budget.global_backlog = true;
                 break;
             }
             budget.attempted += 1;
-            let reason = pressure::EvictionReason {
-                scope: pressure::EvictionScope::Global,
-                artifact_count_limit: remove_count > 0,
-                logical_storage_byte_limit: usage.global_bytes.saturating_add(reserved_bytes) > MAX_RETAINED_ARTIFACT_BYTES_TOTAL,
-            };
             let same_thread = path.parent() == Some(directory);
             match remove_inactive_output_path_blocking(path, reason, &mut budget.family_inventory) {
                 InactiveRemovalOutcome::RemovedOrAbsent => {
                     budget.removed += 1;
-                    remove_count = remove_count.saturating_sub(1);
+                    artifacts = artifacts.saturating_sub(1);
                     usage.global_bytes = usage.global_bytes.saturating_sub(bytes);
                     if same_thread {
                         usage.thread_bytes = usage.thread_bytes.saturating_sub(bytes);
