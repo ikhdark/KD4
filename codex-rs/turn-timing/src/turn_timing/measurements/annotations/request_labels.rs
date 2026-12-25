@@ -7,8 +7,8 @@ use serde_json::json;
 
 use crate::turn_timing::labels::WorkKind;
 use super::REQUEST_ANNOTATION_FIELDS;
+use super::implemented_by;
 use super::lowercase_sha256;
-use super::super::NANOS_PER_MILLISECOND;
 use super::super::TurnTimingState;
 use super::super::text;
 
@@ -46,7 +46,6 @@ impl TurnTimingState {
                 if kind == Some(WorkKind::Rework) {
                     let revision = row.get("revision").ok_or("rework requires revision evidence")?;
                     let hash = revision.get("artifactSha256").and_then(Value::as_str).unwrap_or_default();
-                    let at = revision.get("implementedAtMs").and_then(Value::as_u64);
                     // A deferred annotation has no dispatch time yet. Require
                     // an already-observed milestone, then check the actual
                     // target's dispatch when consuming the "next" selector.
@@ -56,8 +55,8 @@ impl TurnTimingState {
                         request.dispatch_ns
                     };
                     if !lowercase_sha256(hash)
-                        || !text(revision.get("evidenceRef")) || !at.zip(upper_bound)
-                            .is_some_and(|(at, bound)| u128::from(at) * NANOS_PER_MILLISECOND <= bound) {
+                        || !text(revision.get("evidenceRef")) || !upper_bound
+                            .is_some_and(|bound| implemented_by(revision, bound)) {
                         return Err(if next {
                             "rework for next requires an implemented artifact SHA256, referenced attribution and an already-observed implementation milestone"
                         } else {

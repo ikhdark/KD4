@@ -1,4 +1,4 @@
-//! Validate, resolve and admit caller-supplied measurement annotations.
+//! Validate, resolve, admit and transfer caller-supplied measurement annotations.
 
 mod dependency_labels;
 mod recovery_labels;
@@ -7,9 +7,12 @@ mod request_labels;
 use std::collections::BTreeSet;
 
 use serde_json::Value;
+use serde_json::json;
 
 use super::Capture;
 use super::LIMIT;
+use super::super::NANOS_PER_MILLISECOND;
+use super::super::labels::WorkKind;
 use super::TurnTimingState;
 use dependency_labels::dependency_labels;
 use recovery_labels::recovery_labels;
@@ -18,7 +21,31 @@ fn lowercase_sha256(hash: &str) -> bool {
     hash.len() == 64 && hash.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
+/// Whether rework evidence names an implementation milestone at or before the bound.
+fn implemented_by(revision: &Value, bound_ns: u128) -> bool {
+    revision["implementedAtMs"].as_u64()
+        .is_some_and(|at| u128::from(at) * NANOS_PER_MILLISECOND <= bound_ns)
+}
+
 impl Capture {
+    /// Bind a deferred "next" annotation to the first dispatch of a later request.
+    pub(super) fn transfer_next_annotation(&mut self, request: &str, dispatch_ns: u128) {
+        if self.annotations.get("next").is_some_and(|row| row["afterRequestId"].as_str() != Some(request))
+            && let Some(mut annotation) = self.annotations.remove("next") {
+            if annotation["workKind"] != WorkKind::Rework.as_str()
+                || implemented_by(&annotation["revision"], dispatch_ns)
+            {
+                annotation["samplingRequestId"] = json!(request);
+                if let Some(fields) = annotation.as_object_mut() { fields.remove("afterRequestId"); }
+                // Removing the pending storage key frees the slot before transfer.
+                self.annotations.insert(request.to_owned(), annotation);
+            } else {
+                // This is the actual target, not a later retry or request.
+                self.next_annotation_ordering_gaps = self.next_annotation_ordering_gaps.saturating_add(1);
+            }
+        }
+    }
+
     fn validate_annotation_capacity(&self, packet: &Value) -> Result<(), String> {
         for (collection, id_field, retained, error) in [
             ("requests", "samplingRequestId", &self.annotations, "request annotation retention is full"),

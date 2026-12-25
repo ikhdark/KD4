@@ -8,7 +8,6 @@ use super::Capture;
 use super::LIMIT;
 use super::super::*;
 use super::super::labels::AttemptRetention;
-use super::super::labels::WorkKind;
 
 impl Capture {
     /// Returns false when the canonical measurement inventory has no slot.
@@ -19,23 +18,9 @@ impl Capture {
         elapsed_ns: u128,
         retry: bool,
     ) -> bool {
-        let at_ms = u128_to_u64_ms(elapsed_ns);
         self.enabled = true;
         self.actual_attempts = self.actual_attempts.saturating_add(1);
-        if self.annotations.get("next").is_some_and(|row| row["afterRequestId"].as_str() != Some(request))
-            && let Some(mut annotation) = self.annotations.remove("next") {
-            if annotation["workKind"] != WorkKind::Rework.as_str()
-                || annotation["revision"]["implementedAtMs"].as_u64().is_some_and(|milestone| milestone <= at_ms)
-            {
-                annotation["samplingRequestId"] = json!(request);
-                if let Some(fields) = annotation.as_object_mut() { fields.remove("afterRequestId"); }
-                // Removing the pending storage key frees the slot before transfer.
-                self.annotations.insert(request.to_owned(), annotation);
-            } else {
-                // This is the actual target, not a later retry or request.
-                self.next_annotation_ordering_gaps = self.next_annotation_ordering_gaps.saturating_add(1);
-            }
-        }
+        self.transfer_next_annotation(request, elapsed_ns);
         if self.attempts.len() >= LIMIT {
             self.dropped_attempts = self.dropped_attempts.saturating_add(1);
             return false;
