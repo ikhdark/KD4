@@ -8,6 +8,7 @@ use std::sync::atomic::Ordering;
 use codex_app_server_protocol_types::ExperimentalApi;
 use codex_app_server_protocol_types::ServerNotification;
 use codex_app_server_protocol_types::ServerRequest;
+use codex_app_server_rpc::connection_session::ConnectionSessionState;
 use codex_app_server_transport::OutgoingMessage;
 use tracing::warn;
 
@@ -47,6 +48,20 @@ impl OutboundNotificationOptOuts {
             .ok()
             .map(|methods| methods.contains(method))
     }
+}
+
+/// Makes what a newly initialized session declared effective for its output.
+/// Returns false if the opt-outs could not be updated; the caller reports that.
+#[must_use]
+pub(crate) fn apply_session_capabilities(
+    session: &ConnectionSessionState,
+    experimental_api_enabled: &AtomicBool,
+    opted_out_notification_methods: &OutboundNotificationOptOuts,
+) -> bool {
+    let opt_outs_updated =
+        opted_out_notification_methods.replace(session.opted_out_notification_methods());
+    experimental_api_enabled.store(session.experimental_api_enabled(), Ordering::Release);
+    opt_outs_updated
 }
 
 pub(super) fn should_skip_notification_for_connection(

@@ -3,12 +3,12 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
-use std::sync::atomic::Ordering;
 
 use super::TRACE_TARGET;
 use crate::outgoing_message::QueuedOutgoingMessage;
 use crate::transport::OutboundConnectionState;
 use crate::transport::OutboundNotificationOptOuts;
+use crate::transport::apply_session_capabilities;
 use codex_app_server_rpc::connection_session::ConnectionSessionState;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -49,20 +49,12 @@ impl NegotiatedOutput {
     }
 
     pub(super) fn adopt(&self, session: &ConnectionSessionState) {
-        let opted_out_notification_methods_snapshot =
-            session.opted_out_notification_methods();
-        let experimental_api_enabled =
-            session.experimental_api_enabled();
-
-        if !self
-            .opted_out_notification_methods
-            .replace(opted_out_notification_methods_snapshot)
-        {
+        if !apply_session_capabilities(
+            session,
+            &self.experimental_api_enabled,
+            &self.opted_out_notification_methods,
+        ) {
             warn!(target: TRACE_TARGET, "failed to update outbound opted-out notifications");
         }
-        self.experimental_api_enabled.store(
-            experimental_api_enabled,
-            Ordering::Release,
-        );
     }
 }

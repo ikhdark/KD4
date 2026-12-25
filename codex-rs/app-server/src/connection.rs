@@ -14,6 +14,7 @@ use crate::transport::ConnectionOrigin;
 use crate::transport::ConnectionState;
 use crate::transport::OutboundConnectionState;
 use crate::transport::StdioOutboundDrain;
+use crate::transport::apply_session_capabilities;
 use crate::transport::route_outgoing_envelope;
 use codex_app_server_handlers::MessageProcessor;
 use codex_app_server_protocol_types::JSONRPCRequest;
@@ -206,17 +207,13 @@ pub(super) async fn process_connection_request(
         )
         .await;
     if !was_initialized && connection.session.initialized() {
-        let experimental_api_enabled = connection.session.experimental_api_enabled();
-        if !connection
-            .outbound_opted_out_notification_methods
-            .replace(connection.session.opted_out_notification_methods())
-        {
+        if !apply_session_capabilities(
+            &connection.session,
+            &connection.outbound_experimental_api_enabled,
+            &connection.outbound_opted_out_notification_methods,
+        ) {
             warn!(target: APP_SERVER_LOG_TARGET, "failed to update outbound opted-out notifications");
         }
-        connection.outbound_experimental_api_enabled.store(
-            experimental_api_enabled,
-            std::sync::atomic::Ordering::Release,
-        );
         processor
             .send_initialize_notifications_to_connection(connection_id)
             .await;

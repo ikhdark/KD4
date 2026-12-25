@@ -41,6 +41,7 @@ pub(crate) use codex_app_server_transport::start_websocket_acceptor;
 pub use codex_app_server_transport::take_remote_control_disabled_env;
 pub(crate) use codex_app_server_transport::validate_websocket_listener;
 pub(crate) use notification_filter::OutboundNotificationOptOuts;
+pub(crate) use notification_filter::apply_session_capabilities;
 pub(crate) use request_ingress::ConnectionRequestIngress;
 pub(crate) use request_ingress::QueuedConnectionRequest;
 use notification_filter::filter_outgoing_message_for_connection;
