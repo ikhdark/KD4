@@ -5,7 +5,7 @@
 - KD4 (`C:\Users\kuh\Desktop\kd4`) is the harness. Its frontend is `C:\Users\kuh\Desktop\Codex-Fork`.
 - KDR (`C:\Users\kuh\Desktop\KDR`) is a separate offline rollout reader. KDB (`C:\Users\kuh\Desktop\KDB`) is an independent benchmark project. Neither runs inside KD4 or serves as a general prerequisite for work.
 - Run the single Rust crate in each tool's root with `.\kdr.cmd` or `.\kdb.cmd` respectively. Use `catalog` for commands. Do not add Python.
-- KDB owns `ab/` and `KD4binarybench/`. KDR's `scripts/` is Codex-Fork tooling.
+- KDB owns `ab/` and `KD4binarybench/`. KDR only reads rollouts. Desktop app source, its tooling and mobile capture belong to Codex-Fork.
 
 ## Repository constraints
 
@@ -26,6 +26,9 @@
 - Evaluate whether to extend the existing implementation, introduce a focused module, or replace the implementation.
 - Prefer the smallest complete solution that preserves valid behavior and previous fixes.
 - Replace existing logic only when there is a demonstrated reason to do so.
+- Each file owns one concern, stated in its first line. Put new behavior in the file that owns it, or create a new file if none does.
+- Before adding a rule or check, find where that decision is already made and change it there. Never decide the same thing in two places.
+- Text the model reads (prompts, tool descriptions, guidance, notices) is a named `const` in the file that owns its topic. Use that name; never retype the text.
 
 ## Rollout and session audits
 
