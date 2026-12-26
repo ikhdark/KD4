@@ -352,8 +352,9 @@ where
     let body_preview = || describe_remote_control_error_body(&body);
     if !status.is_success() {
         let headers_str = format_headers(&headers);
+        let mfa_marker = mfa_diagnostic_marker(status, &body);
         let diagnostic = format!(
-            "remote control {response_kind} failed at `{url_for_log}`: HTTP {status}, {headers_str}, body: {}",
+            "remote control {response_kind} failed at `{url_for_log}`: HTTP {status}{mfa_marker}, {headers_str}, body: {}",
             body_preview()
         );
         if response_reports_missing_remote_app_server(status, &body) {
@@ -375,6 +376,24 @@ where
             body_preview()
         ))
     })
+}
+
+fn mfa_diagnostic_marker(status: StatusCode, body: &[u8]) -> &'static str {
+    #[derive(serde::Deserialize)]
+    struct ForbiddenResponse {
+        detail: String,
+    }
+
+    // Require an object: Serde can also decode structs from positional arrays.
+    if status == StatusCode::FORBIDDEN
+        && body.trim_ascii_start().starts_with(b"{")
+        && serde_json::from_slice::<ForbiddenResponse>(body)
+            .is_ok_and(|response| response.detail == "Multi-factor authentication required")
+    {
+        " (MFA required)"
+    } else {
+        ""
+    }
 }
 
 fn update_remote_control_server_token(
