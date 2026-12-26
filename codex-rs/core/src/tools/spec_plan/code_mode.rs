@@ -35,10 +35,12 @@ const LAZY_MANAGE_PROCESS: &str =
 const LAZY_UPDATE_PLAN: &str = r#"update_plan (optional checklist, pinned requirements, and the self_review of planned edits; read resolve_tool("update_plan").description and its sections arguments and closing_steps_in_code_mode before the first call)"#;
 
 const SEARCH_FILES: &str = concat!(
-    r#"- `await search_files(pattern, {path?, glob?, fixed?, ignore_case?, lines?, max_per_file?, count_only?, hydrate?, context_lines?, hidden?, no_ignore?})`: ripgrep over files below path. "#,
+    r#"- `await search_files(pattern, {path?, glob?, fixed?, ignore_case?, lines?, match_context?, max_per_file?, count_only?, hydrate?, context_lines?, hidden?, no_ignore?})`: ripgrep over files below path. "#,
     r#"Returns `{files:[{path,count,lines?,source?,hydration?}],match_count,complete,errors?,hint?}`; match_count counts matching lines. "#,
     "A string is a regex unless fixed:true; an array of 1–64 literals shares one scan. ",
     "lines:true adds {line,text} previews, up to max_per_file (default 10); hydrate:true adds the exact source with context_lines (default 3) around the hits. ",
+    "For minified bundles and other long lines use `match_context: N` (1–1000 characters): every match on a returned line gets an excerpt with that much text on each side; check `match_excerpts.omitted`. ",
+    "Never script this with a pattern like `/.{0,N}(?:a|b)/`, which retries every width at every character and can take a minute on a bundle; in a script match the terms alone and slice around `match.index`. ",
     "count_only:true returns match_count and file_count instead of files and takes neither lines nor hydration. ",
     "Check complete before treating a miss as absence. ",
     "Paging, enclosing items and preferred paths: `search_files` and `search_files_paging` under /workflows/source_evidence in ",

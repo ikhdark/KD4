@@ -95,6 +95,7 @@ static ORCHESTRATION: BootstrapScript = BootstrapScript::new(
         include_str!("orchestration/sources/range_pins.js"), "\n",
         include_str!("orchestration/search/search_files.js"), "\n",
         include_str!("orchestration/search/search_literals.js"), "\n",
+        include_str!("orchestration/search/match_excerpts.js"), "\n",
         include_str!("orchestration/search/search_hydration.js"), "\n",
         include_str!("orchestration/commands/command_collection.js"), "\n",
         include_str!("orchestration/commands/command_packets.js"), "\n",

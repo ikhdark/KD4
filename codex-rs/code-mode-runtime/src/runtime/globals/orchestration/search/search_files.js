@@ -19,6 +19,7 @@ function installSearchFiles({fail, integer, capped, bytes, capability}) {
         preferred_paths = [],
         count_only = false,
         overlapping = false,
+        match_context = 0,
       } = {},
       paged = false,
     ) {
@@ -44,6 +45,9 @@ function installSearchFiles({fail, integer, capped, bytes, capability}) {
         throw new TypeError("search_files requires a string or 1–64 literal patterns with unique ids");
       if (count_only && (lines || hydrate || enclosing))
         throw new TypeError("count_only cannot include lines or hydration");
+      integer(match_context, 0, 1000, "match_context");
+      if (match_context && (count_only || hydrate || enclosing))
+        throw new TypeError("match_context cannot be combined with count_only or hydration");
       const paths = typeof path === "string" ? [path] : path;
       if (
         !Array.isArray(paths) ||
@@ -85,7 +89,8 @@ function installSearchFiles({fail, integer, capped, bytes, capability}) {
           preferred_paths.some(path => typeof path !== "string" || !path.trim()))
         throw new TypeError("preferred_paths must be an array of at most 32 nonempty search-result paths");
       hydrate ||= enclosing;
-      lines ||= hydrate;
+      lines ||= hydrate || match_context > 0;
+      const excerpts = match_context ? createMatchExcerpts(match_context) : undefined;
       const jsonSearch = lines || multi || count_only || overlapping;
       const literal = fixed && (multi || overlapping);
       const classify = createLiteralClassifier(patterns, literal, ignore_case, overlapping);
@@ -363,7 +368,10 @@ function installSearchFiles({fail, integer, capped, bytes, capability}) {
                 hits.push({ line: data.line_number, start: data.absolute_offset,
                   text: data.lines.text });
             }
-            if (lines) {
+            const windows = excerpts?.rows(data.line_number, text, data.submatches);
+            if (windows) {
+              entry.lines.push(...windows);
+            } else if (lines) {
               let start = 0;
               let end = Math.min(text.length, text.length > 240 ? 239 : 240);
               if (text.length > 240 && Array.isArray(data.submatches)) {
@@ -396,7 +404,7 @@ function installSearchFiles({fail, integer, capped, bytes, capability}) {
               const truncated = start > 0 || end < text.length;
               const preview = (start ? "…" : "") + text.slice(start, end) +
                 (end < text.length ? "…" : "");
-              if (paged || entry.lines.length < max_per_file) {
+              if (paged || entry.count < max_per_file) {
                 entry.lines.push({
                   line: data.line_number,
                   text: preview,
@@ -513,6 +521,7 @@ function installSearchFiles({fail, integer, capped, bytes, capability}) {
             overlapping, cross_pattern_overlaps: "independent",
             occurrences: "sum_per_pattern", matching_lines: "union", matching_files: "union" } : {}) },
         ...(counts ? { counts, pattern_counts } : {}),
+        ...(excerpts ? { match_excerpts: excerpts.summary } : {}),
         delivery,
         complete: searchComplete && (!hydration || hydration.complete),
         ...(hydration ? { hydration,

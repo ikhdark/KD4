@@ -205,7 +205,7 @@ const __codex_paginate_search = (search) => {
         Reflect.ownKeys(options).some(key => ![
           "path", "glob", "ignore_case", "fixed", "hidden", "no_ignore", "lines", "max_per_file", "force_fresh",
           "hydrate", "enclosing", "context_lines", "max_hydrated_files", "preferred_paths", "count_only",
-          "overlapping", "page_size", "cursor",
+          "overlapping", "match_context", "page_size", "cursor",
         ].includes(key)))
       throw new TypeError("search_files expects local search options; specify the root as { path: ... }");
     // Preferred paths only affect hydration. Keep an explicit false (and
@@ -224,6 +224,7 @@ const __codex_paginate_search = (search) => {
     if (options.page_size !== undefined && !validPageSize(options.page_size))
       throw new TypeError("page_size must be from 1 through 1000");
     if (options.count_only) throw new TypeError("count_only cannot paginate results");
+    if (options.match_context) throw new TypeError("match_context cannot paginate results; narrow path or glob");
     if (options.cursor !== undefined && typeof options.cursor !== "string")
       throw new TypeError("cursor must be an opaque search continuation string");
     const semantics = __codex_search_semantics(pattern, options);
