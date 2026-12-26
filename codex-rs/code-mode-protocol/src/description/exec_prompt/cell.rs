@@ -14,7 +14,7 @@ pub(super) const SETTLEMENT: &str = r#"- Await every call. Effects made before a
 
 pub(super) const FAILURES: &str = r#"- A native failure carries `tool_failure` (also on caught exceptions): follow its safe_next_actions, and retry only if retry_safe. Resume live_operations through their handle instead of starting a duplicate. {timeout_ms} overrides a nested call's deadline; expiry does not stop the process."#;
 
-pub(super) const STATE: &str = r#"- JS bindings reset per exec. store(key,value)/load(key) keep JSON values, native results included, across cells: at most 256 keys and 8 MiB. Reuse a key when its value is superseded; listKeys().usage shows what is used and deleteStored(key) frees it. An uncaught quota error rolls back stored keys, not completed tools."#;
+pub(super) const STATE: &str = r#"- JS bindings reset per exec. store(key,value)/load(key) keep JSON values, native results included, across cells: at most 256 keys and 16 MiB. Reuse a key when its value is superseded; listKeys().usage shows what is used and deleteStored(key) frees it. An uncaught quota error rolls back stored keys, not completed tools."#;
 
 pub(super) fn declared_workflows() -> serde_json::Value {
     serde_json::json!({
@@ -49,7 +49,7 @@ pub(super) fn cell_state() -> serde_json::Value {
         "helpers": ["store", "load", "listKeys", "deleteStored", "notify", "image", "setTimeout", "clearTimeout", "yield_control"],
         "return": "A top-level return runs the cell as the body of an async function: it ends the cell, and a returned value other than undefined is printed. Static export does not compile in such a cell.",
         "storage": concat!(
-            "store(key,value) and load(key) keep JSON-serializable values, native results included. A session holds up to 256 keys and 8 MiB, saved drafts included. ",
+            "store(key,value) and load(key) keep JSON-serializable values, native results included. A session holds up to 256 keys and 16 MiB, saved drafts included. ",
             "Retain parsed inputs that fit so later edits, checks and new questions can reuse them with load; for large inputs store compact source-bound indexes and recovery handles, not full output objects or only the loader script. ",
             "Keep related fields in one value, overwrite a key when its value is superseded and retire stale copies with deleteStored(key). ",
             "listKeys({after?,limit?}) returns .keys, aligned .entry_bytes, .next_after (pass it as after; null ends) and .usage. ",

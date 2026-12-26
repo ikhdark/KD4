@@ -12,7 +12,10 @@ use super::JsonByteCounter;
 pub(crate) const MAX_SESSION_STORED_VALUES: usize = 256;
 // One transaction can retire the entire previous store and fill it again.
 pub(crate) const MAX_STORED_WRITES: usize = 2 * MAX_SESSION_STORED_VALUES;
-pub(crate) const MAX_SESSION_STORED_VALUE_BYTES: usize = 8 * 1024 * 1024;
+/// One full read batch delivers up to 8 MiB of source. Leave room to store it
+/// with JSON escaping and receipts beside the session's other values, instead
+/// of accepting a read that `store` must then reject.
+pub(crate) const MAX_SESSION_STORED_VALUE_BYTES: usize = 16 * 1024 * 1024;
 /// Keys returned by one `listKeys` page when the caller does not ask.
 pub(crate) const DEFAULT_LIST_KEYS_LIMIT: u64 = 32;
 /// Largest `listKeys` page. A larger request is clamped to this and paged with
