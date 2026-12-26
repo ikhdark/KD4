@@ -33,6 +33,16 @@ type Group = (
     &'static [Operation],
 );
 
+const SPAWN: &str = "spawn";
+const SET_GATE: &str = "set_gate";
+const ROOT_TASK_DESCRIPTION: &str = "Read tasks and evidence, group findings and set gates.";
+const WORKER_TASK_DESCRIPTION: &str =
+    "Read tasks and evidence, group findings, publish results and submit receipts.";
+const ROOT_CONTROL_DESCRIPTION: &str =
+    "Spawn or interrupt agents, amend or abandon tasks, or waive pending soft gates.";
+const CONTROL_WITHOUT_SPAWN: &str =
+    "Interrupt agents, amend or abandon tasks, or waive pending soft gates.";
+
 // Group related operations, never different authority classes or namespaces.
 // Interactive answers/grants, encrypted messages, command launch, source acquisition,
 // retained recovery and structured edits retain their dedicated front doors.
@@ -112,13 +122,13 @@ const GROUPS: &[Group] = &[
     ),
     (
         "agent_task",
-        "Read task/evidence state, publish results, submit receipts and set gates.",
+        ROOT_TASK_DESCRIPTION,
         TypedToolClass::OwnTask,
         &[
             ("get", "get_agent_task"),
             ("partial_result", "get_agent_partial_result"),
             ("group_findings", "group_agent_findings"),
-            ("set_gate", "set_agent_gate"),
+            (SET_GATE, "set_agent_gate"),
             ("publish", "publish_agent_partial_result"),
             ("submit_receipt", "submit_agent_receipt"),
             ("edit_intents", "declare_edit_intents"),
@@ -126,10 +136,10 @@ const GROUPS: &[Group] = &[
     ),
     (
         "agent_control",
-        "Spawn agents, interrupt, amend or abandon agent tasks and waive soft gates.",
+        ROOT_CONTROL_DESCRIPTION,
         TypedToolClass::RootTaskControl,
         &[
-            ("spawn", "spawn_agent"),
+            (SPAWN, "spawn_agent"),
             ("interrupt", "interrupt_agent"),
             ("amend", "amend_agent_task"),
             ("waive_gate", "waive_agent_gate"),
@@ -190,6 +200,13 @@ pub(crate) fn consolidate_native_tools(
                 .iter()
                 .map(|((operation, _), i)| (*operation, &runtimes[*i]))
                 .collect::<Vec<_>>();
+            // Describe the registered surface after worker and environment filtering.
+            let offers = |name: &str| selected.iter().any(|(operation, _)| *operation == name);
+            let description = match class {
+                TypedToolClass::OwnTask if !offers(SET_GATE) => WORKER_TASK_DESCRIPTION,
+                TypedToolClass::RootTaskControl if !offers(SPAWN) => CONTROL_WITHOUT_SPAWN,
+                _ => description,
+            };
             let group = NativeToolGroup::new(identity.clone(), description, &selected)
                 .ok_or_else(|| format!("cannot construct the current native schema for {identity}"))?;
             let exposure = if direct_only {

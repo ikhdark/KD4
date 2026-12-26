@@ -117,7 +117,6 @@ pub async fn collect_mcp_server_status_snapshot_for_servers_with_detail(
             }
         },
     );
-    server_names.retain(|name| mcp_connection_manager.ensure_server_admitted(name).is_ok());
     let snapshot = collect_mcp_server_status_snapshot_from_manager(
         &mcp_connection_manager,
         server_names,
@@ -239,18 +238,50 @@ fn convert_mcp_resource_templates(
 
 async fn collect_mcp_server_status_snapshot_from_manager(
     mcp_connection_manager: &McpConnectionManager,
-    server_names: Vec<String>,
-    resources: crate::McpServerCollection<rmcp::model::ListResourcesResult>,
-    resource_templates: crate::McpServerCollection<rmcp::model::ListResourceTemplatesResult>,
+    mut server_names: Vec<String>,
+    mut resources: crate::McpServerCollection<rmcp::model::ListResourcesResult>,
+    mut resource_templates: crate::McpServerCollection<rmcp::model::ListResourceTemplatesResult>,
     mut tool_errors: Vec<McpServerCollectionError>,
 ) -> McpServerStatusSnapshot {
-    let (tools, (server_infos, server_capabilities)) = tokio::join!(
-        mcp_connection_manager.list_all_tools_snapshot(),
+    let (catalog, (mut server_infos, mut server_capabilities)) = tokio::join!(
+        mcp_connection_manager.tool_catalog_snapshot(),
         mcp_connection_manager.list_available_server_metadata(),
     );
 
+    // Use the final admission observation for every status field, even when
+    // resource collection and tool discovery finished at different times.
+    server_names.retain(|name| mcp_connection_manager.ensure_server_admitted(name).is_ok());
+    let included = |name: &str| server_names.binary_search_by(|server| server.as_str().cmp(name)).is_ok();
+    server_infos.retain(|name, _| included(name));
+    server_capabilities.retain(|name, _| included(name));
+    resources.results.retain(|name, _| included(name));
+    resource_templates.results.retain(|name, _| included(name));
+    resources.errors.retain(|error| included(&error.server));
+    resource_templates.errors.retain(|error| included(&error.server));
+    tool_errors.retain(|error| included(&error.server));
+
+    for (servers, message) in [
+        (&catalog.pending_servers, "MCP tool discovery is pending"),
+        (&catalog.failed_servers, "MCP tool catalog is unavailable or incomplete"),
+    ] {
+        for server in servers {
+            if included(server) && !tool_errors.iter().any(|error| &error.server == server) {
+                tool_errors.push(McpServerCollectionError::new(server.clone(), message));
+            }
+        }
+    }
+    if catalog.revision.is_none() {
+        for server in &server_names {
+            if !tool_errors.iter().any(|error| &error.server == server) {
+                tool_errors.push(McpServerCollectionError::new(
+                    server.clone(), "MCP tool catalog changed while collecting status",
+                ));
+            }
+        }
+    }
+
     let mut tools_by_server = HashMap::<String, HashMap<String, Tool>>::new();
-    for tool_info in tools.iter() {
+    for tool_info in catalog.tools.iter().filter(|tool| included(&tool.server_name)) {
         let tool = match protocol_tool_from_rmcp_tool(&tool_info.tool) {
             Ok(tool) => tool,
             Err((stage, err)) => {

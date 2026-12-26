@@ -189,11 +189,23 @@ pub(super) enum RuntimeTaskOwners {
     },
 }
 
+pub(super) enum RuntimeTaskOwner {
+    Stdio(JoinHandle<IoResult<()>>),
+    Ordinary(JoinHandle<()>),
+}
+
+impl From<JoinHandle<()>> for RuntimeTaskOwner {
+    fn from(handle: JoinHandle<()>) -> Self {
+        Self::Ordinary(handle)
+    }
+}
+
 #[derive(Clone, Copy)]
 enum RuntimeTask {
     Processor,
     OutboundRouter,
     Transport,
+    StdioTransport,
 }
 
 impl RuntimeTask {
@@ -202,15 +214,33 @@ impl RuntimeTask {
             Self::Processor => "processor",
             Self::OutboundRouter => "outbound router",
             Self::Transport => "transport",
+            Self::StdioTransport => "stdio transport",
         }
     }
 }
+
+impl RuntimeTaskOwner {
+    fn abort_handle(&self) -> tokio::task::AbortHandle {
+        match self {
+            Self::Ordinary(handle) => handle.abort_handle(),
+            Self::Stdio(handle) => handle.abort_handle(),
+        }
+    }
+
+    async fn join(self) -> Result<IoResult<()>, tokio::task::JoinError> {
+        match self {
+            Self::Ordinary(handle) => handle.await.map(Ok),
+            Self::Stdio(handle) => handle.await,
+        }
+    }
+}
+
 const RUNTIME_FAILURE_DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub(super) async fn finish_runtime_task_groups(
     primary: RuntimeTaskOwners,
     transport_shutdown: CancellationToken,
-    transport_handles: Vec<JoinHandle<()>>,
+    transport_handles: Vec<RuntimeTaskOwner>,
     force_shutdown: CancellationToken,
     shutdown_timed_out: Arc<AtomicBool>,
     shutdown_observation: impl std::future::Future<Output = bool>,
@@ -235,17 +265,19 @@ pub(super) async fn finish_runtime_task_groups(
         .as_ref()
         .map(|_| tokio::time::Instant::now() + RUNTIME_FAILURE_DRAIN_TIMEOUT);
     for (task, handle) in processor
-        .map(|handle| (RuntimeTask::Processor, handle))
+        .map(|handle| (RuntimeTask::Processor, handle.into()))
         .into_iter()
-        .chain(outbound.map(|handle| (RuntimeTask::OutboundRouter, handle)))
-        .chain(
-            transport_handles
-                .into_iter()
-                .map(|handle| (RuntimeTask::Transport, handle)),
-        )
+        .chain(outbound.map(|handle| (RuntimeTask::OutboundRouter, handle.into())))
+        .chain(transport_handles.into_iter().map(|handle| {
+            let task = match &handle {
+                RuntimeTaskOwner::Ordinary(_) => RuntimeTask::Transport,
+                RuntimeTaskOwner::Stdio(_) => RuntimeTask::StdioTransport,
+            };
+            (task, handle)
+        }))
     {
         abort_handles.push(handle.abort_handle());
-        owners.push(async move { (task, handle.await) });
+        owners.push(async move { (task, handle.join().await) });
     }
     let mut forced = false;
     tokio::pin!(shutdown_observation);
@@ -295,27 +327,32 @@ pub(super) async fn finish_runtime_task_groups(
             next = next_owner => next,
         };
         let Some((task, result)) = next else { break };
-        if !matches!(task, RuntimeTask::Transport) {
+        if matches!(task, RuntimeTask::Processor | RuntimeTask::OutboundRouter) {
             primary_owners -= 1;
         }
-        if let Err(error) = result {
-            if forced && error.is_cancelled() {
+        let error = match result {
+            Ok(Ok(())) => {
+                if primary_owners == 0 {
+                    // Healthy processor shutdown still drains outbound terminal output.
+                    transport_shutdown.cancel();
+                }
                 continue;
             }
-            let task = task.name();
-            warn!(target: APP_SERVER_LOG_TARGET, task, %error, "app-server runtime task failed");
-            if first_error.is_none() {
-                first_error = Some(std::io::Error::other(format!(
-                    "app-server {task} task failed: {error}"
-                )));
-                failure_deadline =
-                    Some(tokio::time::Instant::now() + RUNTIME_FAILURE_DRAIN_TIMEOUT);
-            }
-            transport_shutdown.cancel();
-        } else if primary_owners == 0 {
-            // Healthy processor shutdown still drains outbound terminal output.
-            transport_shutdown.cancel();
+            Ok(Err(error)) => error,
+            Err(error) if forced && error.is_cancelled() => continue,
+            Err(error) => std::io::Error::other(error),
+        };
+        let task = task.name();
+        warn!(target: APP_SERVER_LOG_TARGET, task, %error, "app-server runtime task failed");
+        if first_error.is_none() {
+            first_error = Some(std::io::Error::new(
+                error.kind(),
+                format!("app-server {task} task failed: {error}"),
+            ));
+            failure_deadline =
+                Some(tokio::time::Instant::now() + RUNTIME_FAILURE_DRAIN_TIMEOUT);
         }
+        transport_shutdown.cancel();
     }
     // Retire all task owners before exposing an infrastructure failure to the
     // caller. run_main also shuts down telemetry before propagating this result.

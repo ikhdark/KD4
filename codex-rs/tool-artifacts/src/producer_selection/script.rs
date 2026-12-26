@@ -30,7 +30,7 @@ use super::super::structured;
 use super::super::successful_byte_selector_result;
 
 const SCRIPT_SELECTION_TOO_LARGE: &str =
-    "selector response exceeds the aggregate script delivery budget; use fewer selectors";
+    "selector response exceeds the aggregate script delivery budget; partition the original selections into bounded batches and verify source identity and coverage";
 
 /// Script consumers get exact data independently of the cell's display budget.
 /// Bound the serialized payload, including escaping, rather than its token estimate.

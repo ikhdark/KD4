@@ -61,7 +61,7 @@ Batch independent queries/commands in one call. Examples:
 - PDF screenshot: `{"screenshot":[{"ref_id":"turn1view0","pageno":0}]}`.
 - Data: `finance` accepts ticker/type/market; `weather` location; `sports` league/fn/team; `time` utc_offset. Use their schemas.
 
-Set `response_length` when needed; omit the default `short` and other equivalent defaults, empty lists, or nulls. `search_query` allows at most four queries; four require `medium` or `long`.
+Omit the default `response_length: "short"`, other equivalent defaults, empty lists, and nulls. Send at most four `search_query` entries per call. With four entries set `response_length: "medium"` by default; `"long"` is also accepted.
 
 ## When to browse
 

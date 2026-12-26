@@ -90,6 +90,7 @@ pub use recorder::DiagnosticOriginSource;
 pub use recorder::DurableRolloutAppendOutcome;
 pub use recorder::RESUME_THREAD_MISMATCH;
 pub use recorder::RolloutAppendCheckpoint;
+pub use recorder::RolloutBatchAdmission;
 pub use recorder::RolloutBatchAdmissionError;
 pub use recorder::RolloutMaintenanceGuard;
 pub use recorder::RolloutRecorder;

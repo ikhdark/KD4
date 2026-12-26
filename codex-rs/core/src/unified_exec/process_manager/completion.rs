@@ -59,10 +59,17 @@ pub(super) fn process_response(
         tool_cwd: None,
         raw_output_artifact: None,
         repair_notice: None,
+        end_publication: None,
         validation_receipt_id: None,
         criterion_evidence: None,
         pending_deferred_completions: Vec::new(),
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum CompletionObservation {
+    Unobserved,
+    Settled,
 }
 
 pub(super) async fn finish_exited_process_result(
@@ -70,7 +77,7 @@ pub(super) async fn finish_exited_process_result(
     mut result: Result<ExecCommandToolOutput, UnifiedExecError>,
     duration: Duration,
     hard_deadline: Option<Instant>,
-) -> Result<ExecCommandToolOutput, UnifiedExecError> {
+) -> (Result<ExecCommandToolOutput, UnifiedExecError>, CompletionObservation) {
     // A failure already carries the owner's bounded observations. In
     // particular do not wait again after its output has been acknowledged.
     if let Some(process) = process
@@ -106,7 +113,7 @@ pub(super) async fn finish_exited_process_result(
                                     });
                             }
                         }
-                        return result;
+                        return (result, CompletionObservation::Unobserved);
                     }
                 }
             }
@@ -118,22 +125,23 @@ pub(super) async fn finish_exited_process_result(
                 .await
                 {
                     Ok(completion) => completion,
-                    Err(_) => return result,
+                    Err(_) => return (result, CompletionObservation::Unobserved),
                 }
             }
         };
         if let Err(message) = completion {
             let observed = result.ok().map(Box::new);
-            return Err(UnifiedExecError::ToolHistoryPersistence {
+            return (Err(UnifiedExecError::ToolHistoryPersistence {
                 message,
-                exit_code: process.exit_code().unwrap_or(-1),
+                exit_code: process.exit_code(),
                 duration,
                 event_call_id: observed.as_ref().map(|response| response.event_call_id.clone()),
                 output: observed,
-            });
+            }), CompletionObservation::Settled);
         }
+        return (result, CompletionObservation::Settled);
     }
-    result
+    (result, CompletionObservation::Unobserved)
 }
 
 impl UnifiedExecProcessManager {
@@ -148,7 +156,8 @@ impl UnifiedExecProcessManager {
         duration: Duration,
         deadline: Instant,
     ) -> Result<ExecCommandToolOutput, UnifiedExecError> {
-        let mut result = finish_exited_process_result(Some(process), Ok(response), duration, Some(deadline)).await;
+        let (mut result, completion) =
+            finish_exited_process_result(Some(process), Ok(response), duration, Some(deadline)).await;
         let response = match &mut result {
             Ok(response) => response,
             Err(UnifiedExecError::ToolHistoryPersistence { message, output: Some(output), .. }) => {
@@ -158,7 +167,10 @@ impl UnifiedExecProcessManager {
             Err(_) => return result,
         };
         if !observed
-            || (response.process_exited && !process.terminal_completion_is_ready())
+            // A watcher can settle immediately after the wait times out.
+            // Do not acknowledge or retire an exited response whose own
+            // publication result we did not read, even if it is ready now.
+            || (response.process_exited && completion == CompletionObservation::Unobserved)
             || tokio::time::timeout_at(deadline, self.acknowledge_output(process, output_buffer, tty, response))
                 .await.is_err()
         {

@@ -60,7 +60,7 @@ impl TypeScriptOptions {
                 NoResolve(value) => options.no_resolve = Some(value),
                 IgnoreConfig(value) => ignore_config = value,
                 NoEmit(_) | CompilerOption => {}
-                Source(_) | Project(_) | NonCheck | Unknown => return None,
+                Source(_) | Project(_) | NonCheck | NonExecuting | Unknown => return None,
             }
         }
         options.project |= paths.is_empty();

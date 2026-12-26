@@ -73,6 +73,7 @@ impl MarketplacePluginManifestFallback {
             mcp_servers: None,
             apps: None,
             hooks: None,
+            warnings: manifest.paths.warnings,
         };
         if let Some(interface) = manifest.interface.as_mut() {
             interface.composer_icon = None;

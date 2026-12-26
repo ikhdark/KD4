@@ -46,6 +46,7 @@ mod new_rollout_file;
 mod source_integrity;
 mod writer;
 
+pub use admission::RolloutBatchAdmission;
 pub use admission::RolloutBatchAdmissionError;
 use append::open_rollout_for_append_with_replay;
 use append::open_rollout_for_append_with_replay_inner;

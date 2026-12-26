@@ -11,6 +11,7 @@ use codex_otel::SessionTelemetry;
 use codex_protocol::error::CodexErr;
 use codex_protocol::error::Result;
 use codex_protocol::openai_models::ModelInfo;
+use codex_turn_timing::TurnLocalPhase;
 use tokio_util::task::AbortOnDropHandle;
 use tracing::Instrument;
 use tracing::warn;
@@ -34,6 +35,20 @@ type Preconnected = (WebsocketSession, Option<super::session::TurnRouting>);
 
 pub(super) type PendingPreconnect = AbortOnDropHandle<Result<Option<Preconnected>>>;
 
+/// Whether speculative setup opened a WebSocket or intentionally left dialing to the turn.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum WebsocketPreconnectOutcome {
+    Connected,
+    Skipped,
+}
+
+impl WebsocketSession {
+    fn has_usable_preconnect(&self) -> bool {
+        self.connection.as_ref().is_some_and(|connection| connection.closure_reason().is_none())
+            && !websocket_connection_expiring(self.connected_at, Instant::now())
+    }
+}
+
 enum StartupDialOutcome {
     NoStartupDial,
     Disabled,
@@ -42,6 +57,7 @@ enum StartupDialOutcome {
     Hedging,
     FreshAfterHedge,
     Adopted { hedged: bool },
+    Unavailable { hedged: bool },
     Failed { hedged: bool },
     JoinFailed { hedged: bool },
 }
@@ -56,6 +72,7 @@ impl StartupDialOutcome {
             Self::Hedging => ("hedging", true),
             Self::FreshAfterHedge => ("fresh_after_hedge", true),
             Self::Adopted { hedged } => ("startup_adopted", hedged),
+            Self::Unavailable { hedged } => ("startup_transport_unavailable", hedged),
             Self::Failed { hedged } => ("startup_failed", hedged),
             Self::JoinFailed { hedged } => ("startup_join_failed", hedged),
         };
@@ -82,7 +99,7 @@ impl ModelClientSession {
             };
             outcome.record(timing);
         }
-        if !self.ready_for_websocket_preconnect().await {
+        if !self.ready_for_websocket_preconnect() {
             return;
         }
         let dial = self.websocket_preconnect_dial(
@@ -95,14 +112,12 @@ impl ModelClientSession {
             Some(AbortOnDropHandle::new(tokio::spawn(dial.in_current_span())));
     }
 
-    async fn ready_for_websocket_preconnect(&mut self) -> bool {
+    fn ready_for_websocket_preconnect(&mut self) -> bool {
         if self.pending_websocket_preconnect.is_some() {
             return false;
         }
-        if let Some(connection) = self.websocket_session.connection.as_ref() {
-            if !websocket_connection_expiring(self.websocket_session.connected_at, Instant::now())
-                && !connection.is_closed().await
-            {
+        if self.websocket_session.connection.is_some() {
+            if self.websocket_session.has_usable_preconnect() {
                 return false;
             }
             self.reset_websocket_session();
@@ -148,10 +163,13 @@ impl ModelClientSession {
                     .unwrap_or_else(std::sync::PoisonError::into_inner) =
                     session.failed_websocket_setup;
             }
-            Ok(result?.then(|| {
-                let transport = std::mem::take(&mut session.websocket_session).into_transport_only();
-                (transport, Some(std::mem::take(&mut session.turn_state)))
-            }))
+            Ok(match result? {
+                WebsocketPreconnectOutcome::Connected => {
+                    let transport = std::mem::take(&mut session.websocket_session).into_transport_only();
+                    Some((transport, Some(std::mem::take(&mut session.turn_state))))
+                }
+                WebsocketPreconnectOutcome::Skipped => None,
+            })
         }
     }
 
@@ -196,7 +214,7 @@ impl ModelClientSession {
         session_telemetry: &SessionTelemetry,
         responses_metadata: &CodexResponsesMetadata,
     ) {
-        if !self.ready_for_websocket_preconnect().await {
+        if !self.ready_for_websocket_preconnect() {
             if let Some(timing) = &self.turn_timing {
                 StartupDialOutcome::PreconnectNotNeeded.record(timing);
             }
@@ -261,7 +279,19 @@ impl ModelClientSession {
                     Ok(Ok(mut startup_session)) => {
                         startup_session.revoke_cache_publication();
                         let mut adopted = std::mem::take(&mut startup_session.websocket_session);
-                        adopted.adopted_startup_dial = adopted.connection.is_some();
+                        // An auth-only, skipped, or expired startup dial must not
+                        // displace a fresh connection or count as a ready prewarm.
+                        if !adopted.has_usable_preconnect() {
+                            if let Some(timing) = &turn_timing {
+                                StartupDialOutcome::Unavailable { hedged }.record(timing);
+                            }
+                            drop(adopted);
+                            return match fresh_failure {
+                                Some(fresh) => fresh,
+                                None => fresh_dial.await,
+                            };
+                        }
+                        adopted.adopted_startup_dial = true;
                         if let Some(observation) = &adopted.startup_observation {
                             observation.claimed();
                         }
@@ -317,7 +347,14 @@ impl ModelClientSession {
             drop(task);
             return Ok(());
         }
-        match task.await {
+        // Only the foreground join delays dispatch. The dial may have run
+        // alongside preparation, before the physical attempt clock starts.
+        let result = {
+            let _readiness = self.turn_timing.as_ref()
+                .map(|timing| timing.begin_local_phase(TurnLocalPhase::TransportReadiness));
+            task.await
+        };
+        match result {
             Ok(Ok(Some((transport, routing)))) => {
                 if let Some(routing) = routing {
                     self.turn_state = routing;
@@ -333,7 +370,7 @@ impl ModelClientSession {
                 // before that owner sees any failure. No prompt was dispatched.
                 return Err(error);
             }
-            Ok(_) => {}
+            Ok(Ok(None)) => {}
             Err(err) => warn!(target: "codex_core::client", "turn websocket preconnect join failed: {err}"),
         }
         Ok(())
@@ -348,7 +385,7 @@ impl ModelClientSession {
         service_tier: Option<String>,
         session_telemetry: &SessionTelemetry,
         responses_metadata: &CodexResponsesMetadata,
-    ) -> Result<()> {
+    ) -> Result<WebsocketPreconnectOutcome> {
         self.preconnect_websocket_with_attestation(
             model_info,
             service_tier,
@@ -357,7 +394,6 @@ impl ModelClientSession {
             /*startup*/ true,
         )
         .await
-        .map(|_| ())
     }
 
     async fn preconnect_websocket_with_attestation(
@@ -367,7 +403,7 @@ impl ModelClientSession {
         session_telemetry: &SessionTelemetry,
         responses_metadata: &CodexResponsesMetadata,
         startup: bool,
-    ) -> Result<bool> {
+    ) -> Result<WebsocketPreconnectOutcome> {
         self.finish_websocket_preconnect().await?;
         let auth_manager = self.client.state.provider.auth_manager();
         let mut auth_recovery = auth_manager
@@ -378,7 +414,7 @@ impl ModelClientSession {
             let client_setup = self.client.current_client_setup().await?;
             if startup {
                 if !self.client.startup_attestation_ready(client_setup.include_attestation) {
-                    return Ok(false);
+                    return Ok(WebsocketPreconnectOutcome::Skipped);
                 }
             } else {
                 // A spawned agent may not have its attestation client yet. Give
@@ -395,7 +431,7 @@ impl ModelClientSession {
                     .await
                     .is_err()
                 {
-                    return Ok(false);
+                    return Ok(WebsocketPreconnectOutcome::Skipped);
                 }
             }
             let request_auth_for_recovery = Arc::clone(&client_setup.api_auth);
@@ -429,7 +465,7 @@ impl ModelClientSession {
                 })
                 .await
             {
-                Ok(_) => return Ok(true),
+                Ok(_) => return Ok(WebsocketPreconnectOutcome::Connected),
                 Err(error) => {
                     pending_retry = Some(recover_connection_error(
                         error,

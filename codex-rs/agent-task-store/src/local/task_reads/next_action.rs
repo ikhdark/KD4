@@ -6,15 +6,17 @@ const MAX_NAMED_CRITERIA: usize = 3;
 const HISTORICAL_CONTRACT_NOT_RETAINED: &str =
     "historical receipt did not retain the original assignment contract; reconcile its requirements with current evidence";
 const PREREQUISITE_AUTHORITY_CHANGED: &str =
-    "prerequisite authority is unavailable or changed; recover dependency_blockers before consuming this result or create a replacement assignment against current prerequisites";
+    "prerequisite authority is unavailable or changed; check /task/dependency_blockers in agent_task/get (use its recovery selector if projected) before consuming this result; if needed, admit an authorized replacement against current prerequisites";
 const DEPENDENCY_AUTHORITY_STALE: &str = "dependency authority no longer matches admission";
+const INSPECT_CRITERION_ASSESSMENTS: &str =
+    "check /task/criterion_assessments in agent_task/get (use its recovery selector if projected)";
 
 fn criterion_unmet(assessment: &crate::CriterionAssessment) -> String {
     format!("criterion {} unmet: {}", assessment.criterion_id, assessment.reason)
 }
 
 fn more_criteria_unmet(more: usize) -> String {
-    format!("{more} more unmet in criterion_assessments")
+    format!("{more} more criteria unmet")
 }
 
 pub(super) fn recommend_next_action(
@@ -30,8 +32,12 @@ pub(super) fn recommend_next_action(
         } else {
             let unmet = criterion_assessments.iter().filter(|assessment| !assessment.satisfied);
             actions.extend(unmet.clone().take(MAX_NAMED_CRITERIA).map(criterion_unmet));
-            if let Some(more) = unmet.count().checked_sub(MAX_NAMED_CRITERIA).filter(|more| *more > 0) {
-                actions.push(more_criteria_unmet(more));
+            let count = unmet.count();
+            if count > MAX_NAMED_CRITERIA {
+                actions.push(more_criteria_unmet(count - MAX_NAMED_CRITERIA));
+            }
+            if count > 0 {
+                actions.push(INSPECT_CRITERION_ASSESSMENTS.into());
             }
         }
     }

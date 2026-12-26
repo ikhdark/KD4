@@ -266,7 +266,7 @@ pub(super) fn is_recovery_message(item: &ResponseItem) -> bool {
 
 pub(super) fn build_task_input_checkpoint_with_details(
     unresolved: &[ResponseItem],
-    has_source_observations: bool,
+    source_sidecar_required: bool,
 ) -> TaskInputCheckpoint {
     // Recovery stores only messages. Compute its indexes from the same input
     // before tool calls are filtered, rather than treating source indexes as
@@ -403,7 +403,7 @@ pub(super) fn build_task_input_checkpoint_with_details(
     let (omitted_text, overflow_omissions) = retain_omission_receipts(
         unresolved,
         new_receipts,
-        has_source_observations || omitted_images > 0,
+        source_sidecar_required || omitted_images > 0,
         &mut indexed_items,
     );
     let pairs = crate::tool_occurrence::pairs(unresolved);

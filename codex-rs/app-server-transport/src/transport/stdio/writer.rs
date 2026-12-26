@@ -13,7 +13,6 @@ use tokio::io::AsyncWriteExt;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
-use tracing::error;
 use tracing::info;
 
 const MAX_STDOUT_BATCH_MESSAGES: usize = 64;
@@ -38,7 +37,7 @@ where
         let mut batch = Vec::new();
         let mut pending_message = None;
         let mut frame_interrupted = false;
-        let mut faulted = false;
+        let mut error = None;
         let mut drained = false;
         'writer: loop {
             let queued_message = if pending_message.is_some() {
@@ -84,8 +83,10 @@ where
                     ) => result,
                 };
                 if let Err(err) = write_result {
-                    error!(target: LOG_TARGET, "Failed to stream outgoing message to stdout: {err}");
-                    state.transport_ended.store(true, Ordering::Release);
+                    error = Some(std::io::Error::new(
+                        err.kind(),
+                        format!("failed to stream outgoing message to stdout: {err}"),
+                    ));
                     break;
                 }
                 if flush_boundary || queued_message.write_complete_tx.is_some() {
@@ -94,8 +95,7 @@ where
                         result = stdout.flush() => result,
                     };
                     if let Err(err) = flush_result {
-                        error!(target: LOG_TARGET, "{}", stdout_not_flushed(&err));
-                        state.transport_ended.store(true, Ordering::Release);
+                        error = Some(std::io::Error::new(err.kind(), stdout_not_flushed(&err)));
                         break;
                     }
                 }
@@ -111,7 +111,6 @@ where
             let mut flush_boundary = false;
             for index in 0..MAX_STDOUT_BATCH_MESSAGES {
                 flush_boundary = !queued_message.message.can_batch();
-                let frame_start = batch.len();
                 let encoded = if let Some(mut encoded) = queued_message.encoded_json.take() {
                     batch.extend_from_slice(&encoded.bytes);
                     byte_credits.extend(encoded.delivery_credit.take());
@@ -125,9 +124,11 @@ where
                         write_complete_tx = queued_message.write_complete_tx;
                     }
                     Err(err) => {
-                        faulted = true;
-                        batch.truncate(frame_start);
-                        error!(target: LOG_TARGET, "{}", message_not_serialized(&err));
+                        error = Some(std::io::Error::new(
+                            ErrorKind::InvalidData,
+                            message_not_serialized(&err),
+                        ));
+                        break 'writer;
                     }
                 }
                 // Never wait to fill a batch. Lifecycle/control events and receipts
@@ -161,8 +162,10 @@ where
                 result = stdout.write_all(&batch) => result,
             };
             if let Err(err) = write_result {
-                error!(target: LOG_TARGET, "Failed to write to stdout: {err}");
-                state.transport_ended.store(true, Ordering::Release);
+                error = Some(std::io::Error::new(
+                    err.kind(),
+                    format!("failed to write to stdout: {err}"),
+                ));
                 break;
             }
             if flush_boundary || write_complete_tx.is_some() {
@@ -171,8 +174,7 @@ where
                     result = stdout.flush() => result,
                 };
                 if let Err(err) = flush_result {
-                    error!(target: LOG_TARGET, "{}", stdout_not_flushed(&err));
-                    state.transport_ended.store(true, Ordering::Release);
+                    error = Some(std::io::Error::new(err.kind(), stdout_not_flushed(&err)));
                     break;
                 }
             }
@@ -183,6 +185,9 @@ where
         }
         // Release blocked router sends before close publication waits on ingress.
         // The processor may itself be waiting for that router to consume output.
+        if error.is_some() {
+            state.transport_ended.store(true, Ordering::Release);
+        }
         drop(writer_rx);
         cancellation_for_writer.cancel();
         if state.retirement_reason().is_some() {
@@ -190,12 +195,16 @@ where
             return StdioWriterEnd {
                 kept_stdout: Some((stdout, frame_interrupted)),
                 drained: false,
+                error: None,
             };
         }
-        info!(target: LOG_TARGET, "stdout writer exited (channel closed)");
+        if error.is_none() {
+            info!(target: LOG_TARGET, "stdout writer exited (channel closed)");
+        }
         StdioWriterEnd {
             kept_stdout: None,
-            drained: drained && !faulted,
+            drained,
+            error,
         }
     })
 }

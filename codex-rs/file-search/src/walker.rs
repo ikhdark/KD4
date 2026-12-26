@@ -43,13 +43,26 @@ pub(super) fn walker_worker(
         .iter()
         .map(PathBuf::as_path)
         .collect::<HashSet<_>>();
-    let canonical_roots = inner
-        .search_directories
-        .iter()
-        .filter_map(|root| fs::canonicalize(root).ok())
-        .collect::<HashSet<_>>();
     use super::FileSearchIncompletenessReason as Reason;
     use super::FileSearchWalkLimit as Limit;
+
+    let mut canonical_roots = HashSet::new();
+    for root in &inner.search_directories {
+        if inner.stop.requested() {
+            break;
+        }
+        match fs::canonicalize(root) {
+            Ok(root) => { canonical_roots.insert(root); }
+            // WalkDir can enumerate a root even when canonicalization used
+            // for symlink containment fails. Do not certify that coverage.
+            Err(error) => inner.diagnostics().record(
+                Reason::TraversalError,
+                None,
+                Some(root),
+                format_args!("{:?}: could not resolve search root for symlink containment: {error}", error.kind()),
+            ),
+        }
+    }
 
     let entries_seen = AtomicUsize::new(0);
     let raw_entries_seen = AtomicUsize::new(0);

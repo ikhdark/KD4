@@ -23,8 +23,8 @@ pub(super) async fn run_selected_mode(
     maintenance_interval: Duration,
     explicit_timeout: bool,
 ) -> Result<WaitAgentResult, EndedWait> {
-    if let Some(targets) = &args.targets {
-        return Ok(wait_for_selected_targets(open, args, targets, parsed_cursor, call_id).await?);
+    if let Some(selected) = args.selected() {
+        return Ok(wait_for_selected_targets(open, selected, call_id).await?);
     }
     if open.cancellation_token.is_cancelled() {
         return Err(wait_cancelled().into());

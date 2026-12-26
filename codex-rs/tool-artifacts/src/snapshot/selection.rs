@@ -327,7 +327,7 @@ fn materialize_deferred_sections(
 }
 
 const SELECTOR_MANIFEST_TOO_LARGE: &str =
-    "normalized selector manifest cannot fit a bounded typed-overflow response; use fewer selectors";
+    "normalized selector manifest exceeds the response budget; split the original selectors into smaller batches on the same artifact and owner";
 
 pub(crate) fn select_tool_output_snapshot_indexed(
     (metadata, snapshot): (&LogicalArtifactMetadata, &[u8]),

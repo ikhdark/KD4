@@ -15,7 +15,7 @@ use super::result::WaitDelta;
 const PREREQUISITES_ACCEPTED: &str =
     "Declared prerequisites are authoritatively accepted at this observation; revalidate authority before consuming them.";
 const PREREQUISITES_BLOCKED: &str =
-    "Dependency readiness is invalid: recover the returned blockers before consuming prerequisites.";
+    "Do not consume these prerequisites. Read typed_deltas[0].dependency_readiness.blockers for the exact assignment IDs and reasons.";
 
 pub(super) async fn wait_for_dependencies(
     open: &mut OpenWait<'_>,

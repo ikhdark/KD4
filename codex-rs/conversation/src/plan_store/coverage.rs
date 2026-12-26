@@ -16,6 +16,10 @@ use sha2::Digest;
 use sha2::Sha256;
 use std::sync::Arc;
 use codex_agent_task_store::AssignmentId;
+use codex_agent_task_store::AttemptId;
+use codex_agent_task_store::AttemptState;
+use codex_agent_task_store::FollowupStatus;
+use std::collections::BTreeMap;
 use serde::Deserialize;
 use serde::Serialize;
 
@@ -324,7 +328,7 @@ impl PlanStore {
                 evidence: evidence.to_string(),
                 validation_receipt_id: None,
                 worker_proof: None,
-            });
+            }, false);
         }
         let settled = verified_evidence.map(|_| format!("{INVENTORY_ID_PREFIX}{id}"));
         Ok((id, StagedPlanUpdate::host(current, next, HostEdit::Delegation { settled })))
@@ -333,6 +337,14 @@ impl PlanStore {
 }
 
 pub(super) const DELEGATION_ID_PREFIX: &str = "host-delegation-";
+
+/// Advisory observations for one plan response. The plan and task store
+/// retain independent authority; this projection never settles their rows.
+#[derive(Default)]
+pub struct PlanDelegationObservations {
+    pub followups: Option<BTreeMap<String, FollowupStatus>>,
+    pub spawns: BTreeMap<String, (AttemptId, AttemptState)>,
+}
 
 /// Host-only binding of a sender's dispatch to its assignment. Unlike a
 /// follow-up, the parent can reconcile a spawn with a corrected current attempt.

@@ -409,7 +409,7 @@ impl ApplyPatchHandler {
                 Ok(changes) => {
                     let (changes, reconciliation) = crate::tools::source_path_repair::prepare(
                         changes, &refusal_ctx, turn_environment, &cancellation_token, checkout, untracked,
-                    ).await;
+                    ).await.map_err(FunctionCallError::structured)?;
                     refuse_test_creation(&changes, fs.as_ref()).await?;
                     let (file_paths, effective_additional_permissions, file_system_sandbox_policy) =
                         effective_patch_permissions(
@@ -427,6 +427,13 @@ impl ApplyPatchHandler {
                         })?;
                     let apply =
                         apply_patch::assess_apply_patch(&turn, &file_system_sandbox_policy, changes)?;
+                    session.services.agents_md_manager.check_nested_patch(
+                        &turn.config,
+                        turn_environment,
+                        &step_context.nested_agents_md,
+                        &file_paths,
+                        &cancellation_token,
+                    ).await?;
                     let changes = convert_apply_patch_to_protocol(&apply.action);
                     let emitter = ToolEmitter::apply_patch_for_environment(
                         changes.clone(),

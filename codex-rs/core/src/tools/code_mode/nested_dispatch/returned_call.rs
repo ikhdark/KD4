@@ -115,6 +115,7 @@ pub(super) async fn settle_returned_call(
         .code_mode_service
         .record_delivery_evidence(
             cell_id,
+            exec.session.thread_id,
             native_name,
             (canonical_artifact_required, delivery_artifact),
             signal.as_ref(),

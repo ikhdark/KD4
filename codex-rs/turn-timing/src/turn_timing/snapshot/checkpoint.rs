@@ -183,8 +183,13 @@ impl TurnTimingState {
             )
         };
         let mut snapshot = observation.complete(sample, /*emit_retry_transition*/ false);
-        // No finish boundary exists yet. Skip terminal graph construction too,
-        // rather than rebuilding the cumulative graph at every checkpoint.
+        // A live clone uses its sample for the upper bound, not as a
+        // completion receipt. The checkpoint records that sample separately.
+        if !cached {
+            snapshot.completed_at_unix_ms = None;
+            snapshot.completed_at_unix_secs = None;
+        }
+        // Checkpoints do not assert a terminal endpoint or rebuild its graph.
         snapshot.activity_timeline.tail_unknown = true;
         let prior_requests = checkpointed.model_sources.iter()
             .map(|request| Arc::as_ptr(&request.0)).collect::<HashSet<_>>();

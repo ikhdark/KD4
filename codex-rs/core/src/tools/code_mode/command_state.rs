@@ -81,6 +81,7 @@ pub(crate) fn command_result_state(result: &JsonValue) -> Option<JsonValue> {
         "process_exited",
         "output_drained",
         "completion_recovered",
+        "completion_provenance",
         "tool_failure",
         "search_no_match",
         "outcome",

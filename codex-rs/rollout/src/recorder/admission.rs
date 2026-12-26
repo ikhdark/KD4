@@ -28,6 +28,17 @@ pub struct RolloutBatchAdmissionError {
     source: IoError,
 }
 
+/// The queue-ownership result of admitting a batch. Neither an accepted
+/// batch nor an accepted prefix has passed a persistence barrier.
+pub enum RolloutBatchAdmission {
+    Accepted(Vec<RolloutItem>),
+    Rejected(IoError),
+    Partial {
+        accepted: Vec<RolloutItem>,
+        error: IoError,
+    },
+}
+
 fn rollout_admission_bytes(items: &[RolloutItem]) -> std::io::Result<u32> {
     serialized_admission_bytes(items, items.len())
 }
@@ -135,37 +146,40 @@ impl RolloutRecorder {
     /// turn that never reaches its terminal barrier still leaves its items on disk. A later
     /// persist/flush/shutdown command remains the write-completion barrier for the queued
     /// prefix; an unmaterialized rollout keeps waiting for that barrier.
-    /// A bulk failure can carry a `RolloutBatchAdmissionError` as the inner
-    /// I/O error. Do not resubmit records already handed to the writer.
-    /// Admit a batch whose producer already owns the items. Return that same
-    /// allocation for the caller's ordered projection after successful handoff.
+    /// Return the handed-off items, including a prefix on failure, so the
+    /// caller can project that exact prefix after a barrier without replaying it.
     pub async fn record_owned_canonical_items_ordered(
         &self,
         items: Vec<RolloutItem>,
         origins: &DiagnosticOriginSource,
-    ) -> std::io::Result<Vec<RolloutItem>> {
+    ) -> RolloutBatchAdmission {
         let count = items.len();
-        let (items, admission) = tokio::task::spawn_blocking(move || {
+        let prepared = tokio::task::spawn_blocking(move || {
             let admission = OrderedAdmission::measure(&items)?;
             Ok::<_, IoError>((Arc::new(items), admission))
         })
         .await
-        .map_err(IoError::other)??;
+        .map_err(IoError::other)
+        .and_then(std::convert::identity);
+        let (items, admission) = match prepared {
+            Ok(prepared) => prepared,
+            Err(error) => return RolloutBatchAdmission::Rejected(error),
+        };
         let mut accepted = 0;
-        self.submit_measured_ordered_batch(&items, origins, admission, &mut accepted)
-            .await
-            .map_err(|source| {
-                if accepted == 0 {
-                    source
-                } else {
-                    IoError::new(source.kind(), RolloutBatchAdmissionError {
-                        accepted,
-                        total: count,
-                        source,
-                    })
-                }
-            })?;
-        Ok(Arc::unwrap_or_clone(items))
+        match self.submit_measured_ordered_batch(&items, origins, admission, &mut accepted).await {
+            Ok(()) => RolloutBatchAdmission::Accepted(Arc::unwrap_or_clone(items)),
+            Err(error) if accepted == 0 => RolloutBatchAdmission::Rejected(error),
+            Err(source) => {
+                let mut prefix = Arc::unwrap_or_clone(items);
+                prefix.truncate(accepted);
+                let error = IoError::new(source.kind(), RolloutBatchAdmissionError {
+                    accepted,
+                    total: count,
+                    source,
+                });
+                RolloutBatchAdmission::Partial { accepted: prefix, error }
+            }
+        }
     }
 
     async fn submit_measured_ordered_batch(

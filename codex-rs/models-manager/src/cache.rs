@@ -5,9 +5,10 @@ pub(crate) use self::format::CacheWriteBasis;
 use self::format::DiskRevision;
 use self::format::MAX_CACHE_BYTES;
 use self::format::cache_size_error;
-use self::format::decode_models;
+use self::format::decode_catalog;
 use self::format::select_cache_entry;
 use self::format::write_basis_from_entry;
+use crate::catalog::NormalizedModelCatalog;
 use chrono::Utc;
 use codex_file_system::AtomicWriteLock;
 use codex_file_system::try_acquire_atomic_write_lock;
@@ -50,12 +51,18 @@ pub(crate) struct ModelsCacheManager {
     read_permit: Arc<Semaphore>,
 }
 
-/// A validated entry (when eligible) and write basis from one atomic disk snapshot.
-/// Without remaining freshness, the entry is only a private revalidation candidate.
+/// The result of inspecting the selected scope, and the revision observed
+/// even when no catalog can be used.
 pub(crate) struct ModelsCacheSnapshot {
-    pub(crate) cache: Option<ModelsCache>,
-    pub(crate) remaining_freshness: Option<Duration>,
-    pub(crate) write_basis: Option<CacheWriteBasis>,
+    pub(crate) catalog: io::Result<Option<CachedCatalog>>,
+    pub(crate) write_basis: CacheWriteBasis,
+}
+
+/// An expired entry is usable for revalidation only.
+pub(crate) struct CachedCatalog {
+    pub(crate) catalog: NormalizedModelCatalog,
+    pub(crate) etag: Option<String>,
+    pub(crate) fresh_until: Option<Instant>,
 }
 
 pub(crate) const TTL_RENEWAL_FAILED: &str = "failed to renew cache TTL after conditional refresh";
@@ -156,15 +163,11 @@ impl ModelsCacheManager {
         let version = expected_version.to_owned();
         let identity = expected_identity.to_owned();
         let ttl = self.cache_ttl;
-        let (mut snapshot, fresh_until) = self
+        let snapshot = self
             .read_and_inspect(move |path, contents| {
                 evaluate_snapshot(path, contents.as_deref(), &version, &identity, ttl)
             })
             .await?;
-        snapshot.remaining_freshness =
-            fresh_until
-                .and_then(|deadline| deadline.checked_duration_since(Instant::now()))
-                .filter(|remaining| !remaining.is_zero());
         Ok(self
             .identity_is_current(expected_identity)
             .then_some(snapshot))
@@ -396,58 +399,43 @@ fn evaluate_snapshot(
     expected_version: &str,
     expected_identity: &str,
     ttl: Duration,
-) -> (ModelsCacheSnapshot, Option<Instant>) {
+) -> ModelsCacheSnapshot {
     let entry = contents
         .and_then(|contents| select_cache_entry(contents, expected_version, expected_identity));
-    let mut snapshot = ModelsCacheSnapshot {
-        cache: None,
-        remaining_freshness: None,
-        write_basis: Some(write_basis_from_entry(
-            entry.as_ref(),
-            expected_version,
-            expected_identity,
-        )),
-    };
-    let mut fresh_until = None;
-    if let Some(entry) = entry {
-        let log_unusable = |err: &io::Error| {
-            error!(cache_path = %path.display(), %err, "models cache: ignored unreadable entry");
-        };
-        // An unreadable catalog can neither be published nor supply an ETag,
-        // but a network refresh may heal it using this same observation.
-        match entry.header {
-            Ok(header) => {
-                let observed_at = Instant::now();
-                if let Some(age) = header.age() {
-                    match decode_models(&entry.fields) {
-                        Ok(models) => {
-                            fresh_until = remaining_freshness(age, ttl)
-                                .and_then(|remaining| observed_at.checked_add(remaining))
-                                .filter(|deadline| Instant::now() < *deadline);
-                            if let Some(basis) = snapshot.write_basis.as_mut() {
-                                basis.catalog_validated = true;
-                            }
-                            snapshot.cache = Some(ModelsCache {
-                                etag: header.etag,
-                                models,
-                            });
-                        }
-                        Err(err) => log_unusable(&err),
-                    }
-                }
-                info!(
-                    cache_path = %path.display(),
-                    expected_version,
-                    fetched_at = ?header.fetched_at,
-                    fresh = fresh_until.is_some(),
-                    eligible = snapshot.cache.is_some(),
-                    "models cache: evaluated cache snapshot"
-                );
-            }
-            Err(err) => log_unusable(&err),
-        }
+    let mut write_basis = write_basis_from_entry(entry.as_ref(), expected_version, expected_identity);
+    let catalog = entry
+        .map(|entry| {
+            let header = entry.header?;
+            let observed_at = Instant::now();
+            let age = header.age().ok_or_else(|| {
+                io::Error::new(ErrorKind::InvalidData, "models cache timestamp is in the future")
+            })?;
+            let catalog = decode_catalog(&entry.fields)?;
+            write_basis.catalog_validated = true;
+            let fresh_until = remaining_freshness(age, ttl)
+                .and_then(|remaining| observed_at.checked_add(remaining));
+            info!(
+                cache_path = %path.display(),
+                expected_version,
+                fetched_at = ?header.fetched_at,
+                fresh = fresh_until.is_some_and(|deadline| Instant::now() < deadline),
+                eligible = true,
+                "models cache: evaluated cache snapshot"
+            );
+            Ok(CachedCatalog {
+                catalog,
+                etag: header.etag,
+                fresh_until,
+            })
+        })
+        .transpose();
+    if let Err(err) = &catalog {
+        error!(cache_path = %path.display(), %err, "models cache: ignored unusable entry");
     }
-    (snapshot, fresh_until)
+    ModelsCacheSnapshot {
+        catalog,
+        write_basis,
+    }
 }
 
 /// Endpoint rows and validator, without any local presentation metadata.

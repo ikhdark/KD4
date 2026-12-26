@@ -18,6 +18,7 @@ use crate::elicitation::ElicitationRequestManager;
 use crate::elicitation::ElicitationRequestRouter;
 use crate::mcp::ToolPluginProvenance;
 use crate::rmcp_client::AsyncManagedClient;
+use crate::rmcp_client::ManagedCatalogListing;
 use crate::rmcp_client::ManagedClient;
 use crate::rmcp_client::StartupOutcomeError;
 use crate::server::McpServerMetadata;
@@ -65,6 +66,20 @@ const PLUGIN_SERVER_DISABLED: &str = "workspace policy disabled this plugin serv
 const GRACEFUL_SHUTDOWN_FAILED: &str = "MCP client graceful shutdown failed";
 const CATALOG_REFRESHING: &str = "MCP negotiated catalog is refreshing";
 
+#[derive(Debug, thiserror::Error)]
+pub enum McpServerAccessError {
+    #[error("unknown MCP server '{0}'")]
+    Unknown(String),
+    #[error("MCP server '{0}' is disabled by configuration")]
+    ConfigDisabled(String),
+    #[error("workspace policy disabled plugin MCP server '{0}'")]
+    WorkspaceDisabled(String),
+    #[error("MCP client for server '{0}' is unavailable")]
+    Unavailable(String),
+    #[error("MCP server '{0}' did not advertise the resources capability")]
+    ResourcesUnsupported(String),
+}
+
 /// A thin wrapper around a set of running [`codex_rmcp_client::RmcpClient`] instances.
 pub struct McpConnectionManager {
     clients: HashMap<String, AsyncManagedClient>,
@@ -73,7 +88,7 @@ pub struct McpConnectionManager {
     required_servers: Vec<String>,
     tool_plugin_provenance: Arc<ToolPluginProvenance>,
     tool_catalog_revision: Arc<AtomicU64>,
-    tool_catalog_cache: StdMutex<Option<CachedToolCatalog>>,
+    tool_catalog_cache: StdMutex<Option<Arc<McpToolCatalogSnapshot>>>,
     prefix_mcp_tool_names: bool,
     elicitation_requests: ElicitationRequestManager,
     client_reuse_context: ClientReuseContext,
@@ -82,9 +97,15 @@ pub struct McpConnectionManager {
     startup_diagnostics_complete: tokio::sync::watch::Sender<bool>,
 }
 
-struct CachedToolCatalog {
-    revision: u64,
-    tools: Arc<Vec<ToolInfo>>,
+/// Tools and coverage observed in the same aggregate build.
+pub struct McpToolCatalogSnapshot {
+    /// None means bounded retries could not capture one catalog revision.
+    pub revision: Option<u64>,
+    pub tools: Arc<Vec<ToolInfo>>,
+    pub resources_available: bool,
+    pub pending_servers: Vec<String>,
+    /// Servers whose discovery or model-facing projection did not complete.
+    pub failed_servers: Vec<String>,
 }
 
 struct ShutdownCompletion(tokio::sync::watch::Sender<bool>);
@@ -165,32 +186,10 @@ async fn shutdown_clients_with_deadline<T, G, GFut, F, FFut>(
 }
 
 impl McpConnectionManager {
-    /// Availability for the same revision-checked ready/cached catalog. Never
-    /// wait for optional startup just to describe what has not become ready.
+    /// Availability of the same aggregate that supplies the tool inventory.
     pub async fn catalog_availability(&self) -> (Vec<String>, Vec<String>) {
-        let mut pending = Vec::new();
-        let mut failed = Vec::new();
-        for (name, client) in self.admitted_clients() {
-            if client.is_deferred_unstarted() {
-                // Its identical catalog is already advertised; nothing is pending.
-                continue;
-            }
-            if !client.startup_complete.load(Ordering::Acquire) {
-                pending.push(name.clone());
-            } else {
-                match client.client().await {
-                    Ok(managed) if managed.client.is_healthy().await => {
-                        if managed.current_catalog().is_none() {
-                            pending.push(name.clone());
-                        }
-                    }
-                    _ => failed.push(name.clone()),
-                }
-            }
-        }
-        pending.sort();
-        failed.sort();
-        (pending, failed)
+        let snapshot = self.tool_catalog_snapshot().await;
+        (snapshot.pending_servers.clone(), snapshot.failed_servers.clone())
     }
 
     fn admitted_clients(&self) -> impl Iterator<Item = (&String, &AsyncManagedClient)> {
@@ -217,8 +216,8 @@ impl McpConnectionManager {
     pub async fn tool_catalog_revision(&self) -> u64 {
         for (_, client) in self.admitted_clients() {
             // Revoke invalid donor snapshots before reusing an aggregate.
-            client.deferred_snapshot();
-            client.observe_catalog_transport_health().await;
+            client.observed_deferred_snapshot().await;
+            client.observe_catalog_unavailable().await;
         }
         self.tool_catalog_revision.load(Ordering::Acquire)
             + self.tool_plugin_provenance.workspace_revision()
@@ -346,11 +345,9 @@ impl McpConnectionManager {
         server_name: &str,
     ) -> Result<(), McpServerCollectionError> {
         let diagnostic = |message| McpServerCollectionError::new(server_name.to_owned(), message);
-        if !self.tool_plugin_provenance.admits(server_name) {
-            return Err(diagnostic(PLUGIN_SERVER_DISABLED));
-        }
-        let client = self.clients.get(server_name)
-            .ok_or_else(|| diagnostic("MCP tool startup is unavailable"))?;
+        let client = self
+            .client_registration(server_name)
+            .map_err(|error| McpServerCollectionError::new(server_name.to_owned(), error))?;
         let config = self.server_definitions.get(server_name);
         let startup = config.and_then(|config| config.startup_timeout_sec)
             .unwrap_or(crate::rmcp_client::DEFAULT_STARTUP_TIMEOUT);
@@ -396,117 +393,121 @@ impl McpConnectionManager {
             && tokio::time::Instant::now() < deadline
     }
 
-    /// Returns an immutable tool view, cached only when one revision covered the build.
+    /// Returns an immutable tool view, with coverage observed during the same build.
     #[instrument(level = "trace", skip_all, fields(mcp_server_count = self.clients.len()))]
-    pub async fn list_all_tools_snapshot(&self) -> Arc<Vec<ToolInfo>> {
+    pub async fn tool_catalog_snapshot(&self) -> Arc<McpToolCatalogSnapshot> {
         // Retry one raced build, but never wait indefinitely for a quiet interval.
         for retry in [true, false] {
             let revision = self.tool_catalog_revision().await;
-            if let Some(tools) = self.cached_tool_catalog(revision) {
-                return tools;
+            if let Some(snapshot) = self.cached_tool_catalog(revision) {
+                return snapshot;
             }
 
-            let tools = self.build_tool_catalog().await;
+            let (mut snapshot, task_failed) = self.build_tool_catalog().await;
             if revision != self.tool_catalog_revision().await {
                 if retry {
                     tokio::task::yield_now().await;
                     continue;
                 }
-                // Each server returned an accepted catalog, but the aggregate
-                // spans revisions. Return it to this caller only; never label it
-                // with a clean revision or store it in the shared cache.
-                return Arc::new(tools);
+                // The aggregate spans revisions. Do not give it a clean revision or cache it.
+                return Arc::new(snapshot);
             }
 
-            let tools = Arc::new(tools);
-            *self
-                .tool_catalog_cache
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(CachedToolCatalog {
-                revision,
-                tools: Arc::clone(&tools),
-            });
-            return tools;
+            snapshot.revision = Some(revision);
+            let snapshot = Arc::new(snapshot);
+            // A failed listing task does not invalidate the other servers'
+            // results, but the next observer should try to fill the gap.
+            if !task_failed {
+                *self
+                    .tool_catalog_cache
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::clone(&snapshot));
+            }
+            return snapshot;
         }
         unreachable!("the final aggregate attempt always returns")
     }
 
-    fn cached_tool_catalog(&self, revision: u64) -> Option<Arc<Vec<ToolInfo>>> {
+    pub async fn list_all_tools_snapshot(&self) -> Arc<Vec<ToolInfo>> {
+        Arc::clone(&self.tool_catalog_snapshot().await.tools)
+    }
+
+    fn cached_tool_catalog(&self, revision: u64) -> Option<Arc<McpToolCatalogSnapshot>> {
         self.tool_catalog_cache
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .as_ref()
-            .filter(|cached| cached.revision == revision)
-            .map(|cached| Arc::clone(&cached.tools))
+            .filter(|cached| cached.revision == Some(revision))
+            .cloned()
     }
 
-    async fn build_tool_catalog(&self) -> Vec<ToolInfo> {
+    async fn build_tool_catalog(&self) -> (McpToolCatalogSnapshot, bool) {
         let mut tools = Vec::new();
+        let mut resources_available = false;
+        let mut pending_servers = Vec::new();
+        let mut failed_servers = Vec::new();
         let mut available_server_count = 0;
-        let mut unavailable_server_count = 0;
+        let mut task_failed = false;
         let mut listings = JoinSet::new();
-        for (server_name, managed_client) in self.admitted_clients() {
-            if !managed_client.startup_complete.load(Ordering::Acquire)
-                && !managed_client.has_deferred_tools()
-            {
-                unavailable_server_count += 1;
+        let mut names_by_task = HashMap::new();
+        for (name, config) in &self.server_definitions {
+            if !config.enabled || !self.tool_plugin_provenance.admits(name) {
                 continue;
             }
-            let server_name = server_name.clone();
-            let managed_client = managed_client.clone();
-            listings.spawn(async move {
-                let has_deferred_tools = managed_client.has_deferred_tools();
-                let startup_complete = managed_client
-                    .startup_complete
-                    .load(std::sync::atomic::Ordering::Acquire);
-                let server_tools = managed_client
-                    .listed_tools()
-                    .instrument(trace_span!(
-                        "list_tools_for_server",
-                        server_name = %server_name,
-                        has_deferred_tools,
-                        startup_complete
-                    ))
-                    .await;
-                (
-                    server_name,
-                    has_deferred_tools,
-                    startup_complete,
-                    server_tools,
-                )
-            });
-        }
-        while let Some(result) = listings.join_next().await {
-            let Ok((server_name, has_deferred_tools, startup_complete, server_tools)) = result else {
-                unavailable_server_count += 1;
-                warn!("MCP server tool listing task failed");
+            let Some(client) = self.clients.get(name).cloned() else {
+                failed_servers.push(name.clone());
                 continue;
             };
-            let Some(server_tools) = server_tools else {
-                unavailable_server_count += 1;
-                trace!(
-                    server_name = %server_name,
-                    has_deferred_tools,
-                    startup_complete,
-                    "MCP server tools unavailable while building tool list"
-                );
-                continue;
-            };
-            available_server_count += 1;
-            tools.extend(
-                server_tools
-                    .into_iter()
-                    .map(|tool| self.with_server_metadata(tool)),
-            );
+            let span = trace_span!("list_tools_for_server", server_name = %name);
+            let task = listings.spawn(async move { client.observe_catalog_listing().await }.instrument(span));
+            names_by_task.insert(task.id(), name);
         }
-        let tools = normalize_tools_for_model_with_prefix(tools, self.prefix_mcp_tool_names);
+        while let Some(result) = listings.join_next_with_id().await {
+            let (id, observation) = match result {
+                Ok((id, observation)) => (id, observation),
+                Err(error) => {
+                    task_failed = true;
+                    let name = names_by_task[&error.id()];
+                    warn!(server_name = %name, "MCP server tool listing task failed");
+                    (error.id(), ManagedCatalogListing::Unavailable)
+                }
+            };
+            let name = names_by_task.remove(&id).expect("all listing tasks have a server");
+            match observation {
+                ManagedCatalogListing::Pending => pending_servers.push(name.clone()),
+                ManagedCatalogListing::Unavailable => failed_servers.push(name.clone()),
+                ManagedCatalogListing::Ready { tools: server_tools, supports_resources } => {
+                    available_server_count += 1;
+                    resources_available |= supports_resources;
+                    tools.extend(server_tools.into_iter().map(|tool| self.with_server_metadata(tool)));
+                }
+            }
+        }
+        let (tools, partial_servers) =
+            normalize_tools_for_model_with_prefix(tools, self.prefix_mcp_tool_names);
+        let unavailable_server_count = pending_servers.len() + failed_servers.len();
+        let incomplete_server_count = partial_servers.len();
+        failed_servers.extend(partial_servers);
+        pending_servers.sort_unstable();
+        failed_servers.sort_unstable();
+        failed_servers.dedup();
         trace!(
             available_server_count,
             unavailable_server_count,
+            incomplete_server_count,
             tool_count = tools.len(),
             "built MCP tool list"
         );
-        tools
+        (
+            McpToolCatalogSnapshot {
+                revision: None,
+                tools: Arc::new(tools),
+                resources_available,
+                pending_servers,
+                failed_servers,
+            },
+            task_failed,
+        )
     }
 
     /// Returns the current information for one raw tool name without rebuilding
@@ -568,17 +569,32 @@ impl McpConnectionManager {
     }
 
     pub(crate) fn ensure_server_admitted(&self, name: &str) -> Result<()> {
-        anyhow::ensure!(self.tool_plugin_provenance.admits(name),
-            "workspace policy disabled plugin MCP server '{name}'");
+        if !self.tool_plugin_provenance.admits(name) {
+            return Err(McpServerAccessError::WorkspaceDisabled(name.to_owned()).into());
+        }
         Ok(())
     }
 
-    async fn client_by_name(&self, name: &str) -> Result<ManagedClient> {
+    fn client_registration(&self, name: &str) -> Result<&AsyncManagedClient> {
         self.ensure_server_admitted(name)?;
-        let client = self.clients
+        let config = self
+            .server_definitions
             .get(name)
-            .ok_or_else(|| anyhow!("unknown MCP server '{name}'"))?;
-        let managed = client.client_for_operation().await.context("failed to get client")?;
+            .ok_or_else(|| McpServerAccessError::Unknown(name.to_owned()))?;
+        if !config.enabled {
+            return Err(McpServerAccessError::ConfigDisabled(name.to_owned()).into());
+        }
+        self.clients
+            .get(name)
+            .ok_or_else(|| McpServerAccessError::Unavailable(name.to_owned()).into())
+    }
+
+    async fn client_by_name(&self, name: &str) -> Result<ManagedClient> {
+        let client = self.client_registration(name)?;
+        let managed = client
+            .client_for_operation()
+            .await
+            .with_context(|| McpServerAccessError::Unavailable(name.to_owned()))?;
         self.ensure_server_admitted(name)?;
         Ok(managed)
     }

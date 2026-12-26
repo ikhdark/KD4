@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use codex_features::Feature;
 use codex_model_client::client::StartupWebsocketPreconnectFailure;
+use codex_model_client::client::WebsocketPreconnectOutcome;
 use codex_protocol::error::CodexErr;
 use tokio::task::JoinHandle;
 use tokio_util::task::AbortOnDropHandle;
@@ -113,8 +114,12 @@ impl Session {
                 => result,
             };
             match result {
-                Ok(_) => {
+                Ok(WebsocketPreconnectOutcome::Connected) => {
                     startup_timing.record_prewarm_status(PrewarmStatus::TransportReady);
+                    Ok(client_session)
+                }
+                Ok(WebsocketPreconnectOutcome::Skipped) => {
+                    startup_timing.record_prewarm_status(PrewarmStatus::TransportNotPrepared);
                     Ok(client_session)
                 }
                 Err(err) => {

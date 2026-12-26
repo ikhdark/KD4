@@ -4,6 +4,7 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::time::Duration;
 
+use codex_protocol::ThreadId;
 use tracing::warn;
 
 use crate::metadata;
@@ -44,6 +45,7 @@ pub(super) fn spawn_backfill_refresh(
     tokio::spawn(async move {
         let mut delay = initial_delay;
         let mut uncertified_retry = BACKFILL_RESUME_DELAY;
+        let mut move_recovery_after = None;
         loop {
             let next_pass = tokio::time::Instant::now() + delay;
             loop {
@@ -65,7 +67,13 @@ pub(super) fn spawn_backfill_refresh(
             let Some(runtime) = weak.upgrade() else {
                 break;
             };
-            let refresh = refresh_backfill_once(&runtime, &codex_home, &mut backfill_memo).await;
+            let refresh = refresh_backfill_once(
+                &runtime,
+                &codex_home,
+                &mut backfill_memo,
+                &mut move_recovery_after,
+            )
+            .await;
             coverage_changes.borrow_and_update();
             let Ok(remainder) = refresh else {
                 // A failed refresh never entered the traversal. Keep its memo and
@@ -116,8 +124,9 @@ async fn refresh_backfill_once(
     runtime: &codex_state::StateRuntime,
     codex_home: &Path,
     memo: &mut metadata::BackfillMemo,
+    move_recovery_after: &mut Option<ThreadId>,
 ) -> anyhow::Result<Option<metadata::PassRemainder>> {
-    recover_pending_indexed_rollout_moves(runtime, codex_home).await?;
+    recover_pending_indexed_rollout_moves(runtime, codex_home, move_recovery_after).await?;
     recover_pending_rollout_publications(runtime, codex_home).await?;
     let minimum_age_seconds = i64::try_from(BACKFILL_REFRESH_INTERVAL.as_secs())?;
     if let Err(error) = runtime.request_backfill_refresh(minimum_age_seconds).await {

@@ -39,25 +39,33 @@ pub(super) fn policy_test_or_check(classification: &ValidationClassification,
 
 pub(super) fn policy_language_tool(binary: &str, args: &[String]) -> Option<ValidationPolicyClassification> {
     use ValidationPolicyClassification as Policy;
-    let has = |flags: &[&str]| args.iter().any(|arg| flags.contains(&arg.as_str()));
-    let named = matches!(binary, "tsc" | "vue-tsc" | "javac" | "eslint" | "jsonlint" | "ajv" | "deno" | "bun"
-        | "shellcheck" | "pylint" | "mypy" | "pyright" | "prettier" | "ruff" | "ctest" | "mocha" | "ava" | "tap");
+    if binary == "git" && super::super::static_checks::git_validation_check(args) {
+        return Some(Policy::Checks);
+    }
+    let has = |flags: &[&str]| args.iter().take_while(|arg| arg.as_str() != "--")
+        .any(|arg| flags.contains(&arg.as_str()));
+    const LINTERS: &[&str] = &["eslint", "jsonlint", "ajv", "shellcheck", "pylint", "flake8", "mypy", "pyright", "yamllint"];
+    let named = LINTERS.contains(&binary)
+        || matches!(binary, "tsc" | "vue-tsc" | "javac" | "deno" | "bun"
+            | "prettier" | "ruff" | "ctest" | "mocha" | "ava" | "tap");
     if named && has(&["--help", "-h", "--version"]) { return Some(Policy::ReadOnly); }
     if binary == "node" {
-        return Some(match super::super::static_checks::operation(binary, args) {
-            Some(ValidationOperation::Check) => Policy::TargetedCompilation,
-            Some(ValidationOperation::Lint) => Policy::Checks,
-            // An opaque compiler invocation still needs the same admission
-            // as direct tsc, even when it cannot authenticate a check.
-            _ if let Some(tail) = super::super::static_checks::node_typescript_args(args) => {
-                return policy_language_tool("tsc", tail);
-            }
-            _ => policy_node(args),
+        if let Some((tool, tail)) = super::super::static_checks::node_package_tool(args) {
+            return policy_language_tool(tool, tail);
+        }
+        return Some(policy_node(args));
+    }
+    if matches!(binary, "tsc" | "vue-tsc") {
+        return Some(if super::super::typescript::runs_type_check_only(args) {
+            Policy::Checks
+        } else {
+            Policy::TargetedCompilation
         });
     }
-    if matches!(binary, "tsc" | "vue-tsc" | "javac")
-        || binary == "deno" && args.first().is_some_and(|arg| arg == "check")
-    { return Some(Policy::TargetedCompilation); }
+    if binary == "javac" { return Some(Policy::TargetedCompilation); }
+    if binary == "deno" && args.first().is_some_and(|arg| arg == "check") {
+        return Some(Policy::Checks);
+    }
     if matches!(binary, "deno" | "bun") && args.first().is_some_and(|arg| arg == "test") {
         return Some(Policy::Tests);
     }
@@ -78,9 +86,14 @@ pub(super) fn policy_language_tool(binary: &str, args: &[String]) -> Option<Vali
         && let Some((module, tail)) = python_module(args)
     {
         return match module {
-            "py_compile" | "compileall" => Some(Policy::TargetedCompilation),
+            "py_compile" | "compileall" => Some(if tail.iter().any(|arg| matches!(arg.as_str(), "--help" | "-h")) {
+                Policy::ReadOnly
+            } else {
+                Policy::Checks
+            }),
             "json.tool" => Some(if tail.iter().any(|arg| matches!(arg.as_str(), "--help" | "-h")) { Policy::ReadOnly } else { Policy::Checks },
             ),
+            "ruff" | "pylint" | "flake8" | "mypy" | "pyright" | "yamllint" => policy_language_tool(module, tail),
             _ => None,
         };
     }
@@ -103,7 +116,7 @@ pub(super) fn policy_language_tool(binary: &str, args: &[String]) -> Option<Vali
         && matches!(execution_mode(binary, args, ValidationOperation::Test), ValidationExecutionMode::Execution | ValidationExecutionMode::Unknown)
     { return Some(Policy::Tests); }
     if binary == "mix" && args.first().is_some_and(|arg| arg == "test") { return Some(Policy::Tests); }
-    if matches!(binary, "eslint" | "jsonlint" | "ajv" | "shellcheck" | "pylint" | "mypy" | "pyright") {
+    if LINTERS.contains(&binary) {
         return Some(if has(&["--fix", "--write"]) { Policy::Tooling } else { Policy::Checks });
     }
     if binary == "prettier" {
@@ -123,42 +136,33 @@ fn policy_node(args: &[String]) -> ValidationPolicyClassification {
     use ValidationPolicyClassification as Policy;
     let mut options = args.iter();
     let mut check = false;
-    let mut other_work = false;
     while let Some(arg) = options.next() {
         match arg.as_str() {
             "--test" => return Policy::Tests,
+            "--help" | "-h" | "--version" | "-v" => return Policy::ReadOnly,
             "--check" | "-c" => check = true,
             "--" | "-" => break,
             // A script or eval/print expression owns the remaining arguments,
             // not the Node CLI. Preloads and package scripts are not syntax checks.
             "--run" => return options.next().map_or(Policy::Opaque, |script| policy_package_script(script)),
             flag if let Some(script) = flag.strip_prefix("--run=") => return policy_package_script(script),
-            "-e" | "--eval" | "-p" | "--print" => {
-                other_work = true;
-                break;
-            }
+            "-e" | "--eval" | "-p" | "--print" => break,
             "--require" | "-r" | "--import" | "--loader" | "--experimental-loader"
             | "--env-file" | "--env-file-if-exists" | "--input-type" | "--conditions" | "-C"
             | "--test-name-pattern" | "--test-skip-pattern" | "--test-reporter"
             | "--test-reporter-destination" | "--test-concurrency" | "--test-shard" => {
-                other_work = true;
                 let _ = options.next();
             }
             flag if flag.starts_with("--eval=") || flag.starts_with("--print=")
                 || flag.starts_with("-e") && !flag.starts_with("--")
                 || flag.starts_with("-p") && !flag.starts_with("--") => {
-                other_work = true;
                 break;
             }
-            flag if flag.starts_with('-') => other_work = true,
+            flag if flag.starts_with('-') => {},
             _ => break,
         }
     }
-    if check {
-        if other_work { Policy::Restricted } else { Policy::TargetedCompilation }
-    } else {
-        Policy::Unrelated
-    }
+    if check { Policy::Checks } else { Policy::Unrelated }
 }
 
 fn policy_package_script(script: &str) -> ValidationPolicyClassification {
@@ -188,6 +192,9 @@ pub(super) fn policy_cargo(args: &[String]) -> ValidationPolicyClassification {
         Ok(None) => return Policy::ReadOnly,
         Err(()) => return Policy::Opaque,
     };
+    if matches!(args[index].as_str(), "check" | "c") {
+        return Policy::Checks;
+    }
     let classification = classify_argv("cargo", args);
     if matches!(&classification, ValidationClassification::Validation { leaves, .. }
         if leaves.iter().any(|leaf| matches!(leaf.operation, ValidationOperation::Test | ValidationOperation::Fuzz)
@@ -219,9 +226,8 @@ pub(super) fn policy_cargo(args: &[String]) -> ValidationPolicyClassification {
         return Policy::Checks;
     }
     match args[index].as_str() {
-        "check" | "c" | "bench" => {
-            let benchmark = args[index] == "bench";
-            if benchmark && !benchmark_only(&classification) {
+        "bench" => {
+            if !benchmark_only(&classification) {
                 return Policy::Restricted;
             }
             let mut targeted = false;
@@ -230,8 +236,8 @@ pub(super) fn policy_cargo(args: &[String]) -> ValidationPolicyClassification {
             let mut cursor = index + 1;
             while let Some(arg) = args.get(cursor) {
                 let (flag, inline) = cargo_option(arg);
-                if benchmark && flag == "--" { break; }
-                if matches!(flag, "--workspace" | "--all" | "-a" | "--exclude" | "--") {
+                if flag == "--" { break; }
+                if matches!(flag, "--workspace" | "--all" | "-a" | "--exclude") {
                     return Policy::Restricted;
                 }
                 if flag == "--bench" {
@@ -249,11 +255,8 @@ pub(super) fn policy_cargo(args: &[String]) -> ValidationPolicyClassification {
                 }
                 cursor += if inline.is_none() && CARGO_VALUE_OPTIONS.contains(&flag) { 2 } else { 1 };
             }
-            // A named bench also scopes `cargo check --manifest-path ... --bench ...`;
-            // it compiles that target without executing or budgeting a benchmark.
             if !targeted && !(named_benchmark && !other_targets) { Policy::Restricted }
-            else if benchmark { Policy::Benchmark }
-            else { Policy::TargetedCompilation }
+            else { Policy::Benchmark }
         }
         "clippy" | "shear" => policy_lint(&args[index + 1..]),
         "fmt" if args[index + 1..].iter().any(|arg| arg == "--check") => Policy::Checks,

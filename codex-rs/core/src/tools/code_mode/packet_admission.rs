@@ -18,12 +18,17 @@ use super::PendingNestedCall;
 use crate::tools::code_mode::command_state::command_state_session;
 use super::delegate;
 use super::delivery::DeliveryObservation;
+use super::delivery_recovery::next_delivery_recovery;
+use super::delivery_recovery::recovery_source_owner;
 use super::operation_evidence;
 
 const CELL_CLOSED: &str =
     "Code Mode cell is closed; recover earlier operations through their owners. Do not replay the cell.";
-const TURN_RECOVERY_CAPACITY: &str =
-    "Code Mode turn recovery capacity reached; use read_tool_output with the exact pending line cursor or byte-recovery selectors before starting new work.";
+const TURN_RECOVERY_CAPACITY: &str = "Code Mode turn recovery capacity reached.";
+const RECOVER_TURN_EVIDENCE: &str =
+    "Pass tool_failure.details.recovery to await select_output(entry); check selection_complete before continuing unexecuted work.";
+const SETTLE_TURN_INFLIGHT: &str =
+    "No artifact recovery is pending. Let already admitted calls settle before continuing unexecuted work.";
 const CONTINUATION_CAPACITY: &str =
     "Code Mode continuation capacity reached; await started work and use yield_control() to deliver receipts before continuing unexecuted work.";
 const RECOVERY_METADATA_CAPACITY: &str =
@@ -135,7 +140,7 @@ impl CodeModeService {
         recovery_arguments: Option<&JsonValue>,
     ) -> Result<(usize, bool), codex_protocol::tool_failure::ToolFailure> {
         let operation_evidence::CallIdentity {
-            cell_id, call_id, parent_call_id, runtime_tool_call_id, tool_name, ..
+            exec, cell_id, call_id, parent_call_id, runtime_tool_call_id, tool_name, ..
         } = identity;
         let name = tool_name.to_string();
         let identity_bytes = call_id.len()
@@ -152,27 +157,35 @@ impl CodeModeService {
         let packet = admission.cells.get(cell_id.as_str()).ok_or_else(cell_closed)?;
         let mut recovery_only = false;
         if let Some(turn_id) = packet.turn_id.as_deref() {
-            let same_turn = || admission.turn_cells(turn_id);
-            let closed = admission.closed_recovery.get(turn_id);
-            let charges = same_turn().map(|metrics| {
-                metrics.delivery_recovery.len()
-                    .saturating_add(metrics.pending_calls.len().saturating_mul(2))
-            }).sum::<usize>() + closed.into_iter().flatten().map(std::collections::HashMap::len).sum::<usize>();
+            let recovery_maps = || admission.turn_recovery_maps(turn_id);
+            let charges = recovery_maps().map(std::collections::HashMap::len).sum::<usize>()
+                + admission.turn_cells(turn_id)
+                    .map(|metrics| metrics.pending_calls.len().saturating_mul(2)).sum::<usize>();
             if charges.saturating_add(2) > MAX_TURN_DELIVERY_OBLIGATIONS {
                 recovery_only = recovery_arguments.is_some_and(|arguments| {
                     let Some(id) = arguments["artifact_id"].as_str() else { return false };
                     let Some(selectors) = arguments["selectors"].as_array() else { return false };
-                    let coverage = same_turn().filter_map(|metrics| metrics.delivery_recovery.get(id))
-                        .chain(closed.into_iter().flatten().filter_map(|cell| cell.get(id)));
-                    let owner = arguments["source_thread_id"].as_str();
+                    let coverage = recovery_maps().filter_map(|map| map.get(id));
+                    let Some(owner) = recovery_source_owner(arguments, exec.session.thread_id) else {
+                        return false;
+                    };
                     coverage.into_iter().any(|coverage| coverage.contains_recovery(selectors, owner))
                 });
                 if !recovery_only {
-                    return Err(Self::packet_admission_refusal(
+                    let mut failure = Self::packet_admission_refusal(
                         AdmissionRefusal::TurnRecoveryCapacity,
                         TURN_RECOVERY_CAPACITY,
                         Some((charges, 2, MAX_TURN_DELIVERY_OBLIGATIONS)),
-                    ));
+                    );
+                    if let Some(recovery) = next_delivery_recovery(recovery_maps().flatten()) {
+                        if let Some(details) = failure.details.as_mut() {
+                            details["recovery"] = recovery;
+                        }
+                        failure.safe_next_actions = vec![RECOVER_TURN_EVIDENCE.into()];
+                    } else {
+                        failure.safe_next_actions = vec![SETTLE_TURN_INFLIGHT.into()];
+                    }
+                    return Err(failure);
                 }
             }
         }

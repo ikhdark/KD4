@@ -36,7 +36,6 @@ use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::AbortOnDropHandle;
 use tracing::info;
-use tracing::warn;
 
 const STDIO_SHUTTING_DOWN: &str = "stdio transport shutting down";
 
@@ -73,16 +72,15 @@ pub fn note_stdio_output_retirement(connection_id: crate::outgoing_message::Conn
     OUTPUT_RETIRED_CONNECTION.store(connection_id.0, Ordering::Release);
 }
 
-/// Start stdio and return a positive-only observation for a clean native EOF
-/// with an idle stdout writer that observed no queued or reserved frames.
-/// Consume this after joining the transport owner; upstream delivery and
-/// supervisor completion are separate from this local observation.
+/// Start stdio and return its fallible transport owner and a separate
+/// positive-only clean EOF observation. The latter is evidence only for a
+/// native stdout writer that observed no queued or reserved frames; upstream
+/// delivery and supervisor completion are separate.
 pub async fn start_stdio_connection(
     transport_event_tx: ControlReserveSender<TransportEvent>,
-    stdio_handles: &mut Vec<JoinHandle<()>>,
     initialize_client_name_tx: oneshot::Sender<String>,
     shutdown_token: CancellationToken,
-) -> IoResult<oneshot::Receiver<ConnectionId>> {
+) -> IoResult<(JoinHandle<IoResult<()>>, oneshot::Receiver<ConnectionId>)> {
     #[cfg(windows)]
     if let Err(error) = codex_utils_build_info::windows_process::initialize_stdio_peer() {
         tracing::debug!(%error, "Windows stdio peer identity is unavailable");
@@ -91,7 +89,7 @@ pub async fn start_stdio_connection(
     let (connection, stdin_lines) =
         open_stdio_connection(&transport_event_tx, &shutdown_token, spawn_stdin_line_reader).await?;
     let (drain_tx, drain_rx) = oneshot::channel();
-    stdio_handles.push(tokio::spawn(serve_stdio_connections(
+    let owner = tokio::spawn(serve_stdio_connections(
         transport_event_tx,
         initialize_client_name_tx,
         shutdown_token,
@@ -99,8 +97,8 @@ pub async fn start_stdio_connection(
         stdout,
         connection,
         drain_tx,
-    )));
-    Ok(drain_rx)
+    ));
+    Ok((owner, drain_rx))
 }
 
 struct OpenStdioConnection {
@@ -184,12 +182,28 @@ impl StdioConnectionState {
         }
     }
 
-    fn end_ingress(&self, failure: IngressFailure) {
+    fn end_ingress(&self, failure: IngressFailure) -> Option<std::io::Error> {
         match failure {
             IngressFailure::Saturated => self.ingress_saturated.store(true, Ordering::Release),
-            IngressFailure::Closed | IngressFailure::InvalidFrame => {
+            IngressFailure::Closed => self.transport_ended.store(true, Ordering::Release),
+            IngressFailure::InvalidFrame => {
                 self.transport_ended.store(true, Ordering::Release);
+                return Some(std::io::Error::new(
+                    ErrorKind::InvalidData,
+                    "malformed stdio RPC frame could not be matched to a request",
+                ));
             }
+        }
+        None
+    }
+
+    fn overload_reason(&self) -> Option<StdioConnectionRetiredReason> {
+        if self.ingress_saturated.load(Ordering::Acquire) {
+            Some(StdioConnectionRetiredReason::IngressSaturation)
+        } else if OUTPUT_RETIRED_CONNECTION.load(Ordering::Acquire) == self.connection_id.0 {
+            Some(StdioConnectionRetiredReason::OutputBacklog)
+        } else {
+            None
         }
     }
 
@@ -197,13 +211,7 @@ impl StdioConnectionState {
         if self.transport_ended.load(Ordering::Acquire) {
             return None;
         }
-        let reason = if self.ingress_saturated.load(Ordering::Acquire) {
-            StdioConnectionRetiredReason::IngressSaturation
-        } else if OUTPUT_RETIRED_CONNECTION.load(Ordering::Acquire) == self.connection_id.0 {
-            StdioConnectionRetiredReason::OutputBacklog
-        } else {
-            return None;
-        };
+        let reason = self.overload_reason()?;
         STDIO_REATTACH
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -228,11 +236,13 @@ struct StdioReaderEnd {
     stdin_lines: Option<StdinLines>,
     initialize_client_name_tx: Option<oneshot::Sender<String>>,
     normal_eof: bool,
+    error: Option<std::io::Error>,
 }
 
 struct StdioWriterEnd<W> {
     kept_stdout: Option<(W, bool)>,
     drained: bool,
+    error: Option<std::io::Error>,
 }
 
 /// Serves one connection at a time on the process's stdio. A connection that the
@@ -246,7 +256,8 @@ async fn serve_stdio_connections<W>(
     mut stdout: W,
     mut connection: OpenStdioConnection,
     drain_tx: oneshot::Sender<ConnectionId>,
-) where
+) -> IoResult<()>
+where
     W: AsyncWrite + Unpin + Send + 'static,
 {
     let mut initialize_client_name_tx = Some(initialize_client_name_tx);
@@ -299,7 +310,9 @@ async fn serve_stdio_connections<W>(
         let (reader_end, writer_end) = match ends {
             Ok(ends) => ends,
             Err(error) => {
-                warn!(?connection_id, %error, "stdio transport task failed");
+                // A fatal transport failure must reach supervision even if the
+                // processor is no longer reading its full ingress queue.
+                shutdown_token.cancel();
                 close_stdio_connection(
                     &transport_event_tx,
                     connection_id,
@@ -307,7 +320,7 @@ async fn serve_stdio_connections<W>(
                     &shutdown_token,
                 )
                 .await;
-                return;
+                return Err(std::io::Error::other(error));
             }
         };
         initialize_client_name_tx = reader_end.initialize_client_name_tx;
@@ -316,6 +329,17 @@ async fn serve_stdio_connections<W>(
             writer_end.kept_stdout,
             state.retirement_reason(),
         ) else {
+            let failure = reader_end.error.or(writer_end.error).or_else(|| {
+                state.overload_reason().map(|reason| {
+                    std::io::Error::new(
+                        ErrorKind::WouldBlock,
+                        format!("stdio connection retired without replacement: {reason:?}"),
+                    )
+                })
+            });
+            if failure.is_some() {
+                shutdown_token.cancel();
+            }
             close_stdio_connection(
                 &transport_event_tx,
                 connection_id,
@@ -323,14 +347,13 @@ async fn serve_stdio_connections<W>(
                 &shutdown_token,
             )
             .await;
-            if reader_end.normal_eof
-                && writer_end.drained
-                && !reattached
-                && OUTPUT_RETIRED_CONNECTION.load(Ordering::Acquire) != connection_id.0
-            {
+            if let Some(error) = failure {
+                return Err(error);
+            }
+            if reader_end.normal_eof && writer_end.drained && !reattached {
                 let _ = drain_tx.send(connection_id);
             }
-            return;
+            return Ok(());
         };
         // Overload retirement can discard output. A later clean generation
         // cannot retroactively certify the entire lifetime of these pipes.
@@ -345,7 +368,7 @@ async fn serve_stdio_connections<W>(
         let replacement = match replacement {
             Ok((replacement, ())) => replacement,
             Err(error) => {
-                warn!(?connection_id, %error, "failed to register replacement stdio connection");
+                let failure = reattachment_failed(&shutdown_token, error, "register");
                 drop(stdin_lines);
                 drop(stdout);
                 close_stdio_connection(
@@ -355,7 +378,7 @@ async fn serve_stdio_connections<W>(
                     &shutdown_token,
                 )
                 .await;
-                return;
+                return failure;
             }
         };
         let mut retired_close_finished = false;
@@ -382,7 +405,7 @@ async fn serve_stdio_connections<W>(
             }),
         };
         if let Err(error) = notice {
-            warn!(%error, "failed to announce replacement stdio connection");
+            let failure = reattachment_failed(&shutdown_token, error, "announce");
             let replacement_id = replacement.connection_id;
             let replacement_cancellation = replacement.cancellation.clone();
             replacement_cancellation.cancel();
@@ -391,7 +414,8 @@ async fn serve_stdio_connections<W>(
             drop(stdout);
             if !retired_close_finished {
                 // The interrupted channel send cannot have published its event.
-                // Keep normal dispatcher cleanup ordered after releasing the pipes.
+                // Try to notify the dispatcher after releasing the pipes, but
+                // failed recovery cannot wait on a stalled ingress queue.
                 close_stdio_connection(
                     &transport_event_tx,
                     connection_id,
@@ -407,7 +431,7 @@ async fn serve_stdio_connections<W>(
                 &shutdown_token,
             )
             .await;
-            return;
+            return failure;
         }
         let retirement_message = match reason {
             StdioConnectionRetiredReason::OutputBacklog => {
@@ -425,6 +449,23 @@ async fn serve_stdio_connections<W>(
         );
         connection = replacement;
     }
+}
+
+fn reattachment_failed(
+    shutdown: &CancellationToken,
+    error: std::io::Error,
+    phase: &str,
+) -> IoResult<()> {
+    // A planned shutdown can cancel the replacement while its open or notice
+    // is pending. Any other failure ends the primary transport unsuccessfully.
+    if error.kind() == ErrorKind::Interrupted && shutdown.is_cancelled() {
+        return Ok(());
+    }
+    shutdown.cancel();
+    Err(std::io::Error::new(
+        error.kind(),
+        format!("failed to {phase} replacement stdio connection: {error}"),
+    ))
 }
 
 async fn write_stdio_retired_notice<W: AsyncWrite + Unpin>(

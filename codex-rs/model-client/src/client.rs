@@ -33,6 +33,7 @@ mod transport;
 
 pub use attempt::is_service_tier_label;
 pub use codex_api::X_CODEX_TURN_STATE_HEADER;
+pub use preconnect::WebsocketPreconnectOutcome;
 pub use retained_capture::RetainedRequestCapture;
 pub use retained_capture::RetainedRequestCaptureCallback;
 pub use retained_capture::RetainedRequestEvidence;

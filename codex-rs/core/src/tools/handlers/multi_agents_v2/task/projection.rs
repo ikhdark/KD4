@@ -425,6 +425,18 @@ pub(super) fn task_projection_json_pointers(
     if task.delegation_coverage.is_some() {
         push_predetermined_json_pointer(&mut selectors, "task:delegation-coverage", "/task/delegation_coverage");
     }
+    if task
+        .workspace_status
+        .next_required_action
+        .as_ref()
+        .is_some_and(|action| action.len() > MAX_PROJECTED_PROSE_BYTES)
+    {
+        push_predetermined_json_pointer(
+            &mut selectors,
+            "task:next-required-action",
+            "/task/workspace_status/next_required_action",
+        );
+    }
     for index in 0..task.dependency_admissions.len() {
         push_predetermined_json_pointer(
             &mut selectors,
@@ -491,18 +503,6 @@ pub(super) fn task_projection_json_pointers(
             &mut selectors,
             "task:active-amendment",
             AMENDMENT,
-        );
-    }
-    if task
-        .workspace_status
-        .next_required_action
-        .as_ref()
-        .is_some_and(|action| action.len() > MAX_PROJECTED_PROSE_BYTES)
-    {
-        push_predetermined_json_pointer(
-            &mut selectors,
-            "task:next-required-action",
-            "/task/workspace_status/next_required_action",
         );
     }
     for (id_field, json_field, values) in [

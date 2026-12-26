@@ -24,6 +24,7 @@ pub use metadata::TOOLS_DECLARATION_OPENING;
 pub(crate) use contract_sections::namespace_guidance;
 pub(crate) use contract_sections::strip_namespace_guidance;
 pub use exec_prompt::EXEC_REFERENCE_LOCATOR;
+pub use exec_prompt::ExecCapabilities;
 pub use exec_prompt::SCRIPT_RUNNING;
 pub use exec_prompt::build_exec_tool_description;
 pub use exec_prompt::build_wait_tool_description;

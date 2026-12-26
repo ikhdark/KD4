@@ -1,3 +1,11 @@
+// Preview guarded plans and verify intended postimages against the published endpoints.
+const patchReviewLimit = 32;
+const patchReviewBytes = 8 * 1024 * 1024;
+const reviewPlanRequired = `reviewed publication needs up to ${patchReviewLimit} full originals and ${patchReviewLimit} distinct single-publication UTF-8 endpoints; local deletions only`;
+const reviewReadLimit = "reviewed publication exceeds the 8 MiB full readback limit";
+const reviewCreatePath = "reviewed creates need a resolved absolute or normal cwd-relative path: ";
+const reviewMismatch = "incomplete or changed publication; cannot verify intended postimages";
+const reviewFailure = "postimage review unverified; do not replay the write: ";
 const previewLimitMessage = "preview exceeds 8 Mi UTF-16 units";
 function staleOriginal(path) {
   return "stale original: " + path;
@@ -22,7 +30,7 @@ function installPatchPreview({patchPath, patchHash, publishedPathKey, originals}
   };
   // As in native counted replacements, locate every site in one original, even if a replacement contains another term.
   const previewReplacements = (before, edits) => {
-    if (!Array.isArray(before) || !before.length || before.length > 32 ||
+    if (!Array.isArray(before) || !before.length || before.length > patchReviewLimit ||
         !Array.isArray(edits) || !edits.length || edits.length > planRowLimit)
       throw new TypeError(`expected 1–32 originals and 1–${planRowLimit} replacements`);
     const files = new Map(), endpoints = new Set();
@@ -110,8 +118,8 @@ function installPatchPreview({patchPath, patchHash, publishedPathKey, originals}
 
   // Validate the same tuples as publication. No fresh guards, reads or
   // filesystem assertions: creates and dependencies still require admission.
-  Object.defineProperty(globalThis, "preview_patch_plan", {
-    value: async function preview_patch_plan(plan, before) {
+  const preview = {
+    async prepare(plan, before) {
       const pathKey = path => publishedPathKey(path) ?? path.replaceAll("\\", "/");
       const cached = before === undefined;
       const retained = cached ? Array.from(originals.values(), v => v.row) : before;
@@ -131,11 +139,12 @@ function installPatchPreview({patchPath, patchHash, publishedPathKey, originals}
       };
       const missingOriginal = path =>
         new Error("missing live original: " + path + "; pass the complete read_files row for this path");
-      const {draft} = await planBuilder.prepare(plan, (path, hash) => {
+      const prepared = await planBuilder.prepare(plan, (path, hash) => {
         const row = retained.find(row => row.value?.initial?.source_sha256 === hash && rowKeys(row).has(pathKey(path)));
         if (!row) throw missingOriginal(path);
         return full_read_text(row);
       });
+      const {draft} = prepared;
       // The first guard binds the disk revision; a range chain checks its
       // own intermediate revisions. Keep draft spellings for publication.
       const sources = new Map();
@@ -229,31 +238,92 @@ function installPatchPreview({patchPath, patchHash, publishedPathKey, originals}
         if (text !== null && (!text.isWellFormed() || !preview_sha256)) throw new Error("invalid or oversized preview: " + path);
         return {path, kind:kinds.get(path), before_sha256:source_sha256 ?? null, preview_sha256};
       });
-      return {ok:true, plan:draft, expected, files};
+      return {result:{ok:true, plan:draft, expected, files}, rows, prepared};
+    },
+
+    async verify(patch, before, render) {
+      let review;
+      try {
+        const expected = render();
+        const targets = new Map(expected.map(file => [file.key, file]));
+        // A hook can change a guard without changing a single byte of output.
+        if (!exactCommit(patch) || targets.size !== expected.length) throw new Error(reviewMismatch);
+        review = await review_patch(patch, before);
+        if (review.files.length !== targets.size) throw new Error(reviewMismatch);
+        const live = new Map();
+        for (const row of review.readbacks)
+          if (row) live.set(publishedPathKey(row.value.initial.path), row);
+        for (const file of review.files) {
+          const key = publishedPathKey(file.path);
+          const row = live.get(key);
+          const target = targets.get(key) ??
+            (file.kind === PatchChangeKind.Add && row && targets.get(snapshotRelativePath(row)));
+          // review_patch independently proved absence for deletions. For
+          // everything else compare complete text, never the displayed hunks.
+          if (!target || file.before_sha256 !== (target.source_sha256 ?? null) ||
+              (file.kind === PatchChangeKind.Delete ? null : full_read_text(row)) !== target.text)
+            throw new Error("unexpected postimage: " + file.path);
+          targets.delete(target.key);
+        }
+        return {review, exact_postimages:true};
+      } catch (cause) {
+        throw Object.assign(new Error(reviewFailure + cause.message, {cause}),
+          {evidence:{patch, before, review, failure:cause.evidence}});
+      }
+    },
+  };
+
+  Object.defineProperty(globalThis, "preview_patch_plan", {
+    value: async function preview_patch_plan(plan, before) {
+      return (await preview.prepare(plan, before)).result;
+    },
+  });
+  Object.defineProperty(globalThis, "review_replacements", {
+    value: async function review_replacements(patch, before, edits) {
+      return preview.verify(patch, before, () => previewReplacements(before, edits).expected);
     },
   });
 
-  Object.defineProperty(globalThis, "review_replacements", {
-    value: async function review_replacements(patch, before, edits) {
-      // Regenerate the expected bytes, never trust a caller-edited preview.
-      let review;
-      try {
-        const { expected } = previewReplacements(before, edits);
-        review = await review_patch(patch, before);
-        const targets = new Map(expected.map(file => [file.key, file]));
-        if (review.readbacks.length !== targets.size) throw new Error("incomplete change inventory");
-        for (const row of review.readbacks) {
-          const key = publishedPathKey(row.value.initial.path);
-          const target = targets.get(key);
-          if (!target || full_read_text(row) !== target.text)
-            throw new Error("unexpected postimage: " + row.path);
-          targets.delete(key);
+  // Only explicit apply_patch_plan(plan, before) uses this private preview.
+  // Keep its normalized tuples and intended bytes out of caller-owned objects.
+  return async (options, before) => {
+    if (!Array.isArray(before) || before.length > patchReviewLimit) throw new TypeError(reviewPlanRequired);
+    const {result:{plan, expected}, rows, prepared} = await preview.prepare(options, before);
+    if (expected.length > patchReviewLimit ||
+        plan.update.some(([path, hash]) => hash !== rows.get(path).value.initial.source_sha256))
+      throw new TypeError(reviewPlanRequired);
+    // Each UTF-16 unit costs at most three UTF-8 bytes. Count exactly
+    // only when the postimages together could exceed a full read batch.
+    if (expected.reduce((n, file) => n + (file.text?.length ?? 0), 0) * 3 > patchReviewBytes) {
+      const encoder = new TextEncoder();
+      let remaining = patchReviewBytes;
+      for (const {text} of expected)
+        if (text !== null && (remaining -= encoder.encode(text).length) < 0) throw new RangeError(reviewReadLimit);
+    }
+    const sources = [];
+    for (const target of expected) {
+      if (target.source_sha256 === undefined) {
+        // A new relative path has no original. Match only the native readback's
+        // cwd-relative spelling; never infer the base from a sibling file.
+        target.key = publishedPathKey(target.path);
+        if (!target.key) {
+          const relative = target.path.replaceAll("\\", "/");
+          if (relative.includes(":") || relative.split("/").some(part => !part || part === "." || part === ".."))
+            throw new TypeError(reviewCreatePath + target.path);
+          target.key = relative;
         }
-        return { review, exact_postimages: true };
-      } catch (cause) {
-        throw Object.assign(new Error("replacement review unverified; do not replay the write: " + cause.message,
-          { cause }), { evidence: { patch, before, review, failure: cause.evidence } });
+        continue;
       }
-    },
-  });
+      const row = rows.get(target.path);
+      const original = row.value.initial;
+      target.key = publishedPathKey(original.path);
+      if (!target.key || !hasOriginalUtf8(original, target.source_sha256) ||
+          (target.text === null && original.environment_id !== "local"))
+        throw new TypeError(reviewPlanRequired + ": " + target.path);
+      sources.push(row);
+    }
+    // Only range deletions still need the builder's guarded preimage reads.
+    const publication = prepared.body === undefined ? await planBuilder.prepare(plan) : prepared;
+    return {publication, verify:patch => preview.verify(patch, sources, () => expected)};
+  };
 }

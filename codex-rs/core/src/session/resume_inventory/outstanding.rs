@@ -77,6 +77,7 @@ pub(super) fn summarize_outstanding(
         "selection": inventory["selection"], "unfiltered_durable_operations": total_operations,
         "observation": inventory["observation"],
         "rollout_parse_complete": inventory["rollout_parse_complete"],
+        "history_complete": inventory["history_complete"],
         "operations": operations, "unresolved_invocations": invocations,
         "retained_evidence": evidence,
         "retained_evidence_selection": UNFILTERED_VIEW,

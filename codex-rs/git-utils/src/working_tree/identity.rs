@@ -228,9 +228,9 @@ fn hash_regular_file(
 }
 
 fn unsupported_path_kind(path: &Path) -> String {
-    format!("unsupported non-file working-tree path {}; narrow paths", path.display())
+    format!("unsupported non-file working-tree path {}; no complete working-tree observation", path.display())
 }
 
 fn capture_too_large(path: &Path) -> String {
-    format!("working-tree capture exceeds 8 MiB/file or 64 MiB total at {}; narrow paths", path.display())
+    format!("working-tree capture exceeds 8 MiB/file or 64 MiB total at {}; no complete working-tree observation", path.display())
 }

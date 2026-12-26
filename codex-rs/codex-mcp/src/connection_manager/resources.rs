@@ -5,10 +5,10 @@ use std::collections::HashSet;
 use std::collections::VecDeque;
 use std::fmt::Display;
 use std::future::Future;
-use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use super::McpConnectionManager;
+use super::McpServerAccessError;
 use crate::rmcp_client::ManagedClient;
 use anyhow::Context;
 use anyhow::Result;
@@ -26,12 +26,18 @@ use serde_json::Value as JsonValue;
 use tokio::task::JoinSet;
 use tracing::warn;
 
+const COLLECTION_ERROR_META_KEY: &str = "codex/collectionError";
 const COLLECTION_DEADLINE_EXPIRED: &str = "collection deadline expired";
 const COLLECTION_ITEM_LIMIT_REACHED: &str = "collection item limit reached; retry the unconsumed page";
 
 const MAX_MCP_SERVER_COLLECTION_ERROR_CHARS: usize = 240;
 const MAX_MCP_COLLECTION_PAGES: usize = 100;
 const MAX_MCP_COLLECTION_ITEMS: usize = 10_000;
+
+enum ResourceServerSelection<'a> {
+    Matching(Vec<&'a str>),
+    Named(&'a str),
+}
 
 struct ResourceList {
     method: &'static str,
@@ -100,6 +106,8 @@ where
             return Ok((build_page(items, None, None), None));
         };
         if !seen.insert(next.clone()) {
+            // The returned cursor is known to revisit a consumed page.
+            cursor = None;
             break "server returned a repeated continuation cursor".to_string();
         }
         if stop {
@@ -112,7 +120,7 @@ where
     let message = format!("incomplete collection after {completed_pages} page(s): {failure}");
     let mut meta = MetaObject::new();
     meta.insert(
-        "codex/collectionError".into(),
+        COLLECTION_ERROR_META_KEY.into(),
         JsonValue::String(message.clone()),
     );
     Ok((build_page(items, cursor, Some(meta)), Some(message)))
@@ -214,35 +222,27 @@ fn sanitize_server_collection_error(message: impl Display) -> String {
 }
 
 impl McpConnectionManager {
-    /// Returns the coarse negotiated resources capability for fully started servers.
+    /// Returns the coarse resources capability from the same catalog as the tools.
     pub async fn has_ready_server_with_resources(&self) -> bool {
-        for (_, client) in self.admitted_clients() {
-            if client.is_deferred_unstarted()
-                && client
-                    .deferred_snapshot()
-                    .is_some_and(|catalog| catalog.server_supports_resources_capability)
-            {
-                return true;
-            }
-            if !client.startup_complete.load(Ordering::Acquire) {
-                continue;
-            }
-            if client
-                .healthy_catalog()
-                .await
-                .is_some_and(|catalog| catalog.server_supports_resources_capability)
-            {
-                return true;
-            }
-        }
-        false
+        self.tool_catalog_snapshot().await.resources_available
     }
 
     pub async fn list_all_resources(
         &self,
         include_server: impl Fn(&str) -> bool,
     ) -> McpServerCollection<ListResourcesResult> {
-        self.list_resources_with_stop(include_server, None).await
+        let selection = self.matching_resource_servers(include_server);
+        self.list_resources_with_stop(selection, None)
+            .await
+    }
+
+    /// Exhaustively list one explicitly requested server, reporting why it could not be listed.
+    pub async fn list_resources_for_server(
+        &self,
+        server: &str,
+    ) -> McpServerCollection<ListResourcesResult> {
+        self.list_resources_with_stop(ResourceServerSelection::Named(server), None)
+            .await
     }
 
     /// Returns complete ordered pages through the first raw URI prefix match.
@@ -252,17 +252,17 @@ impl McpConnectionManager {
         server: &str,
         uri_prefix: &str,
     ) -> McpServerCollection<ListResourcesResult> {
-        self.list_resources_with_stop(|candidate| candidate == server, Some(uri_prefix))
+        self.list_resources_with_stop(ResourceServerSelection::Named(server), Some(uri_prefix))
             .await
     }
 
     async fn list_resources_with_stop(
         &self,
-        include_server: impl Fn(&str) -> bool,
+        selection: ResourceServerSelection<'_>,
         uri_prefix: Option<&str>,
     ) -> McpServerCollection<ListResourcesResult> {
         let uri_prefix = uri_prefix.map(std::sync::Arc::<str>::from);
-        self.list_on_resource_servers(include_server, RESOURCES, move |managed, provenance, name| async move {
+        self.list_on_resource_servers(selection, RESOURCES, move |managed, provenance, name| async move {
             let client = &managed.client;
             collect_resource_pages(
                 managed.tool_timeout,
@@ -296,7 +296,23 @@ impl McpConnectionManager {
         &self,
         include_server: impl Fn(&str) -> bool,
     ) -> McpServerCollection<ListResourceTemplatesResult> {
-        self.list_on_resource_servers(include_server, RESOURCE_TEMPLATES, |managed, provenance, name| async move {
+        let selection = self.matching_resource_servers(include_server);
+        self.list_resource_templates_selected(selection).await
+    }
+
+    /// Exhaustively list templates from one explicitly requested server.
+    pub async fn list_resource_templates_for_server(
+        &self,
+        server: &str,
+    ) -> McpServerCollection<ListResourceTemplatesResult> {
+        self.list_resource_templates_selected(ResourceServerSelection::Named(server)).await
+    }
+
+    async fn list_resource_templates_selected(
+        &self,
+        selection: ResourceServerSelection<'_>,
+    ) -> McpServerCollection<ListResourceTemplatesResult> {
+        self.list_on_resource_servers(selection, RESOURCE_TEMPLATES, |managed, provenance, name| async move {
             let client = &managed.client;
             collect_resource_pages(
                 managed.tool_timeout,
@@ -322,9 +338,24 @@ impl McpConnectionManager {
         .await
     }
 
+    fn matching_resource_servers(
+        &self,
+        include: impl Fn(&str) -> bool,
+    ) -> ResourceServerSelection<'_> {
+        ResourceServerSelection::Matching(
+            self.server_definitions
+                .iter()
+                .filter(|(name, config)| {
+                    config.enabled && self.tool_plugin_provenance.admits(name) && include(name)
+                })
+                .map(|(name, _)| name.as_str())
+                .collect(),
+        )
+    }
+
     async fn list_on_resource_servers<Page, Fut>(
         &self,
-        include_server: impl Fn(&str) -> bool,
+        selection: ResourceServerSelection<'_>,
         operation: ResourceList,
         list: impl FnOnce(ManagedClient, std::sync::Arc<super::ToolPluginProvenance>, String) -> Fut + Clone + Send + 'static,
     ) -> McpServerCollection<Page>
@@ -332,32 +363,48 @@ impl McpConnectionManager {
         Page: Send + 'static,
         Fut: Future<Output = Result<(Page, Option<String>)>> + Send + 'static,
     {
+        let explicit = matches!(selection, ResourceServerSelection::Named(_));
+        let servers = match selection {
+            ResourceServerSelection::Matching(servers) => servers,
+            ResourceServerSelection::Named(server) => vec![server],
+        };
+        let mut collection = McpServerCollection::default();
         let mut tasks = JoinSet::new();
         let mut task_servers = HashMap::new();
-        for (server, client) in self.admitted_clients() {
-            if !include_server(server) {
-                continue;
-            }
-            let client = client.clone();
+        for server in servers {
+            let client = match self.client_registration(server) {
+                Ok(client) => client.clone(),
+                Err(error) => {
+                    collection.errors.push(McpServerCollectionError::new(
+                        server.to_owned(), error,
+                    ));
+                    continue;
+                }
+            };
             let list = list.clone();
-            let name = server.clone();
+            let name = server.to_owned();
             let task = tasks.spawn(async move {
                 let managed = client
                     .client_for_operation()
                     .await
-                    .map_err(|err| anyhow!("server unavailable: {err}"))?;
+                    .with_context(|| McpServerAccessError::Unavailable(name.clone()))?;
+                if !client.tool_plugin_provenance.admits(&name) {
+                    return Err(McpServerAccessError::WorkspaceDisabled(name).into());
+                }
                 let catalog = managed
                     .current_catalog()
                     .ok_or_else(|| anyhow!(super::CATALOG_REFRESHING))?;
                 if !catalog.server_supports_resources_capability {
+                    if explicit {
+                        return Err(McpServerAccessError::ResourcesUnsupported(name).into());
+                    }
                     return Ok(None);
                 }
                 list(managed, std::sync::Arc::clone(&client.tool_plugin_provenance), name).await.map(Some)
             });
-            task_servers.insert(task.id(), server.as_str());
+            task_servers.insert(task.id(), server);
         }
 
-        let mut collection = McpServerCollection::default();
         while let Some(joined) = tasks.join_next_with_id().await {
             let (id, result) = match joined {
                 Ok(pair) => pair,
@@ -375,6 +422,8 @@ impl McpConnectionManager {
                 }
             };
             let server = task_servers.remove(&id).unwrap_or("unknown");
+            // Do not publish a page fetched while the server lost admission.
+            let result = self.ensure_server_admitted(server).and(result);
             match result {
                 Ok(None) => {}
                 Ok(Some((page, warning))) => {
@@ -392,7 +441,7 @@ impl McpConnectionManager {
                     );
                     collection.errors.push(McpServerCollectionError::new(
                         server.to_owned(),
-                        format!("{} failed: {err}", operation.method),
+                        format!("{} failed: {err:#}", operation.method),
                     ));
                 }
             }
@@ -409,11 +458,15 @@ impl McpConnectionManager {
         let managed = self.client_by_name(server).await?;
         let timeout = Some(managed.tool_timeout);
 
-        managed
+        let mut result = managed
             .client
             .list_resources(params, timeout)
             .await
-            .with_context(|| format!("resources/list failed for `{server}`"))
+            .with_context(|| format!("resources/list failed for `{server}`"))?;
+        self.ensure_server_admitted(server)?;
+        // A wire page cannot assert the host's exhaustive-collection outcome.
+        remove_collection_error(&mut result.meta);
+        Ok(result)
     }
 
     /// List resource templates from the specified server.
@@ -426,10 +479,13 @@ impl McpConnectionManager {
         let client = managed.client.clone();
         let timeout = Some(managed.tool_timeout);
 
-        client
+        let mut result = client
             .list_resource_templates(params, timeout)
             .await
-            .with_context(|| format!("resources/templates/list failed for `{server}`"))
+            .with_context(|| format!("resources/templates/list failed for `{server}`"))?;
+        self.ensure_server_admitted(server)?;
+        remove_collection_error(&mut result.meta);
+        Ok(result)
     }
 
     /// Read a resource from the specified server.
@@ -443,9 +499,17 @@ impl McpConnectionManager {
         let timeout = Some(managed.tool_timeout);
         let uri = params.uri.clone();
 
-        client
+        let result = client
             .read_resource(params, timeout)
             .await
-            .with_context(|| format!("resources/read failed for `{server}` ({uri})"))
+            .with_context(|| format!("resources/read failed for `{server}` ({uri})"))?;
+        self.ensure_server_admitted(server)?;
+        Ok(result)
+    }
+}
+
+fn remove_collection_error(meta: &mut Option<MetaObject>) {
+    if let Some(meta) = meta {
+        meta.0.remove(COLLECTION_ERROR_META_KEY);
     }
 }

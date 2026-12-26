@@ -7,6 +7,8 @@ use anyhow::Context;
 
 use super::super::*;
 
+const MOVE_RECOVERY_BATCH: i64 = 64;
+
 impl StateRuntime {
     /// Record the two logical endpoints before the filesystem rename. Callers
     /// must own the stable thread writer lease until SQLite settles the move.
@@ -17,14 +19,17 @@ impl StateRuntime {
         destination: &Path,
         archive: bool,
     ) -> anyhow::Result<()> {
+        // A reservation must survive power loss before the caller can rename.
+        let mut durable = self.acquire_extra_durability_connection().await?;
         sqlx::query("INSERT INTO pending_indexed_rollout_moves
                      (thread_id, source_path, destination_path, archive) VALUES (?, ?, ?, ?)")
             .bind(id.to_string())
             .bind(source.to_str().context("rollout move source is not UTF-8")?)
             .bind(destination.to_str().context("rollout move destination is not UTF-8")?)
             .bind(archive)
-            .execute(self.pool.as_ref())
+            .execute(&mut *durable.connection)
             .await?;
+        durable.restore().await;
         self.backfill_worker.notify_coverage_changed();
         Ok(())
     }
@@ -41,12 +46,22 @@ impl StateRuntime {
         Ok(())
     }
 
-    pub async fn pending_indexed_rollout_move_ids(&self) -> anyhow::Result<Vec<ThreadId>> {
-        let rows = sqlx::query_scalar::<_, String>(
-            "SELECT thread_id FROM pending_indexed_rollout_moves ORDER BY thread_id LIMIT 64",
-        )
-        .fetch_all(self.pool.as_ref())
-        .await?;
+    /// One bounded slice of pending moves. The maintenance owner advances
+    /// past unresolved IDs and wraps at the end of the inventory.
+    pub async fn pending_indexed_rollout_move_ids(
+        &self,
+        after: Option<ThreadId>,
+    ) -> anyhow::Result<Vec<ThreadId>> {
+        let mut query = sqlx::QueryBuilder::new("SELECT thread_id FROM pending_indexed_rollout_moves");
+        if let Some(after) = after {
+            query.push(" WHERE thread_id > ").push_bind(after.to_string());
+        }
+        let rows: Vec<String> = query
+            .push(" ORDER BY thread_id LIMIT ")
+            .push_bind(MOVE_RECOVERY_BATCH)
+            .build_query_scalar()
+            .fetch_all(self.pool.as_ref())
+            .await?;
         rows.into_iter().map(|id| Ok(ThreadId::from_string(&id)?)).collect()
     }
 

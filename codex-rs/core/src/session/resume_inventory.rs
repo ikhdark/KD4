@@ -32,7 +32,10 @@ use process_records::ProcessHandles;
 use work_graph::WorkGraph;
 use outstanding::summarize_outstanding;
 
-const NARROW_WITH_RESUME_FILTER: &str = "Narrow the selection with resume_filter.";
+const RESUME_FILTER_RECOVERY: &str = concat!(
+    "Use resume_filter for bounded lookups of known call, parent cell, session or artifact identities. ",
+    "Filters are conjunctive, not pages of the full inventory. Keep uninspected operations and evidence unresolved; follow their original owners, not replay.",
+);
 const INVENTORY_POPULATION: &str =
     "retained durable command lifecycle/process checkpoints and unmatched prior-turn invocations, current process owner, and history/command artifact references; omitted historical records and unrecorded effects remain unknown";
 const INVENTORY_CONSISTENCY: &str =
@@ -101,7 +104,7 @@ impl<W: io::Write> InventoryWriter<W> {
         serde_json::to_writer_pretty(&mut *self, value).map_err(|error| {
             if error.io_error_kind() == Some(io::ErrorKind::FileTooLarge) {
                 format!(
-                    "Resume inventory incomplete: selection exceeds the {RESUME_INVENTORY_MAX_BYTES}-byte snapshot budget; no inventory snapshot was produced. {NARROW_WITH_RESUME_FILTER}"
+                    "Resume inventory incomplete: selection exceeds the {RESUME_INVENTORY_MAX_BYTES}-byte snapshot budget; no inventory snapshot was produced. {RESUME_FILTER_RECOVERY}"
                 )
             } else {
                 error.to_string()
@@ -192,7 +195,10 @@ impl Session {
         let mut argument_items = Vec::new();
         let mut operation_turns = BTreeMap::new();
         let mut context_turn = None::<String>;
+        let mut source_integrity_complete = true;
         let parse_errors = codex_rollout::RolloutRecorder::visit_rollout_history(&path, |index, item| {
+            source_integrity_complete = source_integrity_complete
+                && codex_rollout::ensure_rollout_source_integrity(std::slice::from_ref(&item)).is_ok();
             observe_command_record(index, &item, &mut records, None, &mut corrections);
             if let Some(graph) = work.as_mut() {
                 graph.observe_patch(index, &item);
@@ -322,6 +328,7 @@ impl Session {
             "scope": INVENTORY_POPULATION,
             "observation": INVENTORY_CONSISTENCY,
             "rollout_parse_errors": parse_errors, "rollout_parse_complete": parse_errors == 0,
+            "history_complete": parse_errors == 0 && source_integrity_complete,
             "counts": {"durable_operations": records.len(),
                 "durable_commands": records.iter().filter(|record| record["kind"] == DurableOrigin::Command.kind()).count(),
                 "verified_live_handles": owners.iter().filter(|owner| owner["verified_live"] == true).count(),

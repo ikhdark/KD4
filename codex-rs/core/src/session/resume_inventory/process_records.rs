@@ -2,6 +2,7 @@ use super::*;
 use codex_code_mode::command_outcome::ExecutionState;
 use codex_protocol::tool_failure::ToolFailure;
 use codex_protocol::tool_failure::ToolFailureCode;
+use crate::tools::command_execution::EndPublication;
 use crate::unified_exec::process_inventory::ObservationStatus;
 use serde_json::Value;
 use serde_json::json;
@@ -116,6 +117,7 @@ fn checkpoint_records(
             "terminal_receipt": exited.then(|| json!({
                 "source": DurableOrigin::ProcessCheckpoint.receipt_source(), "exit_code": entry["exit_code"],
                 "execution_state": ExecutionState::Exited, "process_exited": true,
+                "end_publication": EndPublication::Unobserved,
                 "shutdown": entry["shutdown"],
                 "raw_output_artifact_id": entry["raw_output_artifact_id"], "output_drained": null,
             })),
@@ -143,9 +145,9 @@ pub(super) fn observe_command_record(
             }
             _ => {}
         }
-        let item = match item {
-            RolloutItem::EventMsg(EventMsg::ItemStarted(event)) => &event.item,
-            RolloutItem::EventMsg(EventMsg::ItemCompleted(event)) => &event.item,
+        let (item, end_publication) = match item {
+            RolloutItem::EventMsg(EventMsg::ItemStarted(event)) => (&event.item, EndPublication::Unobserved),
+            RolloutItem::EventMsg(EventMsg::ItemCompleted(event)) => (&event.item, EndPublication::Recorded),
             _ => return,
         };
         let TurnItem::CommandExecution(command) = item else {
@@ -201,6 +203,7 @@ pub(super) fn observe_command_record(
             "terminal_receipt": metadata.filter(|metadata| metadata.process_exited).map(|metadata|
                 json!({"source": DurableOrigin::Command.receipt_source(), "exit_code": command.exit_code,
                     "execution_state": ExecutionState::Exited, "process_exited": true,
+                    "end_publication": end_publication,
                     "output_drained": metadata.output_drained,
                     "shutdown": metadata.shutdown,
                     "search_no_match": metadata.search_no_match,
@@ -297,6 +300,7 @@ pub(super) fn recent_terminals(operations: &Value) -> Vec<Value> {
             "rollout_item_index": record["rollout_item_index"],
             "session_id": record["session_id"], "incarnation": record["incarnation"],
             "call_id": record["call_id"], "source": receipt["source"],
+            "end_publication": receipt["end_publication"],
             "exit_code": receipt["exit_code"], "output_drained": receipt["output_drained"],
             "shutdown": receipt["shutdown"],
             "outcome": receipt["outcome"], "raw_output_artifact_id": receipt["raw_output_artifact_id"],
@@ -319,7 +323,7 @@ impl DurableProcessRecords {
 }
 
 impl Session {
-    /// Historical facts only; this never reconstructs control rights.
+    /// Retained native or historical facts only; this never reconstructs control rights.
     /// `Ok(None)` means the evidence was readable and holds no receipt for this
     /// handle; `Err` means there was no matching receipt and the durable
     /// evidence could not be read completely.
@@ -492,6 +496,7 @@ impl Session {
             "incarnation": incarnation,
             "completion_provenance": {
                 "source": receipt["source"], "rollout_item_index": record["rollout_item_index"],
+                "end_publication": receipt["end_publication"],
                 "call_id": record["call_id"], "execution_id": record["execution_id"],
                 "parent_call_id": record["parent_call_id"], "parent_cell_id": record["parent_cell_id"],
             },

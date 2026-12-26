@@ -246,6 +246,7 @@ fn parse_completed(
                 Ok(parsed) => {
                     common::append_system_message(&mut entries, parsed.universal.system_message);
                     if !parsed.universal.continue_processing {
+                        common::record_stop_block_diagnostic(&mut entries, &parsed.decision);
                         status = HookRunStatus::Stopped;
                         should_stop = true;
                         stop_reason =

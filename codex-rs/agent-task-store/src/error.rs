@@ -82,6 +82,12 @@ pub enum StoreError {
 }
 
 impl StoreError {
+    /// A failed read of one assignment does not establish unavailability of healthy siblings.
+    pub fn is_assignment_local_read_failure(&self) -> bool {
+        matches!(self, Self::Io(_) | Self::Json(_) | Self::CorruptData(_)
+            | Self::AssignmentNotFound(_) | Self::AttemptNotFound(_) | Self::RepositoryBindingMissing(_))
+    }
+
     /// Availability classification, not permission to replay a committed mutation.
     pub fn is_retryable(&self) -> bool {
         match self {

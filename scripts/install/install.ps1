@@ -9,10 +9,13 @@ handled separately.
 .PARAMETER Release
 Semantic version at least 0.133.0 (not a prerelease of that floor) or latest. Defaults to CODEX_RELEASE, then latest.
 .PARAMETER ReleaseRepository
-GitHub owner/name. Defaults to CODEX_RELEASE_REPOSITORY, then ikhdark/KD4.
+GitHub owner/name for install/update. Defaults to CODEX_RELEASE_REPOSITORY, then ikhdark/KD4.
 .PARAMETER Uninstall
 Remove the owned installation and PATH entry. Retain the standalone root and
 install.lock so concurrent installs continue to use the same lock.
+.NOTES
+CODEX_INSTALL_DIR overrides the visible directory. A relative value resolves from
+the caller's current filesystem directory; use the same directory for uninstall.
 #>
 [CmdletBinding()]
 param(
@@ -117,23 +120,26 @@ function Get-CodexUserActivationMutexName {
     }
 }
 
+function Resolve-AbsolutePath {
+    param([string]$Path)
+
+    if ([string]::IsNullOrWhiteSpace($Path)) {
+        throw "Path cannot be empty."
+    }
+    $provider = $null
+    $drive = $null
+    $resolved = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path, [ref]$provider, [ref]$drive)
+    if ($provider.Name -ne "FileSystem") {
+        throw "Expected a filesystem path: $Path"
+    }
+    return $resolved
+}
+
 if ($ImportSharedHelpersOnly) { return }
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 $ProgressPreference = "SilentlyContinue"
-
-if ([string]::IsNullOrWhiteSpace($Release)) {
-    $Release = "latest"
-}
-if ([string]::IsNullOrWhiteSpace($ReleaseRepository)) {
-    $ReleaseRepository = "ikhdark/KD4"
-}
-$ReleaseRepository = $ReleaseRepository.Trim().ToLowerInvariant()
-if ($ReleaseRepository -cnotmatch '\A[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?/(?!\.{1,2}\z)[A-Za-z0-9_.-]+\z') {
-    throw "Invalid Codex release repository: $ReleaseRepository. Expected owner/name."
-}
-$ReleaseApiBase = "https://api.github.com/repos/$ReleaseRepository/releases"
 
 $NonInteractive = $env:CODEX_NON_INTERACTIVE -match "^(?i:1|true|yes)$"
 $InstallMetadataFile = "codex-install.env"
@@ -1846,17 +1852,23 @@ $codexHome = if ([string]::IsNullOrWhiteSpace($env:CODEX_HOME)) {
 } else {
     $env:CODEX_HOME
 }
-$codexHome = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($codexHome)
+$codexHome = Resolve-AbsolutePath $codexHome
 $standaloneRoot = Join-Path $codexHome "packages\standalone"
 $releasesDir = Join-Path $standaloneRoot "releases"
 $currentDir = Join-Path $standaloneRoot "current"
 $lockPath = Join-Path $standaloneRoot "install.lock"
 
-$defaultVisibleBinDir = Join-Path $env:LOCALAPPDATA "Programs\OpenAI\Codex\bin"
+$defaultVisibleBinDir = if (-not [string]::IsNullOrWhiteSpace($env:LOCALAPPDATA)) {
+    Resolve-AbsolutePath (Join-Path $env:LOCALAPPDATA "Programs\OpenAI\Codex\bin")
+}
 if ([string]::IsNullOrWhiteSpace($env:CODEX_INSTALL_DIR)) {
+    if ($null -eq $defaultVisibleBinDir) { throw "LOCALAPPDATA is not set. Set CODEX_INSTALL_DIR explicitly." }
     $visibleBinDir = $defaultVisibleBinDir
 } else {
-    $visibleBinDir = $env:CODEX_INSTALL_DIR
+    $visibleBinDir = Resolve-AbsolutePath $env:CODEX_INSTALL_DIR
+}
+if (-not $Uninstall -and $visibleBinDir.Contains(";")) {
+    throw "CODEX_INSTALL_DIR cannot contain the PATH separator (;): $visibleBinDir"
 }
 
 if ($Uninstall) {
@@ -1889,6 +1901,15 @@ if ($Uninstall) {
     Write-Host "Codex CLI standalone installation removed successfully."
     exit 0
 }
+
+if ([string]::IsNullOrWhiteSpace($ReleaseRepository)) {
+    $ReleaseRepository = "ikhdark/KD4"
+}
+$ReleaseRepository = $ReleaseRepository.Trim().ToLowerInvariant()
+if ($ReleaseRepository -cnotmatch '\A[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?/(?!\.{1,2}\z)[A-Za-z0-9_.-]+\z') {
+    throw "Invalid Codex release repository: $ReleaseRepository. Expected owner/name."
+}
+$ReleaseApiBase = "https://api.github.com/repos/$ReleaseRepository/releases"
 
 $requestedVersion = Normalize-Version -RawVersion $Release
 Assert-ValidReleaseVersion -Version $requestedVersion

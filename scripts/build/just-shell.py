@@ -315,7 +315,11 @@ def run_powershell(
             file=stderr,
         )
         return 1
-    command = command.replace(ARGS_TOKEN, POWERSHELL_ARGS)
+    # A missing tool or failed cmdlet must not fall through to a later
+    # success or an unset $LASTEXITCODE. Native commands keep their exit codes.
+    command = "$ErrorActionPreference = 'Stop'; " + command.replace(
+        ARGS_TOKEN, POWERSHELL_ARGS
+    )
     try:
         return subprocess.run(
             [

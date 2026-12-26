@@ -69,6 +69,7 @@ pub struct PluginLoadOutcome<M> {
     plugins: Arc<[LoadedPlugin<M>]>,
     capability_summaries: Arc<[PluginCapabilitySummary]>,
     load_warnings: Arc<[String]>,
+    discovery_warnings_start: usize,
 }
 
 impl<M> Default for PluginLoadOutcome<M> {
@@ -87,16 +88,33 @@ impl<M> PluginLoadOutcome<M> {
             plugins: plugins.into(),
             capability_summaries,
             load_warnings: Arc::default(),
+            discovery_warnings_start: 0,
         }
     }
 
-    pub fn with_load_warnings(mut self, warnings: Vec<String>) -> Self {
-        self.load_warnings = warnings.into();
+    pub fn with_load_warnings(self, warnings: Vec<String>) -> Self {
+        self.with_load_diagnostics(warnings, Vec::new())
+    }
+
+    pub fn with_load_diagnostics(
+        mut self,
+        mut capability_warnings: Vec<String>,
+        discovery_warnings: Vec<String>,
+    ) -> Self {
+        self.discovery_warnings_start = capability_warnings.len();
+        capability_warnings.extend(discovery_warnings);
+        self.load_warnings = capability_warnings.into();
         self
     }
 
     pub fn load_warnings(&self) -> &[String] {
         &self.load_warnings
+    }
+
+    /// Warnings that some enabled plugin packages could not be examined.
+    /// These apply to inventories of any component, including hook listing.
+    pub fn discovery_warnings(&self) -> &[String] {
+        &self.load_warnings[self.discovery_warnings_start..]
     }
 
     pub fn effective_plugin_hook_sources(&self) -> Vec<PluginHookSource> {

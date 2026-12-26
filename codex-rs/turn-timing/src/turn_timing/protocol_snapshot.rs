@@ -191,7 +191,11 @@ impl TurnTimingSnapshot {
             credit_delta: self.credit_delta.clone(),
             measurement_evidence,
             recovery_telemetry,
-            performance_observations: Some(profile.measurements.performance.snapshot(&self.activity_timeline)),
+            // A live checkpoint deliberately clones no performance inventory.
+            // Do not publish its default capture as a measured empty inventory.
+            performance_observations: prior_requests
+                .is_none()
+                .then(|| profile.measurements.performance.snapshot(&self.activity_timeline)),
             schema_version: profile.schema_version,
             profile_valid,
             classification_complete: profile.classification_complete,

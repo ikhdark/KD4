@@ -330,7 +330,9 @@ impl ImageGenerationTool {
                 };
                 if polled {
                     if bounded_image_phase(ImagePhase::SettleStart, IMAGE_EVENT_TIMEOUT, start).await.is_ok() {
-                        emit_failed_result(&call_id, emitter.as_ref(), &prompt, None, failure).await;
+                        return Err(report_failed_result(
+                            &call_id, emitter.as_ref(), &prompt, None, failure, None,
+                        ).await);
                     } else {
                         tracing::warn!(%call_id, "image start publication is unconfirmed; no provider request was sent");
                     }
@@ -382,8 +384,9 @@ impl ImageGenerationTool {
             let response = match operation_result {
                 Ok(result) => result,
                 Err(failure) => {
-                    emit_failed_result(&call_id, emitter, &args.prompt, None, failure).await;
-                    return Err(failure.model_error());
+                    return Err(report_failed_result(
+                        &call_id, emitter, &args.prompt, None, failure, None,
+                    ).await);
                 }
             };
             let receipt = response.usage;
@@ -412,8 +415,9 @@ impl ImageGenerationTool {
             usage.model = Some(IMAGE_MODEL.to_string());
             let Some(data) = response.data.into_iter().next() else {
                 let failure = ImageFailure::NO_IMAGE_DATA;
-                emit_failed_result(&call_id, emitter, &args.prompt, Some(usage), failure).await;
-                return Err(failure.model_error());
+                return Err(report_failed_result(
+                    &call_id, emitter, &args.prompt, Some(usage), failure, None,
+                ).await);
             };
             complete_image_generation(
                 &call_id,
@@ -432,6 +436,8 @@ impl ImageGenerationTool {
 
 const COMPLETION_NOTICE_UNSETTLED: &str =
     "\nThe image is returned here, but its separate completion notification did not settle before the deadline. Do not regenerate automatically.";
+const FAILURE_NOTICE_UNSETTLED: &str =
+    "\nThe separate image failure notification did not settle before the deadline.";
 
 async fn complete_image_generation(
     call_id: &str,
@@ -458,13 +464,15 @@ async fn complete_image_generation(
     let (result, bytes) = match validation {
         Ok(Ok(image)) => image,
         Ok(Err((failure, message))) => {
-            emit_failed_result(call_id, emitter, &prompt, provider_usage, failure).await;
-            return Err(FunctionCallError::RespondToModel(message));
+            return Err(report_failed_result(
+                call_id, emitter, &prompt, provider_usage, failure, Some(message),
+            ).await);
         }
         Err(_) => {
             let failure = ImageFailure::VALIDATION_TIMEOUT;
-            emit_failed_result(call_id, emitter, &prompt, provider_usage, failure).await;
-            return Err(failure.model_error());
+            return Err(report_failed_result(
+                call_id, emitter, &prompt, provider_usage, failure, None,
+            ).await);
         }
     };
     let result = Arc::new(result);
@@ -500,13 +508,14 @@ async fn complete_image_generation(
     }))
 }
 
-async fn emit_failed_result(
+async fn report_failed_result(
     call_id: &str,
     emitter: &dyn TurnItemEmitter,
     prompt: &str,
     provider_usage: Option<ImageGenerationUsage>,
     failure: ImageFailure,
-) {
+    model_message: Option<String>,
+) -> FunctionCallError {
     let item = ImageGenerationItem {
         id: call_id.to_string(),
         status: ImageGenerationStatus::Failed.as_str().to_owned(),
@@ -516,5 +525,9 @@ async fn emit_failed_result(
         saved_path: None,
         provider_usage,
     };
-    let _ = publish_image_completion(emitter, item).await;
+    let mut message = model_message.unwrap_or_else(|| failure.message.to_string());
+    if !publish_image_completion(emitter, item).await {
+        message.push_str(FAILURE_NOTICE_UNSETTLED);
+    }
+    FunctionCallError::RespondToModel(message)
 }

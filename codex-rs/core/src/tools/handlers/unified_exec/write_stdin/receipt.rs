@@ -28,10 +28,6 @@ pub(super) async fn finish_receipt(
         response.validation_receipt_id = None;
         response.criterion_evidence = None;
     }
-    if args.recover_streams {
-        response.recover_terminal_streams();
-    }
-
     if response.process_id.is_none()
         && let Some(cwd) = session.services.command_execution
             .process_local_cwd(args.session_id, incarnation).await

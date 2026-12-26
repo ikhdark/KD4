@@ -169,11 +169,6 @@ impl ProcessEnvironment {
         }
     }
 
-    /// Returns whether an environment variable is set.
-    fn has(&self, name: &str) -> bool {
-        self.var(name).is_some()
-    }
-
     /// Returns a non-empty environment variable.
     fn var_non_empty(&self, name: &str) -> Option<String> {
         self.var(name).and_then(none_if_whitespace)
@@ -206,8 +201,8 @@ fn cached_terminal_info() -> &'static TerminalInfo {
 /// - `TERM_PROGRAM` (plus `TERM_PROGRAM_VERSION`) drives the detected terminal name,
 ///   except when it identifies tmux rather than the underlying terminal.
 ///   This means `TERM_PROGRAM` can mask later probes (for example `WT_SESSION`).
-/// - Next, terminal-specific variables (WEZTERM, iTerm2, kitty, etc.) are checked.
-///   `TERM_SESSION_ID` is not terminal-specific and cannot identify Apple Terminal.
+/// - Next, nonblank terminal-specific variables (WEZTERM, iTerm2, kitty, etc.)
+///   are checked. `TERM_SESSION_ID` is not terminal-specific.
 /// - Finally, `TERM` is used as the capability fallback.
 fn detect_terminal_info_from_env(env: &ProcessEnvironment) -> TerminalInfo {
     let term_program = env.var_non_empty("TERM_PROGRAM");
@@ -225,30 +220,27 @@ fn detect_terminal_info_from_env(env: &ProcessEnvironment) -> TerminalInfo {
         return TerminalInfo::from_name(TerminalName::Ghostty, /*version*/ None, multiplexer);
     }
 
-    if env.has("WEZTERM_VERSION") {
-        let version = env.var_non_empty("WEZTERM_VERSION");
-        return TerminalInfo::from_name(TerminalName::WezTerm, version, multiplexer);
+    if let Some(version) = env.var_non_empty("WEZTERM_VERSION") {
+        return TerminalInfo::from_name(TerminalName::WezTerm, Some(version), multiplexer);
     }
 
-    if env.has("ITERM_SESSION_ID") || env.has("ITERM_PROFILE") || env.has("ITERM_PROFILE_NAME") {
+    if env.has_non_empty("ITERM_SESSION_ID")
+        || env.has_non_empty("ITERM_PROFILE")
+        || env.has_non_empty("ITERM_PROFILE_NAME")
+    {
         return TerminalInfo::from_name(TerminalName::Iterm2, /*version*/ None, multiplexer);
     }
 
-    if env.has("KITTY_WINDOW_ID")
-        || env
-            .var("TERM")
-            .map(|term| term.contains("kitty"))
-            .unwrap_or(false)
+    let term = env.var_non_empty("TERM");
+    if env.has_non_empty("KITTY_WINDOW_ID")
+        || term.as_ref().is_some_and(|term| term.contains("kitty"))
     {
         return TerminalInfo::from_name(TerminalName::Kitty, /*version*/ None, multiplexer);
     }
 
-    if env.has("ALACRITTY_SOCKET")
+    if env.has_non_empty("ALACRITTY_SOCKET")
         || env.has_non_empty("ALACRITTY_LOG")
-        || env
-            .var("TERM")
-            .map(|term| term == "alacritty")
-            .unwrap_or(false)
+        || term.as_deref() == Some("alacritty")
     {
         return TerminalInfo::from_name(
             TerminalName::Alacritty,
@@ -257,12 +249,11 @@ fn detect_terminal_info_from_env(env: &ProcessEnvironment) -> TerminalInfo {
         );
     }
 
-    if env.has("KONSOLE_VERSION") {
-        let version = env.var_non_empty("KONSOLE_VERSION");
-        return TerminalInfo::from_name(TerminalName::Konsole, version, multiplexer);
+    if let Some(version) = env.var_non_empty("KONSOLE_VERSION") {
+        return TerminalInfo::from_name(TerminalName::Konsole, Some(version), multiplexer);
     }
 
-    if env.has("GNOME_TERMINAL_SCREEN") {
+    if env.has_non_empty("GNOME_TERMINAL_SCREEN") {
         return TerminalInfo::from_name(
             TerminalName::GnomeTerminal,
             /*version*/ None,
@@ -270,12 +261,11 @@ fn detect_terminal_info_from_env(env: &ProcessEnvironment) -> TerminalInfo {
         );
     }
 
-    if env.has("VTE_VERSION") {
-        let version = env.var_non_empty("VTE_VERSION");
-        return TerminalInfo::from_name(TerminalName::Vte, version, multiplexer);
+    if let Some(version) = env.var_non_empty("VTE_VERSION") {
+        return TerminalInfo::from_name(TerminalName::Vte, Some(version), multiplexer);
     }
 
-    if env.has("WT_SESSION") {
+    if env.has_non_empty("WT_SESSION") {
         return TerminalInfo::from_name(
             TerminalName::WindowsTerminal,
             /*version*/ None,
@@ -283,7 +273,7 @@ fn detect_terminal_info_from_env(env: &ProcessEnvironment) -> TerminalInfo {
         );
     }
 
-    if let Some(term) = env.var_non_empty("TERM") {
+    if let Some(term) = term {
         return TerminalInfo::from_term(term, multiplexer);
     }
 

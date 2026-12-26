@@ -8,7 +8,6 @@ use super::FinishedLog;
 use super::capture_status::CaptureCeiling;
 use super::io_error;
 use super::line_index::CommandLogReader;
-use super::line_index::open_command_log;
 use crate::ToolOutputSelector;
 use crate::ToolOutputSelectorStatus;
 use crate::selector::exact::tail_selector_result;
@@ -23,25 +22,19 @@ pub(super) fn select_tail(
     selector: &ToolOutputSelector,
     remaining: &mut usize,
 ) -> Result<serde_json::Value, crate::ReadToolOutputError> {
-    let FinishedLog { path, capture, cancellation } = log;
+    let FinishedLog { file, capture, cancellation, .. } = log;
     let mut selected = match tail_window_limit(selector, *remaining) {
         Err(message) => crate::invalid_selector_result(selector.clone(), message),
         Ok(_) if *remaining == 0 => crate::ToolOutputSelectorResult::state(
             selector.clone(), ToolOutputSelectorStatus::AggregateOmitted,
         ),
         Ok(limit) => {
-            let (mut file, _identity) = open_command_log(path)
-                .map_err(|error| crate::ReadToolOutputError::Io(error.to_string()))?;
-            let length = file.metadata()
-                .map_err(|error| crate::ReadToolOutputError::Io(error.to_string()))?.len();
-            if length != capture.retained_bytes {
-                return Err(crate::ReadToolOutputError::Io("command log changed during tail read".into()));
-            }
+            let length = capture.retained_bytes;
             let count = length.min(limit as u64) as usize;
-            file.seek(SeekFrom::Start(length - count as u64))
-                .map_err(|error| crate::ReadToolOutputError::Io(error.to_string()))?;
+            let mut reader = CommandLogReader { file, cancellation };
+            reader.seek(SeekFrom::Start(length - count as u64)).map_err(io_error)?;
             let mut window = vec![0; count];
-            CommandLogReader { file, cancellation }.read_exact(&mut window).map_err(io_error)?;
+            reader.read_exact(&mut window).map_err(io_error)?;
             tail_selector_result(selector.clone(), &window, length, *remaining)
         }
     };

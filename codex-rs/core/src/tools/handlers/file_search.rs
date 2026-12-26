@@ -22,7 +22,7 @@ mod launch_proof;
 use arguments::Arguments;
 pub(crate) use launch_proof::cancelled_before_launch;
 use capture::CaptureFailure;
-use capture::retain_capture;
+use capture::retain_search_streams;
 use launch_proof::SearchLaunch;
 
 const FILE_SEARCH_COUNT_STATS_DESCRIPTION: &str =
@@ -35,11 +35,17 @@ const FILE_SEARCH_ENVIRONMENT_RECEIPT_DESCRIPTION: &str =
     "Actual execution environment and resolution of the requested search roots.";
 const FILE_SEARCH_NEEDS_FULL_DISK_READ: &str =
     "file_search requires local full-disk read access; use read_file search selectors for known files";
-const FILE_SEARCH_OVER_CAPTURE: &str = "file search exceeded exact capture; narrow paths or globs";
-const INSPECT_RETAINED_SEARCH_PREFIX: &str =
-    "Inspect retained captured prefixes; they do not establish complete search coverage. Narrow paths/globs or omit lines for further authorized acquisition; do not automatically replay this search.";
+const FILE_SEARCH_OVER_CAPTURE: &str = "file search exceeded exact capture";
+const FILE_SEARCH_INVALID_UTF8: &str =
+    "file search captured both streams, but did not produce valid UTF-8 text; search coverage is unverified";
+const INSPECT_RETAINED_SEARCH_BYTES: &str = concat!(
+    "For needed retained bytes, pass details.captures[].recovery.arguments to read_tool_output when present. ",
+    "For further bytes, use the same capture's artifact_id and bytes selectors within captured_bytes. Retained bytes alone do not establish complete search coverage. ",
+    "For further authorized acquisition, partition the original scope into bounded path/glob searches preserving matching and path eligibility. ",
+    "Keep the original output requirements and track uncovered scope. Do not automatically replay this search.",
+);
 const FILE_SEARCH_PATTERN_REPAIR: &str =
-    "Pattern rejected before matching. PCRE2 is unavailable; use a Rust regex without lookaround or backreferences, or search for a literal anchor with fixed:true and filter the lines.";
+    "Pattern rejected before matching. Correct Rust regex syntax without changing the matching rules or search scope. For rules that require unsupported lookaround or backreferences, use an authorized read-only search workflow that evaluates those same rules over the original scope.";
 
 fn bundled_ripgrep_unavailable(error: impl std::fmt::Display) -> String {
     format!(
@@ -48,7 +54,7 @@ fn bundled_ripgrep_unavailable(error: impl std::fmt::Display) -> String {
 }
 
 fn file_search_prefix_recovery(reason: impl std::fmt::Display) -> String {
-    format!("{reason}; recover the retained prefix, then narrow paths or globs")
+    format!("{reason}; search coverage is incomplete. See details.captures for retained-prefix availability.")
 }
 
 pub(crate) struct FileSearchHandler;
@@ -314,7 +320,7 @@ impl ToolExecutor<ToolInvocation> for FileSearchHandler {
             let capture_failure = match (&cleanup_error, &result) {
                 _ if capture_overflowed => Some((
                     CaptureFailure::ExactCaptureOverflow,
-                    "file search exceeded exact capture".to_owned(),
+                    FILE_SEARCH_OVER_CAPTURE.to_owned(),
                 )),
                 (_, None) => None,
                 _ if stdout.is_empty() && stderr.is_empty() => None,
@@ -331,14 +337,15 @@ impl ToolExecutor<ToolInvocation> for FileSearchHandler {
                     CaptureFailure::Timeout => ToolFailureCode::TimedOut,
                     CaptureFailure::ExactCaptureOverflow
                     | CaptureFailure::CleanupFailed
-                    | CaptureFailure::CollectionFailed => ToolFailureCode::Failed,
+                    | CaptureFailure::CollectionFailed
+                    | CaptureFailure::InvalidTextEncoding => ToolFailureCode::Failed,
                 };
-                let mut captures = Vec::new();
-                for (stream, bytes) in [("stdout", stdout), ("stderr", stderr)] {
-                    if !bytes.is_empty() {
-                        captures.push(retain_capture(&invocation, stream, bytes).await);
-                    }
-                }
+                let native_exit = match &result {
+                    Some(Ok(Ok(code))) => Some(*code),
+                    _ => None,
+                };
+                let exact_capture = native_exit.is_some() && !capture_overflowed;
+                let captures = retain_search_streams(&invocation, stdout, stderr, exact_capture).await;
                 let mut failure = ToolFailure::new(
                     code,
                     file_search_prefix_recovery(&reason),
@@ -348,21 +355,21 @@ impl ToolExecutor<ToolInvocation> for FileSearchHandler {
                 if capture_overflowed || cleanup_error.is_none() {
                     failure = failure.with_completed_execution();
                 }
-                failure.safe_next_actions = vec![
-                    INSPECT_RETAINED_SEARCH_PREFIX.into(),
-                ];
+                failure.safe_next_actions = vec![INSPECT_RETAINED_SEARCH_BYTES.into()];
+                let observed_exit = native_exit.is_some() || cleanup_error.is_none();
                 failure.details = Some(json!({
                     "search_backend":SEARCH_BACKEND,
                     "capture_failure":capture_failure,
-                    "streams_complete":false,
-                    "execution_state":ExecutionState::observed(cleanup_error.is_none(), false),
-                    "process_exited":cleanup_error.as_ref().map(|_| serde_json::Value::Null).unwrap_or(json!(true)),
+                    "streams_complete":exact_capture,
+                    "exit_code":native_exit,
+                    "execution_state":ExecutionState::observed(observed_exit, false),
+                    "process_exited":observed_exit.then_some(true),
                     "cleanup_error":cleanup_error,
                     "environment_receipt":environment_receipt,
                     "coverage":{"complete":false,"lower_bound":true,"scope_exhausted":null,
                         "result_limit_hit":null,"read_errors":{"present":null},
-                        "reasons":["exact_capture_incomplete"]},
-                    "delivery":{"complete":false,"truncated":true,"exact_capture_complete":false},
+                        "reasons":[if exact_capture {"cleanup_unconfirmed"} else {"exact_capture_incomplete"}]},
+                    "delivery":{"complete":false,"truncated":!exact_capture,"exact_capture_complete":exact_capture},
                     "captures":captures,
                 }));
                 return Err(FunctionCallError::structured(failure));
@@ -384,10 +391,33 @@ impl ToolExecutor<ToolInvocation> for FileSearchHandler {
             };
             let exit_code = result.unwrap_or_else(|_| Err(TIMEOUT_REASON.to_owned()))
                 .map_err(FunctionCallError::RespondToModel)?;
-            let stdout = String::from_utf8(stdout)
-                .map_err(|error| FunctionCallError::RespondToModel(error.to_string()))?;
-            let stderr = String::from_utf8(stderr)
-                .map_err(|error| FunctionCallError::RespondToModel(error.to_string()))?;
+            let (stdout, stderr) = match (String::from_utf8(stdout), String::from_utf8(stderr)) {
+                (Ok(stdout), Ok(stderr)) => (stdout, stderr),
+                (stdout, stderr) => {
+                    let into_bytes = |text: Result<String, std::string::FromUtf8Error>| {
+                        text.map_or_else(std::string::FromUtf8Error::into_bytes, String::into_bytes)
+                    };
+                    let captures = retain_search_streams(
+                        &invocation, into_bytes(stdout), into_bytes(stderr), true,
+                    ).await;
+                    let mut failure = ToolFailure::new(ToolFailureCode::Failed, FILE_SEARCH_INVALID_UTF8)
+                        .with_completed_execution();
+                    failure.safe_next_actions = vec![INSPECT_RETAINED_SEARCH_BYTES.into()];
+                    failure.details = Some(json!({
+                        "search_backend":SEARCH_BACKEND,
+                        "capture_failure":CaptureFailure::InvalidTextEncoding,
+                        "streams_complete":true,"exit_code":exit_code,
+                        "execution_state":ExecutionState::Exited,"process_exited":true,
+                        "environment_receipt":environment_receipt,
+                        "coverage":{"complete":false,"lower_bound":true,"scope_exhausted":null,
+                            "result_limit_hit":null,"read_errors":{"present":null},
+                            "reasons":["invalid_text_encoding"]},
+                        "delivery":{"complete":false,"truncated":false,"exact_capture_complete":true},
+                        "captures":captures,
+                    }));
+                    return Err(FunctionCallError::structured(failure));
+                }
+            };
             let regex_rejected = exit_code == 2 && stdout.is_empty()
                 && stderr.trim_start().trim_start_matches("rg: ").starts_with("regex parse error:");
             let mut result = json!({"exit_code":exit_code,"stdout":stdout,"stderr":stderr,

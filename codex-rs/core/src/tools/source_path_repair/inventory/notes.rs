@@ -1,5 +1,7 @@
 //! Owns collecting bounded diagnostics while a checkout is analyzed.
 
+use super::RepairBudgetLimit;
+use super::SkippedRepair;
 use super::SourceScope;
 use super::case_keys::valid_path;
 use super::super::CoverageGap;
@@ -11,6 +13,7 @@ pub(super) struct Notes {
     entries: Vec<String>,
     overflow: usize,
     pub(super) gap: Option<CoverageGap>,
+    pub(super) skipped_repairs: Vec<SkippedRepair>,
     pub(super) unresolved: bool,
 }
 
@@ -65,6 +68,13 @@ impl Notes {
         // This survives diagnostic sampling and advisory name matches.
         self.gap.get_or_insert_with(|| CoverageGap::new(detail));
         self.at(path, detail);
+    }
+
+    pub(super) fn skip_repair(&mut self, path: &str, limit: RepairBudgetLimit) {
+        // A proven repair omission survives both unrelated coverage gaps and
+        // diagnostic sampling. No other scan limitation proves this.
+        self.skipped_repairs.push(SkippedRepair { path: path.to_owned(), limit });
+        self.gap(path, limit.diagnostic());
     }
 
     pub(super) fn finish(mut self) -> Vec<String> {

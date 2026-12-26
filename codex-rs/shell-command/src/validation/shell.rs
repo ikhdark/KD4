@@ -188,18 +188,37 @@ fn bracketed_prefix(text: &str, open: u8) -> Option<(&str, &str)> {
     None
 }
 
-/// Resolve only supported shell options before the command string. `-c` does
-/// not stop option parsing: `sh -c -n SCRIPT` is still syntax-only, while a
-/// later `+n` enables execution again. Words after SCRIPT are positional args.
+pub(super) enum PosixShellInvocation<'a> {
+    Command(&'a str),
+    SyntaxCheck,
+    Other,
+}
+
 pub(super) fn executing_posix_shell_script(args: &[String]) -> Option<&str> {
+    match posix_shell_invocation(args)? {
+        PosixShellInvocation::Command(script) => Some(script),
+        PosixShellInvocation::SyntaxCheck | PosixShellInvocation::Other => None,
+    }
+}
+
+/// Resolve supported options before the first operand. `-c` does not stop
+/// option parsing: `-n` still selects syntax-only mode until a later `+n`.
+pub(super) fn posix_shell_invocation(args: &[String]) -> Option<PosixShellInvocation<'_>> {
+    let invocation = |noexec, command_string, operand| {
+        if noexec {
+            PosixShellInvocation::SyntaxCheck
+        } else if let (true, Some(script)) = (command_string, operand) {
+            PosixShellInvocation::Command(script)
+        } else {
+            PosixShellInvocation::Other
+        }
+    };
     let mut command_string = false;
     let mut noexec = false;
     let mut args = args.iter();
     while let Some(argument) = args.next() {
         if argument == "--" {
-            return (command_string && !noexec)
-                .then(|| args.next().map(String::as_str))
-                .flatten();
+            return Some(invocation(noexec, command_string, args.next().map(String::as_str)));
         }
         if matches!(
             argument.as_str(),
@@ -212,7 +231,7 @@ pub(super) fn executing_posix_shell_script(args: &[String]) -> Option<&str> {
         } else if let Some(flags) = argument.strip_prefix('+') {
             (false, flags)
         } else {
-            return (command_string && !noexec).then_some(argument.as_str());
+            return Some(invocation(noexec, command_string, Some(argument.as_str())));
         };
         if flags.is_empty() || flags.starts_with('-') {
             return None;
@@ -236,7 +255,7 @@ pub(super) fn executing_posix_shell_script(args: &[String]) -> Option<&str> {
             }
         }
     }
-    None
+    Some(invocation(noexec, command_string, None))
 }
 
 /// Static execution-envelope decoding. Unsupported target-changing modes stay opaque.

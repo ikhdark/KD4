@@ -25,21 +25,26 @@ pub use file_selector::StructureSelector;
 use parse_cache::parsed_source;
 
 fn parse_limit_message() -> String {
-    format!("symbol, enclosing and enclosing search require .rs, .py, JavaScript (.js, .mjs, .cjs, .jsx), TypeScript (.ts, .mts, .cts, .tsx), or PowerShell (.ps1, .psm1); sections also support .md, .markdown and TOML tables (.toml up to {} KiB). Parsing and selection must finish within the time limit; use lines or ordinary search otherwise", toml_sections::MAX_BYTES / 1024)
+    format!("symbol, enclosing and enclosing search require .rs, .py, JavaScript (.js, .mjs, .cjs, .jsx), TypeScript (.ts, .mts, .cts, .tsx), or PowerShell (.ps1, .psm1); sections also support .md, .markdown and TOML tables (.toml up to {} KiB). Parsing and selection must finish within the time limit. {STRUCTURE_REMAINS_UNVERIFIED}", toml_sections::MAX_BYTES / 1024)
 }
 
-const TOML_INDEX_UNAVAILABLE: &str =
-    "TOML table index unavailable; check syntax or use ordinary search or lines.";
+const TOML_INDEX_UNAVAILABLE: &str = "TOML table index unavailable.";
+const STRUCTURE_REMAINS_UNVERIFIED: &str =
+    "Recover the full requested extent with exact source reads. Plain matches are not structural evidence.";
 const PARSER_RECOVERED_PART: &str =
     " The parser recovered only part of this source; use exact bytes or lines for complete coverage.";
 const STRUCTURAL_LOOKUP_FAILED: &str = "Structural lookup failed; use the original selector index to retry.";
 
-fn use_search_or_lines(limit: &str) -> String {
-    format!("{limit}; use ordinary search or lines.")
+fn incomplete_structure(reason: &str) -> String {
+    format!("{reason} {STRUCTURE_REMAINS_UNVERIFIED}")
 }
 
 fn ambiguous_enclosure(line: impl std::fmt::Display) -> String {
-    format!("multiple code items share line {line}; use a symbol or a different line")
+    format!(
+        "multiple code items share line {line}. Use the intended item's verified qualified symbol name. \
+         If no qualified name is available, use a line verified to identify that same item uniquely. \
+         Otherwise report the ambiguity."
+    )
 }
 
 pub fn resolve_batch(
@@ -158,12 +163,12 @@ pub fn resolve_batch(
                 metrics.ambiguous_count.get_or_insert(0))
         } else {
             let reason = match metrics.limit.as_deref() {
-                Some(limit) if limit == Limit::OutlineBytes.label() => use_search_or_lines(&format!(
-                    "Structural index exceeded its {} MiB metadata budget", MAX_OUTLINE_BYTES / (1024 * 1024),
+                Some(limit) if limit == Limit::OutlineBytes.label() => incomplete_structure(&format!(
+                    "Structural index exceeded its {} MiB metadata budget.", MAX_OUTLINE_BYTES / (1024 * 1024),
                 )),
-                _ if Instant::now() >= deadline => use_search_or_lines("Structural selection exceeded its two-second deadline"),
+                _ if Instant::now() >= deadline => incomplete_structure("Structural selection exceeded its two-second deadline."),
                 _ if metrics.mode.as_deref() == Some(Mode::Toml.label()) && !has_toml =>
-                    TOML_INDEX_UNAVAILABLE.into(),
+                    incomplete_structure(TOML_INDEX_UNAVAILABLE),
                 _ => parse_limit_message(),
             };
             Err(LookupError::InvalidRange(reason))
@@ -337,7 +342,7 @@ pub(crate) fn deferred_sections(
 }
 
 const PARSER_OMITTED_SYNTAX: &str =
-    "Parser recovery omitted unindexed syntax; use exact bytes or lines for full source coverage.";
+    "Parser recovery omitted unindexed syntax; use the exact byte selection in fallback for full source coverage, not the partial outline.";
 
 fn annotated_outline(
     items: &[CodeItem],

@@ -47,9 +47,13 @@ pub async fn read_historical_file(
         let entry = run(&repository_root, &[
             "--literal-pathspecs", "ls-tree", "-l", "-z", &commit_oid, "--", &path,
         ], 32 * 1024)?;
-        let Some((header, name)) = entry.strip_suffix('\0').and_then(|entry| entry.split_once('\t')) else {
+        if entry.is_empty() {
             return Err(PATH_MISSING_AT_COMMIT.into());
-        };
+        }
+        let (header, name) = entry.strip_suffix('\0')
+            .filter(|entry| !entry.contains('\0'))
+            .and_then(|entry| entry.split_once('\t'))
+            .ok_or("invalid Git tree entry framing for historical read")?;
         let fields = header.split_ascii_whitespace().collect::<Vec<_>>();
         if name != path || fields.len() != 4 || !matches!(fields[0], "100644" | "100755") || fields[1] != "blob" || !valid_oid(fields[2]) {
             return Err("historical read requires one regular file, not a tree, symlink or submodule".into());

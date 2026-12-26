@@ -142,8 +142,8 @@ pub(super) fn add_focused_contracts<'a>(
                     ("inventory", &["inventory", "expected_revision"][..]),
                     ("measurements", &["measurements"][..]),
                     ("scope_change", &[
-                        "superseded", "scope_change_refs", "scope_change_instructions",
-                        "scope_change_reviewed_revision", "expected_revision",
+                        "superseded", "scope_reduction_approval", "scope_change_refs",
+                        "scope_change_instructions", "scope_change_reviewed_revision", "expected_revision",
                     ][..]),
                 ] {
                     if let Some(fields) = selected_properties(properties, keys) {
@@ -176,7 +176,8 @@ pub(super) fn add_focused_contracts<'a>(
             if definition.tool_name.name == "exec_command"
                 && let Some(fields) = selected_properties(properties, &[
                     "execution_state", "exit_code", "session_id", "process_exited", "output_drained",
-                    "success", "search_no_match", "outcome", "shutdown", "completion_recovered", "continuation", "pending_deferred_completions",
+                    "success", "search_no_match", "outcome", "shutdown", "completion_recovered", "completion_provenance",
+                    "continuation", "pending_deferred_completions",
                     "produced_stdout_bytes", "delivered_view_bytes", "output_reference",
                     "raw_output_artifact_id", "recovery",
                 ])

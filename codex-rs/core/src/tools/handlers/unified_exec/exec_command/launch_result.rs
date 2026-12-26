@@ -44,7 +44,7 @@ pub(super) struct TrackedExecution<'a> {
 }
 
 impl TrackedExecution<'_> {
-    pub(super) async fn finish(&self, exit_code: i32) {
+    pub(super) async fn finish(&self, exit_code: Option<i32>) {
         if let Some((execution_id, parent_tool_execution_id)) = self.identity.as_ref() {
             self.session
                 .services
@@ -53,7 +53,7 @@ impl TrackedExecution<'_> {
                     self.process_id,
                     *execution_id,
                     parent_tool_execution_id,
-                    Some(exit_code),
+                    exit_code,
                 )
                 .await;
         }

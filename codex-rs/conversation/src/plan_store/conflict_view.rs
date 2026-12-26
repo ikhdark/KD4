@@ -106,14 +106,16 @@ impl PlanStore {
         let summary = state.plan.as_ref().map(|plan| state.lineage.obligation_summary(plan))
             .unwrap_or_default();
         let mut carried = PlanRepairRows::default();
-        for (id, requirement) in state.plan.iter()
-            .flat_map(|plan| state.lineage.unrepresented_requirements(plan))
-        {
-            let mut row = serde_json::json!({"id": id, "status": requirement.status});
+        for requirement in state.plan.iter().flat_map(|plan| state.lineage.unrepresented_requirements(plan)) {
+            let mut row = serde_json::json!(requirement.operation);
+            row["id"] = serde_json::json!(requirement.id);
+            if let Some(status) = requirement.status {
+                row["status"] = serde_json::json!(status);
+            }
             if requirement.text.len() <= 160 {
                 row["requirement"] = serde_json::json!(requirement.text);
             } else {
-                row["requirement_preview"] = serde_json::json!(quoted_step(&requirement.text));
+                row["requirement_preview"] = serde_json::json!(quoted_step(requirement.text));
             }
             carried.push(row);
         }

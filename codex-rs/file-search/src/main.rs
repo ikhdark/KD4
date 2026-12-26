@@ -16,6 +16,26 @@ use codex_file_search::run;
 use serde_json::json;
 
 const MAX_LISTING_BYTES: usize = 64 * 1024;
+const MATCH_LIMIT_RECOVERY: &str =
+    "Keep the same pattern, directory, and exclusions.";
+const MATCH_LIMIT_INCOMPLETE: &str =
+    "This limit covers the matches found so far, not any unread paths.";
+const LISTING_ENTRY_LIMIT_RECOVERY: &str = "List the same directory with";
+const LISTING_BYTE_LIMIT_RECOVERY: &str =
+    "In PowerShell, run Get-ChildItem -LiteralPath <directory> -Force -Name with the directory shown above. This lists its immediate entries, including hidden entries, without the CLI byte cap.";
+const WALK_INCOMPLETE: &str =
+    "Warning: the directory walk was incomplete; matching files may be missing.";
+const WALK_LIMIT_RECOVERY: &str = concat!(
+    "The traversal ceilings are fixed; --limit changes only how many observed matches are shown. ",
+    "An unchanged walk can hit the same ceiling.",
+);
+const WALK_ERROR_RECOVERY: &str =
+    "Check and resolve reported walk errors before re-examining affected paths.";
+const WALK_SCOPE_RECOVERY: &str = concat!(
+    "Use an authorized read-only traversal as needed to cover the original scope and preserve its exclusions, ignore rules, and root-relative matching and ranking. ",
+    "Use smaller subtrees only if you can preserve those rules and cover the entire required scope. ",
+    "Report paths that remain unread.",
+);
 
 /// Fuzzy matches filenames under a directory.
 #[derive(Parser)]
@@ -116,17 +136,32 @@ fn list_directory(
     let mut total_bytes = 0;
     for (shown_entries, entry) in std::fs::read_dir(search_directory)?.enumerate() {
         let name = entry?.file_name();
-        let name = name.to_string_lossy();
+        let name = name.to_str().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidData, "directory listing contains a name that cannot be represented losslessly as UTF-8")
+        })?;
         let line_bytes = name.len() + 1;
-        if shown_entries == limit || total_bytes + line_bytes > MAX_LISTING_BYTES {
+        // If both bounds are reached, raising --limit alone cannot recover.
+        let bound = if total_bytes + line_bytes > MAX_LISTING_BYTES {
+            Some(ListingBound::Bytes)
+        } else if shown_entries == limit {
+            Some(ListingBound::Entries)
+        } else {
+            None
+        };
+        if let Some(bound) = bound {
             output.flush()?;
-            reporter.warn_listing_truncated(shown_entries);
+            reporter.warn_listing_truncated(shown_entries, bound);
             break;
         }
         writeln!(output, "{name}")?;
         total_bytes += line_bytes;
     }
     Ok(())
+}
+
+enum ListingBound {
+    Entries,
+    Bytes,
 }
 
 struct StdioReporter {
@@ -144,7 +179,9 @@ impl StdioReporter {
             self.report_match(output, file_match)?;
         }
         if results.total_match_count > results.matches.len() {
-            self.warn_matches_truncated(output, results.total_match_count, results.matches.len())?;
+            self.warn_matches_truncated(
+                output, results.total_match_count, results.matches.len(), results.walk_complete,
+            )?;
         }
         if !results.walk_complete {
             self.warn_walk_incomplete(
@@ -202,13 +239,17 @@ impl StdioReporter {
         output: &mut impl Write,
         total_match_count: usize,
         shown_match_count: usize,
+        walk_complete: bool,
     ) -> io::Result<()> {
         if self.write_output_as_json {
             writeln!(output, "{}", json!({"matches_truncated": true}))?;
         } else {
             eprintln!(
-                "Warning: showing {shown_match_count} out of {total_match_count} results. Provide a more specific pattern or increase the --limit.",
+                "Warning: showing {shown_match_count} out of {total_match_count} observed results. Rerun with --limit {total_match_count}. {MATCH_LIMIT_RECOVERY}",
             );
+            if !walk_complete {
+                eprintln!("{MATCH_LIMIT_INCOMPLETE}");
+            }
         }
         Ok(())
     }
@@ -220,9 +261,15 @@ impl StdioReporter {
         );
     }
 
-    fn warn_listing_truncated(&self, shown_entries: usize) {
+    fn warn_listing_truncated(&self, shown_entries: usize, bound: ListingBound) {
+        let recovery = match bound {
+            // Each printed entry costs at least one byte including its newline.
+            // A count equal to the byte budget cannot stop this retry first.
+            ListingBound::Entries => format!("{LISTING_ENTRY_LIMIT_RECOVERY} --limit {MAX_LISTING_BYTES}."),
+            ListingBound::Bytes => LISTING_BYTE_LIMIT_RECOVERY.to_owned(),
+        };
         eprintln!(
-            "Warning: directory listing truncated after {shown_entries} entries. Provide a search pattern or increase --limit (listing output is capped at {MAX_LISTING_BYTES} bytes)."
+            "Warning: directory listing truncated after {shown_entries} entries. Listing output is capped at {MAX_LISTING_BYTES} bytes. {recovery}"
         );
     }
 
@@ -243,9 +290,18 @@ impl StdioReporter {
                 })
             )?;
         } else {
-            eprintln!(
-                "Warning: the directory walk was incomplete; matching files may be missing. Narrow the search directory or check for inaccessible paths."
-            );
+            eprintln!("{WALK_INCOMPLETE}");
+            if reasons.contains(&FileSearchIncompletenessReason::WalkLimit) {
+                eprintln!("{WALK_LIMIT_RECOVERY}");
+            }
+            if reasons.iter().any(|reason| matches!(
+                reason,
+                FileSearchIncompletenessReason::TraversalError
+                    | FileSearchIncompletenessReason::IgnoreFileError
+            )) {
+                eprintln!("{WALK_ERROR_RECOVERY}");
+            }
+            eprintln!("{WALK_SCOPE_RECOVERY}");
             for detail in details {
                 let FileSearchIncompletenessDetail {
                     reason,

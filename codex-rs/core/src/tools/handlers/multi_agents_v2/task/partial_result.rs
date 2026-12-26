@@ -2,6 +2,7 @@
 //! worker-private artifact. Reads retain the existing team boundary.
 
 mod grouping;
+mod source_hashes;
 mod status_reconstruction;
 
 use super::*;
@@ -16,6 +17,7 @@ use status_reconstruction::reconstruct_statuses;
 use status_reconstruction::status_recovery_error;
 
 const PUBLISH_TOOL: &str = "publish_agent_partial_result";
+const PARTIAL_VALIDATION: &str = "partial_result_validation";
 const GET_TOOL: &str = "get_agent_partial_result";
 const GROUP_TOOL: &str = "group_agent_findings";
 const PUBLISH_PARTIAL_RESULT: &str = "Publish immutable, versioned PROVISIONAL evidence for your active bound attempt without ending the assignment. \
@@ -33,7 +35,11 @@ const PARTIAL_SUMMARY: &str = "Nonempty intermediate-result summary.";
 const PARTIAL_EVIDENCE: &str =
     "Nonempty self-contained evidence copied into shared task storage. Private references alone are insufficient.";
 const PARTIAL_SOURCE_IDENTITY: &str = "Exact source path/revision or immutable evidence identity.";
-const PARTIAL_SOURCE_HASH: &str = "64 hexadecimal digits identifying the reported source bytes.";
+const PARTIAL_SOURCE_HASH: &str = concat!(
+    "For a workspace file read in Code Mode this turn, use its displayed source_sha256 prefix (12–63 hex digits) with identity set to its path under cwd. ",
+    "Resolves only unambiguous, non-invalidated recorded bytes. ",
+    "Otherwise give all 64 hex digits identifying the reported source bytes.",
+);
 const PARTIAL_SOURCES: &str = "1-128 worker-declared source identities; retain original hashes.";
 const PARTIAL_LIMITATIONS: &str =
     "Explicit limitations and unverified portions; use [] only when none are known.";
@@ -122,21 +128,15 @@ impl ToolOutput for PartialResultOutput {
 
 fn output(
     assignment_id: AssignmentId,
+    attempt_id: AttemptId,
     result: Option<AgentPartialResult>,
     request: Option<&GetArgs>,
 ) -> PartialResultOutput {
-    let mut arguments = json!({"assignment_id": assignment_id});
-    if let Some(row) = &result {
-        arguments["attempt_id"] = json!(row.attempt_id);
-        arguments["version"] = json!(row.version);
-    } else if let Some(request) = request {
-        // A miss on a pinned lookup must not redirect recovery to the latest result.
-        if let Some(attempt_id) = &request.attempt_id {
-            arguments["attempt_id"] = json!(attempt_id);
-        }
-        if let Some(version) = request.version {
-            arguments["version"] = json!(version);
-        }
+    let mut arguments = json!({"assignment_id": assignment_id, "attempt_id": attempt_id});
+    if let Some(version) = result.as_ref().map(|row| row.version)
+        .or_else(|| request.and_then(|request| request.version))
+    {
+        arguments["version"] = json!(version);
     }
     if request.is_some_and(|args| args.reconstruct_statuses) {
         arguments["reconstruct_statuses"] = json!(true);
@@ -161,7 +161,7 @@ async fn publish(invocation: ToolInvocation) -> Result<Box<dyn ToolOutput>, Func
         payload,
         ..
     } = invocation;
-    let args: PublishArgs = parse_arguments(&function_arguments(payload)?)?;
+    let mut args: PublishArgs = parse_arguments(&function_arguments(payload)?)?;
     let coordinator = session.services.agent_control.task_coordinator();
     let binding = coordinator
         .binding_for_turn(&step_context.turn)
@@ -173,6 +173,13 @@ async fn publish(invocation: ToolInvocation) -> Result<Box<dyn ToolOutput>, Func
     // The store checks active/current ownership and team identity atomically
     // with publication. Never retarget a stale binding to a correction attempt.
     let store = coordinator.store().ok_or_else(|| task_store_unavailable(PUBLISH_TOOL))?;
+    source_hashes::expand(
+        &session,
+        &step_context,
+        binding.thread_id.as_deref(),
+        &mut args.result.sources,
+    )
+    .await?;
     let result = store
         .publish_agent_partial_result(
             binding.root_session_id,
@@ -182,9 +189,10 @@ async fn publish(invocation: ToolInvocation) -> Result<Box<dyn ToolOutput>, Func
         )
         .await
         // Draft validation and version refusals occur before any write.
-        .map_err(|error| assignment_refusal(PUBLISH_TOOL, "partial_result_validation", error))?;
+        .map_err(|error| assignment_refusal(PUBLISH_TOOL, PARTIAL_VALIDATION, error))?;
     Ok(boxed_tool_output(output(
         binding.assignment_id,
+        result.attempt_id,
         Some(result),
         None,
     )))
@@ -194,9 +202,6 @@ async fn get(invocation: ToolInvocation) -> Result<Box<dyn ToolOutput>, Function
     let args: GetArgs = parse_arguments(&function_arguments(invocation.payload.clone())?)?;
     let assignment_id = parse_assignment_id(GET_TOOL, &args.assignment_id)?;
     let coordinator = invocation.session.services.agent_control.task_coordinator();
-    let task = load_authorized_task(
-        coordinator, &invocation.step_context.turn, assignment_id, 0, GET_TOOL,
-    ).await?;
     let attempt_id = args
         .attempt_id
         .as_deref()
@@ -207,19 +212,21 @@ async fn get(invocation: ToolInvocation) -> Result<Box<dyn ToolOutput>, Function
         return Err(status_recovery_error("supply an exact attempt_id and version 2"));
     }
     let store = coordinator.store().ok_or_else(|| task_store_unavailable(GET_TOOL))?;
-    let root = task.assignment.root_session_id;
-    let result = store
-        .get_agent_partial_result(root.clone(), assignment_id, attempt_id, args.version)
+    let root = coordinator.root_session_id().ok_or_else(|| task_store_unavailable(GET_TOOL))?;
+    // Authorize and resolve the selected attempt in the partial store's snapshot.
+    // Current receipt, capsule and gate availability do not gate provisional reads.
+    let (observed_attempt, result) = store
+        .get_agent_partial_result(&root, assignment_id, attempt_id, args.version)
         .await
         .map_err(|error| task_store_error(GET_TOOL, error))?;
-    let mut response = output(assignment_id, result, Some(&args));
+    let mut response = output(assignment_id, observed_attempt, result, Some(&args));
     if let Some(next) = &response.partial_result {
         if args.reconstruct_statuses || may_contain_status_publication(next) {
             let base = store
-                .get_agent_partial_result(root.clone(), assignment_id, Some(next.attempt_id), Some(1))
+                .get_agent_partial_result(&root, assignment_id, Some(next.attempt_id), Some(1))
                 .await;
             let base = match base {
-                Ok(base) => base,
+                Ok((_, base)) => base,
                 Err(error) if args.reconstruct_statuses => {
                     return Err(task_store_error(GET_TOOL, error));
                 }
@@ -310,7 +317,7 @@ const GET_PARTIAL_RESULT: &str = concat!(
     "Read a worker's provisional evidence, with its source identities and limitations. ",
     "Give attempt_id and version for an exact publication. ",
     "Without attempt_id you get the current attempt; without version its latest publication (numbered from 1) or, if there is none, the latest host checkpoint (1000001 or higher), which is not worker analysis. ",
-    "Null means no publication, not success. ",
+    "Null means no publication for the attempt in retrieval.arguments.arguments.attempt_id, not success. ",
     "Partial results never establish acceptance or completion.",
 );
 const RECONSTRUCT_STATUSES: &str = concat!(

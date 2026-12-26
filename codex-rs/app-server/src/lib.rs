@@ -410,7 +410,7 @@ async fn run_main_owned(
             return finish_startup_failure(error, None, transport_accept_handles).await;
         }
     };
-    transport_accept_handles.push(remote_control_accept_handle);
+    transport_accept_handles.push(remote_control_accept_handle.into());
     if no_local_transport
         && remote_control.startup_mode == RemoteControlStartupMode::ResolvePersisted
         && let Err(error) = remote_control
@@ -421,7 +421,7 @@ async fn run_main_owned(
         return finish_startup_failure(error, None, transport_accept_handles).await;
     }
     config_manager.bind_remote_control_handle(remote_control_handle.clone());
-    transport_accept_handles.push(tokio::spawn(
+    let requirements_sync = tokio::spawn(
         config_manager
             .clone()
             .recheck_requirements_after_identity_completion(
@@ -430,7 +430,8 @@ async fn run_main_owned(
                 config.http_client_factory(),
                 transport_shutdown_token.clone(),
             ),
-    ));
+    );
+    transport_accept_handles.push(requirements_sync.into());
 
     let outbound_handle = spawn_outbound_router(
         outbound_control_rx,

@@ -420,9 +420,8 @@ async fn validate_capsule_contract_tx(
     }
     if let Some(manifest) = &capsule.source_manifest {
         manifest.verify()?;
-        if manifest.repository_id != assignment.repository_id || manifest.workspace_id != assignment.workspace_id
+        if !manifest.matches_assignment_binding(assignment, assignment.write_scope.is_empty())
             || capsule.workspace_manifest_hash != manifest.sha256 || capsule.source_manifest_error.is_some()
-            || (!assignment.write_scope.is_empty() && manifest.scopes != assignment.write_scope)
         {
             return Err(StoreError::InvalidTaskCapsule("source manifest does not match admitted repository/scopes".into()));
         }

@@ -11,6 +11,7 @@ pub(super) enum CaptureFailure {
     CleanupFailed,
     Timeout,
     CollectionFailed,
+    InvalidTextEncoding,
 }
 
 #[derive(serde::Serialize)]
@@ -20,9 +21,29 @@ enum CaptureRetention {
     Retained,
 }
 
-/// Retain exact bytes, including a possible split UTF-8/JSON record, through the
-/// existing artifact owner. A complete retained prefix is not a complete search.
-pub(super) async fn retain_capture(invocation: &ToolInvocation, stream: &str, bytes: Vec<u8>) -> serde_json::Value {
+/// Retain every nonempty stream under its own exact artifact identity.
+pub(super) async fn retain_search_streams(
+    invocation: &ToolInvocation,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+    complete: bool,
+) -> Vec<serde_json::Value> {
+    let mut captures = Vec::new();
+    for (stream, bytes) in [("stdout", stdout), ("stderr", stderr)] {
+        if !bytes.is_empty() {
+            captures.push(retain_capture(invocation, stream, bytes, complete).await);
+        }
+    }
+    captures
+}
+
+/// A complete retained byte artifact may still represent only a captured prefix.
+async fn retain_capture(
+    invocation: &ToolInvocation,
+    stream: &str,
+    bytes: Vec<u8>,
+    complete: bool,
+) -> serde_json::Value {
     let canonical = codex_tools::CanonicalToolResult::bytes(bytes);
     let artifact = crate::tools::command_output_artifact::create_canonical_output_artifact(
         invocation.step_context.turn.config.codex_home.as_path(),
@@ -30,7 +51,7 @@ pub(super) async fn retain_capture(invocation: &ToolInvocation, stream: &str, by
         &canonical,
     ).await;
     let mut receipt = json!({"stream":stream,"captured_bytes":canonical.exact_bytes,
-        "canonical_sha256":canonical.sha256,"capture_complete":false,
+        "canonical_sha256":canonical.sha256,"capture_complete":complete,
         "retention_status":CaptureRetention::Unavailable});
     if let Some(id) = artifact.artifact_id().filter(|_| artifact.complete) {
         match invocation.session.try_register_tool_artifact_origin(

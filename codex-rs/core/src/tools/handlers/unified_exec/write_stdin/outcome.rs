@@ -28,7 +28,10 @@ use super::retained_receipt::durable_evidence_note;
 const RETRY_UNSENT_INPUT_ONLY: &str =
     "Only this unsent input can be retried on the same handle if stdin remains available. Do not relaunch the command.";
 const COLLECT_EXISTING_OPERATION: &str =
-    "Use the originating handle with empty chars to inspect/collect the existing operation; do not resend input or launch a replacement command. A retired handle is not proof of rollback.";
+    "Pass live_operations[0].arguments unchanged to manage_process to collect the existing operation. Do not resend input or launch a replacement command. A retired handle is not proof of rollback.";
+
+const RECOVER_PROCESS_RECEIPT: &str =
+    "Pass details.passive_poll.arguments unchanged to manage_process to look for the receipt. A live owner was not confirmed. Do not resend input or restart the command.";
 
 fn write_stdin_failed(err: impl std::fmt::Display) -> String {
     format!("write_stdin failed: {err}")
@@ -42,37 +45,49 @@ pub(super) async fn stdin_failure(
     incarnation: uuid::Uuid,
     bound: Option<tokio::time::Instant>,
 ) -> FunctionCallError {
-    let mut failure = if code == ToolFailureCode::RetryableFailure {
-        ToolFailure::no_effects(code, message)
-    } else {
-        ToolFailure::new(code, message)
+    let mut failure = match code {
+        ToolFailureCode::RetryableFailure | ToolFailureCode::StaleInput => {
+            ToolFailure::no_effects(code, message)
+        }
+        _ => ToolFailure::new(code, message),
     };
     if code == ToolFailureCode::InvalidInput {
         failure.effects = codex_protocol::tool_failure::ToolEffectsState::None;
     }
+    use crate::tools::command_output_artifact::RawOutputArtifact;
+
     let observed = bounded_failure_read(
         bound,
-        session.services.unified_exec_manager.process_output_reference(session_id, incarnation),
+        session.services.unified_exec_manager.process_output_recovery(session_id, incarnation),
     )
     .await;
-    let mut reference = match observed {
-        Ok(Some(reference)) => reference,
-        Ok(None) => crate::tools::command_output_artifact::RawOutputArtifact::output_reference(None),
+    let passive_poll = || ToolOperationHandle::process_collection(session_id, incarnation);
+    let (mut reference, live_operation) = match observed {
+        Ok(Some(recovery)) => (recovery.reference, recovery.live_operation),
+        Ok(None) => (RawOutputArtifact::output_reference(None), None),
         Err(_) => {
-            let mut reference = crate::tools::command_output_artifact::RawOutputArtifact::output_reference(None);
+            let mut reference = RawOutputArtifact::output_reference(None);
             reference["retrieval_availability"] = codex_tool_artifacts::RetrievalAvailability::Unknown.as_str().into();
             reference["observation_error"] = "process capture metadata was not observed before nested handback".into();
-            reference
+            // Keep the original recovery identity if the store observation
+            // itself timed out; this establishes neither liveness nor retirement.
+            (reference, None)
         }
     };
     reference["owner_thread_id"] = session.thread_id.to_string().into();
-    failure.details = Some(serde_json::json!({"output_reference": reference}));
-    failure.live_operations.push(ToolOperationHandle::process_collection(session_id, incarnation));
-    failure.safe_next_actions.push(if failure.retry_safe {
-        RETRY_UNSENT_INPUT_ONLY.into()
+    let mut details = serde_json::json!({"output_reference": reference});
+    let next_action = if let Some(operation) = live_operation {
+        failure.live_operations.push(operation);
+        if failure.retry_safe { RETRY_UNSENT_INPUT_ONLY } else { COLLECT_EXISTING_OPERATION }
     } else {
-        COLLECT_EXISTING_OPERATION.into()
-    });
+        // Passive receipt lookup can still use the exact identity. It is not
+        // a live operation or authority to retry an effect-bearing request.
+        details["passive_poll"] = serde_json::json!(passive_poll());
+        failure.retry_safe = false;
+        RECOVER_PROCESS_RECEIPT
+    };
+    failure.details = Some(details);
+    failure.safe_next_actions.push(next_action.into());
     FunctionCallError::structured(failure)
 }
 
@@ -101,9 +116,20 @@ pub(super) enum InteractionOutcome {
 
 pub(super) async fn settle_outcome(
     interaction: &DispatchedInteraction<'_>,
-    response: Result<ExecCommandToolOutput, UnifiedExecError>,
+    mut response: Result<ExecCommandToolOutput, UnifiedExecError>,
 ) -> Result<InteractionOutcome, FunctionCallError> {
     let DispatchedInteraction { session, turn, args, incarnation, failure_bound, .. } = *interaction;
+    // Both ordinary and bounded failure receipts can have a closed snapshot.
+    // Project it before either handback, without advancing a collection cursor.
+    if args.recover_streams {
+        match &mut response {
+            Ok(output) => output.recover_terminal_streams(),
+            Err(UnifiedExecError::ProcessFailedWithOutput { output, .. }) => {
+                output.recover_terminal_streams();
+            }
+            Err(_) => {}
+        }
+    }
     let response = match (failure_bound, response) {
         (Some(bound), Err(UnifiedExecError::ProcessFailedWithOutput { output, .. })) => {
             return Ok(InteractionOutcome::Finished(failed_process_receipt(interaction, output, bound).await));

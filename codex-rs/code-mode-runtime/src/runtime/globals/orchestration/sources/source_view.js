@@ -1,5 +1,10 @@
 // Display retained snapshots only. Resolve indices against this call's input,
 // never a global "last read" or an implicit workspace lookup.
+const SOURCE_DISPLAY_PATH_LIMIT =
+  "show_source: expected up to 32 paths; use explicit row indices or split the original batch";
+const SOURCE_DISPLAY_OVER_BUDGET =
+  "show_source: more than 50000 lines; display the original selection in bounded batches";
+
 function numberedSourceText(body, n) {
   return body.replace(/\r?\n$/, "").split(/\r?\n/).map(line => n++ + " " + line).join("\n");
 }
@@ -16,20 +21,27 @@ function receiptRow(row) {
   return wrapped;
 }
 
-function installSourceView({fail, integer, isLineWindow}) {
+function installSourceView({fail, integer, isLineWindow, bytes}) {
   Object.defineProperty(globalThis, "show_source", {
     value: function show_source(input, ...requests) {
-      integer(requests.length, 1, 64, "source view count");
+      integer(requests.length, 0, 64, "source view count");
       const stored = typeof input === "string" ? load(input) : input;
-      const rows = Array.isArray(stored) ? stored : [stored];
+      const rows = Array.isArray(stored?.rows) ? stored.rows : Array.isArray(stored) ? stored : [stored];
       if (stored == null || !rows.length) {
         text("show_source" + (typeof input === "string" ? " " + JSON.stringify(input) : "") +
           " not shown: no stored or passed row; check the store key or input batch");
         return;
       }
+      if (!requests.length) {
+        // Omitted queries select only the input's retained rows, using the
+        // same full/partial display, identity checks, and limits as [index].
+        if (rows.length > 32) fail(SOURCE_DISPLAY_PATH_LIMIT);
+        requests = Array.from(rows, (_, index) => [index]);
+      }
       // One unavailable row must not hide the other requested views: name it,
       // skip its requests and keep the caller's numbers for the rest.
       const selected = new Map(), unavailable = new Map(), skipped = [], numbers = [];
+      const ranges = new Map();
       const queries = requests.map((request, number) => {
         // An omitted optional member often arrives as a trailing undefined.
         if (Array.isArray(request)) request = request.slice(0, request.findLastIndex(v => v !== undefined) + 1);
@@ -55,6 +67,15 @@ function installSourceView({fail, integer, isLineWindow}) {
           try { row = receiptRow(row); } catch (error) { issue = error.message; }
           const path = typeof item === "string" ? item : row?.path;
           const name = "row " + index + (path ? " (" + path + ")" : "");
+          // A bare [file] can show retained windows without claiming a full
+          // snapshot. Never run whole-file searches against partial text.
+          if (request.length === 1 && row?.status === BatchStatus.Fulfilled &&
+              !row.file_complete && row.value?.line_windows?.length) {
+            if (typeof item === "string" && row.path !== item)
+              fail("show_source: " + name + ": stored path mismatch", row);
+            ranges.set(index, row);
+            return;
+          }
           if (!row?.file_complete || !row.value?.initial)
             unavailable.set(index, {name, cause: issue ?? readRowIssue(row)});
           else if (typeof item === "string" && row.path !== item)
@@ -85,12 +106,26 @@ function installSourceView({fail, integer, isLineWindow}) {
       const output = Array.from(unavailable.values(), ({name, cause}) => name + " not shown: " + cause);
       output.push(...skipped);
       // Display only: no later code can depend on a view, so a miss is text.
-      if (!queries.length) {
-        text(output.join("\n"));
-        return;
+      if (selected.size + ranges.size > 32) fail(SOURCE_DISPLAY_PATH_LIMIT);
+      const files = queries.length ? source_batch([...selected.values()]).focus(queries) : [];
+      let remaining = 50000, bytesLeft = 8 * 1024 * 1024;
+      if (ranges.size) {
+        for (const file of source_batch([...ranges.values()]).numbered()) {
+          const identity = file.source_sha256 ? "@" + file.source_sha256.slice(0, 12) : "revision " + file.file_revision;
+          output.push(file.path + " " + identity + " (selected lines only)" +
+            (file.commit ? " commit " + file.commit : "") + (file.requested_path ? " requested as " + file.requested_path : ""));
+          for (const span of file.windows) {
+            if (span.requested_end !== undefined)
+              output.push("clipped " + span.requested_end + " to " + span.end);
+            remaining -= span.lines.length;
+            for (const [line, body] of span.lines) {
+              bytesLeft -= bytes(body);
+              if (bytesLeft < 0) fail("show_source: selected text exceeds 8 MiB");
+              output.push(line + " " + body.replace(/\r?\n$/, ""));
+            }
+          }
+        }
       }
-      const files = source_batch([...selected.values()]).focus(queries);
-      let remaining = 50000;
       for (const {path, source_sha256, commit, requested_path, queries, windows} of files) {
         output.push(path + " @" + source_sha256.slice(0, 12) +
           (commit ? " commit " + commit : "") + (requested_path ? " requested as " + requested_path : ""));
@@ -104,8 +139,10 @@ function installSourceView({fail, integer, isLineWindow}) {
             output.push(label + ": clipped " + q.requested_end + " to " + q.end);
         }
         for (const span of windows) {
+          if (ranges.size && (bytesLeft -= bytes(span.text)) < 0)
+            fail("show_source: selected text exceeds 8 MiB");
           remaining -= span.end - span.start + 1;
-          if (remaining < 0) fail("show_source: more than 50000 lines; narrow the selection");
+          if (remaining < 0) fail(SOURCE_DISPLAY_OVER_BUDGET);
           output.push(numberedSourceText(span.text, span.start));
         }
       }

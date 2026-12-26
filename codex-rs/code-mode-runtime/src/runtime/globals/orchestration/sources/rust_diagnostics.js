@@ -1,4 +1,5 @@
 // Select a whole diagnostic independently of which physical line matched.
+const CARGO_SITE_LIMIT = "Hydration limit: 32 sources and 64 sites per call. Cover the original diagnostic matches in bounded partitions. If filters cannot express disjoint partitions, read exact ranges of this saved log to locate remaining sites. Report sites that remain uninspected.";
 // SGR decoration is presentation, not part of a filename or warning code.
 function* cargoDiagnostics(body, filter) {
   const re = filter instanceof RegExp ? new RegExp(filter.source, filter.flags) : null;
@@ -139,7 +140,9 @@ Object.defineProperty(globalThis, "show_cargo_diagnostics", {
       numbers.add(number);
     }
     if (!count || sites.size > 32 || count > 64) {
-      output.push(count ? "Narrow filter: at most 32 sources and 64 sites" : "No matching local Rust sites");
+      output.push(count
+        ? CARGO_SITE_LIMIT
+        : "No matching local Rust sites");
       text(output.join("\n"));
       return;
     }

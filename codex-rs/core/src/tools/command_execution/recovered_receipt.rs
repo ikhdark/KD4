@@ -1,4 +1,4 @@
-//! Owns the receipt returned for a process that has already retired.
+//! Owns rendering retained native process facts and their independent End-publication evidence.
 
 use codex_code_mode::command_outcome::CommandExit;
 use codex_code_mode::command_outcome::CommandOutcome;
@@ -11,7 +11,7 @@ use super::CommandTerminalFacts;
 const TERMINAL_DETAILS_NOT_RETAINED: &str =
     "Terminal outcome details were not retained; do not infer successful execution from the exit code or replay the command.";
 const RETAINED_RECEIPT_NOTICE: &str =
-    "Retained process receipt, not a live control handle. Retirement alone does not establish exit or complete output capture. Output is not replayed; use the retained output reference. Do not restart the command.";
+    "Retained process receipt, not a live control handle. Retirement alone does not establish exit or complete output capture. End publication is separate from process outcome and output capture. Output is not replayed; use the retained output reference. Do not restart the command.";
 
 impl CommandExecutionLedger {
     pub(crate) async fn completed_process_result(
@@ -32,7 +32,7 @@ impl CommandExecutionLedger {
         if state.process.running.get(&process_id).is_some_and(|command| command.incarnation == incarnation) {
             return None;
         }
-        let (execution_id, parent, exit_code, exit_observed, artifact, facts, search_scope) = if let Some(pending) = state
+        let (execution_id, parent, exit_code, exit_observed, artifact, facts, end_publication, search_scope) = if let Some(pending) = state
             .process
             .pending_by_execution_id
             .values()
@@ -45,6 +45,7 @@ impl CommandExecutionLedger {
                 pending.command.exit_observed,
                 &pending.command.artifact,
                 pending.command.terminal_facts.as_ref(),
+                &pending.command.end_publication,
                 pending.command.search_scope.clone(),
             )
         } else {
@@ -63,6 +64,7 @@ impl CommandExecutionLedger {
                 receipt.exit_observed,
                 &receipt.artifact,
                 receipt.terminal_facts.as_ref(),
+                &receipt.end_publication,
                 receipt.search_scope.clone(),
             )
         };
@@ -79,6 +81,7 @@ impl CommandExecutionLedger {
                 "source": "command_execution_ledger",
                 "execution_id": execution_id.0,
                 "parent_tool_execution_id": parent,
+                "end_publication": end_publication.status(),
             },
             "execution_state": ExecutionState::observed(process_exited, false),
             "process_exited": process_exited,

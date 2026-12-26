@@ -15,11 +15,27 @@ use super::diagnostics::attach_command_failure_advisory;
 use super::launch_result::LaunchedCommand;
 use super::launch_result::TrackedExecution;
 
-fn search_collection_incomplete(process_id: impl std::fmt::Display) -> String {
-    format!(
-        "Search collection incomplete ({} s observation window): the process may be running or have unread output after exit. This is not a no-match result. Poll with manage_process/interact using session_id {process_id} and incarnation from this result's session_capabilities. To stop the search and narrow the scope, use the same two fields with terminate: true.",
+const SEARCH_COLLECTION_INCOMPLETE: &str = concat!(
+    "The process may be running or have unread output after exit. ",
+    "This is not a no-match result.",
+);
+const SEARCH_COLLECTION_RECOVERY: &str = concat!(
+    "Pass continuation.arguments unchanged to manage_process to collect the terminal result and drain unread output. ",
+    "Only if the acquisition is obsolete or superseded and session_capabilities.cancellation is true, ",
+    "add terminate: true inside continuation.arguments.arguments to cancel. ",
+    "If replacing the search with bounded searches, carry forward the original unread scope; cancellation does not establish coverage.",
+);
+
+fn search_collection_incomplete(has_continuation: bool) -> String {
+    let mut notice = format!(
+        "Search collection incomplete ({} s observation window): {SEARCH_COLLECTION_INCOMPLETE}",
         NESTED_SEARCH_EXEC_YIELD_TIME_MS / 1000,
-    )
+    );
+    if has_continuation {
+        notice.push(' ');
+        notice.push_str(SEARCH_COLLECTION_RECOVERY);
+    }
+    notice
 }
 
 pub(super) async fn observed_receipt(
@@ -39,8 +55,8 @@ pub(super) async fn observed_receipt(
     // A script that prints only `output` must not mistake the
     // partial listing of a search that is still scanning for its
     // complete answer or for a no-match result.
-    if launched.nested_search_window && let Some(process_id) = response.process_id {
-        let notice = search_collection_incomplete(process_id);
+    if launched.nested_search_window && response.process_id.is_some() {
+        let notice = search_collection_incomplete(response.collection_handle().is_some());
         append_notice(&mut response.repair_notice, "\n", notice);
     }
     if let Some(process_id) = response.process_id {
@@ -52,7 +68,7 @@ pub(super) async fn observed_receipt(
                 .await;
         }
     } else if let Some(exit_code) = response.exit_code {
-        tracked_execution.finish(exit_code).await;
+        tracked_execution.finish(Some(exit_code)).await;
     }
     attach_command_failure_advisory(&mut response, &launched.command_invocation);
     attach_search_advisories(

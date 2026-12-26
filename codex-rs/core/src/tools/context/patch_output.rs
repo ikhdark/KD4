@@ -19,8 +19,10 @@ const INSPECT_UNREPORTED_CHANGES: &str =
     "Inspect the committed receipt and current files; additional changes may be unreported. Do not replay the patch.";
 const RECONCILE_RETAINED_FILES: &str =
     "Inspect manifest[].cleanup_required and reconcile retained files before writing again.";
-const SUBMIT_UNFINISHED_SUFFIX: &str =
-    "Preserve the reported committed changes; reconcile and submit only the unfinished suffix.";
+const USE_RETAINED_SUFFIX: &str =
+    "Preserve the reported committed changes. Follow the retained retry receipt for the unfinished hunks; do not rebuild or replay the original patch.";
+const RECONCILE_UNFINISHED_PATCH: &str =
+    "Preserve the reported committed changes. No retry receipt is available; reconcile current files before any authorized follow-up patch.";
 const ADVISORY_DIAGNOSTICS: &str = "Advisory patch diagnostics: ";
 const PATCH_COMMITTED: &str = "Success. Updated the files.";
 const PATCH_EFFECTS_UNKNOWN: &str =
@@ -295,7 +297,11 @@ impl ApplyPatchToolOutput {
             failure.safe_next_actions.insert(0, RECONCILE_RETAINED_FILES.into());
             ToolEffectsState::Reported
         } else if self.changes.is_empty() { ToolEffectsState::None } else {
-            failure.safe_next_actions.insert(0, SUBMIT_UNFINISHED_SUFFIX.into());
+            let action = match &self.retry {
+                Some(_) => USE_RETAINED_SUFFIX,
+                None => RECONCILE_UNFINISHED_PATCH,
+            };
+            failure.safe_next_actions.insert(0, action.into());
             ToolEffectsState::Reported
         };
         if !self.changes.is_empty() || cleanup {

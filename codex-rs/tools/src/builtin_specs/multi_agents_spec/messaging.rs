@@ -36,8 +36,10 @@ const PROGRESS_ATTEMPT_ID: &str =
 const PROGRESS_REVISION: &str =
     "Monotonically increasing revision within this task and attempt. Older/equal revisions are acknowledged without redelivery.";
 const SEND_TEXT: &str = "Message text to queue on the target agent.";
-const FOLLOWUP_TARGET: &str =
-    "Agent id, or canonical task name as `task_name` from agent_control/spawn, to send a follow-up task to.";
+const FOLLOWUP_TARGET: &str = concat!(
+    "Optional agent ID or task name. ",
+    "Omit to use the bound thread; an explicit target must match.",
+);
 const FOLLOWUP_ASSIGNMENT_ID: &str =
     "Exact assignment UUID bound to the target; use the ID from agent_control/spawn or agent_task/get.";
 const FOLLOWUP_ATTEMPT_ID: &str =
@@ -129,7 +131,7 @@ pub fn create_followup_task_tool() -> ToolSpec {
         defer_loading: None,
         parameters: JsonSchema::object(
             properties,
-            Some(vec!["target".into(), "assignment_id".into(), "attempt_id".into(), "message".into()]),
+            Some(vec!["assignment_id".into(), "attempt_id".into(), "message".into()]),
             Some(false.into()),
         ),
         output_schema: None,

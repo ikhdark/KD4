@@ -183,12 +183,14 @@ impl PlanScopeInputs {
             .cloned()
     }
 
-    pub fn reconciliation_value(&self) -> serde_json::Value {
+    pub fn reconciliation_value(&self, proposed_decision_id: Option<&str>) -> serde_json::Value {
         let mut result = serde_json::json!({
             "scope_change_refs": self.references,
             "scope_change_reviewed_revision": self.revision,
         });
-        if let Some(receipt) = &self.reduction {
+        if let Some(receipt) = &self.reduction
+            && proposed_decision_id == Some(receipt.source.input_id())
+        {
             result["scope_reduction_approval"] = serde_json::json!(receipt.source);
         }
         result

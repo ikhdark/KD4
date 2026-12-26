@@ -1,16 +1,19 @@
 use crate::agents_md::AgentsMdFreshness;
 use crate::agents_md::LoadedAgentsMd;
 use crate::agents_md::NestedGuidance;
+use crate::agents_md::NestedObservation;
 use crate::agents_md::RepositoryStableContextBundle;
 use crate::agents_md::discover_project_instructions_with_markers;
 use crate::agents_md::effective_project_root_markers;
 use crate::agents_md::load_project_instructions_with_fallback;
 use crate::agents_md::nonempty_user_instructions;
+use crate::agents_md::unread_sources_notice;
 use crate::config::Config;
 use crate::environment_selection::ThreadEnvironments;
 use crate::environment_selection::TurnEnvironmentSnapshot;
 use codex_config::ConfigLayerStack;
 use codex_conversation::context::world_state::NestedAgentsMdState;
+use crate::session::turn_context::TurnEnvironment;
 use codex_extension_api::UserInstructions;
 use codex_utils_absolute_path::AbsolutePathBuf;
 use codex_utils_path_uri::PathUri;
@@ -47,6 +50,7 @@ struct AgentsMdCache {
     retained_sources: Vec<crate::agents_md::RetainedProjectDoc>,
     stable_context: Option<RepositoryStableContextBundle>,
     recovered_snapshot: Option<serde_json::Value>,
+    nested: NestedObservation,
 }
 
 #[derive(Clone)]
@@ -54,6 +58,8 @@ pub(crate) struct AgentsMdObservation {
     pub(crate) loaded: Option<Arc<LoadedAgentsMd>>,
     pub(crate) stable_context: Option<RepositoryStableContextBundle>,
     pub(crate) freshness: AgentsMdFreshness,
+    pub(crate) unread_sources_notice: Option<Arc<str>>,
+    pub(crate) nested: NestedObservation,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -149,6 +155,8 @@ impl AgentsMdCache {
             loaded,
             stable_context,
             freshness,
+            unread_sources_notice: None,
+            nested: self.nested.without_coverage(),
         }
     }
 
@@ -160,6 +168,8 @@ impl AgentsMdCache {
                 .as_ref()
                 .map(RepositoryStableContextBundle::as_cached),
             freshness,
+            unread_sources_notice: None,
+            nested: self.nested.clone(),
         }
     }
 }
@@ -362,6 +372,8 @@ impl AgentsMdManager {
             loaded,
             stable_context,
             freshness: AgentsMdFreshness::IncompleteRead,
+            unread_sources_notice: None,
+            nested: NestedObservation::default(),
         }
     }
 
@@ -382,13 +394,27 @@ impl AgentsMdManager {
             project_root_markers.as_ref(),
         )
         .await;
-        if let Some(scope) = discovery.nested_scope.take() {
-            let same_scope = self.cache.lock().await.key.as_ref() == Some(&key);
-            let nested = self.nested.refresh(config.as_ref(), &scope, same_scope);
-            if tokio::time::timeout(NESTED_REFRESH_TIMEOUT, nested).await.is_err() {
-                tracing::warn!("nested AGENTS.md lookup did not finish before the request");
+        let previous_nested = {
+            let cache = self.cache.lock().await;
+            (cache.key.as_ref() == Some(&key)).then(|| cache.nested.clone())
+        };
+        let nested = if let Some(scope) = discovery.nested_scope.take() {
+            let scope = Arc::new(scope);
+            let refresh = self.nested.refresh(config.as_ref(), Arc::clone(&scope), previous_nested.is_some());
+            match tokio::time::timeout(NESTED_REFRESH_TIMEOUT, refresh).await {
+                Ok(observation) => observation,
+                Err(_) => {
+                    tracing::warn!("nested AGENTS.md lookup did not finish before the request");
+                    // A timed-out refresh may retain the prior text, but
+                    // cannot attest that this request observed current guidance.
+                    NestedObservation::unobserved(scope, previous_nested.as_ref())
+                }
             }
-        }
+        } else {
+            previous_nested
+                .map(|previous| previous.without_coverage())
+                .unwrap_or_default()
+        };
         // Metadata is discovery evidence, not a content identity: editors can
         // preserve size and mtime. Reread instruction bytes at every sampling
         // boundary so same-scope edits, additions and removals become visible.
@@ -413,8 +439,12 @@ impl AgentsMdManager {
                 .map(|(loaded, sources)| (loaded.as_ref(), sources.as_slice())),
         )
         .await;
+        let unread_sources_notice =
+            unread_sources_notice(config.as_ref(), self.omission_recovery.as_ref(), &load.unread_sources)
+                .await;
         let mut cache = self.cache.lock().await;
         cache.complete = load.complete;
+        cache.nested = nested;
         let freshness = if load.complete {
             cache.recovered_snapshot = None;
             AgentsMdFreshness::Refreshed
@@ -470,12 +500,17 @@ impl AgentsMdManager {
                 loaded: cache.loaded.clone(),
                 stable_context: cache.stable_context.clone(),
                 freshness,
+                unread_sources_notice,
+                nested: cache.nested.clone(),
             };
         }
         if let Some(bundle) = cache.stable_context.as_mut() {
             bundle.source_snapshot = source_snapshot;
         }
-        cache.cached_observation(freshness)
+        AgentsMdObservation {
+            unread_sources_notice,
+            ..cache.cached_observation(freshness)
+        }
     }
 
     pub(crate) async fn get_loaded(&self) -> Option<Arc<LoadedAgentsMd>> {
@@ -499,8 +534,17 @@ impl AgentsMdManager {
         cache.cached_observation(AgentsMdFreshness::CachedFallback)
     }
 
-    pub(crate) fn nested(&self) -> Arc<NestedAgentsMdState> {
-        self.nested.current()
+    pub(crate) async fn check_nested_patch(
+        &self,
+        config: &Config,
+        environment: &TurnEnvironment,
+        observed: &NestedObservation,
+        paths: &[PathUri],
+        cancellation: &tokio_util::sync::CancellationToken,
+    ) -> Result<(), crate::FunctionCallError> {
+        self.nested
+            .check_patch(config, environment, observed, paths, cancellation, || self.project_root_markers(config))
+            .await
     }
 
     /// Note a file that read_file delivered from the session's environment.
@@ -512,10 +556,10 @@ impl AgentsMdManager {
         path: &str,
     ) {
         if config.project_doc_max_bytes > 0
-            && environments.primary().is_some_and(|primary| primary.environment_id == environment_id)
+            && let Some(primary) = environments.primary().filter(|primary| primary.environment_id == environment_id)
             && let Ok(path) = AbsolutePathBuf::from_absolute_path_checked(path)
         {
-            self.nested.note_read(&path);
+            self.nested.note_read(primary, &path);
         }
     }
 
@@ -523,12 +567,12 @@ impl AgentsMdManager {
     pub(crate) fn note_edits<'a>(
         &self,
         config: &Config,
-        cwd: &AbsolutePathBuf,
+        environment: &TurnEnvironment,
         paths: impl Iterator<Item = &'a std::path::Path>,
     ) {
         if config.project_doc_max_bytes > 0 {
             for path in paths {
-                self.nested.note_edit(config, &cwd.join(path));
+                self.nested.note_edit(config, environment, &environment.native_cwd().join(path));
             }
         }
     }

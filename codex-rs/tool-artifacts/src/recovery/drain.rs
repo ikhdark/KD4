@@ -48,10 +48,8 @@ pub async fn drain_recovery_snapshot_with_byte_limit(
 }
 
 
-const STRUCTURED_PAGE_TOO_LARGE: &str =
-    "Structured page exceeds the max_bytes left by earlier selections; request this selector without siblings or with a larger max_bytes.";
 const EXACT_SELECTION_OVER_BUDGET: &str =
-    "Exact selection exceeds the remaining source-byte budget; continue with the unconsumed byte range.";
+    "Read row continuation on the same artifact/owner. Cover any remaining bytes through canonical_range.end.";
 
 // Source bytes and envelope metadata have independent budgets. Turn an exact
 // oversized selection into the same byte-subdivision contract used by the
@@ -74,7 +72,7 @@ fn bound_recovery_source_bytes(output: &mut ReadToolOutputResult, max_bytes: usi
                 // page whose empty frame cannot fit lands here.
                 crate::structured::mark_page_too_large(
                     result,
-                    STRUCTURED_PAGE_TOO_LARGE,
+                    crate::structured::PAGE_OVER_REMAINING_BYTES,
                 );
                 output.complete = false;
             }
@@ -167,7 +165,7 @@ fn envelope_bytes(
 }
 
 const RECOVERY_METADATA_OVER_BUDGET: &str =
-    "Recovery metadata exceeds the output budget; request fewer or smaller selectors.";
+    "Recovery metadata exceeds the output budget. Split the failed read_tool_output call's selectors into smaller batches; keep its artifact_id and source_thread_id and do not rerun the producer.";
 
 async fn drain_recovery_snapshot_with_source_budget(
     snapshot: &std::sync::Arc<ToolOutputSnapshot>,

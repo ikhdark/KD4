@@ -180,8 +180,8 @@ publish-local-codex-pgo *args:
 [no-cd]
 [windows]
 prepare-codex-release version:
-    @{{ python }} (Join-Path $env:KD4_JUST_ROOT "scripts\codex_package\build_codex_package.py") --target x86_64-pc-windows-msvc --cargo-profile release --release-version "{{ version }}" --package-dir (Join-Path $env:KD4_JUST_ROOT "_build\packages\{{ version }}-x64") --release-dir (Join-Path $env:KD4_JUST_ROOT "_build\release\{{ version }}") --force
-    @{{ python }} (Join-Path $env:KD4_JUST_ROOT "scripts\codex_package\build_codex_package.py") --target aarch64-pc-windows-msvc --cargo-profile release --release-version "{{ version }}" --package-dir (Join-Path $env:KD4_JUST_ROOT "_build\packages\{{ version }}-arm64") --release-dir (Join-Path $env:KD4_JUST_ROOT "_build\release\{{ version }}") --force
+    @{{ python }} (Join-Path $env:KD4_JUST_ROOT "scripts\codex_package\build_codex_package.py") --target x86_64-pc-windows-msvc --cargo-profile release --release-version $args[1] --package-dir (Join-Path $env:KD4_JUST_ROOT "_build\packages\$($args[1])-x64") --release-dir (Join-Path $env:KD4_JUST_ROOT "_build\release\$($args[1])") --force; exit $LASTEXITCODE
+    @{{ python }} (Join-Path $env:KD4_JUST_ROOT "scripts\codex_package\build_codex_package.py") --target aarch64-pc-windows-msvc --cargo-profile release --release-version $args[1] --package-dir (Join-Path $env:KD4_JUST_ROOT "_build\packages\$($args[1])-arm64") --release-dir (Join-Path $env:KD4_JUST_ROOT "_build\release\$($args[1])") --force; exit $LASTEXITCODE
 
 [windows]
 _sign-codex-release-preflight:
@@ -195,12 +195,12 @@ _publish-codex-release-preflight:
 [no-cd]
 [windows]
 sign-codex-release version: _sign-codex-release-preflight (prepare-codex-release version)
-    $releaseDir = (Join-Path $env:KD4_JUST_ROOT "_build\release\{{ version }}"); foreach ($asset in @(Get-ChildItem -LiteralPath $releaseDir -File | Where-Object { $_.Name -notlike '*.sigstore.json' -and $_.Name -notlike '.*' })) { cosign sign-blob --yes --bundle "$($asset.FullName).sigstore.json" $asset.FullName; if ($LASTEXITCODE -ne 0) { throw "cosign failed for $($asset.Name)" } }
+    $releaseDir = (Join-Path $env:KD4_JUST_ROOT "_build\release\$($args[1])"); $unsignedAssets = @(Get-ChildItem -LiteralPath $releaseDir -File | Where-Object { $_.Name -notlike '*.sigstore.json' -and $_.Name -notlike '.*' }); if (!$unsignedAssets.Count) { throw 'No prepared release assets to sign' }; foreach ($asset in $unsignedAssets) { cosign sign-blob --yes --bundle "$($asset.FullName).sigstore.json" $asset.FullName; if ($LASTEXITCODE -ne 0) { throw "cosign failed for $($asset.Name)" } }
 
 [no-cd]
 [windows]
 publish-codex-release version: _publish-codex-release-preflight (sign-codex-release version)
-    $releaseDir = (Join-Path $env:KD4_JUST_ROOT "_build\release\{{ version }}"); $tag = "rust-v{{ version }}"; foreach ($asset in @(Get-ChildItem -LiteralPath $releaseDir -File | Where-Object { $_.Name -notlike '*.sigstore.json' -and $_.Name -notlike '.*' })) { cosign verify-blob --bundle "$($asset.FullName).sigstore.json" --certificate-identity $env:CODEX_RELEASE_CERTIFICATE_IDENTITY --certificate-oidc-issuer $env:CODEX_RELEASE_OIDC_ISSUER $asset.FullName; if ($LASTEXITCODE -ne 0) { throw "Sigstore verification failed for $($asset.Name)" } }; $assets = @(Get-ChildItem -LiteralPath $releaseDir -File | Where-Object { $_.Name -notlike '.*' } | Select-Object -ExpandProperty FullName); gh release create $tag @assets --repo ikhdark/KD4 --verify-tag --title $tag; if ($LASTEXITCODE -ne 0) { throw "gh release create failed" }; $expected = @($assets | ForEach-Object { Split-Path -Leaf $_ } | Sort-Object); $actual = @(gh release view $tag --repo ikhdark/KD4 --json assets --jq '.assets[].name' | Sort-Object); if (Compare-Object $expected $actual) { throw "Published release inventory does not match the prepared assets" }
+    $releaseDir = (Join-Path $env:KD4_JUST_ROOT "_build\release\$($args[1])"); $tag = "rust-v$($args[1])"; $unsignedAssets = @(Get-ChildItem -LiteralPath $releaseDir -File | Where-Object { $_.Name -notlike '*.sigstore.json' -and $_.Name -notlike '.*' }); if (!$unsignedAssets.Count) { throw 'No prepared release assets to publish' }; $assets = @(foreach ($asset in $unsignedAssets) { $bundle = "$($asset.FullName).sigstore.json"; cosign verify-blob --bundle $bundle --certificate-identity $env:CODEX_RELEASE_CERTIFICATE_IDENTITY --certificate-oidc-issuer $env:CODEX_RELEASE_OIDC_ISSUER $asset.FullName | Out-Host; if ($LASTEXITCODE -ne 0) { throw "Sigstore verification failed for $($asset.Name)" }; $asset.FullName; $bundle }); gh release create $tag @assets --repo ikhdark/KD4 --verify-tag --title $tag; if ($LASTEXITCODE -ne 0) { throw "gh release create failed" }; $expected = @($assets | ForEach-Object { Split-Path -Leaf $_ } | Sort-Object); $actual = @(gh release view $tag --repo ikhdark/KD4 --json assets --jq '.assets[].name'); if ($LASTEXITCODE -ne 0) { throw "gh release view failed; published release inventory is unverified" }; if (Compare-Object $expected $actual -CaseSensitive) { throw "Published release inventory does not match the prepared assets" }
 
 [no-cd]
 [windows]
@@ -225,7 +225,7 @@ cargo-fetch:
     cargo fetch
 
 release package:
-    python (Join-Path $env:KD4_JUST_ROOT "scripts/common/process_owner.py") -- cargo build --profile release -p {{ package }}; exit $LASTEXITCODE
+    python (Join-Path $env:KD4_JUST_ROOT "scripts/common/process_owner.py") -- cargo build --profile release -p $args[1]; exit $LASTEXITCODE
 
 # Use "--" instead of a lane name to select it from the Cargo command.
 [windows]
@@ -260,24 +260,24 @@ lanes:
 
 [windows]
 check-lane package *args:
-    @$forwarded_args = @($args | Select-Object -Skip 2); python (Join-Path $env:KD4_JUST_ROOT "scripts\build\rust_build_status.py") run-lane --lane "{{ package }}" --warm-wait-seconds "{{ rust_validation_wait_seconds }}" -- cargo check -p "{{ package }}" @forwarded_args; exit $LASTEXITCODE
+    @$forwarded_args = @($args | Select-Object -Skip 2); python (Join-Path $env:KD4_JUST_ROOT "scripts\build\rust_build_status.py") run-lane --lane $args[1] --warm-wait-seconds "{{ rust_validation_wait_seconds }}" -- cargo check -p $args[1] @forwarded_args; exit $LASTEXITCODE
 
 [windows]
 clippy-lane package *args:
-    @python (Join-Path $env:KD4_JUST_ROOT "scripts\build\rust_build_status.py") run-lane --lane "{{ package }}" --warm-wait-seconds "{{ rust_validation_wait_seconds }}" -- cargo clippy --keep-going -p "{{ package }}" @($args | Select-Object -Skip 2); exit $LASTEXITCODE
+    @python (Join-Path $env:KD4_JUST_ROOT "scripts\build\rust_build_status.py") run-lane --lane $args[1] --warm-wait-seconds "{{ rust_validation_wait_seconds }}" -- cargo clippy --keep-going -p $args[1] @($args | Select-Object -Skip 2); exit $LASTEXITCODE
 
 [windows]
 watch-lane package *args:
-    @python (Join-Path $env:KD4_JUST_ROOT "scripts\build\rust_build_status.py") run-lane --lane "{{ package }}" --warm-wait-seconds "{{ rust_validation_wait_seconds }}" -- just _watch-lane-reserved "{{ package }}" @($args | Select-Object -Skip 2); exit $LASTEXITCODE
+    @python (Join-Path $env:KD4_JUST_ROOT "scripts\build\rust_build_status.py") run-lane --lane $args[1] --warm-wait-seconds "{{ rust_validation_wait_seconds }}" -- just _watch-lane-reserved $args[1] @($args | Select-Object -Skip 2); exit $LASTEXITCODE
 
 [windows]
 _watch-lane-reserved package *args:
-    $forwarded_args = @($args | Select-Object -Skip 2); $target_dir = $env:CODEX_CARGO_LANE_TARGET_DIR; Remove-Item Env:CODEX_CARGO_LANE_TARGET_DIR -ErrorAction SilentlyContinue; if ([string]::IsNullOrWhiteSpace($target_dir)) { throw "missing Cargo lane reservation" }; $env:CARGO_TARGET_DIR = $target_dir; cargo watch -x "check -p {{ package }}" @forwarded_args; exit $LASTEXITCODE
+    $forwarded_args = @($args | Select-Object -Skip 2); $target_dir = $env:CODEX_CARGO_LANE_TARGET_DIR; Remove-Item Env:CODEX_CARGO_LANE_TARGET_DIR -ErrorAction SilentlyContinue; if ([string]::IsNullOrWhiteSpace($target_dir)) { throw "missing Cargo lane reservation" }; $env:CARGO_TARGET_DIR = $target_dir; cargo watch -x "check -p $($args[1])" @forwarded_args; exit $LASTEXITCODE
 
 # Fix only the named package in its own lane.
 [windows]
 fix-lane package *args:
-    @python (Join-Path $env:KD4_JUST_ROOT "scripts\build\rust_build_status.py") run-lane --lane "{{ package }}" --warm-wait-seconds "{{ rust_validation_wait_seconds }}" -- cargo clippy --keep-going --fix --allow-dirty -p "{{ package }}" @($args | Select-Object -Skip 2); exit $LASTEXITCODE
+    @python (Join-Path $env:KD4_JUST_ROOT "scripts\build\rust_build_status.py") run-lane --lane $args[1] --warm-wait-seconds "{{ rust_validation_wait_seconds }}" -- cargo clippy --keep-going --fix --allow-dirty -p $args[1] @($args | Select-Object -Skip 2); exit $LASTEXITCODE
 
 [windows]
 release-lane *args:

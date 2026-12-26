@@ -2,9 +2,10 @@
 
 use std::path::Path;
 
+use codex_protocol::ThreadId;
 use tracing::warn;
 
-use crate::state_integration::reconcile_rollout;
+use super::row_repair::reconcile_rollout_for_coverage;
 
 /// Only this maintenance owner resolves abandoned moves. The stable logical
 /// lease excludes a live mover, and checking both exact endpoints avoids a
@@ -12,11 +13,18 @@ use crate::state_integration::reconcile_rollout;
 pub(in crate::state_integration) async fn recover_pending_indexed_rollout_moves(
     runtime: &codex_state::StateRuntime,
     codex_home: &Path,
+    after: &mut Option<ThreadId>,
 ) -> anyhow::Result<()> {
-    for id in runtime.pending_indexed_rollout_move_ids().await? {
+    let mut pending = runtime.pending_indexed_rollout_move_ids(*after).await?;
+    if pending.is_empty() && after.is_some() {
+        *after = None;
+        pending = runtime.pending_indexed_rollout_move_ids(None).await?;
+    }
+    for id in pending {
         if runtime.backfill_stop_requested() {
             break;
         }
+        *after = Some(id);
         let result = async {
             let _lease = match crate::acquire_thread_writer(codex_home, id).await {
                 Ok(lease) => lease,
@@ -42,7 +50,7 @@ pub(in crate::state_integration) async fn recover_pending_indexed_rollout_moves(
                     && row.archived_at.is_some() == archived
             });
             if !indexed {
-                anyhow::ensure!(reconcile_rollout(runtime, &path, Some(archived)).await,
+                anyhow::ensure!(reconcile_rollout_for_coverage(runtime, &path, archived).await,
                     "failed to reconcile the committed rollout move");
             }
             runtime.finish_indexed_rollout_move(id).await

@@ -96,7 +96,14 @@ impl Source {
     }
 }
 
-const REDUCE_LIMIT_OR_PROJECTION: &str = "reduce limit or projection";
+const ROW_OUTPUT_OVER_BUDGET: &str = concat!(
+    "Returned rows exceed the output budget. ",
+    "Use a smaller limit only to match a smaller row count specified by the original request. ",
+    "Use limit:0 only when the request requires no ordinary returned rows. ",
+    "For required rows, acquire the original population in bounded batches and preserve the requested rows, filters, order and correlation. Report rows that cannot be recovered.",
+);
+const QUERY_OUTPUT_OVER_BUDGET: &str =
+    "Separate only independent outputs. For results that depend on the full population, process bounded batches only if the original filters, order, groups, top rows and correlation can be preserved across batches. Report any result that cannot be recovered.";
 
 impl Query {
     pub const DEFAULT_ROW_LIMIT: usize = 20;
@@ -198,7 +205,7 @@ impl Query {
                 if rows.len() < limit {
                     retained += serialized_len(&event).map_err(|err| err.to_string())?;
                     if retained > MIB {
-                        return Err(REDUCE_LIMIT_OR_PROJECTION.into());
+                        return Err(ROW_OUTPUT_OVER_BUDGET.into());
                     }
                     rows.push(event.clone());
                 }
@@ -237,7 +244,7 @@ impl Query {
         });
         let result = json!({"feature_evidence":evidence,"derived":true,"pins":pins,"scanned":scanned,"matched":matched,"pairs":pairs,"malformed":malformed,"errors":errors,"rows_omitted":matched-rows.len(),"rows":rows,"groups":stats,"top":top.top});
         if serialized_len(&result).map_err(|err| err.to_string())? > MIB {
-            return Err(format!("result over {} MiB; narrow projection/groups", MIB >> 20));
+            return Err(format!("result over {} MiB. {QUERY_OUTPUT_OVER_BUDGET}", MIB >> 20));
         }
         Ok(result)
     }

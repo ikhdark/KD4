@@ -2,7 +2,9 @@
 //! update advice consume that layout; neither selects the active configuration home.
 
 use std::ffi::OsStr;
+use std::io;
 use std::path::Path;
+use std::path::PathBuf;
 use std::sync::OnceLock;
 
 use codex_utils_absolute_path::AbsolutePathBuf;
@@ -23,7 +25,40 @@ const PATH_DIRNAME: &str = "codex-path";
 const RELEASES_DIRNAME: &str = "releases";
 const RESOURCES_DIRNAME: &str = "codex-resources";
 const STANDALONE_PACKAGES_DIRNAME: &str = "standalone";
-static INSTALL_CONTEXT: OnceLock<InstallContext> = OnceLock::new();
+static INSTALL_CONTEXT: OnceLock<InstallDiscovery> = OnceLock::new();
+
+struct InstallDiscovery {
+    context: InstallContext,
+    issues: Vec<InstallDiscoveryIssue>,
+}
+
+/// Failed probes that can make the discovered installation incomplete.
+#[derive(Debug)]
+pub enum InstallDiscoveryIssue {
+    CurrentExecutable(io::Error),
+    CodexHome(io::Error),
+    LayoutPath { path: PathBuf, error: io::Error },
+    /// More than one launcher marker was present. The legacy precedence
+    /// (pnpm, then npm, then bun) still chooses the method.
+    ConflictingPackageManagers,
+}
+
+const EXECUTABLE_DISCOVERY_FAILED: &str = "Could not determine the current executable";
+const HOME_DISCOVERY_FAILED: &str = "Could not determine Codex home for installation discovery";
+const LAYOUT_DISCOVERY_FAILED: &str = "Could not inspect installation path";
+const CONFLICTING_PACKAGE_MANAGERS: &str =
+    "Multiple package-manager launch markers were present; installation method was resolved by launcher precedence.";
+
+impl std::fmt::Display for InstallDiscoveryIssue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::CurrentExecutable(error) => write!(f, "{EXECUTABLE_DISCOVERY_FAILED}: {error}"),
+            Self::CodexHome(error) => write!(f, "{HOME_DISCOVERY_FAILED}: {error}"),
+            Self::LayoutPath { path, error } => write!(f, "{LAYOUT_DISCOVERY_FAILED} {}: {error}", path.display()),
+            Self::ConflictingPackageManagers => f.write_str(CONFLICTING_PACKAGE_MANAGERS),
+        }
+    }
+}
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CodexPackageLayout {
@@ -69,23 +104,32 @@ pub enum InstallMethod {
 
 impl InstallContext {
     pub fn from_exe(current_exe: Option<&Path>, method_override: Option<InstallMethod>) -> Self {
-        let codex_home = codex_utils_home_dir::find_codex_home().ok();
-        Self::from_exe_with_codex_home(current_exe, method_override, codex_home.as_deref())
+        Self::discover(current_exe, method_override, &mut Vec::new())
     }
 
-    fn from_exe_with_codex_home(
+    fn discover(
         current_exe: Option<&Path>,
         method_override: Option<InstallMethod>,
-        codex_home: Option<&Path>,
+        issues: &mut Vec<InstallDiscoveryIssue>,
     ) -> Self {
-        let package_layout = current_exe.and_then(CodexPackageLayout::from_exe);
-        let method = if let Some(method) = method_override {
-            method
-        } else if let Some(exe_path) = current_exe {
-            install_method_from_exe(exe_path, codex_home, package_layout.as_ref())
-        } else {
-            InstallMethod::Other
-        };
+        let canonical_exe = current_exe
+            .and_then(|path| record_layout_probe(path, canonicalize(path), issues));
+        let package_layout = canonical_exe.as_ref()
+            .and_then(|exe| CodexPackageLayout::from_exe(exe, issues));
+        let method = method_override.unwrap_or_else(|| {
+            let Some(exe) = canonical_exe.as_ref() else {
+                return InstallMethod::Other;
+            };
+            let codex_home = match codex_utils_home_dir::find_codex_home() {
+                Ok(path) => path,
+                Err(err) => {
+                    issues.push(InstallDiscoveryIssue::CodexHome(err));
+                    return InstallMethod::Other;
+                }
+            };
+            standalone_install_method(exe, &codex_home, package_layout.as_ref(), issues)
+                .unwrap_or(InstallMethod::Other)
+        });
 
         Self {
             method,
@@ -94,18 +138,38 @@ impl InstallContext {
     }
 
     pub fn current() -> &'static Self {
+        &Self::current_discovery().context
+    }
+
+    /// Why process discovery fell back or returned an incomplete layout.
+    /// Missing optional layout directories are not failures.
+    pub fn current_discovery_issues() -> &'static [InstallDiscoveryIssue] {
+        &Self::current_discovery().issues
+    }
+
+    fn current_discovery() -> &'static InstallDiscovery {
         INSTALL_CONTEXT.get_or_init(|| {
-            let current_exe = std::env::current_exe().ok();
-            let method_override = if std::env::var_os("CODEX_MANAGED_BY_PNPM").is_some() {
-                Some(InstallMethod::Pnpm)
-            } else if std::env::var_os("CODEX_MANAGED_BY_NPM").is_some() {
-                Some(InstallMethod::Npm)
-            } else if std::env::var_os("CODEX_MANAGED_BY_BUN").is_some() {
-                Some(InstallMethod::Bun)
-            } else {
-                None
+            let mut issues = Vec::new();
+            let current_exe = match std::env::current_exe() {
+                Ok(path) => Some(path),
+                Err(err) => {
+                    issues.push(InstallDiscoveryIssue::CurrentExecutable(err));
+                    None
+                }
             };
-            Self::from_exe(current_exe.as_deref(), method_override)
+            let mut managers = [
+                ("CODEX_MANAGED_BY_PNPM", InstallMethod::Pnpm),
+                ("CODEX_MANAGED_BY_NPM", InstallMethod::Npm),
+                ("CODEX_MANAGED_BY_BUN", InstallMethod::Bun),
+            ]
+            .into_iter()
+            .filter(|(marker, _)| std::env::var_os(marker).is_some());
+            let method_override = managers.next().map(|(_, method)| method);
+            if managers.next().is_some() {
+                issues.push(InstallDiscoveryIssue::ConflictingPackageManagers);
+            }
+            let context = Self::discover(current_exe.as_deref(), method_override, &mut issues);
+            InstallDiscovery { context, issues }
         })
     }
 
@@ -131,58 +195,59 @@ impl InstallContext {
 }
 
 impl CodexPackageLayout {
-    fn from_exe(exe_path: &Path) -> Option<Self> {
-        let canonical_exe = canonical_absolute_path(exe_path)?;
-        let exe_dir = canonical_exe.parent()?;
-        match exe_dir.file_name() {
-            Some(name) if name == OsStr::new(BIN_DIRNAME) => Self::from_package_bin_dir(exe_dir),
-            Some(_) | None => None,
+    fn from_exe(
+        canonical_exe: &AbsolutePathBuf,
+        issues: &mut Vec<InstallDiscoveryIssue>,
+    ) -> Option<Self> {
+        let bin_dir = canonical_exe.parent()?;
+        if bin_dir.file_name() != Some(OsStr::new(BIN_DIRNAME)) {
+            return None;
         }
-    }
-
-    fn from_package_bin_dir(bin_dir: AbsolutePathBuf) -> Option<Self> {
         let package_dir = bin_dir.parent()?;
-        if !package_dir.join(PACKAGE_METADATA_FILENAME).is_file() {
+        let metadata_path = package_dir.join(PACKAGE_METADATA_FILENAME);
+        let metadata = record_optional_layout_probe(
+            metadata_path.as_path(),
+            std::fs::metadata(metadata_path.as_path()),
+            issues,
+        )?;
+        if !metadata.is_file() {
+            issues.push(InstallDiscoveryIssue::LayoutPath {
+                path: metadata_path.into_path_buf(),
+                error: io::Error::new(io::ErrorKind::InvalidData, "expected a package metadata file"),
+            });
             return None;
         }
 
         Some(Self {
-            resources_dir: existing_dir(package_dir.join(RESOURCES_DIRNAME)),
-            path_dir: existing_dir(package_dir.join(PATH_DIRNAME)),
+            resources_dir: existing_dir(package_dir.join(RESOURCES_DIRNAME), issues),
+            path_dir: existing_dir(package_dir.join(PATH_DIRNAME), issues),
             package_dir,
             bin_dir,
         })
     }
 }
 
-fn install_method_from_exe(
-    exe_path: &Path,
-    codex_home: Option<&Path>,
-    package_layout: Option<&CodexPackageLayout>,
-) -> InstallMethod {
-    if let Some(standalone_method) = standalone_install_method(exe_path, codex_home, package_layout)
-    {
-        return standalone_method;
-    }
-
-    InstallMethod::Other
-}
-
 fn standalone_install_method(
-    exe_path: &Path,
-    codex_home: Option<&Path>,
+    canonical_exe: &AbsolutePathBuf,
+    codex_home: &AbsolutePathBuf,
     package_layout: Option<&CodexPackageLayout>,
+    issues: &mut Vec<InstallDiscoveryIssue>,
 ) -> Option<InstallMethod> {
-    let releases_root = codex_home?
+    let releases_root = codex_home
         .join("packages")
         .join(STANDALONE_PACKAGES_DIRNAME)
         .join(RELEASES_DIRNAME);
     // Resolve links and junctions in the installer path before comparing identities.
-    let releases_root = canonical_absolute_path(&releases_root)?;
+    let releases_root = existing_dir(releases_root, issues)?;
+    let releases_root = record_layout_probe(
+        releases_root.as_path(),
+        canonicalize(releases_root.as_path()),
+        issues,
+    )?;
     let release_dir = if let Some(package_layout) = package_layout {
         package_layout.package_dir.clone()
     } else {
-        canonical_absolute_path(exe_path)?.parent()?
+        canonical_exe.parent()?
     };
     // Only immediate release children belong to the installer. A nested helper
     // or an unrelated executable in the releases root is not an update target.
@@ -190,18 +255,79 @@ fn standalone_install_method(
         return None;
     }
 
-    let resources_dir = release_dir.join(RESOURCES_DIRNAME);
+    let resources_dir = if let Some(package_layout) = package_layout {
+        package_layout.resources_dir.clone()
+    } else {
+        existing_dir(release_dir.join(RESOURCES_DIRNAME), issues)
+    };
     Some(InstallMethod::Standalone {
         release_dir,
-        resources_dir: resources_dir.is_dir().then_some(resources_dir),
+        resources_dir,
     })
 }
 
-fn canonical_absolute_path(path: &Path) -> Option<AbsolutePathBuf> {
-    let canonical_path = std::fs::canonicalize(path).ok()?;
-    AbsolutePathBuf::from_absolute_path(canonical_path).ok()
+fn canonicalize(path: &Path) -> io::Result<AbsolutePathBuf> {
+    let canonical_path = std::fs::canonicalize(path)?;
+    AbsolutePathBuf::from_absolute_path(canonical_path)
 }
 
-fn existing_dir(path: AbsolutePathBuf) -> Option<AbsolutePathBuf> {
-    path.is_dir().then_some(path)
+fn canonical_absolute_path(path: &Path) -> Option<AbsolutePathBuf> {
+    canonicalize(path).ok()
+}
+
+fn existing_dir(
+    path: AbsolutePathBuf,
+    issues: &mut Vec<InstallDiscoveryIssue>,
+) -> Option<AbsolutePathBuf> {
+    let metadata = record_optional_layout_probe(
+        path.as_path(),
+        std::fs::metadata(path.as_path()),
+        issues,
+    )?;
+    if metadata.is_dir() {
+        Some(path)
+    } else {
+        issues.push(InstallDiscoveryIssue::LayoutPath {
+            path: path.into_path_buf(),
+            error: io::Error::new(io::ErrorKind::InvalidData, "expected a layout directory"),
+        });
+        None
+    }
+}
+
+fn record_layout_probe<T>(
+    path: &Path,
+    result: io::Result<T>,
+    issues: &mut Vec<InstallDiscoveryIssue>,
+) -> Option<T> {
+    match result {
+        Ok(value) => Some(value),
+        Err(error) => {
+            issues.push(InstallDiscoveryIssue::LayoutPath {
+                path: path.to_path_buf(),
+                error,
+            });
+            None
+        }
+    }
+}
+
+fn record_optional_layout_probe<T>(
+    path: &Path,
+    result: io::Result<T>,
+    issues: &mut Vec<InstallDiscoveryIssue>,
+) -> Option<T> {
+    let result = match result {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            // A dangling layout entry is present but cannot supply its target.
+            match std::fs::symlink_metadata(path) {
+                Ok(metadata) if metadata.is_symlink() => Err(error),
+                Ok(_) => return None, // Replaced during the probe.
+                Err(error) if error.kind() == io::ErrorKind::NotFound => return None,
+                Err(error) => Err(error),
+            }
+        }
+        other => other,
+    };
+    record_layout_probe(path, result, issues)
 }

@@ -43,8 +43,13 @@ pub struct FeaturesToml {
 }
 
 // A removed compatibility setting is accepted only when it requests no enforcement.
-pub(super) fn removed_network_proxy_compatibility(key: &str, value: &toml::Value) -> Option<bool> {
+fn removed_network_proxy_compatibility(key: &str, value: &toml::Value) -> Option<bool> {
     (key == REMOVED_NETWORK_PROXY_KEY).then(|| value.as_bool() == Some(false))
+}
+
+/// Whether a retired config entry is accepted as a no-op, including in strict mode.
+pub fn is_ignored_compatibility_feature(key: &str, value: &toml::Value) -> bool {
+    removed_network_proxy_compatibility(key, value) == Some(true)
 }
 
 pub(super) enum FeatureEntry {

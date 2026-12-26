@@ -533,9 +533,25 @@ fn mutate_file_if_matches_impl(
             // failure in Drop after recording the recovery locator.
             staged.settled = true;
             if let Err(error) = retry_transient_denial(|| delete_handle(&staged.file)) {
-                return Ok(FileMutationOutcome::RecoveryRequired {
-                    retained_path: staged.path.clone(),
-                    message: format!("unpublished stage cleanup failed: {error}; mutation: {failure:?}"),
+                let retained_path = staged.path.clone();
+                let message = format!("unpublished stage cleanup failed: {error}");
+                return Ok(match failure {
+                    // The exclusive-rewrite fallback may have already
+                    // committed using the original object, not this stage.
+                    Ok(Err(FileMutationOutcome::Committed)) => {
+                        FileMutationOutcome::CommittedCleanupRequired { retained_path, message }
+                    }
+                    Ok(Err(FileMutationOutcome::RecoveryRequired {
+                        retained_path: original_path,
+                        message: original_message,
+                    })) => FileMutationOutcome::RecoveryRequired {
+                        retained_path: original_path,
+                        message: format!("{original_message}; {message} at {}", retained_path.display()),
+                    },
+                    _ => FileMutationOutcome::RecoveryRequired {
+                        retained_path,
+                        message: format!("{message}; mutation: {failure:?}"),
+                    },
                 });
             }
             return match failure {

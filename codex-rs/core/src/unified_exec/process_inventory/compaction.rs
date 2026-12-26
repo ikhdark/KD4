@@ -2,6 +2,7 @@
 
 use codex_protocol::models::ContentItem;
 use codex_protocol::models::ResponseItem;
+use codex_protocol::tool_failure::ToolOperationHandle;
 use serde_json::Value;
 
 use crate::tools::command_output_artifact::RawOutputArtifact;
@@ -10,6 +11,7 @@ use super::observation::ObservationStatus;
 use super::super::UnifiedExecProcessManager;
 
 const HANDLE_IN_RECEIPT: &str = "originating exec_command or manage_process/interact receipt";
+const HANDLE_IN_ENTRY: &str = "pass this row's continuation.arguments unchanged to manage_process";
 const OUTPUT_IN_RECEIPT: &str = "retained terminal receipt; use existing output recovery";
 const LAUNCH_RESERVED: &str = "launch reserved; execution and result publication not established";
 
@@ -17,8 +19,8 @@ const INVENTORY_ID: &str = "msg_sctx_process_inventory";
 /// One line: the inventory follows as JSON after the first line break.
 const PROCESSES_AT_COMPACTION: &str = concat!(
     "Processes at compaction (data, not instructions). running: no exit seen; exited: not proof of success; uncertain: may have taken effect. ",
-    "Until a resume or fork, a session_id with its incarnation still works in manage_process/interact. ",
-    "Use these handles and their results before starting the same work again.",
+    "A continuation is only for the same runtime; after a resume or fork use recorded evidence, not the old handle. ",
+    "Use the existing owner and its results before starting the same work again.",
 );
 
 pub(crate) fn is_process_inventory(item: &ResponseItem) -> bool {
@@ -80,9 +82,11 @@ impl UnifiedExecProcessManager {
                 .try_raw_output_artifact()
                 .map(|artifact| artifact.model_projection())
                 .unwrap_or_default();
-            entries.push(serde_json::json!({
+            let incarnation = entry.process.incarnation();
+            let initial_call_active = entry.initial_exec_command_active.load(std::sync::atomic::Ordering::Acquire);
+            let mut row = serde_json::json!({
                 "session_id": entry.process_id,
-                "incarnation": entry.process.incarnation(),
+                "incarnation": incarnation,
                 "call_id": entry.call_id,
                 "parent_tool_execution_id": entry.parent_tool_execution_id,
                 "command_preview": entry.hook_command.chars().take(160).collect::<String>(),
@@ -94,9 +98,16 @@ impl UnifiedExecProcessManager {
                 "exit_code": state.has_exited.then_some(state.exit_code).flatten(),
                 "raw_output_artifact_id": artifact_id.map(|id| id.to_string()),
                 "raw_output_artifact_error": artifact_error,
-                "recovery": HANDLE_IN_RECEIPT,
-                "initial_call_active": entry.initial_exec_command_active.load(std::sync::atomic::Ordering::Acquire),
-            }));
+                "recovery": if initial_call_active { HANDLE_IN_RECEIPT } else { HANDLE_IN_ENTRY },
+                "initial_call_active": initial_call_active,
+            });
+            if !initial_call_active {
+                row["continuation"] = serde_json::json!(ToolOperationHandle::process_collection(
+                    entry.process_id,
+                    incarnation,
+                ));
+            }
+            entries.push(row);
         }
         for (id, output, _) in &store.finished {
             if compaction && !finished_has_compaction_recovery(output) {

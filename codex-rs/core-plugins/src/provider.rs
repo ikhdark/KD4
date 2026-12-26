@@ -148,6 +148,7 @@ async fn resolve_plugin_root(
     }
 
     let mut manifest_path = None;
+    let mut non_file_manifest = None;
     for relative_path in DISCOVERABLE_PLUGIN_MANIFEST_PATHS {
         let candidate_uri = plugin_root.join(relative_path).map_err(|source| {
             ExecutorPluginProviderError::InvalidManifestPath {
@@ -165,7 +166,9 @@ async fn resolve_plugin_root(
                 manifest_path = Some(candidate_uri);
                 break;
             }
-            Ok(_) => {}
+            Ok(_) => {
+                non_file_manifest.get_or_insert(candidate_uri);
+            }
             Err(err) if err.kind() == io::ErrorKind::NotFound => {}
             Err(source) => {
                 return Err(ExecutorPluginProviderError::InspectManifest {
@@ -177,7 +180,14 @@ async fn resolve_plugin_root(
         }
     }
     let Some(manifest_uri) = manifest_path else {
-        return Ok(None);
+        return match non_file_manifest {
+            Some(path) => Err(ExecutorPluginProviderError::InspectManifest {
+                root_id: root_id.clone(),
+                path,
+                source: io::Error::new(io::ErrorKind::InvalidData, "manifest is not a regular file"),
+            }),
+            None => Ok(None),
+        };
     };
     let contents = file_system
         .read_file_bounded(&manifest_uri, crate::manifest::MAX_MANIFEST_BYTES)

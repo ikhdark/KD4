@@ -12,6 +12,7 @@ use super::authority::HydratedAssignments;
 use super::progress::Progress;
 use super::progress_metrics::record_progress;
 use super::result::DeltaReceiver;
+use super::result::DurableReceiptObservation;
 use super::result::WaitDelta;
 use super::result::durable_receipt_pointer;
 
@@ -39,27 +40,31 @@ pub(super) fn assignment_deltas(
         let mut delta = json!(event);
         if task.current_attempt.attempt_id != event.attempt_id {
             delta["historical"] = true.into();
-            delta["receipt"] = json!({
-                "source": "agent_task/get",
-                "assignment_id": event.assignment_id,
-                "attempt_id": event.attempt_id,
-                "availability": "not_observed",
-            });
+            delta["receipt"] = durable_receipt_pointer(
+                event.assignment_id,
+                DurableReceiptObservation::Historical(event.attempt_id),
+            );
         } else {
             if task.receipt.is_some() {
                 coordinator.record_root_receipt_hydration_once(event.attempt_id, &turn.session_telemetry);
             }
             delta["gates"] = json!(task.gates);
             delta["receipt"] = durable_receipt_pointer(
-                event.assignment_id.to_string(),
-                task.receipt.is_some(),
-                Some(event.attempt_id),
+                event.assignment_id,
+                DurableReceiptObservation::Current {
+                    attempt_id: event.attempt_id,
+                    state: task.current_attempt.state,
+                    available: task.receipt.is_some(),
+                },
             );
             let status = &task.workspace_status;
             delta["last_progress_at"] = json!(status.last_progress_at);
             delta["lease_state"] = json!(status.lease_state);
             delta["stale_reason"] = json!(status.stale_reason);
             delta["next_required_action"] = json!(status.next_required_action);
+            if let Some(recovery) = super::super::task::current_action_recovery(task) {
+                delta["current_task_recovery"] = recovery;
+            }
             delta["nudge_sent_at"] = json!(status.nudge_sent_at);
         }
         typed_deltas.push(WaitDelta::new(delta, Some(DeltaReceiver::Assignment(event.assignment_id))));
@@ -69,7 +74,7 @@ pub(super) fn assignment_deltas(
     for (assignment_id, error) in failures {
         typed_deltas.push(WaitDelta::new(json!({
             "assignment_id": assignment_id, "health": TaskHealth::Unavailable,
-            "obligation_resolved": false, "receipt": durable_receipt_pointer(assignment_id.to_string(), false, None),
+            "obligation_resolved": false, "receipt": durable_receipt_pointer(assignment_id, DurableReceiptObservation::Unavailable),
             "error": error,
         }), Some(DeltaReceiver::Assignment(assignment_id))));
     }

@@ -22,9 +22,11 @@ const MAX_AUTOMATIC_SUBDIVISIONS: u64 = 64;
 
 const MAX_AUTOMATIC_SUBDIVISION_BYTES: u64 = 64 * 1_024;
 
-const OMITTED_FITS_ALONE: &str = "selection does not fit beside the other results of this response, but fits a response of its own; request the continuation, which repeats the original selector, alone, or use child_selectors";
+const OMITTED_FITS_ALONE: &str =
+    "Fits alone: read_tool_output with same artifact_id/source_thread_id and this row's continuation as the sole selector.";
 
-const OMITTED_TOO_LARGE_ALONE: &str = "selection does not fit even a response of its own; retry only with continuation or child_selectors, never the original selector";
+const EXACT_SUBDIVISION_RECOVERY: &str =
+    "read_tool_output: same artifact/owner; use row continuation or uncovered child_selectors. Cover canonical_range without retrying the parent.";
 
 /// The descriptor that stands in for a selected result which the aggregate
 /// budget cannot carry. The caller knows whether a response of its own could.
@@ -52,16 +54,13 @@ pub(crate) fn aggregate_omitted_result(
         omitted.continuation = Some(original);
     }
     omitted.message = Some(
-        if fits_alone { OMITTED_FITS_ALONE } else { OMITTED_TOO_LARGE_ALONE }.to_string(),
+        if fits_alone { OMITTED_FITS_ALONE } else { EXACT_SUBDIVISION_RECOVERY }.to_string(),
     );
     omitted.status = ToolOutputSelectorStatus::AggregateOmitted;
     omitted.exact_bytes = selected.exact_bytes;
     omitted.canonical_range = selected.canonical_range;
     omitted
 }
-
-const EXACT_SELECTOR_TOO_LARGE: &str =
-    "exact selector exceeds the bounded response; retry only with continuation or child_selectors, never the parent selector";
 
 pub(crate) fn too_large_result(
     selector: ToolOutputSelector,
@@ -101,10 +100,7 @@ pub(crate) fn too_large_result(
         subdivision_plan: verified_subdivision_plan(range, chunk_bytes),
         child_selectors: children,
         continuation: None,
-        message: Some(
-            EXACT_SELECTOR_TOO_LARGE
-                .to_string(),
-        ),
+        message: Some(EXACT_SUBDIVISION_RECOVERY.to_string()),
     };
     // An optional directory entry is not a byte continuation, especially
     // the prefix preceding a bounded tail when no fragment fits.

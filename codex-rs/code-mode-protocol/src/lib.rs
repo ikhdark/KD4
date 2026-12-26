@@ -29,6 +29,7 @@ pub use description::RAW_BYTE_RANGES_OPENING;
 pub use description::TOOLS_DECLARATION_OPENING;
 pub use description::first_sentence;
 pub use description::EXEC_REFERENCE_LOCATOR;
+pub use description::ExecCapabilities;
 pub use description::SCRIPT_RUNNING;
 pub use description::build_exec_tool_description;
 pub use description::build_wait_tool_description;

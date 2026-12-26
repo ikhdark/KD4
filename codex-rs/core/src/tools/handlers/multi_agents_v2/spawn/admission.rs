@@ -17,7 +17,6 @@ use crate::FunctionCallError;
 use crate::agent::control::ConsumedTypedSpawn;
 use crate::session::session::Session;
 use crate::session::turn_context::TurnContext;
-use crate::tools::handlers::multi_agents_v2::control_errors::collab_spawn_error;
 use crate::tools::handlers::multi_agents_v2::task_store_errors::task_store_error_detail;
 
 use super::admission_metrics::TypedSpawnReservationMetric;
@@ -29,14 +28,21 @@ use super::capsule::construct_and_attach_task_capsule;
 use super::capsule::model_capsule_payload;
 use super::launch::await_spawn_read_only;
 use super::launch::spawn_cancelled;
+use super::refusals::not_admitted;
 use super::refusals::spawn_error_text;
 use super::refusals::typed_task_store_error;
+use super::refusals::unconfirmed_admission_error;
 use super::reservation::SpawnReservation;
+use super::reservation::reservation_refusal;
 use super::rollback::AdmittedLaunchGuard;
 use super::rollback::roll_back_capsule;
 
-const DEPENDENCY_REFUSAL_NEXT_ACTION: &str =
-    "No downstream assignment or child was admitted. Reconcile the prerequisite's current accepted receipt before requesting fresh admission; existing permissions and admission checks still apply. Store initialization or residency housekeeping may have occurred.";
+const DEPENDENCY_REFUSAL_NEXT_ACTION: &str = concat!(
+    "No downstream assignment or child was admitted. ",
+    "For each listed prerequisite assignment_id, call agent_task/get without attempt_id to read the current attempt, receipt and gates. ",
+    "Request fresh admission only after the prerequisites are accepted; existing permissions and admission checks still apply. ",
+    "Store initialization or residency housekeeping may have occurred.",
+);
 
 /// Where a worker is admitted and under which identity.
 pub(super) struct AdmissionTarget<'a> {
@@ -108,7 +114,7 @@ pub(super) async fn admit_assignment(
     if cancellation_token.is_cancelled() {
         return Err(spawn_cancelled());
     }
-    consumed_typed_spawn = match session
+    consumed_typed_spawn = session
         .services
         .agent_control
         .consume_prepared_typed_spawn(
@@ -116,12 +122,7 @@ pub(super) async fn admit_assignment(
             target.spawn_source,
             Some(session.thread_id),
         )
-    {
-        Ok(consumed) => consumed,
-        Err(error) => {
-            return Err(collab_spawn_error(error));
-        }
-    };
+        .map_err(reservation_refusal)?;
     let (admitted, launch_lease) = match coordinator
         .create_admitted_assignment(
             &repo_root,
@@ -134,19 +135,16 @@ pub(super) async fn admit_assignment(
         Ok(task) => task,
         Err(error) => {
             emit_admission_rejection_metric(&turn.session_telemetry);
-            if matches!(&error, StoreError::DependencyBlocked { .. }) {
-                let mut failure = codex_protocol::tool_failure::ToolFailure::new(
-                    codex_protocol::tool_failure::ToolFailureCode::Failed,
-                    spawn_error_text(task_store_error_detail("spawn_agent", error)),
-                )
-                .with_completed_execution();
-                failure.dispatch_state = Some(
-                    codex_protocol::tool_failure::ToolDispatchState::NotAdmitted,
-                );
-                failure.safe_next_actions = vec![DEPENDENCY_REFUSAL_NEXT_ACTION.to_string()];
-                return Err(FunctionCallError::structured(failure));
-            }
-            return Err(typed_task_store_error(error));
+            let action = match &error {
+                StoreError::DependencyBlocked { .. } => Some(DEPENDENCY_REFUSAL_NEXT_ACTION),
+                StoreError::InvalidAssignment(_) | StoreError::InvalidScope(_) => None,
+                // A storage error, including failed rollback, cannot certify nonadmission.
+                _ => return Err(unconfirmed_admission_error(error, target.agent_path)),
+            };
+            return Err(not_admitted(
+                spawn_error_text(task_store_error_detail("spawn_agent", error)),
+                action,
+            ));
         }
     };
     emit_admission_overlap_metrics(&turn.session_telemetry, &admitted.overlaps);

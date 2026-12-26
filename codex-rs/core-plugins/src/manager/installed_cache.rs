@@ -34,6 +34,21 @@ pub(super) enum RemoteInstalledPluginsSeed {
     },
 }
 
+fn failed_remote_projection(
+    source: &'static str,
+    error: tokio::task::JoinError,
+) -> ProjectedPlugins {
+    warn!(
+        target: "codex_core_plugins::manager",
+        source,
+        %error,
+        "remote installed plugin projection task failed"
+    );
+    let mut projection = ProjectedPlugins::default();
+    projection.retryable_failure = true;
+    projection
+}
+
 #[derive(Default)]
 pub(super) struct PersistedInstalledSeed {
     ticket: u64,
@@ -67,7 +82,7 @@ impl PluginsManager {
                 })
             })
             .await
-            .unwrap_or_else(|error| panic!("remote installed plugin projection task failed: {error:?}"));
+            .unwrap_or_else(|error| failed_remote_projection("accepted inventory", error));
 
             // A refresh or clear may win while we inspect the bundle directories.
             // Discard a replaced snapshot without changing the cache's generation or tickets.
@@ -111,11 +126,18 @@ impl PluginsManager {
                 {
                     Ok(plugins) => plugins.unwrap_or_default(),
                     Err(err) => {
-                        warn!(
-                            target: "codex_core_plugins::manager",
-                            "remote installed plugins seed read task failed: {err}"
-                        );
-                        Vec::new()
+                        // Do not publish a worker failure as an observed empty seed.
+                        // Keep it pending for the next load unless this attempt is stale.
+                        let cache = self.remote_installed_plugins_cache.read()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        let seed = self.remote_installed_plugins_seed.read()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        let current = cache.is_none()
+                            && self.remote_installed_plugins_cache_generation.load(Ordering::Acquire)
+                                == seed_generation
+                            && matches!(&*seed, RemoteInstalledPluginsSeed::Pending { generation, .. }
+                                if *generation == seed_generation);
+                        return current.then(|| failed_remote_projection("read startup seed", err));
                     }
                 };
                 // Publish only if no observation, clear, or concurrent read won meanwhile.
@@ -146,24 +168,13 @@ impl PluginsManager {
         let store = self.store.clone();
         let dispatcher = tracing::dispatcher::get_default(Clone::clone);
         let span = tracing::Span::current();
-        let configs = match tokio::task::spawn_blocking(move || {
+        let configs = tokio::task::spawn_blocking(move || {
             tracing::dispatcher::with_default(&dispatcher, || {
                 span.in_scope(|| remote_installed_plugin_seed_to_config(&snapshot, &store))
             })
         })
         .await
-        {
-            Ok(configs) => configs,
-            Err(err) => {
-                warn!(
-                    target: "codex_core_plugins::manager",
-                    "remote installed plugins seed projection task failed: {err}"
-                );
-                let mut failed = ProjectedPlugins::default();
-                failed.retryable_failure = true;
-                return Some(failed);
-            }
-        };
+        .unwrap_or_else(|error| failed_remote_projection("startup seed", error));
 
         // Same check as the cached path: an accepted observation, a clear, or an
         // account change may have won while we inspected the bundle directories.

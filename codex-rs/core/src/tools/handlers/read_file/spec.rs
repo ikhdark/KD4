@@ -22,7 +22,7 @@ use super::arguments::ReadIntent;
 mod output;
 
 const READ_FILE_PATH_DESCRIPTION: &str =
-    "File path, relative to the environment cwd or absolute, `context:desktop` for Desktop guidance, `context:imagegen` for the configured raster workflow, `context:workflow-evidence` for diagnostic/evidence-role and metric-attribution guidance, `context:exec-reference` for the Code Mode helper and native-contract index, `context:resume-state` for a read-only durable-operation/process/artifact inventory, or the `context:unsettled-tools/<offset>` recovery_path from a resume notice. Unfiltered full-access recovery includes /work_graph: recent historical endpoint digests, discontinuities, open plan IDs and validation status. Resume inventory supports conjunctive resume_filter selection by parent_cell_id, call_id, artifact_id, numeric session_id or unresolved_only; selected terminal metadata remains visible. It defaults to a bounded /outstanding summary (recent_terminal_operations lists up to four latest recorded terminal handles when unfiltered; check exit, drain and artifact separately); its full immutable inventory stays in this read's retained artifact. Recover exact JSON pointers or structured pages through read_tool_output, not another inventory call. Counts include omitted history; this grants no live control authority.";
+    "File path, relative to the environment cwd or absolute, `context:desktop` for Desktop guidance, `context:imagegen` for the configured raster workflow, `context:workflow-evidence` for diagnostic/evidence-role and metric-attribution guidance, `context:exec-reference` for the Code Mode helper and native-contract index, `context:resume-state` for a read-only durable-operation/process/artifact inventory, or the `context:unsettled-tools/<offset>` recovery_path from a resume notice. Unfiltered full-access recovery includes /work_graph: recent historical endpoint digests, discontinuities, open plan IDs and validation status. Resume inventory supports conjunctive resume_filter selection by parent_cell_id, call_id, artifact_id, numeric session_id or unresolved_only; selected terminal metadata remains visible. It defaults to a bounded /outstanding summary (recent_terminal_operations lists up to four latest recorded terminal handles when unfiltered; check exit, drain and artifact separately); its full immutable inventory stays in this read's retained artifact. Pass the returned artifact_id and the needed json_pointer or structured selectors to read_tool_output, not another inventory call. Counts include omitted history; this grants no live control authority.";
 const READ_FILE_ENCODING_DESCRIPTION: &str =
     "Explicit raw-byte output for filesystem bytes-only selectors at any file size. hex returns lowercase data_hex; base64 returns standard padded data_base64. No text decoding or execution. Uses bounded live ranges, not whole-file snapshots; cannot combine with revision or if_source_hash.";
 const READ_FILE_REVISION_DESCRIPTION: &str =
@@ -33,8 +33,11 @@ const READ_FILE_IF_SOURCE_HASH_DESCRIPTION: &str =
     "Optional source_sha256 from a previous read, whole or a 12–64 character hexadecimal prefix: on a match returns unchanged:true without content or retention. Reacquire current contents through the same authorized owner and compare the whole selected representation, not just requested ranges. On a match and complete selector resolution, return unchanged:true without content or retention; invalid, missing or partial selections keep their normal results. Omit when you need content (including a new selection); a match is not evidence that you previously acquired these selectors. Default rendered HTML and explicit exact markup have different identities.";
 const READ_FILE_FORCE_FRESH_DESCRIPTION: &str =
     "Bypass structured-action replay lookup and storage. An explicit revision still selects that Git blob.";
-const READ_FILE_FULL_SNAPSHOT_DESCRIPTION: &str =
-    "Code Mode only, without selectors: use the bounded script payload for the first page of the default snapshot, with immutable continuation if needed. Prefer read_files(paths, {full:true}) to consume all pages.";
+const READ_FILE_FULL_SNAPSHOT_DESCRIPTION: &str = concat!(
+    "Code Mode only, without selectors: use the bounded script payload for the first snapshot page. ",
+    "Pass recovery.arguments to tools.read_tool_output for a retained remainder when provided. ",
+    "For whole files, prefer read_files(paths, {full:true}) and check each row's file_complete.",
+);
 const RESUME_FILTER_PARENT_CELL_ID_DESCRIPTION: &str = "Exact originating Code Mode cell identity.";
 const RESUME_FILTER_CALL_ID_DESCRIPTION: &str =
     "Exact call or parent call identity, including retired output pins.";
@@ -78,7 +81,12 @@ macro_rules! file_help {
     };
     (structure) => { "Symbol, enclosing and search with enclosing:true support Rust (.rs), Python (.py), JavaScript (.js, .mjs, .cjs, .jsx), TypeScript (.ts, .mts, .cts, .tsx), and PowerShell (.ps1, .psm1)" };
     (script_selection) => { "In Code Mode explicit snapshot selections automatically span 1 MiB pages independently of the display budget. Consume the assembled result and print only needed evidence" };
-    (recovery) => { "Use read_tool_output with the artifact_id and continuation only for needed remaining ranges" };
+    (recovery) => {
+        concat!(
+            "For needed snapshot ranges, pass recovery.arguments to read_tool_output when provided, ",
+            "or use the returned artifact_id with the needed continuation selectors. ",
+        )
+    };
     (inline) => {
         concat!(
             "A complete inline read may have no retained artifact; ",
@@ -154,7 +162,6 @@ fn read_file_description() -> String {
             "Default HTML outside the workspace may be rendered as text: hashes, ranges and recovery then describe that text; ",
             "use explicit selectors for exact original markup. ",
             file_help!(recovery),
-            " of the immutable snapshot. ",
             "complete describes the requested page or selectors; ",
             "file_complete describes acquired source coverage, not final script display or semantic review. ",
             file_help!(inline),
@@ -204,7 +211,9 @@ pub(crate) fn eager_read_file_description() -> String {
             "Sample unknown data with a structured or json_pointer selector (the sections of those names) before a command processes it. ",
             "Match results[] by their echoed selector: they are not in request order. ",
             "A print without complete or status is a complete selection; file_complete tells a whole file from a part. ",
-            "Follow continuation only when provided: read_tool_output for a snapshot artifact_id, read_file with if_file_revision for a live file. ",
+            file_help!(recovery),
+            "For live pages, pass range_recovery.arguments to read_file when provided; ",
+            "otherwise use the returned live continuation as a selector with the same path and file_revision as if_file_revision. ",
             "Text snapshots end at {MAX_FILE_MIB} MiB; larger files take bytes, lines, tail and literal search. ",
             "A missing file can return read_mode:not_found instead of throwing. ",
             "If requested_path differs from path, another file was read in its place: never edit or verify from it. ",

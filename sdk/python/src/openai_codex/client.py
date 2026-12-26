@@ -53,6 +53,7 @@ from .generated.v2_all import (
     TurnInterruptResponse,
     TurnStartParams as V2TurnStartParams,
     TurnStartResponse,
+    TurnStatus,
     TurnSteerResponse,
 )
 from .models import (
@@ -1380,6 +1381,11 @@ class CodexClient:
             # nested coverage. Preserve enum decoding in other notification models.
             strict = True if model is ThreadTokenUsageUpdatedNotification else None
             payload = model.model_validate(params_dict, strict=strict)
+            if (
+                isinstance(payload, TurnCompletedNotification)
+                and payload.turn.status == TurnStatus.in_progress
+            ):
+                raise ValueError("turn completion must carry a terminal status")
         except Exception as exc:  # noqa: BLE001
             if method in _RECOVERABLE_NOTIFICATION_METHODS and isinstance(params, dict):
                 try:

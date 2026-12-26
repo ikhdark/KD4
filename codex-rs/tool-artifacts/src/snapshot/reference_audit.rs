@@ -24,7 +24,7 @@ const RESUME_LIVE_OPERATION: &str =
 const ASK_OWNING_THREAD: &str =
     "Have the owning thread recover and share the required evidence using its original selectors. Do not retry this handle in the calling thread or replay its producer.";
 const ARTIFACT_NOT_FOUND_HERE: &str =
-    "Use output already delivered or inspect affected state. Preserve the handle and original selectors; absence here does not prove global expiry or authorize producer replay.";
+    "Preserve the handle and original selectors. Output already delivered covers only its own ranges; recover outstanding selections through the original owner. Inspect affected state only to verify effects. Absence here does not prove global expiry or authorize producer replay.";
 const RESOLVE_ACCESS_FAILURE: &str =
     "Preserve the handle and original selectors; resolve the reported storage or access failure before recovery. Use already delivered output; do not replay producer effects.";
 

@@ -10,7 +10,7 @@ use crate::tool_history::ARTIFACT_DIRECTORY_SOURCE;
 const ARTIFACT_IDENTITY_MISMATCH: &str =
     "Do not use this handle as the recorded artifact. Preserve both identities and original selectors; use already delivered evidence or resolve the mismatch with the storage owner. Do not replay the producer.";
 const PINS_IN_DIRECTORY: &str =
-    "Older references and check results are in directory; read its /items only when needed. Retaining this directory does not retain or deliver its referenced content.";
+    "Recover omitted pins with read_tool_output({artifact_id:directory.artifact_id, selectors:[directory.selector]}), following its continuations. Directory entries are references, not the content they name.";
 
 #[derive(serde::Serialize)]
 #[serde(rename_all = "snake_case")]

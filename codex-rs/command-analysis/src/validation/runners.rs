@@ -5,6 +5,8 @@ use codex_git_utils::read_git_prefix;
 
 use super::ValidationOperation;
 
+mod just_policy;
+
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RepositoryRunners {
@@ -135,6 +137,9 @@ pub fn repository_runners(cwd: &std::path::Path) -> Runners {
             alias.prefixes = vec![vec!["clippy".into()]];
             runners.push(alias);
         }
+    }
+    if root_justfile_selected && let Some(source) = cached.justfile.as_deref() {
+        just_policy::add_policy_runners(source, &mut runners);
     }
     runners
 }

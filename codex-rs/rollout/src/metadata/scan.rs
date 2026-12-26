@@ -55,6 +55,25 @@ pub(super) async fn extract_metadata_inner(
     Ok(outcome)
 }
 
+/// Whether this extraction can certify metadata coverage. Parse failures
+/// alone are not a coverage verdict: the metadata scan omits records that
+/// cannot affect this projection and retains its legacy recovery behavior.
+pub(crate) enum MetadataSourceCoverage {
+    Complete,
+    MissingCanonicalMetadata,
+    PayloadGap,
+}
+
+pub(crate) fn metadata_source_coverage(outcome: &ExtractionOutcome) -> MetadataSourceCoverage {
+    if outcome.unresolved_payloads != 0 {
+        MetadataSourceCoverage::PayloadGap
+    } else if !outcome.has_canonical_session_meta {
+        MetadataSourceCoverage::MissingCanonicalMetadata
+    } else {
+        MetadataSourceCoverage::Complete
+    }
+}
+
 /// Size of the buffered window over one rollout; large enough that typical lines
 /// are classified in place while the scan stays bounded per concurrent rollout.
 const METADATA_SCAN_BUFFER_BYTES: usize = 256 * 1024;

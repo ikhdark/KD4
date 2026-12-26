@@ -155,16 +155,21 @@ pub(crate) async fn repeat_changed(
         return Ok(());
     }
     let started = Instant::now();
-    let attempts = futures::stream::iter(due)
-        .map(|repeat| attempt(repeat, started + BUDGET, cancellation))
-        .buffered(PARALLEL)
+    let mut attempts = futures::stream::iter(due.into_iter().enumerate())
+        .map(|(index, repeat)| async move {
+            (index, attempt(repeat, started + BUDGET, cancellation).await)
+        })
+        .buffer_unordered(PARALLEL)
         .collect::<Vec<_>>()
         .await;
     // An interrupted repeat stays due.
     if cancellation.is_cancelled() {
         return Ok(());
     }
-    let mut rows = programs.judge(attempts);
+    // The shared deadline applies to active work, not result-order buffering.
+    // Judge and report in the original due order.
+    attempts.sort_unstable_by_key(|(index, _)| *index);
+    let mut rows = programs.judge(attempts.into_iter().map(|(_, attempt)| attempt).collect());
     let same = json!(Verdict::Same);
     rows.sort_by_key(|row| row["result"] == same);
     session.record_diagnostic(RERUN_ID, json!({
@@ -235,6 +240,9 @@ async fn run(
     }
     let Invocation { command, cwd, environment } = &repeat.invocation;
     let (program, args) = command.split_first().ok_or_else(|| not_run("empty command"))?;
+    if cancellation.is_cancelled() {
+        return Err(not_run("interrupted"));
+    }
     let mut process = codex_utils_pty::NativeLaunch {
         program,
         args,
@@ -313,14 +321,18 @@ pub(crate) async fn completion_notes(
     turn: &TurnContext,
     tracker: &SharedTurnDiffTracker,
 ) -> Vec<String> {
-    let patched = tracker.lock().await.patched_paths();
     let own = programs(session);
     let root = root_programs(session).await;
     let mut open = own.open(&turn.sub_id);
-    open.edits.extend(
-        tokio::task::spawn_blocking(move || changed_code(patched)).await.unwrap_or_default(),
-    );
-    root.as_ref().unwrap_or(&own).retain_not_run(&mut open.edits);
+    // The legacy timestamp advisory remains for other projects. It cannot
+    // prove or suppress a KD4 runtime obligation.
+    if !crate::session::candidate_review::requires_runtime(turn) {
+        let patched = tracker.lock().await.patched_paths();
+        open.edits.extend(
+            tokio::task::spawn_blocking(move || changed_code(patched)).await.unwrap_or_default(),
+        );
+        root.as_ref().unwrap_or(&own).retain_not_run(&mut open.edits);
+    }
     let files = open.edits.keys().map(|path| path.to_string_lossy().replace('\\', "/"));
     let mut notes = Vec::new();
     if let Some(files) = shown(files) {

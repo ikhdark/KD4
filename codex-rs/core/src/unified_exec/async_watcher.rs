@@ -16,6 +16,7 @@ use crate::session::turn_context::TurnContext;
 use crate::tools::command_execution::CommandExecutionId;
 use crate::tools::command_execution::CommandExecutionLedger;
 use crate::tools::command_execution::CompletionApplyResult;
+use crate::tools::command_execution::EndPublication;
 use crate::tools::context::SharedTurnDiffTracker;
 use crate::tools::context::ToolCallSource;
 use crate::tools::tool_dispatch_trace::ToolDispatchTiming;
@@ -127,14 +128,12 @@ pub(super) fn spawn_exit_watcher(
             .await;
         wait_for_sticky_lifecycle_signal(&exit_token).await;
         // An observation-channel failure wakes cleanup but is not exit evidence.
-        let (session_ref, memo_already_published) = if !process.has_exited()
-            && let Err(error) = process.terminate_confirmed().await
+        let session_ref = if !process.has_exited()
+            && process.terminate_confirmed().await.is_err()
         {
-            terminal_completion.send_replace(Some(Err(format!(
-                "process observation failed and termination was not confirmed: {error}"
-            ))));
-            // Keep the original caller memo and unique End producer, without
-            // self-retaining the manager that owns native-cleanup retries.
+            // Native shutdown uncertainty belongs to ProcessState, not the
+            // terminal publication receipt. Retain the unique End producer
+            // without keeping the manager that owns native-cleanup retries alive.
             let weak_session = Arc::downgrade(&session_ref);
             drop(session_ref);
             if !append.wait_for_confirmed_termination().await {
@@ -143,9 +142,9 @@ pub(super) fn spawn_exit_watcher(
             let Some(session_ref) = weak_session.upgrade() else {
                 return;
             };
-            (session_ref, true)
+            session_ref
         } else {
-            (session_ref, false)
+            session_ref
         };
         let exit_observed_at = Instant::now();
         let duration = process
@@ -291,38 +290,37 @@ pub(super) fn spawn_exit_watcher(
                 .observe_repository_revision(&turn_ref.sub_id, observed_mutation_revision)
                 .await;
         }
-        if terminal_result.is_ok() {
+        let end_append_accepted = matches!(terminal_result, Ok(EndPublication::AppendAccepted));
+        if end_append_accepted {
             process.settle_interrupted_check(&session_ref, &turn_ref, &call_id).await;
         }
         // Terminal publication does not own unread output. Preserve the
         // registered incarnation until its final response is acknowledged.
-        if !memo_already_published {
-            // Only the exact launch watcher sees native exit, drain and the
-            // accepted terminal publication. An observer cannot construct
-            // validation proof from its own call or turn.
-            if terminal_result.is_ok() && tracked && process.native_validation_passed()
-                && let Some(targets) = native_validation_targets
-                && let Some(environment) = process.environment.get()
+        // Only the exact launch watcher sees native exit, drain and the
+        // accepted terminal publication. An observer cannot construct
+        // validation proof from its own call or turn.
+        if end_append_accepted && tracked && process.native_validation_passed()
+            && let Some(targets) = native_validation_targets
+            && let Some(environment) = process.environment.get()
+        {
+            let output = process.snapshot_tool_output(tty).await;
+            // End publication already waited for artifact readiness.
+            let mut artifact = process.try_raw_output_artifact();
+            if output.streams_are_exact
+                && let Some(proof) = crate::validation_task::retain_compilation_success(
+                    &session_ref, &turn_ref, &call_id, environment, &output,
+                    &mut artifact, Some(process.incarnation()), duration, Some(targets),
+                    || process.native_validation_passed(),
+                ).await
             {
-                let output = process.snapshot_tool_output(tty).await;
-                // End publication already waited for artifact readiness.
-                let mut artifact = process.try_raw_output_artifact();
-                if output.streams_are_exact
-                    && let Some(proof) = crate::validation_task::retain_compilation_success(
-                        &session_ref, &turn_ref, &call_id, environment, &output,
-                        &mut artifact, Some(process.incarnation()), duration, Some(targets),
-                        || process.native_validation_passed(),
-                    ).await
-                {
-                    process.retain_native_validation_proof(proof);
-                }
+                process.retain_native_validation_proof(proof);
             }
-            let previous_completion = terminal_completion.send_replace(Some(terminal_result));
-            debug_assert!(
-                previous_completion.is_none(),
-                "watcher completion is published once"
-            );
         }
+        let previous_completion = terminal_completion.send_replace(Some(terminal_result.map(|_| ())));
+        debug_assert!(
+            previous_completion.is_none(),
+            "watcher completion is published once"
+        );
         let lifecycle = tool_dispatch_timing
             .as_ref()
             .map(|timing| timing.snapshot(delivered_at));

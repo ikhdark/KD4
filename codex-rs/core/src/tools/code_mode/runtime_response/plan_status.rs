@@ -29,6 +29,9 @@ pub(super) fn summarize_plan_updates(
                 summary[key] = value.clone();
             }
         }
+        if let Some(operations) = raw["obligations"].get("remaining_operations") {
+            summary["obligations"]["remaining_operations"] = operations.clone();
+        }
         if let Some(pending) = raw.get("pending").and_then(JsonValue::as_object) {
             for (id, row) in pending {
                 // Never replace the exact dispatch binding or recovery

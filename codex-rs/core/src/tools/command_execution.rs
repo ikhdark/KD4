@@ -1,5 +1,6 @@
 //! The transitions of running, pending and completed commands.
 
+mod end_publication;
 mod identity;
 mod recovered_receipt;
 use codex_code_mode::command_outcome::{CommandExit, CommandOutcome};
@@ -17,6 +18,10 @@ use tokio::sync::Mutex;
 use crate::tools::command_output_artifact::RawOutputArtifact;
 use crate::tools::context::BoundSearch;
 
+pub(crate) use end_publication::END_APPEND_UNCONFIRMED;
+pub(crate) use end_publication::EndAppendObservation;
+pub(crate) use end_publication::EndPublication;
+pub(crate) use end_publication::EndPublicationReceipt;
 pub(crate) use identity::CommandAttemptKey;
 use identity::CommandRepositoryState;
 
@@ -45,6 +50,7 @@ pub(crate) struct RunningCommand {
     completed_exit_code: Option<i32>,
     exit_observed: bool,
     terminal_facts: Option<CommandTerminalFacts>,
+    end_publication: EndPublicationReceipt,
     search_scope: Option<Arc<BoundSearch>>,
 }
 
@@ -84,6 +90,7 @@ struct CommandCompletionReceipt {
     local_cwd: Option<PathBuf>,
     artifact: RawOutputArtifact,
     terminal_facts: Option<CommandTerminalFacts>,
+    end_publication: EndPublicationReceipt,
     search_scope: Option<Arc<BoundSearch>>,
 }
 
@@ -281,6 +288,7 @@ impl CommandExecutionLedger {
         artifact: RawOutputArtifact,
         incarnation: uuid::Uuid,
         search_scope: Option<Arc<BoundSearch>>,
+        end_publication: EndPublicationReceipt,
     ) -> Result<(), String> {
         let mut state = self.state.lock().await;
         debug_assert_command_execution_invariants(&state);
@@ -316,6 +324,7 @@ impl CommandExecutionLedger {
                 completed_exit_code: None,
                 exit_observed: false,
                 terminal_facts: None,
+                end_publication,
                 search_scope,
             },
         );
@@ -621,6 +630,7 @@ fn insert_completion_receipt(
             exit_observed: command.exit_observed,
             artifact: command.artifact,
             terminal_facts: command.terminal_facts,
+            end_publication: command.end_publication,
             search_scope: command.search_scope,
         },
     );

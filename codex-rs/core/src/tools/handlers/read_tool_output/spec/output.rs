@@ -26,7 +26,7 @@ const READ_TOOL_OUTPUT_OUTPUT_CRITERION_EVIDENCE_DESCRIPTION: &str =
 const READ_TOOL_OUTPUT_OUTPUT_INSPECTION_PROOF_ERROR_DESCRIPTION: &str =
     "The native selection remains usable, but source-inspection proof could not be published (for example, the source changed or persistence failed). Never interpret this as an acquisition receipt.";
 const READ_TOOL_OUTPUT_OUTPUT_REMAINING_SELECTORS_DESCRIPTION: &str =
-    "Exact unfinished selections across all original owners, excluding delivered fragments. Keep artifact_id and source_thread_id; never rerun the producer. A search cursor for a new page is not automatically widened into this selection.";
+    "Exact unfinished selections across all original owners, excluding delivered fragments. When resumable is true, pass these as selectors to read_tool_output with the same artifact_id and source_thread_id if supplied; never rerun the producer. A search cursor for a new page is not automatically widened into this selection.";
 const READ_TOOL_OUTPUT_OUTPUT_PAGE_SELECTORS_DESCRIPTION: &str =
     "First up to eight independent pages of the unconsumed selector. Fetch in parallel; selector still describes the full remainder.";
 const READ_TOOL_OUTPUT_OUTPUT_VALUE_DESCRIPTION: &str =

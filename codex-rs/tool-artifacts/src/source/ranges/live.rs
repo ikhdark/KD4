@@ -85,9 +85,15 @@ async fn search(
 
 fn search_not_scanned() -> String {
     format!(
-        "Search not scanned within the {} MiB aggregate limit. Read this continuation separately with if_file_revision.",
+        "Search not scanned within the {} MiB aggregate limit. Pass this row's continuation alone to read_file with the returned path and file_revision as if_file_revision.",
         super::scan::SCAN_BYTES / (1024 * 1024),
     )
+}
+
+fn aggregate_omitted(selector: &Selector, continuation: Option<Selector>) -> Row {
+    let mut row = Row::state(selector.clone(), Status::AggregateOmitted);
+    row.continuation = continuation;
+    row
 }
 
 fn refused(selector: &FileSelector, message: &str) -> Value {
@@ -96,11 +102,11 @@ fn refused(selector: &FileSelector, message: &str) -> Value {
 
 const LIVE_BYTE_RANGE_FORM: &str = "byte ranges require start within file and end > start";
 const LIVE_SELECTION_OVER_BUDGET: &str =
-    "Live selection exceeds delivery capacity. Use read_file with if_file_revision; recover byte extents via range_recovery, other omitted selections individually.";
+    "Live selection exceeds delivery capacity. Pass range_recovery.arguments to read_file for byte extents; for other omitted rows, pass continuation alone with the returned path and file_revision as if_file_revision. If a search still does not fit alone, page the same query with a smaller max_results.";
 const LIVE_METADATA_OVER_BUDGET: &str = "live selector metadata exceeds delivery capacity; split the batch";
 
 const SELECTOR_NEEDS_SNAPSHOT: &str =
-    "This selector needs a snapshot (at most 8 MiB). Use live bytes, lines, tail or literal search without enclosing; for large record sets use query_structured.";
+    "This selector needs a snapshot (at most 8 MiB). Live bytes, lines and tail deliver exact source ranges; ordinary literal search delivers matches without enclosing items. For a large record set, query_structured can supply results for an equivalent query over the same population. These reads do not prove unsupported structure.";
 
 pub(super) async fn select(
     reader: &mut Reader<'_>, selectors: &[FileSelector], args: &RangeReadOptions<'_>,
@@ -126,11 +132,11 @@ pub(super) async fn select(
     let mut first_oversize = None;
     for (i, request) in selectors.iter().enumerate() {
         let mut row = match request {
-            FileSelector::Exact(Selector::Bytes { start, end }) => {
+            FileSelector::Exact(s @ Selector::Bytes { start, end }) => {
                 if end <= start || *start > size {
                     refused(request, LIVE_BYTE_RANGE_FORM)
-                } else if raw.min(remaining) == 0 {
-                    json!(Row::state(Selector::Bytes { start:*start, end:*end }, Status::AggregateOmitted))
+                } else if *start < size && raw.min(remaining) == 0 {
+                    json!(aggregate_omitted(s, Some(s.clone())))
                 } else {
                     let limit = (*end).min(size).min(start.saturating_add(raw.min(remaining) as u64));
                     let body = reader.body(CanonicalByteRange::new(*start, limit)).await?;
@@ -187,7 +193,9 @@ pub(super) async fn select(
                 Some(Err(message)) => refused(request, message),
                 Some(Ok(hits)) => json!(search(reader, size, &index, s, hits, &mut remaining).await?),
                 None => {
-                    let mut row = Row::state(s.clone(), Status::AggregateOmitted);
+                    // The index retains invalid diagnostics, so only a valid
+                    // search skipped by the aggregate scan limit reaches here.
+                    let mut row = aggregate_omitted(s, Some(s.clone()));
                     row.message = Some(search_not_scanned());
                     json!(row)
                 }
@@ -230,30 +238,17 @@ pub(super) async fn select(
     for (i, request) in selectors.iter().enumerate().rev() {
         let row = &mut output["results"][i];
         if Row::row_status(row).is_some_and(Status::is_resumable) {
-            // Dropping a delivered prefix restores the original extent, not
-            // just its old suffix. Never lose the boundary found by the scan.
-            let next = match request {
-                FileSelector::Exact(Selector::Lines { start, end }) => {
-                    index.range(*start, *end, size).map(bytes)
-                }
-                FileSelector::Exact(Selector::Bytes { start, end }) => {
-                    Some(Selector::Bytes { start: *start, end: *end })
-                }
-                FileSelector::Exact(s @ Selector::Search { .. }) if selectors.len() == 1 => {
-                    let mut next = s.clone();
-                    if let Selector::Search { max_results, .. } = &mut next {
-                        *max_results = (*max_results).min(crate::ARTIFACT_SEARCH_MAX_RESULTS) / 2;
-                    }
-                    (!matches!(next, Selector::Search { max_results: 0, .. })).then_some(next)
-                }
-                FileSelector::Exact(s) if selectors.len() > 1 => Some(s.clone()),
+            let FileSelector::Exact(selector) = request else { unreachable!("resumable live selector") };
+            // Dropping delivered data restores the original selector or the
+            // entire resolved line extent, never its former suffix/match cursor.
+            let next = match selector {
+                Selector::Lines { start, end } => index.range(*start, *end, size).map(bytes),
+                Selector::Bytes { .. } | Selector::Search { .. } => Some(selector.clone()),
+                _ if selectors.len() > 1 => Some(selector.clone()),
                 _ => None,
             };
-            *row = json!({"selector_index":i, "selector":request,
-                "status":Status::AggregateOmitted, "complete":false});
-            if let Some(next) = next {
-                row["continuation"] = json!(next);
-            }
+            *row = json!(aggregate_omitted(selector, next));
+            row["selector_index"] = json!(i);
         } else if let Some(fields) = row.as_object_mut() {
             // Bound the diagnostic without making a refusal look resumable.
             fields.remove("message");

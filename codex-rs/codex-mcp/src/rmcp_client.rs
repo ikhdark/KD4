@@ -23,6 +23,7 @@ use crate::tools::ToolFilter;
 use anyhow::Result;
 use arc_swap::ArcSwap;
 use async_channel::Sender;
+use codex_async_utils::OrCancelExt;
 use codex_config::McpServerConfig;
 use codex_protocol::protocol::Event;
 use codex_rmcp_client::RmcpClient;
@@ -38,6 +39,7 @@ mod duration_metric;
 mod startup;
 mod tool_catalog;
 
+pub(crate) use tool_catalog::ManagedCatalogListing;
 pub(crate) use tool_catalog::NegotiatedCatalog;
 use tool_catalog::ToolDiscoveryTimeout;
 pub use startup::DEFAULT_TOOL_TIMEOUT;
@@ -130,7 +132,10 @@ impl AsyncManagedClient {
 
     pub(crate) fn deferred_snapshot(&self) -> Option<&NegotiatedCatalog> {
         let borrowed = self.deferred_catalog.as_ref()?;
-        if self.startup_complete.load(Ordering::Acquire) || self.deferred_revoked.load(Ordering::Acquire) {
+        if self.cancel_token.is_cancelled()
+            || self.startup_complete.load(Ordering::Acquire)
+            || self.deferred_revoked.load(Ordering::Acquire)
+        {
             return None;
         }
         if let Some(snapshot) = borrowed.current() {
@@ -138,6 +143,17 @@ impl AsyncManagedClient {
         }
         self.revoke_deferred_snapshot();
         None
+    }
+
+    pub(crate) async fn observed_deferred_snapshot(&self) -> Option<&NegotiatedCatalog> {
+        // Only inspect the already-running donor. Do not start a valid deferred client.
+        self.deferred_snapshot()?;
+        let donor = self.deferred_catalog.as_ref()?;
+        if !donor.donor_is_healthy().await {
+            self.revoke_deferred_snapshot();
+            return None;
+        }
+        self.deferred_snapshot()
     }
 
     fn revoke_deferred_snapshot(&self) {
@@ -287,7 +303,11 @@ impl AsyncManagedClient {
         if self.cancel_token.is_cancelled() {
             return Err(StartupOutcomeError::Cancelled);
         }
-        self.client().await
+        let client = self.client().or_cancel(&self.cancel_token).await;
+        if self.cancel_token.is_cancelled() {
+            return Err(StartupOutcomeError::Cancelled);
+        }
+        client.map_err(|_| StartupOutcomeError::Cancelled)?
     }
 
     pub(crate) async fn shutdown(&self) -> Result<()> {
@@ -319,16 +339,16 @@ impl AsyncManagedClient {
         }
     }
 
-    pub(crate) fn has_deferred_tools(&self) -> bool {
-        self.deferred_snapshot().is_some()
-    }
-
-    /// Invalidate snapshots when a previously ready transport closes. Reading
-    /// the settled startup outcome must not drive optional or deferred startup.
-    pub(crate) async fn observe_catalog_transport_health(&self) {
+    /// Invalidate snapshots when a transport or its startup is cancelled or closed.
+    /// Reading the settled outcome must not drive optional or deferred startup.
+    pub(crate) async fn observe_catalog_unavailable(&self) {
         if self.catalog_transport_closed.get().is_none()
-            && let Some(Ok(managed)) = self.client.peek()
-            && !managed.client.is_healthy().await
+            && (self.cancel_token.is_cancelled()
+                || (if let Some(Ok(managed)) = self.client.peek() {
+                    !managed.client.is_healthy().await
+                } else {
+                    false
+                }))
         {
             self.catalog_transport_closed.get_or_init(|| {
                 self.revision.fetch_add(1, Ordering::AcqRel);

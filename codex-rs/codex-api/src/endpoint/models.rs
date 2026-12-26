@@ -7,9 +7,11 @@ use codex_http_client::HttpTransport;
 use codex_http_client::RequestTelemetry;
 use codex_protocol::openai_models::ModelInfo;
 use http::HeaderMap;
+use http::HeaderName;
 use http::Method;
 use http::StatusCode;
 use http::header::ETAG;
+use http::header::IF_NONE_MATCH;
 use serde::Deserialize;
 use std::sync::Arc;
 
@@ -86,6 +88,7 @@ impl<T: HttpTransport> ModelsClient<T> {
         extra_headers: HeaderMap,
         deadline: tokio::time::Instant,
     ) -> Result<ModelsListResult, ApiError> {
+        let mut request_etag = None;
         let resp = self
             .session
             .execute_with(
@@ -94,22 +97,42 @@ impl<T: HttpTransport> ModelsClient<T> {
                 extra_headers,
                 /*body*/ None,
                 Some(deadline),
-                move |req| {
-                    req.url.clone_from(&request_url);
+                |req| {
+                    req.url = request_url;
                     req.max_response_bytes = Some(32 * 1024 * 1024);
+                    // Observe the merged headers, including provider defaults.
+                    // A wildcard or list does not identify a single cached catalog.
+                    request_etag = concrete_etag(&req.headers, IF_NONE_MATCH).map(str::to_owned);
+                    if request_etag.is_none() {
+                        req.headers.remove(IF_NONE_MATCH);
+                    }
                 },
             )
             .await?;
 
+        let header_etag = concrete_etag(&resp.headers, ETAG);
+
         if resp.status == StatusCode::NOT_MODIFIED {
+            let request_etag = request_etag
+                .as_deref()
+                .ok_or_else(|| {
+                    ApiError::invalid_response(
+                        "models endpoint returned 304 without a concrete request ETag",
+                    )
+                })?;
+            // A missing echo is compatible. A supplied validator must agree
+            // with the cache entry being renewed. If-None-Match compares weakly.
+            if resp.headers.contains_key(ETAG)
+                && header_etag.is_none_or(|etag| weak_etag(etag) != weak_etag(request_etag))
+            {
+                return Err(ApiError::invalid_response(
+                    "models endpoint returned 304 with a conflicting or invalid ETag",
+                ));
+            }
             return Ok(ModelsListResult::NotModified);
         }
 
-        let header_etag = resp
-            .headers
-            .get(ETAG)
-            .and_then(|value| value.to_str().ok())
-            .map(ToString::to_string);
+        let header_etag = header_etag.map(str::to_owned);
 
         let status = resp.status;
         let models = process_json_response(resp.body, move |body| {
@@ -148,5 +171,32 @@ impl<T: HttpTransport> ModelsClient<T> {
             etag: header_etag,
         })
     }
+}
+
+fn concrete_etag(headers: &HeaderMap, name: HeaderName) -> Option<&str> {
+    let values = headers.get_all(name);
+    let mut values = values.iter();
+    let value = values.next()?.to_str().ok()?;
+    if values.next().is_some() {
+        return None;
+    }
+    let opaque = weak_etag(value);
+    let valid = if let Some(quoted) = opaque.strip_prefix('"') {
+        quoted.strip_suffix('"').is_some_and(|tag| {
+            !tag.contains('"') && !tag.bytes().any(|byte| byte.is_ascii_whitespace())
+        })
+    } else {
+        // Continue accepting legacy opaque tags, but not the wildcard, a
+        // list of validators, or a fragment of a quoted tag.
+        !opaque.is_empty() && opaque != "*"
+            && !opaque.contains([',', '"'])
+            && !opaque.bytes().any(|byte| byte.is_ascii_whitespace())
+    };
+    valid.then_some(value)
+}
+
+fn weak_etag(value: &str) -> &str {
+    let value = value.trim();
+    value.strip_prefix("W/").unwrap_or(value)
 }
 

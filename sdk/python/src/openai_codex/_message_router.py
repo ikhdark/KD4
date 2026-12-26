@@ -168,6 +168,14 @@ class MessageRouter:
             if route is not None:
                 route.fail(CodexError("unacknowledged notification route was not claimed"))
         speculative.clear()
+        if kind == "turn" and self._failure is not None:
+            # No other start can claim a partial backlog after this settlement.
+            self._discard_unretained_pending_turns(claimed=key)
+
+    def _discard_unretained_pending_turns(self, *, claimed: str | None = None) -> None:
+        for turn_id in list(self._pending_turn_notifications):
+            if turn_id != claimed and turn_id not in self._terminal_turns:
+                self._discard_pending(self._pending_turn_notifications.pop(turn_id))
 
     def _promote_start(self, kind: str, key: str, token: object | None) -> None:
         if token is not None:
@@ -405,8 +413,6 @@ class MessageRouter:
         self._promote_start("turn", turn_id, reservation)
         existing = self._turn_notifications.get(turn_id)
         if existing is not None:
-            if self._failure is not None and turn_id not in self._terminal_turns:
-                raise self._failure.exception()
             return existing
         turn_queue = self._notification_queue(operation_deadline=False, deadline=deadline)
         if deadline is None and self._turn_timeout_s is not None:
@@ -420,7 +426,10 @@ class MessageRouter:
                 self._terminal_turns.pop(turn_id)
                 self._discard_pending(self._pending_turn_notifications.pop(turn_id, deque()))
         if self._failure is not None and turn_id not in self._terminal_turns:
-            raise self._failure.exception()
+            # A live start reservation can claim the early backlog by the ID
+            # from its successful RPC response, even if stdout has since failed.
+            if reservation is None or turn_id not in self._pending_turn_notifications:
+                raise self._failure.exception()
         if turn_id in self._abandoned_turns:
             raise RuntimeError(f"turn {turn_id!r} was abandoned")
         # A turn can emit events immediately after turn/start, before the
@@ -480,7 +489,7 @@ class MessageRouter:
             if turn_id in self._observed_terminal_turns or turn_id in self._terminal_turns:
                 self._terminal_turns.pop(turn_id, None)
                 self._observed_terminal_turns.discard(turn_id)
-            elif turn_queue is not None or pending is not None:
+            elif self._failure is None and (turn_queue is not None or pending is not None):
                 # Replace an owned live route with a tombstone. Repeated
                 # retirement of a completed or already abandoned ID is a no-op.
                 self._abandoned_turns.add(turn_id)
@@ -493,12 +502,12 @@ class MessageRouter:
             return notifications.get(timeout=timeout_s)
 
     def _turn_notification_queue_locked(self, turn_id: str) -> _NotificationQueue:
-        if self._failure is not None and turn_id not in self._terminal_turns:
-            raise self._failure.exception()
         turn_queue = self._turn_notifications.get(turn_id)
-        if turn_queue is None:
-            raise RuntimeError(f"turn {turn_id!r} is not registered for streaming")
-        return turn_queue
+        if turn_queue is not None:
+            return turn_queue
+        if self._failure is not None:
+            raise self._failure.exception()
+        raise RuntimeError(f"turn {turn_id!r} is not registered for streaming")
 
     def route_response(self, msg: dict[str, JsonValue]) -> None:
         """Deliver a JSON-RPC response or error to its request waiter."""
@@ -732,29 +741,24 @@ class MessageRouter:
                     self._discard_pending(self._pending_login_notifications.pop(login_id))
             if discard_completed:
                 self._terminal_logins.clear()
-            retained = set() if discard_completed else self._terminal_turns
-            turn_queues = [
-                (notifications, turn_id in retained)
-                for turn_id, notifications in self._turn_notifications.items()
-            ]
-            self._turn_notifications = {
-                turn_id: notifications
-                for turn_id, notifications in self._turn_notifications.items()
-                if turn_id in retained
-            }
-            for turn_id in list(self._pending_turn_notifications):
-                if turn_id not in retained:
-                    self._discard_pending(self._pending_turn_notifications.pop(turn_id))
-            self._abandoned_turns.clear()
+            turn_queues = list(self._turn_notifications.values())
+            # An unexpected failure does not erase frames already routed to an
+            # owned turn. Deliver them before raising the sticky failure.
             if discard_completed:
+                self._turn_notifications.clear()
                 self._terminal_turns.clear()
+            # An acknowledgment already handed to a waiter can race this
+            # failure. Its reservation still owns the chance to claim a route.
+            if discard_completed or "turn" not in self._start_reservations.values():
+                self._discard_unretained_pending_turns()
+            self._abandoned_turns.clear()
         # Retain detached failure metadata; each response waiter owns its exception.
         for waiter in response_waiters:
             waiter.put(failure.exception())
         for login_queue, drain in login_queues:
             login_queue.fail(failure, drain=drain)
-        for turn_queue, drain in turn_queues:
-            turn_queue.fail(failure, drain=drain)
+        for turn_queue in turn_queues:
+            turn_queue.fail(failure, drain=not discard_completed)
         self._global_notifications.fail(failure)
 
     def _notification_turn_id(self, notification: Notification) -> str | None:

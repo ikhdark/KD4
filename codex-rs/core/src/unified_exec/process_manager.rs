@@ -35,6 +35,7 @@ use codex_utils_path_uri::PathUri;
 
 mod cleanup;
 pub(crate) use cleanup::UNPUBLISHED_ACCOUNTING_FAILED;
+pub(crate) use cleanup::ProcessTerminationError;
 mod completion;
 mod deadlines;
 mod environment;
@@ -215,6 +216,7 @@ impl UnifiedExecProcessManager {
                     .or_else(|| nested_poll_bound(context.source.nested_deadline())),
             )
             .await
+            .0
         };
         tracing::info!(event.name = "codex.exec.handler_completed",
             operation = "exec_command", call_id = %context.call_id,
@@ -320,13 +322,12 @@ impl UnifiedExecProcessManager {
         let process_started_alive = (!process.has_exited() && process.exit_code().is_none())
             || !process.output_is_closed()
             || (finalization_bound.is_some() && nested_direct_output.is_none());
-        // Reserve output custody before publishing the handle. Writers
-        // queued behind this guard still wake the collector through handoff.
-        let _initial_interaction = if process_started_alive {
-            Some(process.interaction_lock().lock_owned().await)
-        } else {
-            None
-        };
+        // Reserve output custody before publishing the handle. The registration
+        // outlives this future, so cancellation handback still owns the cursor.
+        // Queued writers can still wake the initial collector through handoff.
+        if process_started_alive {
+            registration.hold_initial_interaction(process.interaction_lock().lock_owned().await);
+        }
         // A command's eligibility must not change when it yields. The receipt
         // and End event still need a real exit 1 and exact terminal evidence.
         let classified_search = request.attempt_key.is_search_no_match(Some(1))
@@ -444,7 +445,8 @@ impl UnifiedExecProcessManager {
                 )
                 .await);
         }
-        let mut completion_pending = false;
+        use crate::tools::command_execution::EndPublication;
+        let mut end_publication = None;
         let process_id = request.process_id;
         let (response_process_id, exit_code, process_exited) = if process_started_alive {
             let (exit_code, exited) = self
@@ -470,8 +472,9 @@ impl UnifiedExecProcessManager {
                 true,
             );
             match wait_for_direct_completion(completion, deadline).await {
-                Some(result) => tool_history_error = result.err(),
-                None => completion_pending = true,
+                Some(Ok(publication)) => end_publication = Some(publication),
+                Some(Err(error)) => tool_history_error = Some(error),
+                None => end_publication = Some(EndPublication::Pending),
             }
 
             (None, exit_code, true)
@@ -515,9 +518,9 @@ impl UnifiedExecProcessManager {
             search_scope,
             hook_command: Some(request.hook_command.clone()),
             tool_cwd: hook_cwd,
-            repair_notice: completion_pending.then(|| {
-                COMPLETION_BEING_RECORDED.into()
-            }),
+            end_publication,
+            repair_notice: (end_publication == Some(EndPublication::Pending))
+                .then(|| COMPLETION_BEING_RECORDED.into()),
             ..process_response(
                 &process,
                 context.call_id.clone(),
@@ -560,7 +563,7 @@ impl UnifiedExecProcessManager {
         if let Some(error) = tool_history_error {
             return Err(UnifiedExecError::ToolHistoryPersistence {
                 message: error,
-                exit_code: response.exit_code.unwrap_or(-1),
+                exit_code: response.exit_code,
                 duration: response.wall_time,
                 event_call_id: Some(response.event_call_id.clone()),
                 output: Some(Box::new(response)),

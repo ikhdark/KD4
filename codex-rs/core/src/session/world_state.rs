@@ -56,6 +56,7 @@ impl Session {
                 step_context.agents_md_stable_context.as_ref(),
                 step_context.agents_md_freshness,
             )
+            .with_unread_sources_notice(step_context.agents_md_unread_sources_notice.clone())
             .with_unavailable_fallback(|| {
                 previous_world_state
                     .as_ref()
@@ -64,8 +65,8 @@ impl Session {
                     .or(recovered_agents)
             }),
         );
-        if !step_context.nested_agents_md.is_empty() {
-            world_state.add_section(step_context.nested_agents_md.as_ref().clone());
+        if !step_context.nested_agents_md.model.is_empty() {
+            world_state.add_section(step_context.nested_agents_md.model.as_ref().clone());
         }
         if turn_context.config.include_environment_context {
             world_state.add_section(environment_state(turn_context, &step_context.environments));

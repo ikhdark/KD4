@@ -1,12 +1,14 @@
-//! Owns whether a background command's End event was durably appended.
+//! Owns the ordered append receipt for a background command's End event.
 
 use std::sync::Arc;
 
+use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use super::cleanup::PendingProcessCleanupOwners;
 use crate::session::BackgroundCommandAppendReceipt;
+use crate::tools::command_execution::EndPublication;
 use crate::unified_exec::MAX_UNIFIED_EXEC_PROCESSES;
 use crate::unified_exec::UnifiedExecError;
 use crate::unified_exec::UnifiedExecProcessManager;
@@ -41,6 +43,7 @@ pub(in crate::unified_exec) struct BackgroundTerminalAppend {
     incarnation: Uuid,
     owner: TerminalAppendOwner,
     native_termination: tokio::sync::oneshot::Receiver<()>,
+    publication: Option<watch::Sender<EndPublication>>,
     settled: CancellationToken,
 }
 
@@ -49,6 +52,7 @@ impl BackgroundTerminalAppend {
         owners: &Arc<PendingProcessCleanupOwners>,
         process_id: u32,
         incarnation: Uuid,
+        publication: watch::Sender<EndPublication>,
     ) -> Result<Self, UnifiedExecError> {
         let mut retained = owners
             .lock()
@@ -66,13 +70,15 @@ impl BackgroundTerminalAppend {
                 "background command terminal finalizers are still pending".to_string(),
             ));
         }
-        Ok(Self::register(
+        let mut append = Self::register(
             owners,
             &mut retained,
             process_id,
             incarnation,
             TerminalAppendOwner::ExitWatcher,
-        ))
+        );
+        append.publication = Some(publication);
+        Ok(append)
     }
 
     pub(in crate::unified_exec::process_manager) fn register(
@@ -98,6 +104,7 @@ impl BackgroundTerminalAppend {
             incarnation,
             owner,
             native_termination,
+            publication: None,
             settled,
         }
     }
@@ -107,15 +114,30 @@ impl BackgroundTerminalAppend {
     }
 
     pub(in crate::unified_exec) fn record(&self, receipt: BackgroundCommandAppendReceipt) {
+        let publication = EndPublication::from_append(&receipt);
         let failure = match receipt {
             BackgroundCommandAppendReceipt::Accepted | BackgroundCommandAppendReceipt::NotRequired => None,
             BackgroundCommandAppendReceipt::Failed(error) => Some((AppendFailureKind::Failed, error)),
         };
+        self.record_publication(publication);
         self.settle(failure);
     }
 
     pub(in crate::unified_exec) fn record_unknown(&self, reason: String) {
+        self.record_publication(EndPublication::Unknown);
         self.settle(Some((AppendFailureKind::Unknown, reason)));
+    }
+
+    fn record_publication(&self, publication: EndPublication) {
+        if let Some(sender) = &self.publication {
+            sender.send_if_modified(|status| {
+                if *status != EndPublication::Pending {
+                    return false;
+                }
+                *status = publication;
+                true
+            });
+        }
     }
 
     pub(in crate::unified_exec::process_manager) fn settle(&self, failure: Option<(AppendFailureKind, String)>) {

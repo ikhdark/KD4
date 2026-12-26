@@ -59,7 +59,7 @@ pub struct PlanToolOutput {
     pub(super) lineage: Arc<crate::plan_store::PlanLineage>,
     /// Delegation rows the request named in `resolve`; the rest of it was applied.
     pub(super) resolve_skipped: Vec<String>,
-    pub(super) followups: Option<std::collections::BTreeMap<String, codex_agent_task_store::FollowupStatus>>,
+    pub(super) delegations: crate::plan_store::PlanDelegationObservations,
     pub(super) candidate_review: Option<JsonValue>,
 }
 
@@ -108,8 +108,22 @@ impl PlanToolOutput {
         }
         if !obligations.unresolved.is_empty() && self.all_steps_completed() {
             response["pending"] = serde_json::json!(
-                self.lineage.pending_with_followups(&obligations.unresolved, self.followups.as_ref())
+                self.lineage.pending_with_delegations(&obligations.unresolved, &self.delegations)
             );
+            if !status_v1 {
+                let remaining = self.lineage.remaining_requirements(&self.current_plan);
+                if !remaining.is_empty() {
+                    response["remaining_requirements"] = serde_json::json!(remaining);
+                }
+            }
+        } else if !obligations.unresolved.is_empty() {
+            let remaining = self.lineage.remaining_requirement_view(&self.current_plan);
+            if !remaining.operations.is_empty() {
+                response["obligations"]["remaining_operations"] = serde_json::json!(remaining.operations);
+                if !status_v1 {
+                    response["remaining_requirements"] = serde_json::json!(remaining.text);
+                }
+            }
         }
         response
     }
@@ -144,10 +158,6 @@ impl PlanToolOutput {
             }
             if !inventory.is_empty() {
                 fields.insert("inventory".into(), serde_json::json!(inventory));
-            }
-            let remaining = self.lineage.remaining_requirements(&self.current_plan);
-            if !remaining.is_empty() {
-                fields.insert("remaining_requirements".into(), serde_json::json!(remaining));
             }
         }
         response

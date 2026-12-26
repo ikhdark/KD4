@@ -1,9 +1,12 @@
 //! A verification session owns one finite, authorized recipe. It never launches
 //! commands. Each transition consumes a new process observation from the host.
+pub(crate) mod build;
 pub(crate) mod coverage;
 mod gap_discovery;
+pub(crate) mod identity;
 mod receipt;
 mod recording;
+mod sources;
 
 use crate::FeatureStatus;
 use serde::Deserialize;
@@ -14,6 +17,13 @@ use sha2::Digest;
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::collections::VecDeque;
+
+pub(crate) use receipt::CaseFailure;
+pub(crate) use receipt::IncompleteKind;
+pub(crate) use receipt::WorkloadSettlement;
+pub use sources::VerifiedBinding;
+
+const MISSING_ABSENCE: &str = "absent paths must be absolute and confirmed missing";
 
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -43,7 +53,7 @@ enum Observable {
     ExitCode,
 }
 
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Case {
     id: String,
@@ -75,6 +85,8 @@ pub struct Binding {
     pub baseline: Option<String>,
     #[serde(default)]
     pub inputs: Vec<String>,
+    #[serde(default)]
+    pub absent: Vec<String>,
     pub runs: Option<usize>,
     #[serde(default)]
     coverage: BTreeMap<String, String>,
@@ -127,19 +139,26 @@ pub struct Observation {
     pub artifact: Option<String>,
 }
 
+struct PartialPair {
+    launch: Launch,
+    observation: Value,
+}
+
 pub struct Session {
     binding: Binding,
     runs: usize,
     round: usize,
     remaining: BTreeSet<usize>,
     queue: VecDeque<Launch>,
-    pending: Option<Value>,
+    pending: Option<PartialPair>,
     pub pins: Vec<Pin>,
     rows: Vec<Value>,
     gaps: Vec<Value>,
     covered: BTreeMap<String, BTreeSet<usize>>,
+    sources: sources::SourceCoverage,
+    pub(crate) build_binding: Option<build::BuildBinding>,
     isolation: BTreeSet<String>,
-    previous: BTreeMap<(Arm, usize), (String, String)>,
+    previous: BTreeMap<(Arm, usize), (String, String, i32)>,
     observed: BTreeSet<String>,
     population: Option<Value>,
 }
@@ -152,6 +171,10 @@ fn valid_digest(value: &str) -> bool {
 }
 
 impl Binding {
+    fn absences_hold(&self) -> bool {
+        sources::absences_hold(&self.absent)
+    }
+
     pub fn files(&self) -> Vec<String> {
         let mut names = vec![self.target.clone()];
         if let Some(baseline) = &self.baseline {
@@ -186,6 +209,9 @@ impl Binding {
                 && (self.recorded_cwd.is_some() || !self.recorded_commands.is_empty())
         {
             return Err("supply cases, absolute target, working directory and inputs, and a separate baseline".into());
+        }
+        if !self.absences_hold() {
+            return Err(MISSING_ABSENCE.into());
         }
         if self.runs == Some(0) {
             return Err("invalid run count".into());
@@ -228,6 +254,7 @@ impl Binding {
             .unwrap_or(if self.baseline.is_some() { 3 } else { 1 });
         self.cases
             .sort_by_key(|c| (!c.isolates.is_empty(), !c.follow_up.is_empty(), !c.control));
+        let sources = sources::SourceCoverage::new(&self);
         let mut session = Session {
             binding: self,
             runs,
@@ -239,6 +266,8 @@ impl Binding {
             rows: vec![],
             gaps,
             covered: BTreeMap::new(),
+            sources,
+            build_binding: None,
             isolation: BTreeSet::new(),
             previous: BTreeMap::new(),
             observed: BTreeSet::new(),
@@ -311,6 +340,10 @@ impl Session {
         self.queue.len() + self.remaining.len()
     }
 
+    pub(crate) fn absences_hold(&self) -> bool {
+        self.binding.absences_hold()
+    }
+
     pub(crate) fn feature(&self) -> &str {
         &self.binding.feature
     }
@@ -349,23 +382,30 @@ impl Session {
                 .evaluate(c, &observation, &mut row, consumer.as_deref());
         }
         // An unstable old program cannot show what the new one changed.
-        let digest = (comparison_hash(&row).to_owned(), observation.stderr_sha256);
+        let result = (
+            comparison_hash(&row).to_owned(),
+            observation.stderr_sha256,
+            observation.exit_code,
+        );
         let first = self
             .previous
             .entry((launch.arm, launch.case))
-            .or_insert_with(|| digest.clone());
-        if *first != digest {
+            .or_insert_with(|| result.clone());
+        if *first != result {
             row["unstable"] = true.into();
         }
         if self.binding.baseline.is_some() {
             if let Some(prior) = self.pending.take() {
                 if launch.arm == Arm::Baseline {
-                    row = c.attach(prior, row);
+                    row = c.attach(prior.observation, row);
                 } else {
-                    row = c.attach(row, prior);
+                    row = c.attach(row, prior.observation);
                 }
             } else {
-                self.pending = Some(row);
+                self.pending = Some(PartialPair {
+                    launch,
+                    observation: row,
+                });
                 return Ok(());
             }
         }
@@ -377,6 +417,9 @@ impl Session {
             row["recorded"] = json!(c.origin);
         }
         if row["matched"] == true && row.get("missed").is_none() && row["unstable"] != true {
+            if row["consumer_observed"] == true {
+                self.sources.record_entry(&self.binding, c, launch.run);
+            }
             if let Some(values) = row["observed"].as_object() {
                 for (key, v) in values {
                     if v.as_u64().is_some_and(|count| {
@@ -386,6 +429,10 @@ impl Session {
                             .entry(key.clone())
                             .or_default()
                             .insert(launch.run);
+                        if row["consumer_observed"] == true {
+                            self.sources
+                                .record_hit(key, &self.binding, c, launch.run);
+                        }
                     }
                 }
             }

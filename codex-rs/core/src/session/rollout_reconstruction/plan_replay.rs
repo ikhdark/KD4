@@ -15,7 +15,7 @@ const PLAN_GAP_TEXT: &str = "<plan_reconstruction_gap>Original plan scope could 
 pub(crate) fn is_plan_reconstruction_notice(item: &ResponseItem) -> bool {
     matches!(item, ResponseItem::Message { id: Some(id), role, .. }
         if role == "developer" && id.as_str().strip_prefix(PLAN_GAP_ID)
-            .is_some_and(|suffix| suffix.starts_with('_')))
+            .is_some_and(|suffix| suffix.is_empty() || suffix.starts_with('_')))
 }
 
 /// Refines the plan that the reverse replay found and returns its lineage.

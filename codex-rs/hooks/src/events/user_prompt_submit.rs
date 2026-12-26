@@ -126,6 +126,7 @@ fn parse_completed(
                     );
                 }
                 if !parsed.universal.continue_processing {
+                    common::record_stop_block_diagnostic(&mut entries, &parsed.decision);
                     status = HookRunStatus::Stopped;
                     should_stop = true;
                     stop_reason = common::append_stop(&mut entries, parsed.universal.stop_reason);

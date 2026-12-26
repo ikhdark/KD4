@@ -170,6 +170,7 @@ impl UnifiedExecProcessManager {
                     hard_deadline,
                 )
                 .await
+                .0
             }
         }
         .await;

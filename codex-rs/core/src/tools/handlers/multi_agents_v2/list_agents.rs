@@ -105,6 +105,7 @@ impl Handler {
                 let mut row = json!({
                     "assignment_id": binding.assignment_id, "attempt_id": binding.attempt_id,
                     "agent_path": binding.agent_path, "task_name": binding.task_name,
+                    "bound_thread_id": binding.thread_id,
                 });
                 let task = match loaded {
                     Ok(task) if task.current_attempt.attempt_id == binding.attempt_id => task,
@@ -124,12 +125,17 @@ impl Handler {
                     Err(error) => return Err(FunctionCallError::RespondToModel(task_store_error_detail("list_agents", error))),
                 };
                 let status = &task.workspace_status;
+                row["attempt_state"] = json!(task.current_attempt.state);
+                row["receipt_status"] = json!(task.receipt.as_ref().map(|receipt| receipt.status));
                 row["workspace_id"] = json!(task.assignment.workspace_id);
                 row["last_progress_at"] = json!(status.last_progress_at);
                 row["lease_state"] = json!(status.lease_state);
                 row["pending_gates"] = json!(status.pending_gates);
                 row["stale_reason"] = json!(status.stale_reason);
                 row["next_required_action"] = json!(status.next_required_action);
+                if let Some(recovery) = task::current_action_recovery(&task) {
+                    row["current_task_recovery"] = recovery;
+                }
                 row["nudge_sent_at"] = json!(status.nudge_sent_at);
                 typed_tasks.push(row);
             }

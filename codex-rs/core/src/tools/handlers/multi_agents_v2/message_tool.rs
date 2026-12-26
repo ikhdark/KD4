@@ -17,7 +17,6 @@ use codex_tools::builtin_specs::create_followup_task_tool;
 use codex_tools::builtin_specs::create_send_message_tool;
 use codex_agent_task_store::AssignmentId;
 use codex_agent_task_store::AttemptId;
-use codex_agent_task_store::AttemptState;
 use codex_protocol::error::CodexErr;
 use codex_protocol::tool_failure::ToolEffectsState;
 use codex_protocol::tool_failure::ToolFailure;
@@ -30,10 +29,56 @@ use batch_outcome::batch_message_output;
 
 const ONE_RECIPIENT_FORM: &str =
     "Provide exactly one of `target` (or its alias `task_name`) or a non-empty `targets` list.";
+const FOLLOWUP_ROOT_ONLY: &str = "Only the root may send a typed follow-up";
 const FOLLOWUP_UNBOUND: &str =
-    "follow-up requires the target's exact bound assignment and attempt; no worker was woken";
+    "no worker was woken; the requested IDs must match an active binding";
 const FOLLOWUP_WITHOUT_ACTIVE_ATTEMPT: &str =
-    "has no active bound attempt; recover its task and receipt with agent_task/get. An eligible correction requires agent_control/amend and the resulting attempt_id; new work requires a new assignment";
+    "no worker was woken; the requested attempt is not active";
+const FOLLOWUP_RECOVERY: &str = concat!(
+    "Use details.current_task_recovery to read the current attempt, receipt and gates, and agent_team/list typed_tasks to check the receiver binding. ",
+    "Do not silently retarget a successor. ",
+    "For an eligible correction, use agent_control/amend and pass its returned attempt.attempt_id to followup_task; new work requires agent_control/spawn.",
+);
+
+fn followup_refusal(attempt: TypedFollowupAttempt, reason: &str) -> FunctionCallError {
+    let mut failure = ToolFailure::handler_refusal(
+        ToolFailureCode::StaleInput,
+        format!(
+            "followup_task: assignment_id={}, attempt_id={}: {reason}. {FOLLOWUP_RECOVERY}",
+            attempt.assignment_id, attempt.attempt_id,
+        ),
+        "agent_message",
+    );
+    if let Some(details) = &mut failure.details {
+        details["assignment_id"] = serde_json::json!(attempt.assignment_id);
+        details["attempt_id"] = serde_json::json!(attempt.attempt_id);
+        details["current_task_recovery"] = task::task_recovery(attempt.assignment_id, None);
+    }
+    FunctionCallError::structured(failure)
+}
+
+const FOLLOWUP_ADMISSION_UNCONFIRMED: &str = concat!(
+    "Mailbox admission was not confirmed. Use details.result_recovery for the exact attempt and any receipt. ",
+    "A task snapshot does not prove this message was consumed; keep the original coverage_id open for the native follow-up owner. Do not send a new followup_task for this wake.",
+);
+
+fn unconfirmed_followup(
+    error: FunctionCallError,
+    attempt: TypedFollowupAttempt,
+    message_id: &str,
+    coverage_id: &str,
+) -> FunctionCallError {
+    let mut failure = error.failure();
+    failure.details = Some(serde_json::json!({
+        "assignment_id": attempt.assignment_id,
+        "attempt_id": attempt.attempt_id,
+        "message_id": message_id,
+        "coverage_id": coverage_id,
+        "result_recovery": task::task_recovery(attempt.assignment_id, Some(attempt.attempt_id)),
+    }));
+    failure.safe_next_actions.push(FOLLOWUP_ADMISSION_UNCONFIRMED.into());
+    FunctionCallError::structured(failure)
+}
 
 fn conflicting_recipients(target: &str, task_name: &str) -> String {
     format!(
@@ -60,28 +105,28 @@ pub(crate) struct SendMessageArgs {
     pub(crate) progress: Option<codex_protocol::protocol::AgentProgressSnapshot>,
 }
 
-impl SendMessageArgs {
-    /// The single recipient, under either accepted name.
-    ///
-    /// Supplying both is only an error when they disagree: the caller then has
-    /// two different recipients in mind and the tool must not guess.
-    fn single_target(&self) -> Result<Option<String>, FunctionCallError> {
-        match (self.target.as_deref(), self.task_name.as_deref()) {
-            (Some(target), Some(task_name)) if target != task_name => {
-                Err(FunctionCallError::RespondToModel(conflicting_recipients(target, task_name)))
-            }
-            (Some(target), _) => Ok(Some(target.to_string())),
-            (None, Some(task_name)) => Ok(Some(task_name.to_string())),
-            (None, None) => Ok(None),
-        }
+// Both entrypoints accept the spawn result's task_name. Never guess between
+// conflicting explicit recipients, even when an attempt also identifies one.
+fn single_target(
+    target: Option<String>,
+    task_name: Option<String>,
+) -> Result<Option<String>, FunctionCallError> {
+    if let (Some(target), Some(task_name)) = (&target, &task_name)
+        && target != task_name
+    {
+        return Err(FunctionCallError::RespondToModel(conflicting_recipients(target, task_name)));
     }
+    Ok(target.or(task_name))
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 /// Input for the MultiAgentV2 `followup_task` tool.
 pub(crate) struct FollowupTaskArgs {
-    pub(crate) target: String,
+    #[serde(default, deserialize_with = "schema::present_string")]
+    pub(crate) target: Option<String>,
+    #[serde(default, deserialize_with = "schema::present_string")]
+    pub(crate) task_name: Option<String>,
     pub(crate) assignment_id: AssignmentId,
     pub(crate) attempt_id: AttemptId,
     pub(crate) message: String,
@@ -123,7 +168,7 @@ impl SendMessageHandler {
         invocation: ToolInvocation,
     ) -> Result<Box<dyn crate::tools::context::ToolOutput>, FunctionCallError> {
         let args: SendMessageArgs = parse_message_args(&invocation)?;
-        let target = args.single_target()?;
+        let target = single_target(args.target, args.task_name)?;
         match (target, args.targets) {
             (Some(target), None) => handle_message_string_tool(
                 invocation,
@@ -202,13 +247,29 @@ impl FollowupTaskHandler {
         invocation: ToolInvocation,
     ) -> Result<Box<dyn crate::tools::context::ToolOutput>, FunctionCallError> {
         let args: FollowupTaskArgs = parse_message_args(&invocation)?;
+        if invocation.step_context.turn.session_source.is_non_root_agent() {
+            return Err(message_refusal(ToolFailureCode::PermissionDenied, FOLLOWUP_ROOT_ONLY));
+        }
+        let attempt = TypedFollowupAttempt {
+            assignment_id: args.assignment_id,
+            attempt_id: args.attempt_id,
+        };
+        let target = match single_target(args.target, args.task_name)? {
+            Some(target) => target,
+            // Pin a concrete ID, never a path that could resolve to a successor.
+            // Canonical UUIDs cannot be mistaken for compact task-name aliases.
+            None => invocation.session.services.agent_control.task_coordinator()
+                .binding_for_assignment(attempt.assignment_id)
+                .filter(|binding| attempt.matches(binding))
+                .and_then(|binding| binding.thread_id)
+                .and_then(|id| codex_protocol::ThreadId::from_string(&id).ok())
+                .ok_or_else(|| followup_refusal(attempt, FOLLOWUP_UNBOUND))?
+                .to_string(),
+        };
         handle_message_string_tool(
             invocation,
-            MessageDeliveryMode::Followup(TypedFollowupAttempt {
-                assignment_id: args.assignment_id,
-                attempt_id: args.attempt_id,
-            }),
-            args.target,
+            MessageDeliveryMode::Followup(attempt),
+            target,
             message_content(args.message)?,
             /*message_id*/ None,
             /*progress*/ None,
@@ -345,12 +406,6 @@ async fn handle_message_string_tool(
         .validate_inter_agent_communication(&communication, &context)
         .map_err(|err| ancestor_message_refusal(collab_agent_error(receiver_thread_id, err).to_string()))?;
     let typed_followup = if let MessageDeliveryMode::Followup(attempt) = mode {
-        if turn.session_source.is_non_root_agent() {
-            return Err(message_refusal(
-                ToolFailureCode::PermissionDenied,
-                "Only the root may send a typed follow-up",
-            ).into());
-        }
         if receiver_agent_path.is_root() {
             return Err(message_refusal(
                 ToolFailureCode::PermissionDenied,
@@ -365,10 +420,7 @@ async fn handle_message_string_tool(
                     && attempt.matches(&binding)
             });
         if !is_bound {
-            return Err(message_refusal(
-                ToolFailureCode::StaleInput,
-                FOLLOWUP_UNBOUND,
-            ).into());
+            return Err(followup_refusal(attempt, FOLLOWUP_UNBOUND).into());
         }
         // Read durable state before waking or loading the child. Mailbox
         // admission and turn preparation both recheck this exact attempt.
@@ -386,16 +438,8 @@ async fn handle_message_string_tool(
                 ))?
             }
         };
-        if authorization.current_attempt.attempt_id != attempt.attempt_id
-            || authorization.current_attempt.state != AttemptState::Active
-        {
-            return Err(message_refusal(
-                ToolFailureCode::StaleInput,
-                format!(
-                    "typed assignment {} {FOLLOWUP_WITHOUT_ACTIVE_ATTEMPT}",
-                    attempt.assignment_id
-                ),
-            ).into());
+        if !attempt.is_active(&authorization.current_attempt) {
+            return Err(followup_refusal(attempt, FOLLOWUP_WITHOUT_ACTIVE_ATTEMPT).into());
         }
         Some(attempt)
     } else {
@@ -453,6 +497,11 @@ async fn handle_message_string_tool(
                     return Err(message_refusal(ToolFailureCode::InvalidInput, error.to_string()).into());
                 }
                 if !not_admitted {
+                    let error = match (typed_followup, coverage.as_ref()) {
+                        (Some(attempt), Some(coverage)) =>
+                            unconfirmed_followup(error, attempt, &identity, &coverage.id),
+                        _ => error,
+                    };
                     return Err(MessageDeliveryFailure { error, admission: FailedAdmission::Uncertain });
                 }
                 if coverage.is_none() {

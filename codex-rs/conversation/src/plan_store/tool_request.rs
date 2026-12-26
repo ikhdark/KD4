@@ -59,6 +59,7 @@ pub struct PlanToolArgs {
     pub scope_change_instructions: BTreeMap<String, String>,
     #[serde(default)]
     pub scope_change_refs: BTreeMap<String, PlanInputReference>,
+    pub(super) scope_reduction_approval: Option<PlanInputReference>,
     pub(super) scope_change_reviewed_revision: Option<String>,
     #[serde(default)]
     pub(super) resolve: Vec<String>,
@@ -120,6 +121,13 @@ impl PlanToolArgs {
         self.closure_scope = Some((turn_id.to_owned(), intent_epoch, mutation_revision));
     }
 
+    pub(super) fn requests_scope_change(&self) -> bool {
+        !self.superseded.is_empty()
+            || !self.scope_change_instructions.is_empty()
+            || !self.scope_change_refs.is_empty()
+            || self.scope_reduction_approval.is_some()
+    }
+
     /// Only exact, identity-addressed completion is eligible. Explanation is
     /// bound as payload, never used to identify scope or authorize completion.
     pub(in crate::plan_store) fn closure_fingerprint(&self, current: &PlanState) -> Option<[u8; 32]> {
@@ -128,9 +136,7 @@ impl PlanToolArgs {
         let plan = current.plan.as_ref()?;
         if self.expected_step_revisions.is_some()
             || self.scope_change_reviewed_revision.is_some()
-            || !self.superseded.is_empty()
-            || !self.scope_change_instructions.is_empty()
-            || !self.scope_change_refs.is_empty()
+            || self.requests_scope_change()
         {
             return None;
         }
@@ -162,10 +168,10 @@ impl PlanToolArgs {
         let previous = current.plan.as_ref();
         ((self.plan.is_some() || self.inventory.is_some()) && previous.is_none())
             || self.anchors_new_work(current)
-            || !self.pin.is_empty() || !self.superseded.is_empty() || self.plan.as_ref().is_some_and(|plan| {
-            (!self.scope_change_instructions.is_empty() || !self.scope_change_refs.is_empty())
-                && replaces_steps(previous, plan)
-        })
+            || !self.pin.is_empty()
+            || !self.superseded.is_empty()
+            || (self.requests_scope_change()
+                && self.plan.as_ref().is_some_and(|plan| replaces_steps(previous, plan)))
     }
 
     pub(in crate::plan_store) fn anchors_new_work(&self, current: &PlanState) -> bool {

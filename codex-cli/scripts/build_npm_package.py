@@ -22,6 +22,7 @@ from scripts.codex_package.layout import validate_package_dir  # noqa: E402
 from scripts.codex_package.targets import NPM_TARGETS  # noqa: E402
 from scripts.codex_package.targets import PACKAGE_VARIANTS  # noqa: E402
 from scripts.codex_package.targets import TARGET_SPECS  # noqa: E402
+from scripts.codex_package.version import SEMANTIC_VERSION  # noqa: E402
 from scripts.common.generated_output_lock import repository_lock  # noqa: E402
 from scripts.common.process_owner import check_operation, run_owned  # noqa: E402
 
@@ -146,6 +147,9 @@ def main() -> int:
 
     if not version:
         raise RuntimeError("Must specify --version or --release-version.")
+
+    if SEMANTIC_VERSION.fullmatch(version) is None:
+        raise RuntimeError(f"Invalid npm package version {version!r}: expected a semantic version.")
 
     vendor_src = args.vendor_src.resolve() if args.vendor_src else None
     native_components = PACKAGE_NATIVE_COMPONENTS.get(package, [])

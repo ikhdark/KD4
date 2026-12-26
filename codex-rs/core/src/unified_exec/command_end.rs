@@ -18,6 +18,9 @@ use crate::session::BackgroundCommandAppendReceipt;
 use crate::session::session::Session;
 use crate::session::turn_context::TurnContext;
 use crate::session::turn_execution::SamplingToolOutcomeKind;
+use crate::tools::command_execution::EndAppendObservation;
+use crate::tools::command_execution::END_APPEND_UNCONFIRMED;
+use crate::tools::command_execution::EndPublication;
 use crate::tools::context::CommandExitEvidence;
 use crate::tools::context::SharedTurnDiffTracker;
 use crate::tools::context::ToolCallSource;
@@ -45,8 +48,12 @@ pub(super) async fn emit_process_terminal_event(
     tracker: Option<&SharedTurnDiffTracker>,
     execution_id: Option<&str>,
     append: &BackgroundTerminalAppend,
-) -> Result<(), String> {
-    let record_append = |receipt| append.record(receipt);
+) -> Result<EndPublication, String> {
+    let publication = EndAppendObservation::default();
+    let record_append = |receipt: BackgroundCommandAppendReceipt| {
+        publication.record(&receipt);
+        append.record(receipt);
+    };
     let persistence_result = emit_exec_end_for_unified_exec(
         Arc::clone(session_ref),
         Arc::clone(turn_ref),
@@ -81,7 +88,10 @@ pub(super) async fn emit_process_terminal_event(
             )
             .await;
     }
-    persistence_result.map_err(|error| error.to_string())
+    if persistence_result.is_ok() && !publication.observed() {
+        append.record_unknown(END_APPEND_UNCONFIRMED.to_owned());
+    }
+    publication.settle(persistence_result)
 }
 
 /// Emit a unified exec completion using the process-owned output snapshot.
@@ -219,6 +229,8 @@ pub(crate) async fn emit_exec_end_for_unified_exec(
         } else {
             None
         };
+        // Storing native observations does not settle End publication. The
+        // append callback updates that separate receipt before live dispatch.
         session_ref
             .services
             .command_execution

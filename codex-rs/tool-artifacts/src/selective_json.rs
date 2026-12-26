@@ -20,8 +20,12 @@ macro_rules! pointer_failure {
     ($reason:literal) => {
         concat!($reason, "; recover bytes instead.")
     };
-    (narrow, $reason:literal) => {
-        concat!($reason, "; recover bytes or select a narrower pointer.")
+    (target, $reason:literal) => {
+        concat!(
+            $reason,
+            "; recover exact bytes for the requested value on the same snapshot. ",
+            "A child pointer is a distinct selection; use one only if the original request specifies that child as the complete target.",
+        )
     };
 }
 pub(super) use pointer_failure;
@@ -33,7 +37,7 @@ impl IndexError {
             Self::DepthLimit => format!(pointer_failure!("JSON address traversal exceeded depth {}"), MAX_DEPTH),
             Self::Cancelled => "JSON address traversal was cancelled.".into(),
             Self::AddressBudget => format!(
-                pointer_failure!(narrow, "JSON address index exceeded its {}-entry or {}-byte budget"),
+                pointer_failure!(target, "JSON address index exceeded its {}-entry or {}-byte budget"),
                 MAX_POINTER_ENTRIES, MAX_POINTER_BYTES,
             ),
         }

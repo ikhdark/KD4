@@ -29,6 +29,7 @@ use codex_protocol::protocol::McpInvocation;
 use codex_protocol::tool_failure::ToolFailure;
 use codex_protocol::tool_failure::ToolFailureCode;
 use codex_rmcp_client::is_timeout_error;
+use codex_rmcp_client::is_terminal_tool_error;
 use codex_rmcp_client::is_transport_failure;
 use serde_json::Value as JsonValue;
 use std::sync::Arc;
@@ -446,6 +447,8 @@ async fn execute_mcp_tool_call(
                     McpFailurePhase::CallNotAdmitted
                 } else if is_transport_failure(&error) {
                     McpFailurePhase::Transport
+                } else if is_terminal_tool_error(&error) {
+                    McpFailurePhase::ResponseFailure
                 } else {
                     McpFailurePhase::CallWithoutValidResponse
                 };

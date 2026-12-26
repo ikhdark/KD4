@@ -6,7 +6,7 @@ use crate::tools::command_output_artifact::CanonicalOutputArtifact;
 use crate::tools::context::ToolInvocation;
 
 const NO_SNAPSHOT_CONTINUATION: &str =
-    "No snapshot continuation is available; use read_file with smaller selections.";
+    "No snapshot continuation is available. Use read_file to cover missing selections in smaller requests on the same authorized source; check source identity before combining results.";
 
 // New snapshots share backing by byte identity. An attached artifact takes
 // the separate re-registration path below, not a second creation transaction.

@@ -28,8 +28,12 @@ mod ledger;
 const WORKSPACE_DESCRIPTION: &str =
     "Advisory session claims or dry-run inverse plans for owned paths and optional turn IDs. Never writes source; use revert_owned_changes for authorized guarded publication.";
 const INVERSE_PLAN_ENDPOINT_UNPROVEN: &str =
-    "legacy history lacks a proven workspace endpoint; narrow paths or turns";
-const INVERSE_PLAN_TOO_LARGE: &str = "inverse plan over 4 MiB; narrow paths or turns";
+    "No inverse plan for the requested scope: selected legacy history lacks a proven workspace endpoint.";
+const INVERSE_PLAN_TOO_LARGE: &str =
+    "No inverse plan for the requested scope: the plan exceeds 4 MiB.";
+const INVERSE_PLAN_TOO_MANY_PATHS: &str =
+    "No inverse plan for the requested scope: the selection exceeds 64 owned paths.";
+const INVERSE_PLAN_NO_PATHS: &str = "No owned paths matched the requested inverse-plan selection.";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -162,8 +166,11 @@ impl ToolExecutor<ToolInvocation> for WorkspaceHandler {
                         selected.into_iter().collect()
                     }
                 };
-                if paths.len() > 64 || paths.is_empty() {
-                    return Err(fail("select 1-64 owned paths".into()));
+                if paths.len() > 64 {
+                    return Err(fail(INVERSE_PLAN_TOO_MANY_PATHS.into()));
+                }
+                if paths.is_empty() {
+                    return Err(fail(INVERSE_PLAN_NO_PATHS.into()));
                 }
                 let mut edits = BTreeMap::<String, Vec<Value>>::new();
                 let mut conflicts = Vec::new();

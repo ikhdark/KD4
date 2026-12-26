@@ -71,7 +71,8 @@
     checksum, acquirePatchSources, publishedPathKey, originals,
   };
   const planBuilder = installPatchPlans(common);
-  installPatchDrafts(common, planBuilder);
+  const prepareReview = installPatchPreview(common, planBuilder);
+  installPatchDrafts(common, planBuilder, prepareReview);
   const raw = installFileBytes(common);
 
   Object.defineProperty(globalThis, "hash_files", {
@@ -101,7 +102,6 @@
     },
   });
 
-  installPatchPreview(common, planBuilder);
   const hunks = createHunkViews();
   installDiffHistory(common, hunks);
   const reviewSections = installPatchHunks(hunks);

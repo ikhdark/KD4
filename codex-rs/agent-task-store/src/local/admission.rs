@@ -127,6 +127,7 @@ impl LocalAgentTaskStore {
         }
         let (agent_path, task_name, owner) = launch;
         if agent_path.trim().is_empty() || task_name.trim().is_empty() {
+            transaction.rollback().await?;
             return Err(StoreError::InvalidAssignment(
                 LAUNCH_IDENTITY_REQUIRED.into(),
             ));
@@ -142,6 +143,8 @@ impl LocalAgentTaskStore {
         .fetch_optional(&mut *transaction)
         .await?;
         if let Some(bound) = bound {
+            // Certify nonadmission only after discarding the provisional rows.
+            transaction.rollback().await?;
             return Err(StoreError::InvalidAssignment(task_name_already_bound(&task_name, &agent_path, bound)));
         }
         // None is the unstarted phase; binding the actual thread precedes input.

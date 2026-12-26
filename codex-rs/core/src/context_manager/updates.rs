@@ -25,12 +25,7 @@ pub(crate) fn render_permissions(
     PermissionsInstructions::from_permission_profile(
         &next.permission_profile,
         next.approval_policy.value(),
-        ApprovalPromptContext::new(
-            next.model_info
-                .model_messages
-                .as_ref()
-                .and_then(|messages| messages.approvals.as_ref()),
-        ),
+        ApprovalPromptContext::from_model_info(&next.model_info),
         exec_policy,
         cwd,
     )

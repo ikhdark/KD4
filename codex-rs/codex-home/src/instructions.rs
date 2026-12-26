@@ -16,6 +16,8 @@ const DEFAULT_AGENTS_MD_FILENAME: &str = "AGENTS.md";
 const LOCAL_AGENTS_MD_FILENAME: &str = "AGENTS.override.md";
 // Bound each read even if the file grows after the metadata check.
 const MAX_GLOBAL_INSTRUCTIONS_BYTES: u64 = 1024 * 1024;
+const NOT_REGULAR_INSTRUCTIONS_FILE: &str = "expected a regular instructions file";
+const MISSING_INSTRUCTIONS_LINK_TARGET: &str = "instructions link points to a missing file";
 
 /// Loads user instructions from a Codex home directory.
 #[derive(Clone, Debug)]
@@ -93,8 +95,7 @@ impl CodexHomeUserInstructionsProvider {
         for candidate in [LOCAL_AGENTS_MD_FILENAME, DEFAULT_AGENTS_MD_FILENAME] {
             let path = self.codex_home.join(candidate);
             let data = match read_bounded_instructions(&path).await {
-                Ok(Some(data)) => data,
-                Ok(None) => continue,
+                Ok(data) => data,
                 Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
                 Err(err) => {
                     warnings.push(format!(
@@ -124,10 +125,24 @@ impl CodexHomeUserInstructionsProvider {
     }
 }
 
-async fn read_bounded_instructions(path: &AbsolutePathBuf) -> io::Result<Option<Vec<u8>>> {
-    let metadata = tokio::fs::metadata(path.as_path()).await?;
+async fn read_bounded_instructions(path: &AbsolutePathBuf) -> io::Result<Vec<u8>> {
+    let metadata = tokio::fs::symlink_metadata(path.as_path()).await?;
+    let metadata = if metadata.is_symlink() {
+        tokio::fs::metadata(path.as_path()).await.map_err(|err| {
+            if err.kind() == io::ErrorKind::NotFound {
+                io::Error::new(io::ErrorKind::InvalidData, MISSING_INSTRUCTIONS_LINK_TARGET)
+            } else {
+                err
+            }
+        })?
+    } else {
+        metadata
+    };
     if !metadata.is_file() {
-        return Ok(None);
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            NOT_REGULAR_INSTRUCTIONS_FILE,
+        ));
     }
     let too_large = || {
         io::Error::new(
@@ -146,7 +161,7 @@ async fn read_bounded_instructions(path: &AbsolutePathBuf) -> io::Result<Option<
     if data.len() as u64 > MAX_GLOBAL_INSTRUCTIONS_BYTES {
         return Err(too_large());
     }
-    Ok(Some(data))
+    Ok(data)
 }
 
 impl UserInstructionsProvider for CodexHomeUserInstructionsProvider {

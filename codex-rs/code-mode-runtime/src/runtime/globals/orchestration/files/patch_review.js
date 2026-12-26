@@ -1,5 +1,8 @@
+// Verify committed endpoints and select a bounded review from their actual snapshots.
 function installPatchReview({patchHash, publishedPathKey, originals}, reviewBudget, reviewSections) {
-  const omittedChanges = "remaining_changes is a count. Use review_patch.sections(file) for all edits in order or review_patch.pages(file) for bounded pages. Only included sections have text; file.changed.remaining holds omitted bodies.";
+  const omittedChanges = "remaining_changes counts edits omitted from the change preview. For all edit bodies review_patch.sections(file) returns the array.";
+  const missingContext = "Context headers omitted. Inspect before rows and review.readbacks.";
+  const missingEdits = "No complete edit view. Inspect before rows and review.readbacks.";
   const revisionKey = (env, uri, sha) => JSON.stringify([env, uri, sha]);
   let originalBytes = 0;
   // Display hint only. Acquisition/cache admission is not neighborhood coverage.
@@ -38,11 +41,11 @@ function installPatchReview({patchHash, publishedPathKey, originals}, reviewBudg
       try {
         native(patch, "apply_patch", "operation_id");
         if (patch.success !== true || patch.historical_receipt === true || patch.changes_exact !== true ||
-            !Array.isArray(patch.changes) || patch.changes.length > 32 ||
+            !Array.isArray(patch.changes) || patch.changes.length > patchReviewLimit ||
             patch.outcome !== (patch.changes.length ? PatchOutcome.Committed : PatchOutcome.Unchanged) ||
             typeof patch.environment_id !== "string" || !patch.environment_id ||
-            !Array.isArray(patch.manifest) || !Array.isArray(before) || before.length > 32)
-          throw new Error("expected an exact successful patch and up to 32 before rows");
+            !Array.isArray(patch.manifest) || !Array.isArray(before) || before.length > patchReviewLimit)
+          throw new Error("expected an exact successful patch and up to " + patchReviewLimit + " before rows");
         const prior = new Map();
         for (const row of before) {
           const {initial, pages, file_complete} = row.value;
@@ -131,7 +134,7 @@ function installPatchReview({patchHash, publishedPathKey, originals}, reviewBudg
           t.kind === PatchChangeKind.Delete ? null : reads.value[index++]);
         if (removals.status !== BatchStatus.Fulfilled) throw removals.reason;
         const budget = reviewBudget(), changedBudget = reviewBudget();
-        const files = targets.map((change, index) => {
+        const views = targets.map((change, index) => {
           const row = readbacks[index];
           const current = row ? full_read_text(row) : "";
           const initial = row?.value.initial;
@@ -167,10 +170,7 @@ function installPatchReview({patchHash, publishedPathKey, originals}, reviewBudg
           const changed = reviewSections(change.kind !== PatchChangeKind.Update ? change : {
             ...change, unified_diff:change.changed_headers, diff_complete:!!change.changed_headers,
           }, original, current, changedBudget, true);
-          if (changed.remaining) {
-            file.remaining_changes = changed.remaining.length;
-            file.recovery = omittedChanges;
-          }
+          if (changed.remaining) file.remaining_changes = changed.remaining.length;
           if (initial?.cwd_relative_path) file.cwd_relative_path = initial.cwd_relative_path;
           file.preservation = changed.preservation ?? (changed.complete
             ? {relocated: []} : {unavailable: changed.reason ?? "incomplete change view"});
@@ -179,13 +179,20 @@ function installPatchReview({patchHash, publishedPathKey, originals}, reviewBudg
             ranges.some(([start,end]) => start <= before.start && end >= before.start + before.count - 1));
           const showContext = file.complete && (!covered || file.preservation.unavailable ||
             file.preservation.relocated?.length || !changed.complete);
-          file.preferred_view = showContext ? "context" : "changes";
-          if (!file.complete && file.omitted)
-            file.context_recovery = "Context headers omitted. Inspect before rows and review.readbacks; use review_patch.sections(file) for edit bodies when available.";
-          return registerCommandEvidence.reviewView(file, "changed", changed,
-            change.kind === PatchChangeKind.Update && changed.complete && !showContext);
+          file.preferred_view = showContext ? ReviewView.Context : ReviewView.Changes;
+          if (!file.complete && file.omitted) file.context_recovery = missingContext;
+          if (!file.complete && changed.reason) file.recovery = missingEdits;
+          else if (showContext && changed.remaining) file.recovery = omittedChanges;
+          return {file, changed, compact:change.kind === PatchChangeKind.Update && !showContext && changed.complete};
         });
         if (endpoints.size) throw new Error("unmatched publication endpoints");
+        // Only spend unused preview allowance after both raw views are final.
+        // Pagination must never change another file's coverage or review flags.
+        const files = views.map(({file, changed, compact}) => {
+          const paged = !file.complete && !!changed.remaining;
+          if (paged) startReviewPages(file, changed, changedBudget, reviewBudget);
+          return registerCommandEvidence.reviewView(file, "changed", changed, compact || paged);
+        });
         // Keep complete, reusable rows available without echoing entire files.
         const diagnostics = patch.diagnostics?.filter(d =>
           ["syntax_regression", "javascript_fragment_syntax", "conflict_marker", "syntax_check_skipped",

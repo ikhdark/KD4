@@ -9,6 +9,7 @@ use crate::diagnostics::default_range;
 use crate::diagnostics::span_for_toml_key_path;
 use crate::diagnostics::text_range_from_span;
 use crate::types::RawMcpServerConfig;
+use codex_features::is_ignored_compatibility_feature;
 use codex_features::is_known_feature_key;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -296,12 +297,11 @@ fn first_unknown_feature_path(
     features: Option<&TomlValue>,
 ) -> Option<Vec<String>> {
     let features = features.and_then(TomlValue::as_table)?;
-    let feature_key = features
-        .keys()
-        .map(String::as_str)
-        .find(|key| {
-            *key != codex_features::MULTI_AGENT_V2_CONFIG_KEY && !is_known_feature_key(key)
-        })?;
+    let (feature_key, _) = features.iter().find(|(key, value)| {
+        key.as_str() != codex_features::MULTI_AGENT_V2_CONFIG_KEY
+            && !is_known_feature_key(key)
+            && !is_ignored_compatibility_feature(key, value)
+    })?;
     let mut path = prefix
         .iter()
         .map(|segment| (*segment).to_string())

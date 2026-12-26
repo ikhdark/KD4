@@ -7,11 +7,18 @@ pub(super) fn limits() -> String {
     format!(
         "- A cell prints up to {DEFAULT_MAX_OUTPUT_TOKENS_PER_EXEC_CALL} tokens; first-line // @exec: {{\"max_output_tokens\": {MAX_OUTPUT_TOKENS_PER_EXEC_CALL}}} raises it to at most {MAX_OUTPUT_TOKENS_PER_EXEC_CALL}. \
          Never print a whole corpus or JSON document. \
-         Omitted output is retained: use the receipt's recovery.arguments or `select_output` for the parts you need, and never rerun the producer."
+         Use retained output for the parts you need; never rerun the producer."
     )
 }
 
-pub(super) const RECOVERY: &str = r#"- `await select_output(receipt)` for the omitted ranges of a finished command, or `await select_output({artifact_id, selectors})` for known lines or matches, reads retained output and follows its byte remainders. Read initial.results, then pages[].results. A search can have further matches: check search_exhausted. More: `/workflows/retained_output`."#;
+pub(super) const RECOVERY: &str = concat!(
+    "- `await select_output(receipt)` reads the advertised gaps of a finished command or truncated cell (pass the whole notice). ",
+    "For known lines or matches use `await select_output({artifact_id, selectors})`. ",
+    "Both follow exact byte remainders. ",
+    "Read initial.results, then pages[].results. ",
+    "A search can have further matches: check search_exhausted. ",
+    "More: `/workflows/retained_output`.",
+);
 
 pub(crate) const RECOVER_OUTPUT: &str = concat!(
     "Already have an authenticated read_tool_output snapshot with only byte selectors? ",
@@ -30,10 +37,17 @@ pub(crate) const SAVE_SELECTED_TEXT: &str = concat!(
 pub(super) fn retained_output() -> serde_json::Value {
     serde_json::json!({
         "helpers": ["select_output", "recover_output", "recovery_directory", "save_selected_text"],
-        "recovery_directory": "await recovery_directory(notice) selects nested_result_directory v1 from that cell artifact with select_output limits. Also accepts an intact directory object or its JSON text. Returns historical rows in original order; compact read_rows expand, object rows retain their fields; owner-relative artifact routes inherit the selected directory’s source_thread_id. For retained outcomes use select_output(outcome.recovery.arguments, {expected_sha256:outcome.canonical_sha256,expected_bytes:outcome.canonical_bytes}); pending or incomplete custody is not completion. Never replay producers.",
+        "recovery_directory": "await recovery_directory(notice) selects nested_result_directory v1 from that cell artifact with select_output limits. Also accepts an intact directory object or its JSON text. Returns historical rows in original order; compact read_rows expand, object rows retain their fields; owner-relative artifact routes inherit the selected directory’s source_thread_id. For retained outcomes use select_output(outcome) to pass its exact route and identity together; pending or incomplete custody is not completion. Never replay producers.",
         "select_output": concat!(
-            "await select_output({artifact_id, selectors, source_thread_id?, max_bytes?}, options?) selects and consumes retained output in the same cell; await select_output(receipt) takes only the advertised ranges of a drained complete command with a matching recovery recipe. ",
-            "Returns complete native selections directly and routes eligible authenticated snapshot byte remainders through recover_output. Missing or mismatched identity stops the operation. Results stay in initial.results and pages[].results. ",
+            "await select_output({artifact_id, selectors, source_thread_id?, max_bytes?}, options?) selects only the requested rows in the same cell. ",
+            "It follows eligible authenticated byte remainders as in recover_output. ",
+            "await select_output(receipt) takes the advertised ranges of a drained complete command with a matching recovery recipe. ",
+            "Pass a retained outcome or scoped delivery-recovery recipe with its canonical_sha256 and canonical_bytes; only the named selections are recovered. ",
+            "For a truncated cell pass the whole notice, including its continuation, or its compact cell-recovery:start recipe (not just the arguments). ",
+            "It finishes each native byte selection before following the next advertised gap. ",
+            "Read initial.results and pages[].results in order; directory rows are metadata, not output bytes. ",
+            "The 64 follow-up calls and 8 MiB of serialized receipts include directory reads; lower with options.max_calls and options.max_bytes. ",
+            "Missing or mismatched identity stops recovery; keep error.evidence. ",
             "For ordered line windows from one authenticated artifact pass {preserve_line_windows:true, expected_sha256, expected_bytes} as options with the canonical hash and size; read .line_windows."
         ),
         "command_logs": concat!(

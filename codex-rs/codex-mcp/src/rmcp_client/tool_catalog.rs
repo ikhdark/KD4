@@ -226,6 +226,15 @@ fn mcp_server_info_from_implementation(server_info: Implementation) -> McpServer
     }
 }
 
+pub(crate) enum ManagedCatalogListing {
+    Pending,
+    Unavailable,
+    Ready {
+        tools: Vec<ToolInfo>,
+        supports_resources: bool,
+    },
+}
+
 impl AsyncManagedClient {
     // Callers decide whether to use a deferred snapshot or wait for startup.
     // A live catalog is only available while its transport is healthy.
@@ -237,22 +246,32 @@ impl AsyncManagedClient {
         client.current_catalog()
     }
 
-    pub(crate) async fn listed_tools(&self) -> Option<Vec<ToolInfo>> {
-        let tools = if let Some(catalog) = self.deferred_snapshot() {
-            filter_tools(catalog.tools.clone(), &self.tool_filter)
+    pub(crate) async fn observe_catalog_listing(&self) -> ManagedCatalogListing {
+        let (tools, supports_resources) = if self.cancel_token.is_cancelled() {
+            return ManagedCatalogListing::Unavailable;
+        } else if let Some(catalog) = self.observed_deferred_snapshot().await {
+            (
+                filter_tools(catalog.tools.clone(), &self.tool_filter),
+                catalog.server_supports_resources_capability,
+            )
+        } else if !self.startup_complete.load(Ordering::Acquire) {
+            // The donor can become invalid while building. Reporting pending
+            // here avoids blocking this aggregate on a newly started client.
+            return ManagedCatalogListing::Pending;
         } else {
-            self.healthy_catalog().await?.tools.clone()
+            let Some(catalog) = self.healthy_catalog().await else {
+                return ManagedCatalogListing::Unavailable;
+            };
+            (catalog.tools.clone(), catalog.server_supports_resources_capability)
         };
-        Some(
-            tools
-                .into_iter()
-                .map(|tool| self.prepare_tool_for_model(tool))
-                .collect(),
-        )
+        ManagedCatalogListing::Ready {
+            tools: tools.into_iter().map(|tool| self.prepare_tool_for_model(tool)).collect(),
+            supports_resources,
+        }
     }
 
     pub(crate) async fn tool_info(&self, tool_name: &str) -> Option<ToolInfo> {
-        let tool = if let Some(catalog) = self.deferred_snapshot() {
+        let tool = if let Some(catalog) = self.observed_deferred_snapshot().await {
             if !self.tool_filter.allows(tool_name) {
                 return None;
             }

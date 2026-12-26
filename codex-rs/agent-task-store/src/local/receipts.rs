@@ -1,4 +1,6 @@
 //! Validate and seal worker receipts, including their cited evidence and changes.
+use std::collections::BTreeSet;
+
 use super::*;
 pub(super) use stored_receipt::insert_receipt_tx;
 pub(super) use stored_receipt::load_receipt_tx;
@@ -241,6 +243,34 @@ async fn validate_receipt_citations_tx(
 }
 
 const EVERY_CRITERION_ONCE: &str = "every criterion must appear exactly once";
+const MAX_REPORTED_CRITERION_IDS: usize = 5;
+const MAX_CRITERION_ID_CHARS: usize = 64;
+
+fn criterion_id_preview(id: &str) -> String {
+    match id.char_indices().nth(MAX_CRITERION_ID_CHARS) {
+        Some((boundary, _)) => format!("{:?}…", &id[..boundary]),
+        None => format!("{id:?}"),
+    }
+}
+
+fn append_criterion_id_group<'a>(
+    message: &mut String,
+    label: &str,
+    mut ids: impl Iterator<Item = &'a str>,
+) {
+    let mut shown = ids.by_ref().take(MAX_REPORTED_CRITERION_IDS)
+        .map(criterion_id_preview)
+        .collect::<Vec<_>>();
+    if shown.is_empty() {
+        return;
+    }
+    let omitted = ids.count();
+    if omitted > 0 {
+        shown.push(format!("{omitted} more"));
+    }
+    message.push_str(&format!("; {label}: {}", shown.join(", ")));
+}
+
 const ABANDONED_RECEIPT_CLAIMS: &str = "abandoned receipts cannot claim criterion results or evidence";
 const COMPLETED_RECEIPT_NEEDS_PASSES: &str = "completed receipts require every criterion to pass";
 
@@ -250,23 +280,24 @@ fn validate_criterion_results(
     receipt: &ReceiptDraft,
 ) -> StoreResult<()> {
     let criteria = effective_criteria(assignment, amendment);
-    let expected: HashSet<_> = criteria
+    let expected: BTreeSet<_> = criteria
         .iter()
         .map(|criterion| criterion.id.as_str())
         .collect();
-    let mut actual = HashSet::new();
+    let mut actual = BTreeSet::new();
+    let mut duplicates = BTreeSet::new();
     for result in &receipt.criterion_results {
-        if !actual.insert(result.criterion_id.as_str()) {
-            return Err(StoreError::CriterionResultsInvalid(format!(
-                "duplicate result for {}",
-                result.criterion_id
-            )));
+        let id = result.criterion_id.as_str();
+        if !actual.insert(id) {
+            duplicates.insert(id);
         }
     }
-    if actual != expected {
-        return Err(StoreError::CriterionResultsInvalid(
-            EVERY_CRITERION_ONCE.to_string(),
-        ));
+    if actual != expected || !duplicates.is_empty() {
+        let mut message = EVERY_CRITERION_ONCE.to_string();
+        append_criterion_id_group(&mut message, "missing", expected.difference(&actual).copied());
+        append_criterion_id_group(&mut message, "unexpected", actual.difference(&expected).copied());
+        append_criterion_id_group(&mut message, "duplicate", duplicates.into_iter());
+        return Err(StoreError::CriterionResultsInvalid(message));
     }
     if receipt.status == AgentStatusClaim::Abandoned
         && receipt.criterion_results.iter().any(|result| {

@@ -13,7 +13,7 @@ const LOCAL_PATH_CONTEXT_TOKEN_BUDGET: usize = 10_000;
 
 const LOCAL_PATH_CONTEXT_RETRY_AVOIDANCE_TOKEN_MARGIN: usize = 128;
 
-pub(super) const LOCAL_PATH_CONTEXT_METADATA_OMISSION: &str = "<local_path_context_omission recovery=\"Select fewer paths or shorter path names; do not infer missing content\" />";
+pub(super) const LOCAL_PATH_CONTEXT_METADATA_OMISSION: &str = "<local_path_context_omission recovery=\"Read every original path in batches; do not infer any missing content.\" />";
 
 const LOCAL_PATH_CONTEXT_SUFFIX: &str = "\n</local_path_context>";
 

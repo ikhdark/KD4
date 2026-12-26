@@ -22,7 +22,11 @@ function installCommandCollection({
     const manage = capability("manage_process");
     return (arguments_, options) => manage({ operation: "interact", arguments: arguments_ }, options);
   };
-  const decisionRequired = "command needs a decision";
+  const decisionRequired = "command collection stopped; inspect error.evidence.terminal for the native error, shutdown status or pending_deferred_completions. Use the original owner's evidence; do not relaunch";
+  const noStdinReplay = "Do not repeat finish_stdin, resend input or relaunch the command.";
+  const resumeExisting = "Pass the matching live_operations entry's arguments unchanged to its tool; do not relaunch the command.";
+  const retainWithoutReplay = "Retain the last observation and the failure; do not relaunch the command.";
+  const lookupAfterWait = "Pass details.passive_poll.arguments unchanged to manage_process to look for the outcome. This is not a confirmed live operation; do not relaunch the command.";
   // Send once, then EOF on that same pipe. On uncertainty stop with every
   // observed effect; never replay input, substitute a handle or relaunch.
   Object.defineProperty(globalThis, "finish_stdin", {
@@ -54,8 +58,26 @@ function installCommandCollection({
         const collection = await collectCommand(eof, undefined, sent === null ? [launch] : [launch, sent]);
         return { sent, eof, collection, terminal: collection.terminal };
       } catch (cause) {
-        throw Object.assign(new Error("stdin exchange incomplete: " + cause.message, { cause }),
-          { evidence: { ...evidence, failure: cause.evidence ?? cause.tool_failure ?? cause } });
+        const terminal = cause.evidence?.terminal;
+        const message = closedCommand(terminal)
+          ? "command exited during stdin exchange: " + cause.message
+          : "stdin exchange incomplete: " + cause.message;
+        const error = new Error(message + ". " + noStdinReplay, { cause });
+        const nativeFailure = cause.tool_failure;
+        // Even a retry-safe native write concerns only that write. This helper
+        // may already have sent input or EOF; never authorize repeating it.
+        if (nativeFailure != null) {
+          const actions = nativeFailure.retry_safe
+            ? (nativeFailure.live_operations?.length ? [resumeExisting] : [])
+            : (nativeFailure.safe_next_actions ?? []);
+          error.tool_failure = {
+            ...nativeFailure, message: error.message, retry_safe: false,
+            safe_next_actions: [...actions, noStdinReplay],
+          };
+        }
+        error.evidence = { ...evidence, failure: cause.evidence ?? nativeFailure ?? cause,
+          ...(error.tool_failure ? { tool_failure: error.tool_failure } : {}) };
+        throw error;
       }
     },
   });
@@ -69,7 +91,7 @@ function installCommandCollection({
     } catch (cause) {
       // Do not read untrusted fields from a packet that failed the plain-data
       // check. Retain the caller's exact object without invoking accessors.
-      throw retainInput(new Error("could not snapshot the command receipt; inspect the retained receipt before resuming",
+      throw retainInput(new Error("could not snapshot the command receipt; the original is error.evidence.terminal. No poll was sent; do not relaunch",
         { cause }), receipt);
     }
   };
@@ -171,17 +193,25 @@ function installCommandCollection({
         error.evidence = evidence;
         const inherited = cause?.tool_failure ?? current?.tool_failure;
         const handles = [...(inherited?.live_operations ?? [])];
+        const currentCaps = current?.session_capabilities;
+        let passiveLookup;
+        // Never substitute a mismatching observation's process. A newer
+        // native failure can leave an older receipt useful for lookup without
+        // confirming that it still names a live owner.
         if (Number.isInteger(current?.session_id) &&
-            current.session_capabilities?.polling === true &&
-            typeof current.session_capabilities.incarnation === "string") {
-          const arguments_ = { session_id: current.session_id,
-            incarnation: current.session_capabilities.incarnation, chars: "" };
-          if (!handles.some(handle => handle.tool === "manage_process" &&
-              handle.arguments?.operation === "interact" &&
-              handle.arguments.arguments?.session_id === arguments_.session_id &&
-              handle.arguments.arguments?.incarnation === arguments_.incarnation))
-            handles.push({ tool: "manage_process",
-              arguments: { operation: "interact", arguments: arguments_ } });
+            current.session_id >= 0 && currentCaps?.polling === true &&
+            (currentCaps.shutdown ?? current.shutdown) !== statuses.ExecShutdownStatus.ShutdownUncertain &&
+            typeof currentCaps.incarnation === "string" && currentCaps.incarnation !== "" &&
+            (session === undefined || (current.session_id === session && currentCaps.incarnation === incarnation))) {
+          const continuation = { tool: "manage_process", arguments: { operation: "interact",
+            arguments: { session_id: current.session_id, incarnation: currentCaps.incarnation, chars: "" } } };
+          if (inherited == null) {
+            handles.push(continuation);
+          } else if (!handles.length && inherited.details?.passive_poll == null &&
+              (inherited.code === ToolFailureCode.TimedOut || inherited.code === ToolFailureCode.Cancelled ||
+               inherited.code === ToolFailureCode.UncertainEffects)) {
+            passiveLookup = continuation;
+          }
         }
         error.tool_failure = {
           ...inherited,
@@ -194,12 +224,14 @@ function installCommandCollection({
           retry_safe: false,
           live_operations: handles,
           safe_next_actions: [...(inherited?.safe_next_actions ?? []),
-            "A wait ending does not establish process termination. Preserve the evidence and resume only an owner-issued live handle; do not relaunch the command."],
+            handles.length ? resumeExisting : passiveLookup ? lookupAfterWait : retainWithoutReplay],
           details: { ...inherited?.details,
+            ...(passiveLookup ? { passive_poll: passiveLookup } : {}),
             last_observation: { execution_state: current?.execution_state ?? ExecutionState.Unknown,
               process_exited: current?.process_exited ?? null,
               exit_code: current?.exit_code ?? null } },
         };
+        evidence.tool_failure = error.tool_failure;
         throw error;
       };
       while (true) {
@@ -442,8 +474,8 @@ function installCommandCollection({
           const refusal = cause?.tool_failure;
           reject(
             refusal?.code === ToolFailureCode.StaleInput && refusal.execution_state === ToolExecutionState.NotStarted
-              ? `command observation refused (${ToolFailureCode.StaleInput}): ${refusal.message} Resume only the retained handle if still authorized.`
-              : "command observation failed; resume only the retained handle",
+              ? `command observation refused (${ToolFailureCode.StaleInput}): ${refusal.message}`
+              : "command observation failed",
             evidence, ToolFailureCode.Failed, cause,
           );
         }

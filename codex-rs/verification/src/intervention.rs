@@ -36,7 +36,7 @@ const REMINDER: &str = concat!(
     "<slow_command>\n",
     "Recent commands took substantial time. Shorten the next slow operations where practical.\n",
     "Batch independent work safely without overloading the machine or skewing measurements.\n",
-    "Aim for about a minute per diagnostic script, longer when reliable evidence requires it.\n",
+    "About a minute per diagnostic script is a planning target, not a timeout or verification limit. Keep work intact when reliable evidence requires longer.\n",
     "Keep all required checks and their frequency, isolation, safety and authorization limits.\n",
     "Do not restart live work or repeat completed commands just to shorten them.\n",
     "</slow_command>",

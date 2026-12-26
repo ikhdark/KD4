@@ -7,7 +7,9 @@ use std::path::PathBuf;
 use crate::metadata::backfill::discovery::BackfillDiscovery;
 use crate::metadata::source_fence::RolloutSourceVersion;
 use crate::payload_artifact::PayloadDependencyVersion;
+use super::super::scan::MetadataSourceCoverage;
 use super::super::scan::is_repairable_payload_gap;
+use super::super::scan::metadata_source_coverage;
 use super::super::scan::unsupported_rollout_dependencies;
 
 /// Outcomes one runtime already reconciled, keyed by discovered rollout path.
@@ -133,13 +135,13 @@ pub(super) fn observed_outcome(
     gap_dependencies: Option<Vec<crate::PayloadDependencyVersion>>,
 ) -> Option<BackfillMemoOutcome> {
     match extraction {
-        Ok(outcome) if outcome.unresolved_payloads != 0 => {
-            Some(BackfillMemoOutcome::PayloadGap(gap_dependencies))
-        }
-        Ok(outcome) if !outcome.has_canonical_session_meta => {
-            Some(BackfillMemoOutcome::MissingCanonicalMetadata)
-        }
-        Ok(_) => Some(BackfillMemoOutcome::Settled),
+        Ok(outcome) => Some(match metadata_source_coverage(outcome) {
+            MetadataSourceCoverage::PayloadGap => BackfillMemoOutcome::PayloadGap(gap_dependencies),
+            MetadataSourceCoverage::MissingCanonicalMetadata => {
+                BackfillMemoOutcome::MissingCanonicalMetadata
+            }
+            MetadataSourceCoverage::Complete => BackfillMemoOutcome::Settled,
+        }),
         Err(error) if error.downcast_ref::<std::io::Error>()
             .is_none_or(|error| error.kind() == std::io::ErrorKind::InvalidData) =>
         {

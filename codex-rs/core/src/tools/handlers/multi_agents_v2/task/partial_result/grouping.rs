@@ -42,21 +42,19 @@ pub(super) async fn group(invocation: ToolInvocation) -> Result<Box<dyn ToolOutp
         return Err(FunctionCallError::RespondToModel("finding report selection cannot be empty".into()));
     }
     let coordinator = invocation.session.services.agent_control.task_coordinator();
-    let store = coordinator.store().ok_or_else(||
-        FunctionCallError::RespondToModel("finding report store unavailable".into()))?;
+    let (Some(store), Some(root)) = (coordinator.store(), coordinator.root_session_id()) else {
+        return Err(task_store_unavailable(GROUP_TOOL));
+    };
     let mut seen = BTreeSet::new();
     let mut reports = Vec::new();
     for reference in args.results {
         if !seen.insert((reference.assignment_id, reference.attempt_id, reference.version)) {
             return Err(FunctionCallError::RespondToModel(DUPLICATE_REPORT.into()));
         }
-        let task = load_authorized_task(coordinator, &invocation.step_context.turn,
-            reference.assignment_id, 0, GROUP_TOOL).await?;
-        let result = store.get_agent_partial_result(task.assignment.root_session_id,
+        let (_, result) = store.get_agent_partial_result(&root,
             reference.assignment_id, Some(reference.attempt_id), Some(reference.version)).await
-            .map_err(|error| task_store_error(GROUP_TOOL, error))?
-            .ok_or_else(|| FunctionCallError::RespondToModel(REPORT_UNAVAILABLE.into()))?;
-        reports.push(result);
+            .map_err(|error| task_store_error(GROUP_TOOL, error))?;
+        reports.push(result.ok_or_else(|| FunctionCallError::RespondToModel(REPORT_UNAVAILABLE.into()))?);
     }
     // Equality is deliberately conservative. Similar prose, common paths, or a
     // common defect alone are never a causal-equivalence proof. Different source
@@ -120,7 +118,7 @@ pub(super) async fn group(invocation: ToolInvocation) -> Result<Box<dyn ToolOutp
     ) || serde_json::to_vec(output.value()).is_ok_and(|encoded| {
         encoded.len() <= codex_code_mode::host::MAX_FRAME_BYTES / 2 - 1024 * 1024
     });
-    if reports_inline && let Some(root) = coordinator.root_session_id() {
+    if reports_inline {
         record_result_consumption(&invocation, &store, &root, &reports).await;
     }
     Ok(boxed_tool_output(output))

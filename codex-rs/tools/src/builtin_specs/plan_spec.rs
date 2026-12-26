@@ -1,9 +1,12 @@
+//! Owns the role-specific update_plan contract and plan input schemas.
+
 use crate::JsonSchema;
 use crate::ResponsesApiTool;
 use crate::ToolSpec;
 use codex_protocol::plan_tool::InventoryStatus;
 use codex_protocol::plan_tool::INVENTORY_ID_PREFIX;
 use codex_protocol::plan_tool::StepStatus;
+use codex_protocol::validation::CHECK_EXECUTION_REFUSAL;
 use codex_protocol::validation::ValidationTerminalStatus;
 use codex_protocol::validation::nonblank_text_schema_pattern;
 use serde_json::json;
@@ -12,16 +15,22 @@ use std::collections::BTreeMap;
 mod receipts;
 
 const PLAN_STEP_DESCRIPTION: &str = "Nonblank task step text.";
-const PLAN_CONTINUES_DESCRIPTION: &str =
-    "Use exact IDs from the previous result's step_ids or durable lineage, not invented labels such as step-1. These carry forward unfinished requirements, including splits/merges; a single one-to-one continuation preserves identity.";
+const PLAN_CONTINUES_DESCRIPTION: &str = concat!(
+    "Use exact IDs from the previous result's step_ids or durable lineage, not invented labels such as step-1. ",
+    "These carry forward unfinished requirements, including splits/merges; a single one-to-one continuation preserves identity. ",
+    "For remaining requirements use only those routed to plan.continues, never an already mapped ID.",
+);
 const PLAN_STEP_ID_DESCRIPTION: &str =
     "Full stable step ID or unique prefix of at least eight characters.";
 const PLAN_UPDATES_DESCRIPTION: &str =
     "Update statuses without replacing other rows. Provide exactly one non-null index or step_id per entry. The resulting checklist may have at most one in_progress step.";
 const PLAN_PIN_TEXT_DESCRIPTION: &str =
     "Original nonblank requirement text; preserved independently of checklist rows.";
-const PLAN_PINS_DESCRIPTION: &str =
-    "Add requirements without replacing any checklist or outstanding scope. Source defaults to the latest accepted user text; explicit input_id/sha256 must authenticate against accepted input. Repeating the same text/source preserves its stable ID and state.";
+const PLAN_PINS_DESCRIPTION: &str = concat!(
+    "Add requirements without replacing any checklist or outstanding scope. ",
+    "Source defaults to the latest accepted user text. An explicit pin[].source must authenticate the accepted input with {input_id, sha256}. For earlier input see scope_change_reviewed_revision. ",
+    "Repeating the same text/source preserves its stable ID and state.",
+);
 const PLAN_EVIDENCE_REFERENCE_DESCRIPTION: &str = "Evidence reference (nonblank, up to 256 bytes).";
 const PLAN_NODE_ID_DESCRIPTION: &str = "Retained native generation-N or tool executionId.";
 const PLAN_REPEAT_OF_DESCRIPTION: &str =
@@ -47,7 +56,9 @@ const PLAN_INVENTORY_DESCRIPTION: &str = "Register exact required IDs from an es
      Blocked, unverified and not_applicable remain unresolved; neither checklist completion nor a reclassification can remove an inventory obligation. \
      Ordinary rows report completed work with evidence or rationale; no_defect requires actual examination of that item. \
      Compilation, syntax and Git checks are not behavioral verification. \
-     Keep behavioral obligations separate from validation_argv checks and worker_evidence source acquisition; each bound row requires its own matching proof.";
+     Keep behavioral obligations separate from retained validation_argv rows; each bound row requires its own matching proof.";
+const PLAN_INVENTORY_ROOT: &str =
+    "Keep worker_evidence source acquisition separate from behavioral obligations too.";
 const PLAN_REQUIRED_OUTCOME_DESCRIPTION: &str =
     "Required outcome for this ID (nonblank, up to 2048 bytes).";
 const PLAN_WORKER_EVIDENCE_DESCRIPTION: &str =
@@ -58,7 +69,11 @@ const PLAN_DISPOSITION_ID_DESCRIPTION: &str =
     "External inventory ID (1–128 UTF-8 bytes) or its inventory:-qualified key.";
 const PLAN_DISPOSITION_EVIDENCE_DESCRIPTION: &str =
     "Evidence reference or concrete rationale (nonblank, up to 2048 bytes).";
-const PLAN_VALIDATION_RECEIPT_ID_DESCRIPTION: &str = "For validation_argv use status succeeded and cite this thread's validation_receipt_id from an eligible successful exec, returned with exact drained output at launch or on ordinary final collection of the original handle. \
+const PLAN_VALIDATION_ARGV_DESCRIPTION: &str =
+    "Only for re-registering an unchanged existing native check row; use its exact retained argv. \
+     For settlement use status succeeded with a matching retained native input-bound receipt. \
+     This closes only the named check, never a behavioral requirement.";
+const PLAN_VALIDATION_RECEIPT_ID_DESCRIPTION: &str = "For an existing validation_argv row use status succeeded and cite this thread's retained validation_receipt_id from an eligible successful exec with exact drained output (at launch or on ordinary final collection of the original handle). \
      Live, status-only, event-filter, control and reuse results do not prove completion. \
      Cite at most eight receipts per inventory update. \
      The harness rechecks the source, binary and workload; copied text cannot substitute.";
@@ -70,19 +85,29 @@ const PLAN_FINDING_DESCRIPTION: &str = "Open defect and evidence, or unresolved 
 const PLAN_VERDICT_DESCRIPTION: &str =
     "Root only. Record the integrated candidate assessment with a plan update. Not independent acceptance. Clean requires no open findings.";
 const PLAN_FINDINGS_DESCRIPTION: &str =
-    "Current open findings; changes_needed requires at least one.";
+    "Current open findings; changes_needed requires at least one. The receipt limit is not a limit on findings: preserve every open occurrence in the inventory and cite it in evidence if details do not fit.";
 const PLAN_REVIEW_EVIDENCE_DESCRIPTION: &str = "Identify the affected consumer, original failure, regression risk checked, outcome and disposition of prior findings. \
      Compilation, syntax and Git checks do not establish behavior. \
      Use insufficient_evidence for material gaps.";
-const PLAN_RECEIPT_DESCRIPTION: &str =
-    "checked_status_v1 is a final checked delivery attestation from set_plan_status; it requests reconciliation of a sole exact current-input anchor when closing a simple checklist. Otherwise equivalent to status_v1. For routine status updates where only changed statuses and unresolved IDs are needed, request status_v1. Effects other than status-only, no-op, and already-satisfied return the standard view. Use full_v1 for tagged full display state, including per-step CAS revisions. Omission preserves the standard Code Mode view; omitted receipt on direct set and inventory calls may omit unrelated inventory rows.";
+const PLAN_RECEIPT_DESCRIPTION: &str = concat!(
+    "By default set_plan_status selects status_v1 or its checked delivery attestation checked_status_v1 automatically. ",
+    "The latter requests reconciliation only for eligible root delivery; otherwise it is equivalent to status_v1. ",
+    "Both return changed statuses and unresolved IDs for status-only, no-op and already-satisfied effects; other effects return the standard view. ",
+    "Use full_v1 for tagged full display state, including per-step CAS revisions. ",
+    "Omission preserves the standard Code Mode view; omitted receipt on direct set and inventory calls may omit unrelated inventory rows."
+);
 const PLAN_REQUESTS_DESCRIPTION: &str =
     "Optional evidence-backed rework/necessity/time annotations for at most 128 retained requests (32 KiB packet). rework requires revision evidence; any unnecessary label requires necessityEvidenceRef. Totals require complete classification. Does not complete requirements or authorize work.";
 const PLAN_RECOVERY_EVENT_ID_DESCRIPTION: &str = "Retained native recovery event ID.";
 const PLAN_DEPENDENCY_NODES_DESCRIPTION: &str =
     "Evidence-backed annotations for at most 128 retained graph nodes. These explicit assessments are not inferred savings or authority to complete work; they do not supply missing causal edges, clocks or descendant coverage.";
-const PLAN_PLAN_DESCRIPTION: &str =
-    "Replace the checklist. Use distinct step text and mark at most one row in_progress. Rows may be renamed or removed, but unfinished original obligations must be retained via continues or retired only by a structured, target-bound request_user_input choice. A narrower implementation or verification subset is not a smaller authorized scope.";
+const PLAN_PLAN_DESCRIPTION: &str = concat!(
+    "Replace the checklist. Use distinct step text and mark at most one row in_progress. ",
+    "Use continues to retain unfinished original obligations across renames or removals. ",
+    "A narrower implementation or verification subset is not a smaller authorized scope."
+);
+const PLAN_RETIREMENT: &str =
+    "Retirement requires a structured, target-bound request_user_input choice.";
 const PLAN_EXPLANATION_DESCRIPTION: &str = "Checklist explanation; omit for resolve-only updates.";
 const PLAN_EXPECTED_STEP_REVISIONS_DESCRIPTION: &str =
     "With set and stable step IDs, map each updated step ID to its observed revision from a full_v1 receipt to reject stale changes without replacing the checklist.";
@@ -90,60 +115,70 @@ const PLAN_SUPERSEDED_DESCRIPTION: &str =
     "Retire unfinished removed step IDs or exact unresolved orphan/inventory obligation IDs. Requires the exact current expected_revision, a plan replacement without resolve, and the latest structured approval for exactly these IDs from request_user_input scope_reduction. Model prose and old receipts cannot authorize retirement.";
 const PLAN_SCOPE_CHANGE_INSTRUCTIONS_DESCRIPTION: &str =
     "Historical compatibility field. Do not supply: free-form text, even authentic user-message text, cannot authorize retirement. Use request_user_input scope_reduction instead.";
+const PLAN_SCOPE_REDUCTION_APPROVAL_DESCRIPTION: &str =
+    "Pass request_user_input's scope_input_provenance.scope_reduction_approval once, with the exact approved expected_revision and complete superseded ID set. A generic input-provenance reference is not approval.";
 const PLAN_SCOPE_CHANGE_REFS_DESCRIPTION: &str =
-    "Map every exact superseded ID to the same scope_reduction_approval input_id/sha256 returned by request_user_input. It applies only to the displayed revision and complete target set. A generic input-provenance reference is not approval.";
-const PLAN_SCOPE_CHANGE_REVIEWED_REVISION_DESCRIPTION: &str =
-    "For a pin citing earlier accepted input, reconcile later user instructions and supply the input revision returned on reconciliation. This cannot refresh stale scope-reduction approval.";
+    "Legacy alternative to scope_reduction_approval; omit for new calls. Legacy calls must map every exact superseded ID to the same structured approval reference. Do not combine the two fields.";
+const PLAN_SCOPE_CHANGE_REVIEWED_REVISION_DESCRIPTION: &str = concat!(
+    codex_code_mode_protocol::earlier_plan_pin_provenance!(),
+    " This is an input revision, not the plan's expected_revision.",
+);
 const PLAN_OBLIGATION_IDS_DESCRIPTION: &str =
     "Every unresolved ID must be listed and name the same exact prerequisite. Complete independently ready work first. Only an interactive root turn can open the question; it never resolves these IDs.";
 const PLAN_RECEIPT_CALL_ID_DESCRIPTION: &str =
     "The receipt_call_id from a current native read_file NotFound in the primary environment.";
-const PLAN_BLOCKED_PATH_DESCRIPTION: &str =
-    "Exact path supplied to that read. Cite the original user request explicitly reserving supply to the user and forbidding both creation and substitution, e.g. Only the user can provide `PATH`; do not create or substitute it.";
+const PLAN_BLOCKED_PATH_DESCRIPTION: &str = "Exact path supplied to the NotFound read.";
+const PLAN_BLOCKED_SOURCE_DESCRIPTION: &str = concat!(
+    "Use the accepted input's exact {input_id, sha256}, not the path, quotation or receipt ID. ",
+    "That original requirement must reserve supply to the user and forbid creation and substitution, e.g. Only the user can provide `PATH`; do not create or substitute it.",
+);
 const PLAN_EXPECTED_REVISION_DESCRIPTION: &str = "Current exact plan revision.";
 const PLAN_RESOLVE_REVISION_DESCRIPTION: &str = "Exact current plan revision.";
 const UPDATE_PLAN_DESCRIPTION: &str = concat!(
-    "Update a progress checklist or pin task requirements through its existing owner. For edits choose one of plan (replace), set (status changes), inventory, or nonempty pin. Combine final status changes with resolve and the current expected_revision. If stored rows need no changes, send only nonempty resolve and the exact current expected_revision. Keep inventory separate from resolve. To report a blocker, send report_blocked with expected_revision only. At most one checklist step may be in_progress. Pins survive compaction with stable IDs, authentic input provenance and explicit states; they do not discard other requirements. Checklist statuses are model reports, not proof of task correctness. report_blocked requires expected_revision and exact native evidence; it leaves debt unresolved.",
+    "Update a progress checklist or pin task requirements through its existing owner. ",
+    "For edits choose one of plan (replace), set (status changes), inventory, or nonempty pin. ",
+    "For explicit resolution, combine final status changes with resolve and the current expected_revision. ",
+    "If stored rows need no changes, send only nonempty resolve and the exact current expected_revision. ",
+    "Keep inventory separate from resolve. ",
+    "To report a blocker, send report_blocked with exact native evidence and expected_revision only; it leaves debt unresolved. ",
+    "At most one checklist step may be in_progress. ",
+    "Pins survive compaction with stable IDs, authentic input provenance and explicit states; they do not discard other requirements. ",
+    "Checklist statuses are model reports, not proof of task correctness.",
     "\n\n",
-    "Closing steps in Code Mode: `await set_plan_status(prior, [[index, status], ...], resolveIds?, {self_review?})`, with prior the latest plan receipt, closes verified steps and resolves the listed requirement IDs in one update. ",
+    "Closing steps in Code Mode: `await set_plan_status(prior, [[index, status], ...], resolveIds?)`, with prior the latest plan receipt, closes verified steps and resolves the listed requirement IDs in one update. ",
     "For a step handoff only, `await advance_plan_step(prior,completedIndex,nextIndex)` completes one step and starts the next in one revision-checked update; keep the returned receipt. ",
-    "For planned edits the root supplies self_review. ",
-    "Pass undefined instead of resolveIds only for the checked completion of a simple checklist: require_checks passed earlier in the same cell, the review is clean and the checklist has a sole current input, which is then resolved too. ",
-    "Inspect unresolved and candidate_review.gap in the receipt before the final answer. A gap prevents that automatic resolution; address it or report the limitation without claiming a clean review. ",
     "obligations is a summary object, not an array; iterate the unresolved IDs. ",
     codex_code_mode_protocol::empty_delivery_retry!(),
 );
 
+const ROOT_PLAN_DELIVERY: &str = codex_code_mode_protocol::checked_plan_delivery!();
+const WORKER_PLAN_DELIVERY: &str =
+    "Pass the explicit verified IDs that are ready for resolution. Pass [] when none are ready; inspect unresolved.";
+
 const EXPECTED_REVISION: &str = concat!(
-    "Use the full returned revision for resolve, worker proof, scope retirement and blocker reporting. ",
+    "Use the full returned revision for resolve and blocker reporting. ",
     "Take it from the latest update receipt or retained plan context; a blocker receipt gives blocked_prerequisite.plan_revision, not the full checklist. ",
     "For ordinary changes after sampling supply the current revision or, for set by stable IDs, matching expected_step_revisions. ",
     "Stale writes are rejected without mutation. ",
     "An exact closure already durably satisfied in this turn may return already_satisfied; do not retry a stale write.",
 );
+const ROOT_EXPECTED_REVISION: &str =
+    "Worker proofs and scope retirement also require the exact current revision.";
 
 const DISPOSITIONS: &str = concat!(
     "Record at most one disposition per registered ID. Use at least one required entry or disposition per call. ",
-    r#"For an ordinary inventory:<id> obligation without a bound proof send {dispositions: [{id: "inventory:<id>", status: "verified", evidence: "<reference or concrete rationale>"}]} with the current expected_revision; no_defect also closes it. "#,
+    r#"When evidence establishes an ordinary inventory:<id> outcome without a bound proof, send {dispositions: [{id: "inventory:<id>", status: "verified", evidence: "<reference or concrete rationale>"}]} with the current expected_revision. Use no_defect only after examining the item and finding no defect. "#,
     "The native owner settles typed follow-up coverage; a queue acknowledgment or another attempt's receipt cannot close it.",
 );
 
 const RESOLVE: &str = concat!(
     "Explicitly complete original or pinned requirement IDs; every mapped descendant must be completed. ",
+    "For remaining IDs check obligations.remaining_operations[id].next_operation (pending[id] after checklist completion). ",
+    "Use resolve only for that route, with zero unfinished_descendants after the proposed update. ",
     "Resolve against stored rows without retransmitting them by supplying a nonempty resolve array and the exact current expected_revision; ",
     "the Code Mode helper set_plan_status(prior, [], verifiedIds) sends exactly that. ",
     "Not validation receipts; summary/checklist rewrites alone never complete pins.",
 );
-
-fn validation_argv_description() -> String {
-    format!(
-        "Exact argv for a separately required compilation or syntax check only. \
-         Use status succeeded with a matching native input-bound receipt. \
-         This closes only the named check, never a behavioral requirement. \
-         {} Use absolute source paths for other working directories.",
-        codex_protocol::validation::NATIVE_VALIDATION_HELP
-    )
-}
 
 /// The same authenticated reference is returned by request_user_input.
 pub(super) fn input_reference_schema() -> JsonSchema {
@@ -154,6 +189,22 @@ pub(super) fn input_reference_schema() -> JsonSchema {
 }
 
 pub fn create_update_plan_tool() -> ToolSpec {
+    create_update_plan_tool_for_role(false)
+}
+
+pub fn create_update_plan_tool_for_role(is_worker: bool) -> ToolSpec {
+    let describe = |common: &str, root: &str| {
+        if is_worker { common.to_owned() } else { format!("{common} {root}") }
+    };
+    let delivery = if is_worker { WORKER_PLAN_DELIVERY } else { ROOT_PLAN_DELIVERY };
+    // Workers can cite their own validation receipts and reconcile earlier pin
+    // sources. Only the root can submit a review, bind workers or obtain retirement approval.
+    let fields = |mut common: BTreeMap<String, JsonSchema>, root: BTreeMap<String, JsonSchema>| {
+        if !is_worker {
+            common.extend(root);
+        }
+        common
+    };
     let status = || JsonSchema::string_enum(StepStatus::ALL.iter().map(|s| json!(s)).collect(), None);
     let nonblank_text = |description: &str| JsonSchema {
         pattern: Some(nonblank_text_schema_pattern()),
@@ -268,7 +319,7 @@ pub fn create_update_plan_tool() -> ToolSpec {
     ]), Some(vec!["samplingRequestId".into()]), Some(false.into()));
     let validation_argv = JsonSchema {
         min_items: Some(1),
-        ..JsonSchema::array(JsonSchema::string(None), Some(validation_argv_description()))
+        ..JsonSchema::array(JsonSchema::string(None), Some(format!("{PLAN_VALIDATION_ARGV_DESCRIPTION} {CHECK_EXECUTION_REFUSAL}")))
     };
     let inventory_id = || JsonSchema {
         min_length: Some(1),
@@ -293,7 +344,7 @@ pub fn create_update_plan_tool() -> ToolSpec {
     let claims = || InventoryStatus::ALL.iter().map(|status| json!(status));
     let succeeded = json!(ValidationTerminalStatus::Succeeded);
     let inventory = JsonSchema {
-        description: Some(PLAN_INVENTORY_DESCRIPTION.into()),
+        description: Some(describe(PLAN_INVENTORY_DESCRIPTION, PLAN_INVENTORY_ROOT)),
         any_of: Some(vec![
             required_value("required", nonempty_array()),
             required_value("dispositions", nonempty_array()),
@@ -301,37 +352,40 @@ pub fn create_update_plan_tool() -> ToolSpec {
         ..JsonSchema::object(BTreeMap::from([
             ("required".into(), JsonSchema::array(JsonSchema {
                 // Both absent or null is valid; both populated is not.
-                any_of: Some(vec![optional_null("validation_argv"), optional_null("worker_evidence")]),
-                ..JsonSchema::object(BTreeMap::from([
+                any_of: (!is_worker).then(|| vec![optional_null("validation_argv"), optional_null("worker_evidence")]),
+                ..JsonSchema::object(fields(BTreeMap::from([
                     ("id".into(), inventory_id()),
                     ("requirement".into(), bounded_text(PLAN_REQUIRED_OUTCOME_DESCRIPTION, 2048)),
                     ("validation_argv".into(), validation_argv.allow_null()),
+                ]), BTreeMap::from([
                     ("worker_evidence".into(), JsonSchema {
                         description: Some(PLAN_WORKER_EVIDENCE_DESCRIPTION.into()),
                         ..worker_evidence
                     }.allow_null()),
-                ]), Some(vec!["id".into(), "requirement".into()]), Some(false.into()))
+                ])), Some(vec!["id".into(), "requirement".into()]), Some(false.into()))
             }, Some(PLAN_REQUIRED_DESCRIPTION.into()))),
             ("dispositions".into(), JsonSchema::array(JsonSchema {
                 // Retain the original verified spelling for existing clients.
                 // A command success can never substitute for a worker proof.
                 any_of: Some(vec![
-                    JsonSchema::object(BTreeMap::from([
+                    JsonSchema::object(fields(BTreeMap::from([
                         ("status".into(), JsonSchema::string_enum(claims().collect(), None)),
                         ("validation_receipt_id".into(), JsonSchema::null(None)),
+                    ]), BTreeMap::from([
                         ("worker_proof".into(), JsonSchema::null(None)),
-                    ]), None, None),
+                    ])), None, None),
                     JsonSchema {
-                        any_of: Some(vec![optional_null("validation_receipt_id"), optional_null("worker_proof")]),
+                        any_of: (!is_worker).then(|| vec![optional_null("validation_receipt_id"), optional_null("worker_proof")]),
                         ..required_value("status", JsonSchema::string_enum(vec![json!(InventoryStatus::Verified)], None))
                     },
-                    JsonSchema::object(BTreeMap::from([
+                    JsonSchema::object(fields(BTreeMap::from([
                         ("status".into(), JsonSchema::string_enum(vec![succeeded.clone()], None)),
                         ("validation_receipt_id".into(), JsonSchema::string(None)),
+                    ]), BTreeMap::from([
                         ("worker_proof".into(), JsonSchema::null(None)),
-                    ]), Some(vec!["status".into(), "validation_receipt_id".into()]), None),
+                    ])), Some(vec!["status".into(), "validation_receipt_id".into()]), None),
                 ]),
-                ..JsonSchema::object(BTreeMap::from([
+                ..JsonSchema::object(fields(BTreeMap::from([
                     ("id".into(), JsonSchema {
                         max_length: Some(128 + INVENTORY_ID_PREFIX.len() as u64),
                         description: Some(PLAN_DISPOSITION_ID_DESCRIPTION.into()),
@@ -342,11 +396,12 @@ pub fn create_update_plan_tool() -> ToolSpec {
                     ("validation_receipt_id".into(), JsonSchema::string(Some(
                         PLAN_VALIDATION_RECEIPT_ID_DESCRIPTION.into()
                     )).allow_null()),
+                ]), BTreeMap::from([
                     ("worker_proof".into(), JsonSchema {
                         description: Some(PLAN_WORKER_PROOF_DESCRIPTION.into()),
                         ..worker_proof
                     }.allow_null()),
-                ]), Some(vec!["id".into(), "status".into(), "evidence".into()]), Some(false.into()))
+                ])), Some(vec!["id".into(), "status".into(), "evidence".into()]), Some(false.into()))
             }, Some(DISPOSITIONS.into()))),
         ]), None, Some(false.into()))
     };
@@ -355,13 +410,7 @@ pub fn create_update_plan_tool() -> ToolSpec {
         ("origin".into(), JsonSchema::string_enum(codex_protocol::plan_tool::FindingOrigin::ALL.iter().map(|v| json!(v)).collect(), None)),
         ("finding".into(), bounded_text(PLAN_FINDING_DESCRIPTION, 1024)),
     ]), Some(vec!["path".into(), "origin".into(), "finding".into()]), Some(false.into()));
-    let properties = BTreeMap::from([
-        ("self_review".into(), JsonSchema::object(BTreeMap::from([
-            ("verdict".into(), JsonSchema::string_enum(codex_protocol::plan_tool::ReviewVerdict::ALL.iter().map(|v| json!(v)).collect(),
-                Some(PLAN_VERDICT_DESCRIPTION.into()))),
-            ("findings".into(), bounded_array(finding, Some(PLAN_FINDINGS_DESCRIPTION.into()), 64)),
-            ("evidence".into(), bounded_text(PLAN_REVIEW_EVIDENCE_DESCRIPTION, 2048)),
-        ]), Some(vec!["verdict".into(), "evidence".into()]), Some(false.into()))),
+    let properties = fields(BTreeMap::from([
         ("receipt".into(), JsonSchema::string_enum(vec![json!("status_v1"), json!("full_v1"), json!("checked_status_v1")], Some(PLAN_RECEIPT_DESCRIPTION.into()))),
         ("measurements".into(), JsonSchema::object(BTreeMap::from([
             ("requests".into(), bounded_array(annotations, Some(
@@ -377,13 +426,13 @@ pub fn create_update_plan_tool() -> ToolSpec {
                 PLAN_DEPENDENCY_NODES_DESCRIPTION.into()), 128)),
         ]), None, Some(false.into()))),
         ("plan".into(), JsonSchema::array(item,
-            Some(PLAN_PLAN_DESCRIPTION.into())).allow_null()),
+            Some(describe(PLAN_PLAN_DESCRIPTION, PLAN_RETIREMENT))).allow_null()),
         ("set".into(), updates.allow_null()),
         ("pin".into(), pins),
         ("inventory".into(), inventory.allow_null()),
         ("explanation".into(), JsonSchema::string(Some(
             PLAN_EXPLANATION_DESCRIPTION.into())).allow_null()),
-        ("expected_revision".into(), JsonSchema::string(Some(EXPECTED_REVISION.into())).allow_null()),
+        ("expected_revision".into(), JsonSchema::string(Some(describe(EXPECTED_REVISION, ROOT_EXPECTED_REVISION))).allow_null()),
         ("expected_step_revisions".into(), JsonSchema {
             description: Some(PLAN_EXPECTED_STEP_REVISIONS_DESCRIPTION.into()),
             ..JsonSchema::object(BTreeMap::new(), None, Some(JsonSchema {
@@ -392,6 +441,16 @@ pub fn create_update_plan_tool() -> ToolSpec {
                 ..JsonSchema::integer(None)
             }.into()))
         }.allow_null()),
+        ("scope_change_reviewed_revision".into(), JsonSchema::string(Some(
+            PLAN_SCOPE_CHANGE_REVIEWED_REVISION_DESCRIPTION.into())).allow_null()),
+        ("resolve".into(), JsonSchema::array(JsonSchema::string(None), Some(RESOLVE.into()))),
+    ]), BTreeMap::from([
+        ("self_review".into(), JsonSchema::object(BTreeMap::from([
+            ("verdict".into(), JsonSchema::string_enum(codex_protocol::plan_tool::ReviewVerdict::ALL.iter().map(|v| json!(v)).collect(),
+                Some(PLAN_VERDICT_DESCRIPTION.into()))),
+            ("findings".into(), bounded_array(finding, Some(PLAN_FINDINGS_DESCRIPTION.into()), 64)),
+            ("evidence".into(), bounded_text(PLAN_REVIEW_EVIDENCE_DESCRIPTION, 2048)),
+        ]), Some(vec!["verdict".into(), "evidence".into()]), Some(false.into()))),
         ("superseded".into(), JsonSchema::array(JsonSchema::object(BTreeMap::from([
             ("step_id".into(), JsonSchema::string(None)),
             ("reason".into(), JsonSchema::string(None)),
@@ -401,14 +460,15 @@ pub fn create_update_plan_tool() -> ToolSpec {
             description: Some(PLAN_SCOPE_CHANGE_INSTRUCTIONS_DESCRIPTION.into()),
             ..JsonSchema::object(BTreeMap::new(), None, Some(JsonSchema::string(None).into()))
         }),
+        ("scope_reduction_approval".into(), JsonSchema {
+            description: Some(PLAN_SCOPE_REDUCTION_APPROVAL_DESCRIPTION.into()),
+            ..reference.clone()
+        }.allow_null()),
         ("scope_change_refs".into(), JsonSchema {
             description: Some(PLAN_SCOPE_CHANGE_REFS_DESCRIPTION.into()),
             ..JsonSchema::object(BTreeMap::new(), None, Some(reference.clone().into()))
         }),
-        ("scope_change_reviewed_revision".into(), JsonSchema::string(Some(
-            PLAN_SCOPE_CHANGE_REVIEWED_REVISION_DESCRIPTION.into())).allow_null()),
-        ("resolve".into(), JsonSchema::array(JsonSchema::string(None), Some(RESOLVE.into()))),
-    ]);
+    ]));
     // report_blocked is dispatched before the checklist decoder and admits no
     // checklist fields, even null ones. The checklist decoder counts populated
     // Option fields and a nonempty pin, not mere key presence.
@@ -424,30 +484,35 @@ pub fn create_update_plan_tool() -> ToolSpec {
                     PLAN_RECEIPT_CALL_ID_DESCRIPTION.into()))),
                 ("path".into(), JsonSchema::string(Some(
                     PLAN_BLOCKED_PATH_DESCRIPTION.into()))),
-                ("source".into(), reference),
+                ("source".into(), JsonSchema {
+                    description: Some(PLAN_BLOCKED_SOURCE_DESCRIPTION.into()),
+                    ..reference
+                }),
             ]), Some(vec!["obligation_ids".into(), "receipt_call_id".into(), "path".into(), "source".into()]), Some(false.into()))),
             ("expected_revision".into(), JsonSchema::string(Some(PLAN_EXPECTED_REVISION_DESCRIPTION.into()))),
         ]),
         Some(vec!["report_blocked".into(), "expected_revision".into()]),
         Some(false.into()),
     );
+    // An invalid inventory must not hide the inventory/resolve conflict.
+    let mut constraints = vec![JsonSchema::any_of(vec![
+        optional_null("inventory"),
+        JsonSchema::object(BTreeMap::from([("resolve".into(), empty_array())]), None, None),
+    ], None)];
+    if !is_worker {
+        // The store accepts nonempty scope-change fields only with plan.
+        constraints.push(JsonSchema::any_of(vec![
+            required_value("plan", array()),
+            JsonSchema::object(BTreeMap::from([
+                ("superseded".into(), empty_array()),
+                ("scope_reduction_approval".into(), JsonSchema::null(None)),
+                ("scope_change_instructions".into(), JsonSchema::object(BTreeMap::new(), None, Some(false.into()))),
+                ("scope_change_refs".into(), JsonSchema::object(BTreeMap::new(), None, Some(false.into()))),
+            ]), None, None),
+        ], None));
+    }
     let checklist = JsonSchema {
-        all_of: Some(vec![
-            // An invalid inventory must not hide the inventory/resolve conflict.
-            JsonSchema::any_of(vec![
-                optional_null("inventory"),
-                JsonSchema::object(BTreeMap::from([("resolve".into(), empty_array())]), None, None),
-            ], None),
-            // The store accepts nonempty scope-change fields only with plan.
-            JsonSchema::any_of(vec![
-                required_value("plan", array()),
-                JsonSchema::object(BTreeMap::from([
-                    ("superseded".into(), empty_array()),
-                    ("scope_change_instructions".into(), JsonSchema::object(BTreeMap::new(), None, Some(false.into()))),
-                    ("scope_change_refs".into(), JsonSchema::object(BTreeMap::new(), None, Some(false.into()))),
-                ]), None, None),
-            ], None),
-        ]),
+        all_of: Some(constraints),
         one_of: Some(vec![
             required_value("plan", array()),
             required_value("set", array()),
@@ -468,7 +533,7 @@ pub fn create_update_plan_tool() -> ToolSpec {
     };
     ToolSpec::Function(ResponsesApiTool {
         name: "update_plan".into(),
-        description: UPDATE_PLAN_DESCRIPTION.into(),
+        description: format!("{UPDATE_PLAN_DESCRIPTION} {delivery}"),
         strict: false,
         defer_loading: None,
         parameters: JsonSchema {

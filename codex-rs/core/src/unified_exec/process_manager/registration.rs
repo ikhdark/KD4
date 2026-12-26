@@ -1,5 +1,6 @@
 use super::*;
 use crate::unified_exec::MAX_UNIFIED_EXEC_PROCESSES;
+use crate::tools::command_execution::EndPublicationReceipt;
 use crate::tools::context::BoundSearch;
 use crate::unified_exec::async_watcher::spawn_exit_watcher;
 use crate::unified_exec::PendingSpawnRegistration;
@@ -35,6 +36,7 @@ impl PendingProcessRegistration {
                     .pending_cleanup_owners,
             ),
             primary_process: None,
+            initial_interaction: None,
             initial_exec_command_active: None,
             pending_startup_completion: None,
             runtime: tokio::runtime::Handle::current(),
@@ -45,6 +47,11 @@ impl PendingProcessRegistration {
 
     pub(in crate::unified_exec) fn pending_spawns(&self) -> PendingSpawnRegistration {
         self.pending_spawns.clone()
+    }
+
+    pub(super) fn hold_initial_interaction(&mut self, guard: tokio::sync::OwnedMutexGuard<()>) {
+        debug_assert!(self.initial_interaction.is_none());
+        self.initial_interaction = Some(guard);
     }
 
     pub(in crate::unified_exec) fn attach_process(
@@ -332,6 +339,7 @@ impl UnifiedExecProcessManager {
             process.bind_managed_incarnation(store.process_id_history.incarnation(process_id));
         }
 
+        let (publish_end, end_publication) = EndPublicationReceipt::pending();
         if let Err(error) = context
             .session
             .services
@@ -344,6 +352,7 @@ impl UnifiedExecProcessManager {
                 raw_output_artifact.clone(),
                 process.session_capabilities(tty).incarnation,
                 entry.search_scope.clone(),
+                end_publication,
             )
             .await
         {
@@ -358,6 +367,7 @@ impl UnifiedExecProcessManager {
                 &self.pending_cleanup_owners,
                 process_id,
                 process.incarnation(),
+                publish_end,
             )?;
             // There is no await between enrolling the exact End and making the
             // live entry visible to pollers, pruning, or any cleanup route.
@@ -410,6 +420,7 @@ pub(in crate::unified_exec) struct PendingProcessRegistration {
     pending_spawns: PendingSpawnRegistration,
     pub(super) cleanup_owners: Arc<PendingProcessCleanupOwners>,
     pub(super) primary_process: Option<Arc<UnifiedExecProcess>>,
+    initial_interaction: Option<tokio::sync::OwnedMutexGuard<()>>,
     initial_exec_command_active: Option<Arc<AtomicBool>>,
     pub(super) pending_startup_completion: Option<PendingStartupCompletion>,
     runtime: tokio::runtime::Handle,

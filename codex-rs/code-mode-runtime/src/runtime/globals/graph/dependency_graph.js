@@ -66,17 +66,18 @@ async function executeGraph(nodes, { concurrency = 4, targets } = {}, registerOb
       ((row?.status === BatchStatus.Fulfilled && Object.hasOwn(row, "value")) ||
        (row?.status === BatchStatus.Rejected && Object.hasOwn(row, "reason"))) &&
       Object.hasOwn(row, "status") && Reflect.ownKeys(row).length === 2;
+    // Judge the requested context coordinates, not just native packet delivery.
+    // A clipped read can settle natively, including after live byte recovery.
+    const incompleteContextRead = (result) =>
+      result?.selection_complete === false && result.unchanged !== true &&
+      (result.query?.detail === "preview" || result.query?.detail === "ranges") &&
+      typeof result.query.path === "string" && Array.isArray(result.pages) &&
+      Object.hasOwn(result, "initial");
     // Display helpers return the original owner receipt when they cannot
     // project it faithfully. Classify that receipt, not the display shell.
     const resultReceipt = (result) => {
       if (result?.success === false || result?.tool_failure != null) return result;
-      // Only unwrap the failed single-request context forms. A successful
-      // full read can have an incomplete initial page; refreshes acquire no bytes.
-      if (result?.selection_complete === false && result.unchanged !== true &&
-          (result.query?.detail === "preview" || result.query?.detail === "ranges") &&
-          typeof result.query.path === "string" && Array.isArray(result.pages) &&
-          result.pages.length === 0 && Object.hasOwn(result, "initial"))
-        return result.initial;
+      if (incompleteContextRead(result)) return result.initial;
       const display = result?.base === null && Object.hasOwn(result, "observation") &&
         Object.keys(result).length === 2 ? result.observation : result;
       if (display?.kind === "unprojected" && Object.hasOwn(display, "receipt") &&
@@ -125,9 +126,10 @@ async function executeGraph(nodes, { concurrency = 4, targets } = {}, registerOb
           reason = "required source absent (default postcondition)";
           return false;
         }
-        if (item !== result && typeof item?.path === "string" &&
-            typeof item.environment_id === "string" && item.complete === false &&
-            item.unchanged !== true && item.delivered_selection_complete === false) {
+        if (incompleteContextRead(result) ||
+            (item !== result && typeof item?.path === "string" &&
+             typeof item.environment_id === "string" && item.complete === false &&
+             item.unchanged !== true && item.delivered_selection_complete === false)) {
           reason = "incomplete source selection (default postcondition)";
           return false;
         }

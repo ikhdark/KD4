@@ -8,6 +8,7 @@ use std::path::Path;
 pub use source_manifest::SourceManifest;
 pub use source_manifest::capture_source_manifest;
 pub use source_manifest::dispatch_manifest;
+pub(crate) use source_manifest::capture_assignment_write_manifest;
 pub(crate) use source_manifest::intent_manifest;
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -43,8 +44,12 @@ pub fn normalize_write_prohibitions(root: &Path, values: &[WriteProhibition])
 const READ_ONLY_DECLARES_NO_WRITE_SCOPE: &str = "read-only assignments cannot declare write scopes";
 const WRITABLE_NEEDS_WRITE_SCOPE: &str =
     "writable assignments require a non-empty write_scope; omit writes for read-only work";
-const WRITABLE_NEEDS_SOURCE_INSPECTION: &str =
-    "writable assignments require owned source inspection; bind each required_evidence entry to source_inspection or additional current native syntax evidence. Other worker verification uses report_only";
+const WRITABLE_NEEDS_SOURCE_INSPECTION: &str = concat!(
+    "Writable assignments require at least one acceptance_criteria entry with evidence_policy.kind=source_inspection ",
+    "and evidence_policy.required_evidence=inspect:<normalized repository-relative file>. ",
+    "Use source_inspection for new required_evidence entries; for other worker verification use evidence_policy.kind=report_only without required_evidence. ",
+    "Existing current native check bindings can be retained unchanged.",
+);
 
 /// Source-write authority requires explicit scopes and an owned evidence contract.
 pub fn require_write_contract(assignment: &Assignment, amendment: Option<&AttemptAmendment>)
@@ -63,8 +68,8 @@ pub fn require_write_contract(assignment: &Assignment, amendment: Option<&Attemp
     let criteria = assignment.effective_criteria(amendment);
     assignment.require_evidence_bindings(&criteria)?;
     use crate::CriterionEvidenceRequirement as Kind;
-    // Current native syntax proof complements owned source acquisition; it
-    // cannot authorize a write on its own. Other runs remain report-only.
+    // Retained native check evidence can complement owned source acquisition,
+    // but cannot authorize a write on its own.
     let source_policy = |policy: &crate::CriterionEvidencePolicy| policy.kind == Kind::SourceInspection;
     let syntax_policy = |policy: &crate::CriterionEvidencePolicy|
         policy.kind == Kind::ValidationExecution && policy.freshness == crate::EvidenceFreshness::Current;

@@ -224,17 +224,11 @@ impl McpConnectionManager {
         let startup_attempt_id = new_mcp_startup_attempt_id();
         let explicit_refresh = refresh_id.is_some();
         let mut terminal_observations = Vec::new();
-        let mcp_servers = mcp_servers.clone();
-        let server_definitions = mcp_servers
-            .iter()
-            .filter(|(_, server)| server.enabled)
-            .map(|(name, server)| (name.clone(), server.clone()))
-            .collect();
         // Own each manager lease before any later constructor await. If construction
         // is cancelled, the ordinary manager Drop releases even partially adopted clients.
         let mut manager = Self {
             clients: HashMap::new(),
-            server_definitions,
+            server_definitions: mcp_servers.clone(),
             server_metadata: HashMap::new(),
             required_servers,
             tool_plugin_provenance: Arc::clone(&tool_plugin_provenance),
@@ -279,10 +273,13 @@ impl McpConnectionManager {
                     &client_elicitation_capability,
                     supports_openai_form_elicitation,
                 ));
-            let deferred_catalog = deferred_key
+            let deferred_catalog = match deferred_key
                 .as_ref()
                 .filter(|_| runtime_context.defers_optional_stdio_startup())
-                .and_then(find_deferred_catalog);
+            {
+                Some(key) => find_deferred_catalog(key).await,
+                None => None,
+            };
             let deferred_registration = deferred_key.map(|key| {
                 Arc::new(DeferredCatalogRegistration {
                     key,

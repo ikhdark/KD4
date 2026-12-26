@@ -56,12 +56,15 @@ pub(crate) async fn load_plugin_mcp_servers_from_manifest(
         .mcp_servers
 }
 
-pub(in crate::loader) async fn discover_plugin_mcp_servers_from_manifest(
+pub(crate) async fn discover_plugin_mcp_servers_from_manifest(
     plugin_root: &Path,
     manifest_paths: &PluginManifestPaths,
     plugin_policy: Option<&HashMap<String, PluginMcpServerConfig>>,
 ) -> PluginMcpDiscovery {
-    let mut discovery = PluginMcpDiscovery::default();
+    let mut discovery = PluginMcpDiscovery {
+        warnings: manifest_paths.warnings.mcp_servers.clone(),
+        ..Default::default()
+    };
     let mcp_servers = &mut discovery.mcp_servers;
     match &manifest_paths.mcp_servers {
         Some(PluginManifestMcpServers::Object(object_servers)) => {
@@ -227,8 +230,8 @@ fn load_mcp_servers_from_manifest_object(
 }
 
 #[derive(Debug, Default)]
-pub(in crate::loader) struct PluginMcpDiscovery {
-    pub(in crate::loader) mcp_servers: HashMap<String, McpServerConfig>,
-    pub(in crate::loader) warnings: Vec<String>,
+pub(crate) struct PluginMcpDiscovery {
+    pub(crate) mcp_servers: HashMap<String, McpServerConfig>,
+    pub(crate) warnings: Vec<String>,
     pub(in crate::loader) retryable_failure: bool,
 }

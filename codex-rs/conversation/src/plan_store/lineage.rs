@@ -4,6 +4,8 @@ use super::PlanInputReference;
 use super::PlanStepArg;
 use codex_protocol::plan_tool::StepStatus;
 use codex_protocol::plan_tool::UpdatePlanArgs;
+use codex_protocol::plan_tool::pending::Kind;
+use codex_protocol::plan_tool::pending::NextOperation;
 use serde::Deserialize;
 use sha2::Digest;
 use sha2::Sha256;
@@ -23,7 +25,56 @@ pub(super) enum RequirementState {
     Step(StepStatus),
 }
 
+#[derive(Default)]
+pub(super) struct ChecklistDescendants {
+    represented: bool,
+    pub(super) unfinished: usize,
+}
+
+#[derive(Serialize)]
+pub struct RemainingOperation {
+    pub(super) next_operation: NextOperation,
+    pub(super) unfinished_descendants: usize,
+}
+
+pub struct RemainingRequirements<'a> {
+    pub text: BTreeMap<&'a str, &'a str>,
+    pub operations: BTreeMap<&'a str, RemainingOperation>,
+}
+
+pub(super) struct RemainingRow<'a> {
+    pub(super) id: &'a str,
+    pub(super) text: &'a str,
+    pub(super) status: Option<StepStatus>,
+    pub(super) operation: RemainingOperation,
+}
+
+impl PlanRequirement {
+    pub(super) fn checklist_kind(&self, id: &str) -> Kind {
+        if id.starts_with(APPROVED_PLAN_ID_PREFIX) {
+            Kind::ApprovedPlan
+        } else if self.source.is_some() {
+            Kind::Pin
+        } else {
+            Kind::Checklist
+        }
+    }
+
+    pub(super) fn checklist_route(&self, id: &str, mapped: bool) -> (Kind, NextOperation) {
+        let kind = self.checklist_kind(id);
+        let operation = if kind == Kind::Pin || mapped {
+            NextOperation::Resolve
+        } else {
+            NextOperation::PlanContinues
+        };
+        (kind, operation)
+    }
+}
+
 impl PlanLineage {
+    pub fn is_input_pin(&self, id: &str) -> bool {
+        self.requirements.get(id).is_some_and(|item| item.checklist_kind(id) == Kind::Pin)
+    }
     fn requirement_superseded(&self, id: &str, requirement: &PlanRequirement) -> bool {
         requirement.superseded_reason.is_some() && self.authorized_supersession(id).is_some()
     }
@@ -78,45 +129,72 @@ impl PlanLineage {
 
     /// Nontrivial scope not already carried by display rows or pinned requirements.
     pub fn remaining_requirements(&self, plan: &UpdatePlanArgs) -> BTreeMap<String, String> {
-        let mut remaining: BTreeMap<_, _> = self.unrepresented_requirements(plan)
-            .map(|(id, requirement)| (id.clone(), requirement.text.clone()))
-            .collect();
-        if self.lineage_gap {
-            remaining.insert(PLAN_LINEAGE_GAP_ID.to_owned(), PLAN_LINEAGE_GAP_TEXT.to_owned());
-        }
-        remaining
+        self.unrepresented_requirements(plan)
+            .map(|row| (row.id.to_owned(), row.text.to_owned()))
+            .collect()
+    }
+
+    /// Keep routes beside the legacy text map, never in durable scope or completion state.
+    pub fn remaining_requirement_view<'a>(&'a self, plan: &UpdatePlanArgs) -> RemainingRequirements<'a> {
+        let (text, operations) = self.unrepresented_requirements(plan)
+            .map(|row| ((row.id, row.text), (row.id, row.operation)))
+            .unzip();
+        RemainingRequirements { text, operations }
     }
 
     /// Open obligations that no checklist row shows. Every consumer projects
     /// pins and inventory separately.
     pub(super) fn unrepresented_requirements<'a>(
         &'a self,
-        plan: &'a UpdatePlanArgs,
-    ) -> impl Iterator<Item = (&'a String, &'a PlanRequirement)> {
-        let represented = std::cell::OnceCell::new();
-        self.requirements.iter().filter(move |(id, requirement)| {
-            let closed = self.requirement_superseded(id, requirement)
-                || Self::requirement_completed(requirement);
-            !closed && (requirement.source.is_none() || id.starts_with(APPROVED_PLAN_ID_PREFIX))
-                && requirement.inventory.is_none()
-                && !represented.get_or_init(|| self.represented_requirement_ids(plan)).contains(id.as_str())
-        })
+        plan: &UpdatePlanArgs,
+    ) -> impl Iterator<Item = RemainingRow<'a>> {
+        let coverage = std::cell::OnceCell::new();
+        self.requirements.iter().filter_map(move |(id, requirement)| {
+            if self.requirement_superseded(id, requirement)
+                || Self::requirement_completed(requirement)
+                || requirement.inventory.is_some()
+                || requirement.checklist_kind(id) == Kind::Pin
+            {
+                return None;
+            }
+            let descendants = coverage.get_or_init(|| self.checklist_descendants(plan)).get(id.as_str());
+            if descendants.is_some_and(|steps| steps.represented) {
+                return None;
+            }
+            let (_, next_operation) = requirement.checklist_route(id, descendants.is_some());
+            Some(RemainingRow {
+                id,
+                text: &requirement.text,
+                status: Some(requirement.status),
+                operation: RemainingOperation {
+                    next_operation,
+                    unfinished_descendants: descendants.map_or(0, |steps| steps.unfinished),
+                },
+            })
+        }).chain(self.lineage_gap.then_some(RemainingRow {
+            id: PLAN_LINEAGE_GAP_ID,
+            text: PLAN_LINEAGE_GAP_TEXT,
+            status: None,
+            operation: RemainingOperation {
+                next_operation: NextOperation::RecoverHistory,
+                unfinished_descendants: 0,
+            },
+        }))
     }
 
-    /// Obligations that a checklist row already shows with their exact text.
-    fn represented_requirement_ids(&self, plan: &UpdatePlanArgs) -> HashSet<&str> {
-        let mut represented = HashSet::new();
+    /// Only exact text represents a requirement, but every mapped step gates resolution.
+    pub(super) fn checklist_descendants(&self, plan: &UpdatePlanArgs) -> HashMap<&str, ChecklistDescendants> {
+        let mut coverage = HashMap::<&str, ChecklistDescendants>::new();
         for step in &plan.plan {
             let id = self.step_id(&step.step);
             for requirement_id in self.step_requirements.get(&id).into_iter().flatten() {
-                if self.requirements.get(requirement_id)
-                    .is_some_and(|requirement| requirement.text == step.step)
-                {
-                    represented.insert(requirement_id.as_str());
-                }
+                let steps = coverage.entry(requirement_id).or_default();
+                steps.unfinished += usize::from(step.status != StepStatus::Completed);
+                steps.represented |= self.requirements.get(requirement_id)
+                    .is_some_and(|requirement| requirement.text == step.step);
             }
         }
-        represented
+        coverage
     }
 
     pub fn pinned_requirements(&self) -> BTreeMap<String, serde_json::Value> {

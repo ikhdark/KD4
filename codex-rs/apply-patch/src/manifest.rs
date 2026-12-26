@@ -454,6 +454,25 @@ impl PatchManifest {
         }
     }
 
+    pub fn record_rollback_custody(
+        &mut self,
+        path: &PathUri,
+        retained: impl Iterator<Item = PatchCleanupRequired>,
+    ) {
+        let path = path.to_string();
+        let target = self.rollback.as_ref()
+            .and_then(|rollback| rollback.get(&path))
+            .and_then(|targets| targets.committed.last().into_iter().chain(targets.uncertain.last()).max())
+            .copied();
+        let Some(target) = target else {
+            return;
+        };
+        let cleanup = &mut self.entries[target].receipt.cleanup_required;
+        let known_paths = cleanup.iter().map(|entry| entry.retained_path.as_str()).collect::<HashSet<_>>();
+        let newly_reported = retained.filter(|entry| !known_paths.contains(entry.retained_path.as_str())).collect::<Vec<_>>();
+        cleanup.extend(newly_reported);
+    }
+
     pub fn uncertain(&mut self, path: &PathUri) {
         let mut key = path.to_string();
         if let Some(index) = self.target(&key, /*reconcile_uncertain*/ false) {
@@ -501,11 +520,15 @@ impl PatchManifest {
         };
         let target = &mut self.entries[index];
         let entry = &mut target.receipt;
-        if let FileMutationOutcome::CommittedCleanupRequired { retained_path, message } = outcome {
-            entry.cleanup_required.push(PatchCleanupRequired {
-                retained_path: retained_path.display().to_string(),
-                message: message.clone(),
-            });
+        match outcome {
+            FileMutationOutcome::CommittedCleanupRequired { retained_path, message }
+            | FileMutationOutcome::RecoveryRequired { retained_path, message } => {
+                entry.cleanup_required.push(PatchCleanupRequired {
+                    retained_path: retained_path.display().to_string(),
+                    message: message.clone(),
+                });
+            }
+            _ => {}
         }
         match outcome {
             FileMutationOutcome::Committed

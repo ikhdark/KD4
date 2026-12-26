@@ -1,5 +1,6 @@
 //! Owns what one sampling request leaves for the next one in the same turn.
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use codex_protocol::protocol::AcceptedFinalMessage;
@@ -7,7 +8,9 @@ use codex_protocol::protocol::SurfacedToolResult;
 use codex_protocol::protocol::TurnCompletionAssessment;
 
 use crate::session::step_context::StepContext;
+use crate::session::candidate_review::RuntimeGap;
 use crate::session::turn_execution::GenerationRequestDisposition;
+use crate::session::turn_execution::ValidationLaunch;
 use crate::tools::ToolRouter;
 use crate::turn_timing::ContinuationCause;
 use crate::session::session::Session;
@@ -19,6 +22,7 @@ use super::answer_delivery::TurnOutputState;
 use super::context_maintenance::ContextPressureRelief;
 use super::context_maintenance::SoftLimitWaiver;
 use super::held_delivery::BlockedNativeDelivery;
+use super::completion_repair::OpenWorkRepair;
 use super::sampling_retry::StreamInterruptionRecovery;
 use super::answer_delivery::NoProseAuthorization;
 use super::generation_budget::LogicalGenerationBudget;
@@ -26,7 +30,8 @@ use super::input::RecordedInputOutcome;
 
 pub(super) struct TurnLoopState {
     pub(super) seen_stop_repairs: Vec<(Vec<String>, String, Option<String>)>,
-    pub(super) validation_stop_recovery_attempted: bool,
+    pub(super) nudged_validations: BTreeSet<ValidationLaunch>,
+    pub(super) open_work_repair: OpenWorkRepair,
     pub(super) stop_hook_bookkeeping_revisions: u64,
     pub(super) completion_evidence: Option<String>,
     pub(super) provider_overflow_recovery_attempted: bool,
@@ -44,6 +49,8 @@ pub(super) struct TurnLoopState {
     pub(super) accepted_final_message: Option<AcceptedFinalMessage>,
     pub(super) accepted_no_prose: bool,
     pub(super) completion_assessment: Option<TurnCompletionAssessment>,
+    pub(super) runtime_gap: Option<RuntimeGap>,
+    pub(super) seen_runtime_repairs: Vec<RuntimeGap>,
     pub(super) stop_hook_active: bool,
     pub(super) pending_continuation_cause: Option<ContinuationCause>,
     pub(super) pending_generation_request: Option<GenerationRequestDisposition>,
@@ -64,7 +71,8 @@ impl TurnLoopState {
     ) -> Self {
         Self {
             seen_stop_repairs: Vec::new(),
-            validation_stop_recovery_attempted: false,
+            nudged_validations: BTreeSet::new(),
+            open_work_repair: OpenWorkRepair::default(),
             stop_hook_bookkeeping_revisions: 0_u64,
             completion_evidence: None,
             provider_overflow_recovery_attempted: false,
@@ -79,6 +87,8 @@ impl TurnLoopState {
             accepted_final_message: None,
             accepted_no_prose: false,
             completion_assessment: None,
+            runtime_gap: None,
+            seen_runtime_repairs: Vec::new(),
             stop_hook_active: false,
             pending_continuation_cause: None,
             pending_generation_request: None,
@@ -135,6 +145,8 @@ pub(super) async fn apply_accepted_input(
         turn_execution.refresh_plan(sess.services.plan_store.execution_snapshot().await);
     }
     if recorded_input.instructions_changed {
+        state.open_work_repair = OpenWorkRepair::default();
+        state.seen_runtime_repairs.clear();
         logical_generation_budget.accepted_user_input();
         // A queued disposition describes the previous instructions.
         // Do not apply its delivery-only fence or failure identity to

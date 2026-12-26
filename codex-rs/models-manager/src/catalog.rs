@@ -18,6 +18,7 @@ pub(crate) fn build_available_models(models: &[ModelInfo]) -> Vec<ModelPreset> {
 }
 
 pub(crate) fn prepare_catalog(models: Vec<ModelInfo>) -> CoreResult<NormalizedModelCatalog> {
+    validate_catalog_capabilities(&models).map_err(CodexErr::InvalidRequest)?;
     let nonempty = !models.is_empty();
     let catalog = normalize_model_catalog_with_rejections(models);
     if nonempty && catalog.models.is_empty() {
@@ -31,7 +32,7 @@ pub(crate) fn prepare_catalog(models: Vec<ModelInfo>) -> CoreResult<NormalizedMo
 /// A genuinely empty catalog is meaningful, but a nonempty catalog whose rows
 /// all fail capability validation must not replace the last good snapshot.
 /// Raw rows are retained on disk so quarantine can be rebuilt on cache load.
-pub(crate) fn validate_catalog_capabilities(models: &[ModelInfo]) -> Result<(), String> {
+fn validate_catalog_capabilities(models: &[ModelInfo]) -> Result<(), String> {
     let Some((first, rest)) = models.split_first() else {
         return Ok(());
     };

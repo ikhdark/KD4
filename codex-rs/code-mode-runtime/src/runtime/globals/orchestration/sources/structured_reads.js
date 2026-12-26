@@ -64,14 +64,14 @@ function installStructuredReads({fail, integer, capability, nativeIsArray, array
             !/^[a-f0-9]{64}$/.test(canonical_sha256) || !Number.isSafeInteger(canonical_bytes) ||
             canonical_bytes < 0)
           reject("continuation has no authenticated retained snapshot");
-        if (pageCount >= max_pages) reject("structured page limit reached");
+        const next = retainedReadArguments(initial, [{ ...request, start_row: start }], 1024 * 1024);
+        const locator = consume ? "error.evidence.current" : "error.evidence";
+        if (pageCount >= max_pages)
+          rejectAtRetainedReadLimit(evidence, reject, "structured page limit reached", next, locator);
         try {
-          page = await capability("read_tool_output")({
-            artifact_id, selectors: [{ ...request, start_row: start }], max_bytes: 1024 * 1024,
-          });
+          page = await capability("read_tool_output")(next);
         } catch (cause) {
-          evidence.cause = cause;
-          reject("retained continuation failed");
+          rejectRetainedReadFailure(evidence, reject, "retained structured continuation failed", next, cause, locator);
         }
         ++pageCount;
         if (!consume) arrayPush(evidence.pages, page);

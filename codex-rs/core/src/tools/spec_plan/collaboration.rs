@@ -36,7 +36,7 @@ use super::CoreToolPlanContext;
 use super::PlannedTools;
 use tracing::warn;
 
-const MULTI_AGENT_V2_NAMESPACE_DESCRIPTION: &str = "Tools for spawning and managing sub-agents.";
+const MULTI_AGENT_V2_NAMESPACE_DESCRIPTION: &str = "Coordinate agents and their tasks.";
 
 pub(super) fn wait_agent_timeout_options(turn_context: &TurnContext) -> WaitAgentTimeoutOptions {
     WaitAgentTimeoutOptions {
@@ -49,8 +49,8 @@ pub(super) fn wait_agent_timeout_options(turn_context: &TurnContext) -> WaitAgen
 #[instrument(target = "codex_core::tools::spec_plan", level = "trace", skip_all)]
 pub(super) fn add_collaboration_tools(context: &CoreToolPlanContext<'_>, planned_tools: &mut PlannedTools) {
     let turn_context = context.step_context.turn.as_ref();
-    let can_spawn = !turn_context.session_source.is_non_root_agent()
-        && context.step_context.environments.primary().is_some();
+    let worker = turn_context.session_source.is_non_root_agent();
+    let can_spawn = !worker && context.step_context.environments.primary().is_some();
     let agent_surface_stage = context.exposure_identity.agent_surface_stage;
     if agent_surface_stage != AgentSurfaceStage::Prohibited {
         // Agent coordination is a core-owned top-level control: the model
@@ -58,7 +58,7 @@ pub(super) fn add_collaboration_tools(context: &CoreToolPlanContext<'_>, planned
         let exposure = ToolExposure::DirectModelOnly;
         let tool_namespace = active_collaboration_namespace(turn_context, agent_surface_stage);
         planned_tools.add_arc_with_exposure_and_authorization_class(
-            multi_agent_v2_handler(AgentLockHandler, tool_namespace),
+            multi_agent_v2_handler(AgentLockHandler { worker }, tool_namespace),
             exposure,
             TypedToolClass::AgentCommunication,
         );
@@ -75,6 +75,7 @@ pub(super) fn add_collaboration_tools(context: &CoreToolPlanContext<'_>, planned
                             .multi_agent_v2
                             .usage_hint_text
                             .clone(),
+                        single_assignment_only: !context.exposure_identity.spawn_batch_available,
                     }),
                     tool_namespace,
                 ),
@@ -94,7 +95,7 @@ pub(super) fn add_collaboration_tools(context: &CoreToolPlanContext<'_>, planned
         );
         planned_tools.add_arc_with_exposure_and_authorization_class(
             multi_agent_v2_handler(
-                WaitAgentHandlerV2::new(context.wait_agent_timeouts),
+                WaitAgentHandlerV2::new(context.wait_agent_timeouts, worker),
                 tool_namespace,
             ),
             exposure,
@@ -120,7 +121,7 @@ pub(super) fn add_collaboration_tools(context: &CoreToolPlanContext<'_>, planned
             TypedToolClass::OwnTask,
         );
         planned_tools.add_arc_with_exposure_and_authorization_class(
-            multi_agent_v2_handler(GetAgentTaskHandler, tool_namespace),
+            multi_agent_v2_handler(GetAgentTaskHandler { worker }, tool_namespace),
             exposure,
             TypedToolClass::OwnTask,
         );
@@ -139,7 +140,7 @@ pub(super) fn add_collaboration_tools(context: &CoreToolPlanContext<'_>, planned
             exposure,
             TypedToolClass::OwnTask,
         );
-        if turn_context.session_source.is_non_root_agent() {
+        if worker {
             planned_tools.add_arc_with_exposure_and_authorization_class(
                 multi_agent_v2_handler(PublishAgentPartialResultHandler, tool_namespace),
                 exposure,

@@ -3,9 +3,9 @@ use super::PluginsConfigInput;
 use super::PluginsManager;
 use crate::app_mcp_routing::projected_mcp_server_names;
 use crate::is_openai_curated_marketplace_name;
-use crate::loader::load_plugin_apps_from_manifest;
+use crate::loader::discover_plugin_apps_from_manifest;
+use crate::loader::discover_plugin_mcp_servers_from_manifest;
 use crate::loader::load_plugin_hooks;
-use crate::loader::load_plugin_mcp_servers_from_manifest;
 use crate::loader::materialize_marketplace_plugin_source;
 use crate::loader::plugin_hooks_unreadable;
 use crate::manifest::PLUGIN_MANIFEST_UNUSABLE;
@@ -216,6 +216,7 @@ impl PluginsManager {
                 apps: Vec::new(),
                 app_category_by_id: HashMap::new(),
                 mcp_server_names: Vec::new(),
+                capability_warnings: Vec::new(),
                 details_unavailable_reason: Some(
                     PluginDetailsUnavailableReason::InstallRequiredForRemoteSource,
                 ),
@@ -319,8 +320,8 @@ impl PluginsManager {
                 });
                 let result = tokio::join!(
                     hooks_task,
-                    load_plugin_apps_from_manifest(source_path.as_path(), &manifest_paths),
-                    load_plugin_mcp_servers_from_manifest(
+                    discover_plugin_apps_from_manifest(source_path.as_path(), &manifest_paths),
+                    discover_plugin_mcp_servers_from_manifest(
                         source_path.as_path(),
                         &manifest_paths,
                         /*plugin_policy*/ None,
@@ -331,8 +332,12 @@ impl PluginsManager {
             })
             .await
             .map_err(|err| MarketplaceError::InvalidPlugin(format!("failed to read plugin detail: {err}")))?;
-        let (hook_sources, _hook_load_warnings) = hook_result
+        let (hook_sources, mut capability_warnings) = hook_result
             .map_err(|err| MarketplaceError::InvalidPlugin(plugin_hooks_unreadable(err)))?;
+        capability_warnings.extend(app_declarations.warnings);
+        capability_warnings.extend(mcp_servers.warnings);
+        let app_declarations = app_declarations.apps;
+        let mcp_servers = mcp_servers.mcp_servers;
         let hooks = plugin_hook_declarations(&hook_sources)
             .into_iter()
             .map(|hook| PluginHookSummary {
@@ -367,6 +372,7 @@ impl PluginsManager {
             apps,
             app_category_by_id,
             mcp_server_names,
+            capability_warnings,
             details_unavailable_reason: None,
         })
     }
@@ -450,6 +456,8 @@ pub struct PluginDetail {
     pub apps: Vec<AppConnectorId>,
     pub app_category_by_id: HashMap<String, String>,
     pub mcp_server_names: Vec<String>,
+    /// Discovery failures local to a component; successfully discovered siblings are retained.
+    pub capability_warnings: Vec<String>,
     pub details_unavailable_reason: Option<PluginDetailsUnavailableReason>,
 }
 

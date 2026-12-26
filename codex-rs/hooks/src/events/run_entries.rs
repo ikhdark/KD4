@@ -140,11 +140,26 @@ fn bounded_error_message(message: &str) -> String {
 }
 
 pub(in crate::events) fn record_failure(entries: &mut Vec<HookOutputEntry>, text: String) -> HookRunStatus {
+    append_error(entries, text);
+    HookRunStatus::Failed
+}
+
+/// A valid universal stop takes precedence over the block decision without
+/// hiding an invalid decision from the completed hook event.
+pub(in crate::events) fn record_stop_block_diagnostic(
+    entries: &mut Vec<HookOutputEntry>,
+    decision: &BlockDecision,
+) {
+    if let BlockDecision::Invalid(reason) = decision {
+        append_error(entries, reason.clone());
+    }
+}
+
+fn append_error(entries: &mut Vec<HookOutputEntry>, text: String) {
     entries.push(HookOutputEntry {
         kind: HookOutputEntryKind::Error,
         text,
     });
-    HookRunStatus::Failed
 }
 
 pub(in crate::events) fn record_parse_failure(

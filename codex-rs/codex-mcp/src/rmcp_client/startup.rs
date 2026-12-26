@@ -136,7 +136,7 @@ impl ManagedClientStartup {
         let tool_filter = ToolFilter::from_config(&server);
         let cancel_token_for_fut = cancel_token;
         async move {
-            let outcome = match async {
+            let startup = async {
                 if !provenance.admits(&server_name) {
                     return Err(StartupOutcomeError::Cancelled);
                 }
@@ -187,11 +187,16 @@ impl ManagedClientStartup {
                 let _ = adopt.send(());
                 Ok(client)
             }
-            .or_cancel(&cancel_token_for_fut)
-            .await
-            {
-                Ok(result) => result,
-                Err(CancelErr::Cancelled) => Err(StartupOutcomeError::Cancelled),
+            .or_cancel(&cancel_token_for_fut);
+            let outcome = match std::panic::AssertUnwindSafe(startup).catch_unwind().await {
+                Ok(result) => match result {
+                    Ok(result) => result,
+                    Err(CancelErr::Cancelled) => Err(StartupOutcomeError::Cancelled),
+                },
+                Err(_) => Err(StartupOutcomeError::Failed {
+                    error: "MCP startup task failed".to_owned(),
+                    is_timeout: false,
+                }),
             };
             if let Ok(client) = &outcome
                 && let Some(catalog) = &client.live_deferred_catalog
@@ -346,6 +351,7 @@ async fn start_server_task(
             client: Arc::downgrade(&client),
             catalog: Arc::clone(&catalog),
             refreshed_revision: AtomicU64::new(deferred_revision),
+            transport_closed: std::sync::OnceLock::new(),
         })
     });
     {

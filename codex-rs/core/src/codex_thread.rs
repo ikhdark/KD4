@@ -265,6 +265,11 @@ impl CodexThread {
         live_thread.durable_input_recorded(turn_id).await
     }
 
+    /// Read history under the live writer's durable input-custody barrier.
+    pub async fn load_durable_input_history(&self) -> ThreadStoreResult<StoredThreadHistory> {
+        self.codex.session.live_thread().load_durable_input_history().await
+    }
+
     /// Terminate the background terminals owned at dispatch, in submission order.
     /// Success confirms the process manager's cleanup result, not just enqueueing.
     pub async fn clean_background_terminals(

@@ -10,7 +10,7 @@ use crate::tools::context::ToolCallSource;
 use crate::tools::context::ToolInvocation;
 use crate::tools::context::ToolPayload;
 use crate::tools::context::boxed_tool_output;
-use codex_tools::builtin_specs::create_update_plan_tool;
+use codex_tools::builtin_specs::create_update_plan_tool_for_role;
 use crate::tools::registry::CoreToolRuntime;
 use crate::tools::registry::ToolExecutor;
 use crate::tools::handlers::unsupported_payload;
@@ -37,7 +37,9 @@ const USE_OBSERVED_PLAN_REVISION: &str =
     "Use the observed plan revision; do not replay the stale write.";
 
 #[derive(Default)]
-pub struct PlanHandler;
+pub struct PlanHandler {
+    is_worker: bool,
+}
 
 impl ToolExecutor<ToolInvocation> for PlanHandler {
     fn tool_name(&self) -> ToolName {
@@ -45,7 +47,7 @@ impl ToolExecutor<ToolInvocation> for PlanHandler {
     }
 
     fn spec(&self) -> ToolSpec {
-        create_update_plan_tool()
+        create_update_plan_tool_for_role(self.is_worker)
     }
 
     fn supports_parallel_tool_calls(&self) -> bool {
@@ -58,6 +60,10 @@ impl ToolExecutor<ToolInvocation> for PlanHandler {
 }
 
 impl PlanHandler {
+    pub(crate) fn for_role(is_worker: bool) -> Self {
+        Self { is_worker }
+    }
+
     // session-local publication gate must order durable persistence, state commit, and client events; releasing it early can reorder plan revisions.
     async fn handle_call(
         &self,
@@ -350,6 +356,9 @@ impl PlanHandler {
             let closing = staged.newly_completed_spawns(&session.thread_id.to_string())
                 .map(|binding| crate::session::candidate_review::Delivery::Spawn(binding.assignment_id))
                 .collect::<Vec<_>>();
+            let resolves_input = !requested_resolve.is_empty()
+                && crate::session::candidate_review::requires_runtime(&turn)
+                && requested_resolve.iter().any(|id| staged.update.lineage.is_input_pin(id));
             let mut output = PlanToolOutput {
                 receipt,
                 changed: staged.changed_step_states(),
@@ -361,13 +370,13 @@ impl PlanHandler {
                 resolve_skipped: requested_resolve.into_iter()
                     .filter(|id| staged.update.lineage.is_delegation_row(id))
                     .collect(),
-                followups: None,
+                delegations: Default::default(),
                 candidate_review: None,
             };
             let review = if checked_review.is_some() {
                 checked_review
             } else if !turn.session_source.is_non_root_agent()
-                && (self_review.is_some() || output.all_steps_completed())
+                && (self_review.is_some() || output.all_steps_completed() || resolves_input)
             {
                 Some(cancellation_token.run_until_cancelled(
                     crate::session::candidate_review::observe_update(
@@ -377,6 +386,9 @@ impl PlanHandler {
             } else {
                 None
             };
+            if let Some(review) = &review {
+                review.check_closure(resolves_input)?;
+            }
             if !staged.needs_publication() {
                 if let Some(review) = review {
                     output.candidate_review = review.publish(&turn, &tracker, &output.lineage).await;
@@ -438,16 +450,7 @@ impl PlanHandler {
         // proof guards. A failed observation cannot undo a published update.
         if output.all_steps_completed() {
             let open = output.lineage.obligation_summary(&output.current_plan).unresolved;
-            let ids = crate::plan_store::PlanLineage::delegation_ids(&open);
-            let coordinator = observer.services.agent_control.task_coordinator();
-            if !ids.is_empty()
-                && let (Some(store), Some(root)) = (coordinator.store(), coordinator.root_session_id())
-            {
-                match store.followup_statuses(&root, &observer.thread_id.to_string(), &ids).await {
-                    Ok(statuses) => output.followups = Some(statuses),
-                    Err(error) => tracing::warn!(%error, "follow-up status unavailable for plan receipt"),
-                }
-            }
+            output.delegations = observer.observe_plan_delegations(&output.lineage, &open).await;
         }
         Ok(boxed_tool_output(output))
     }

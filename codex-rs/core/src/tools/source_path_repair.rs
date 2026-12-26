@@ -18,12 +18,13 @@ mod rust_interfaces;
 mod transitions;
 mod checkout;
 mod repair_patch;
-use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::time::Duration;
 
 use codex_apply_patch::ApplyPatchAction;
 use codex_apply_patch::ApplyPatchFileChange;
+use codex_protocol::tool_failure::ToolFailure;
+use codex_protocol::tool_failure::ToolFailureCode;
 use serde::Deserialize;
 use tokio_util::sync::CancellationToken;
 
@@ -39,6 +40,7 @@ use checkout::relative_path;
 use repair_patch::Edit;
 use repair_patch::Replacement;
 use repair_patch::append_edits;
+use repair_patch::authorize_edit_endpoints;
 
 const COVERAGE_NOT_PERSISTED: &str = "managed-patch coverage could not be persisted";
 const EVIDENCE_NOT_SETTLED: &str = "managed-patch evidence could not be settled durably";
@@ -56,6 +58,17 @@ const FILE_LIMIT: usize = 64;
 const REPLACEMENT_LIMIT: usize = 256;
 pub(crate) const COVERAGE_INCOMPLETE: &str = "dependency_coverage_incomplete";
 const RECONCILIATION_CANCELLED: &str = "turn cancelled before reconciliation";
+
+const REPAIR_BUDGET_REFUSAL: &str = "automatic_repair_budget_exceeded";
+const REPAIR_BUDGET_BLOCKED: &str =
+    "Patch not started: the automatic repair plan exceeds its budget.";
+const REPAIR_BUDGET_FIRST_FILE: &str = "First skipped file:";
+const REPAIR_BUDGET_NEXT_ACTION: &str =
+    "Include the remaining reference repairs as explicit guarded edits in the same patch, within the active authority.";
+const REPAIR_BUDGET_FALLBACK: &str =
+    "Automatic repairs were withheld because the repair plan exceeded its budget.";
+const REPAIR_ENDPOINT_ADMISSION_CANCELLED: &str = "turn cancelled before repair endpoints were admitted";
+const REPAIR_ENDPOINT_ADMISSION_TIMED_OUT: &str = "repair endpoints could not be admitted within the deadline";
 
 /// Preserve the first loss of coverage independently of bounded display
 /// samples. This is not an assertion that any particular consumer is broken.
@@ -233,7 +246,7 @@ pub(super) async fn prepare(
     cancellation: &CancellationToken,
     checkout: Option<Checkout>,
     untracked: bool,
-) -> (ApplyPatchAction, Reconciliation) {
+) -> Result<(ApplyPatchAction, Reconciliation), ToolFailure> {
     let mut state = Reconciliation {
         gap: None,
         after_commit: None,
@@ -250,7 +263,7 @@ pub(super) async fn prepare(
         ApplyPatchFileChange::Delete { .. } | ApplyPatchFileChange::Update { .. } => true,
     });
     if action.is_empty() || (!changes_existing && !managed) {
-        return (action, state);
+        return Ok((action, state));
     }
     state.active = true;
     let Some(checkout) = checkout else {
@@ -262,7 +275,7 @@ pub(super) async fn prepare(
                 "checkout reconciliation requires a local environment with unrestricted reads".into(),
             );
         }
-        return (action, state);
+        return Ok((action, state));
     };
     let root = checkout.root.as_path();
     let analyzed = tokio::select! {
@@ -286,12 +299,12 @@ pub(super) async fn prepare(
         Ok(value) => value,
         Err(reason) => {
             state.diagnostics.push(reason.into());
-            return (action, state);
+            return Ok((action, state));
         }
     };
     if impact.projected.is_empty() && !managed {
         state.active = false;
-        return (action, state);
+        return Ok((action, state));
     }
     state.diagnostics.append(&mut impact.diagnostics);
 
@@ -341,9 +354,57 @@ pub(super) async fn prepare(
         Ok(scan) => scan,
         Err(reason) => {
             state.diagnostics.push(reason.into());
-            return (action, state);
+            return Ok((action, state));
         }
     };
+    let generation = if !generated_writes {
+        Err("a pre-tool hook governs the submitted patch; generated mutations were not admitted")
+    } else if impact.omitted_names {
+        Err("the reference inventory exceeded its bound; no generated edits were admitted")
+    } else if only_additions {
+        Err("operation holds an additions-only workspace lease; generated writes were not authorized")
+    } else {
+        Ok(())
+    };
+    if managed && let Some(first) = scan.skipped_repairs.first() {
+        // Only refuse an otherwise admissible automatic repair. An edit that
+        // the caller, hook, lease or assignment owns exclusively stays so.
+        let authority = match generation {
+            Err(reason) => Err(reason),
+            Ok(()) => {
+                let paths = scan.edits.iter().map(|edit| edit.path.as_str())
+                    .chain(scan.skipped_repairs.iter().map(|edit| edit.path.as_str()));
+                tokio::select! {
+                    biased;
+                    _ = cancellation.cancelled() => Err(REPAIR_ENDPOINT_ADMISSION_CANCELLED),
+                    result = tokio::time::timeout(
+                        NATIVE_DEADLINE, authorize_edit_endpoints(&action, ctx, environment, &checkout, paths),
+                    ) => result.unwrap_or(Err(REPAIR_ENDPOINT_ADMISSION_TIMED_OUT)),
+                }.map(|_| ())
+            }
+        };
+        match authority {
+            Ok(()) => {
+                let mut failure = ToolFailure::handler_refusal(
+                    ToolFailureCode::InvalidInput,
+                    format!("{REPAIR_BUDGET_BLOCKED} {REPAIR_BUDGET_FIRST_FILE} {:?}.", first.path),
+                    REPAIR_BUDGET_REFUSAL,
+                );
+                failure.safe_next_actions.push(REPAIR_BUDGET_NEXT_ACTION.into());
+                if let Some(details) = &mut failure.details {
+                    details["skipped_files"] = scan.skipped_repairs.len().into();
+                    details["first_skipped"] = serde_json::json!(first);
+                }
+                return Err(failure);
+            }
+            Err(reason) => {
+                // Preserve the explicit-only route without publishing a
+                // successful partial automatic repair.
+                state.diagnostics.push(format!("{REPAIR_BUDGET_FALLBACK} {reason}"));
+                scan.discard_edits();
+            }
+        }
+    }
     if managed {
         state.gap = scan.gap.clone().or(impact.gap);
         match completion::prepare(
@@ -359,29 +420,14 @@ pub(super) async fn prepare(
     }
     let mut candidate = None;
     if !scan.edits.is_empty() {
-        let result = if !generated_writes {
-            Err("a pre-tool hook governs the submitted patch; generated mutations were not admitted")
-        } else if impact.omitted_names {
-            Err("the reference inventory exceeded its bound; no generated edits were admitted")
-        } else if only_additions {
-            Err(
-                "operation holds an additions-only workspace lease; generated writes were not authorized",
-            )
+        let result = if let Err(reason) = generation {
+            Err(reason)
         } else {
-            let mut excluded = action
-                .changes()
-                .keys()
-                .filter_map(|path| relative_path(root, path))
-                .collect::<BTreeSet<_>>();
-            excluded.extend(action.revision_guards().iter().filter_map(|guard| {
-                let endpoint = action.cwd.join(guard.path.to_str()?).ok()?;
-                relative_path(root, &endpoint)
-            }));
             let edits = scan.edits.clone();
             tokio::select! {
                 biased;
                 _ = cancellation.cancelled() => Err("turn cancelled before generated guards could be admitted"),
-                result = tokio::time::timeout(NATIVE_DEADLINE, append_edits(&action, ctx, environment, &checkout, excluded, edits)) => {
+                result = tokio::time::timeout(NATIVE_DEADLINE, append_edits(&action, ctx, environment, &checkout, edits)) => {
                     result.unwrap_or(Err("generated guards could not be admitted within the deadline"))
                 }
             }
@@ -397,7 +443,7 @@ pub(super) async fn prepare(
     state.diagnostics.append(&mut scan.diagnostics);
     state.unrelated.append(&mut scan.unrelated);
     state.scan = Some((root.to_path_buf(), scan));
-    (candidate.unwrap_or(action), state)
+    Ok((candidate.unwrap_or(action), state))
 }
 
 fn has_patch_pre_hook(ctx: &ToolCtx) -> bool {

@@ -48,6 +48,15 @@ impl CodeModePacketAdmission {
             .filter(move |cell| cell.turn_id.as_deref() == Some(turn_id))
     }
 
+    pub(super) fn turn_recovery_maps<'a>(
+        &'a self,
+        turn_id: &'a str,
+    ) -> impl Iterator<Item = &'a HashMap<String, DeliveryArtifactCoverage>> {
+        self.turn_cells(turn_id)
+            .map(|metrics| &metrics.delivery_recovery)
+            .chain(self.closed_recovery.get(turn_id).into_iter().flatten())
+    }
+
     pub(super) fn turn_cells_mut<'a>(&'a mut self, turn_id: &'a str) -> impl Iterator<Item = &'a mut CodeModePacketMetrics> {
         self.cells.values_mut().chain(self.terminal_cells.values_mut())
             .filter(move |cell| cell.turn_id.as_deref() == Some(turn_id))

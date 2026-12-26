@@ -8,6 +8,7 @@ use codex_git_utils::RepositoryContext;
 use codex_protocol::ThreadId;
 use codex_protocol::protocol::RolloutItem;
 use codex_rollout::DiagnosticOriginSource;
+use codex_rollout::RolloutBatchAdmission;
 
 use super::LocalThreadStore;
 use super::archive_thread;
@@ -64,12 +65,21 @@ async fn append_to_projection(
     // Cancellation may drop the observer, never the queue/projection handoff.
     tokio::spawn(async move {
         let _operation = operation;
-        let items = live_writer::append_persisted_items_ordered_with_origins(
+        match live_writer::append_persisted_items_ordered_with_origins(
             &store, thread_id, &recorder, items, &origins,
-        )
-        .await?;
-        projection.append_pending(items).await;
-        Ok(())
+        ).await? {
+            RolloutBatchAdmission::Accepted(items) => {
+                projection.append_pending(items).await;
+                Ok(())
+            }
+            RolloutBatchAdmission::Partial { accepted, error } => {
+                // A later successful barrier commits the accepted prefix.
+                // An error does not permit projecting or replaying the suffix.
+                projection.append_pending(accepted).await;
+                Err(crate::error::thread_store_io_error(error))
+            }
+            RolloutBatchAdmission::Rejected(error) => Err(crate::error::thread_store_io_error(error)),
+        }
     })
     .await
     .map_err(|error| ThreadStoreError::Internal {
@@ -130,15 +140,15 @@ impl LocalThreadStore {
         })
     }
 
-    /// Flushes all queued items and returns once they are durable/readable.
+    /// Flushes all queued items and returns once they are readable, without a stable-storage barrier.
     pub fn flush_thread(&self, thread_id: ThreadId) -> ThreadStoreFuture<'_, ()> {
-        Box::pin(self.flush_thread_with_durability(thread_id, /*durable*/ false))
+        Box::pin(async move { self.flush_thread_with_durability(thread_id, /*durable*/ false).await? })
     }
 
-    /// Like [`Self::flush_thread`], and also waits for a stable-storage barrier so the items
-    /// survive an operating-system crash. Callers use it at terminal checkpoints only.
+    /// Like [`Self::flush_thread`], then waits for the rollout and its enrolled payload
+    /// bytes to reach stable storage. Namespace synchronization is best effort on Windows.
     pub fn flush_thread_durable(&self, thread_id: ThreadId) -> ThreadStoreFuture<'_, ()> {
-        Box::pin(self.flush_thread_with_durability(thread_id, /*durable*/ true))
+        Box::pin(async move { self.flush_thread_with_durability(thread_id, /*durable*/ true).await? })
     }
 
     /// Flushes pending items and closes the live thread writer.
@@ -173,6 +183,18 @@ impl LocalThreadStore {
         params: LoadThreadHistoryParams,
     ) -> ThreadStoreFuture<'_, StoredThreadHistory> {
         Box::pin(self.load_history_with_payload_versions(params, None))
+    }
+
+    /// Read a closed writer's history for custody reconciliation. A live owner
+    /// in another process may have unflushed appends; do not infer absence then.
+    pub fn load_history_without_live_writer(
+        &self,
+        params: LoadThreadHistoryParams,
+    ) -> ThreadStoreFuture<'_, StoredThreadHistory> {
+        Box::pin(async move {
+            let _lease = self.acquire_writer_lease(params.thread_id, /*allow_live*/ false).await?;
+            self.load_history(params).await
+        })
     }
 
     /// Reads a thread summary and optionally its persisted history.

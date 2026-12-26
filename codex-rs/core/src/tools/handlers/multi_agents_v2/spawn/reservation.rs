@@ -3,9 +3,6 @@
 use codex_agent_task_store::AssignmentKind;
 use codex_protocol::error::CodexErr;
 use codex_protocol::protocol::SessionSource;
-use codex_protocol::tool_failure::ToolDispatchState;
-use codex_protocol::tool_failure::ToolFailure;
-use codex_protocol::tool_failure::ToolFailureCode;
 
 use crate::FunctionCallError;
 use crate::agent::control::PreparedTypedSpawn;
@@ -17,9 +14,26 @@ use super::admission_metrics::ReservationOutcome;
 use super::admission_metrics::SpawnLifecycle;
 use super::admission_metrics::SpawnReservationObservation;
 use super::admission_metrics::TypedSpawnReservationMetric;
+use super::refusals::not_admitted;
 
-const CAPACITY_REFUSAL_NEXT_ACTION: &str =
-    "No assignment or child was admitted. Continue independent work or wait for a real capacity change before requesting fresh admission; existing checks still apply.";
+const CAPACITY_REFUSAL_NEXT_ACTION: &str = concat!(
+    "No assignment or child was admitted. Continue independent work. ",
+    "Use agent_team/wait for already-outstanding child work if waiting is useful; request fresh admission only after a real capacity change. ",
+    "Existing admission checks still apply.",
+);
+
+/// Both reserving and consuming the reservation precede durable admission.
+/// A path conflict says nothing about the state of the existing worker.
+pub(super) fn reservation_refusal(error: CodexErr) -> FunctionCallError {
+    let action = match &error {
+        CodexErr::AgentLimitReached { .. } => Some(CAPACITY_REFUSAL_NEXT_ACTION),
+        _ => None,
+    };
+    match collab_spawn_error(error) {
+        FunctionCallError::RespondToModel(message) => not_admitted(message, action),
+        other => other,
+    }
+}
 
 /// Reserved capacity, and the metric that reports its release unless a worker
 /// keeps it.
@@ -60,21 +74,7 @@ pub(super) async fn reserve_spawn(
         }
         Err(error) => {
             SpawnLifecycle::ReservationRejected.record(&turn.session_telemetry, assignment_kind);
-            let capacity_refused = matches!(&error, CodexErr::AgentLimitReached { .. });
-            let error = match collab_spawn_error(error) {
-                FunctionCallError::RespondToModel(message) if capacity_refused => {
-                    // Reservation can perform residency housekeeping, but it
-                    // precedes assignment admission. Fresh admission after a
-                    // capacity change cannot repeat a previously admitted child.
-                    let mut failure = ToolFailure::new(ToolFailureCode::Failed, message)
-                        .with_completed_execution();
-                    failure.dispatch_state = Some(ToolDispatchState::NotAdmitted);
-                    failure.safe_next_actions = vec![CAPACITY_REFUSAL_NEXT_ACTION.to_string()];
-                    FunctionCallError::structured(failure)
-                }
-                other => other,
-            };
-            return Err(error);
+            return Err(reservation_refusal(error));
         }
     };
     let typed_reservation_metric = TypedSpawnReservationMetric::new(

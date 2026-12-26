@@ -36,10 +36,39 @@ pub fn apply_archive_hint(
 }
 
 /// Rebuild an index row from the committed rollout under the existing source fence.
+/// This repair can install a provisional row; it does not certify coverage.
 pub async fn reconcile_rollout(
     ctx: &codex_state::StateRuntime,
     rollout_path: &Path,
     archived_only: Option<bool>,
+) -> bool {
+    reconcile_rollout_inner(ctx, rollout_path, archived_only, CoverageRequirement::ProvisionalAllowed)
+        .await
+}
+
+/// Only authoritative metadata may retire a durable coverage witness. In
+/// particular, do not publish a provisional row at a move's new location:
+/// a later move recovery would mistake the matching path for settlement.
+pub(super) async fn reconcile_rollout_for_coverage(
+    ctx: &codex_state::StateRuntime,
+    rollout_path: &Path,
+    archived_only: bool,
+) -> bool {
+    reconcile_rollout_inner(ctx, rollout_path, Some(archived_only), CoverageRequirement::Required)
+        .await
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CoverageRequirement {
+    Required,
+    ProvisionalAllowed,
+}
+
+async fn reconcile_rollout_inner(
+    ctx: &codex_state::StateRuntime,
+    rollout_path: &Path,
+    archived_only: Option<bool>,
+    coverage: CoverageRequirement,
 ) -> bool {
     let (Ok(expected), Ok(source_version)) = (
         metadata::expected_thread_metadata_for_rollout(ctx, rollout_path).await,
@@ -57,6 +86,19 @@ pub async fn reconcile_rollout(
             return false;
         }
     };
+    if coverage == CoverageRequirement::Required {
+        match metadata::metadata_source_coverage(&outcome) {
+            metadata::MetadataSourceCoverage::Complete => {}
+            metadata::MetadataSourceCoverage::MissingCanonicalMetadata => {
+                warn!(target: super::LOG_TARGET, path = %rollout_path.display(), "cannot certify rollout coverage without canonical session metadata");
+                return false;
+            }
+            metadata::MetadataSourceCoverage::PayloadGap => {
+                warn!(target: super::LOG_TARGET, path = %rollout_path.display(), "cannot certify rollout coverage with unresolved session metadata payloads");
+                return false;
+            }
+        }
+    }
     let parent_thread_id = outcome.parent_thread_id;
     let mut metadata = outcome.metadata;
     metadata.cwd = normalize_cwd_for_state_db(&metadata.cwd);

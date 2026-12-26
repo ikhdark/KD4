@@ -1,3 +1,5 @@
+// Search result parsing and coverage; the native search owner supplies exact streams.
+
 function installSearchFiles({fail, integer, capped, bytes, capability}) {
   Object.defineProperty(globalThis, "search_files", {
     value: __codex_paginate_search(async function search_files(
@@ -11,7 +13,6 @@ function installSearchFiles({fail, integer, capped, bytes, capability}) {
         no_ignore = false,
         lines = false,
         max_per_file = 10,
-        force_fresh = false,
         hydrate = false,
         enclosing = false,
         context_lines = 3,
@@ -43,9 +44,10 @@ function installSearchFiles({fail, integer, capped, bytes, capability}) {
       if ((!multi && typeof pattern !== "string") || patterns.length < 1 ||
         patterns.length > 64 || new Set(patterns.map(p => p.id)).size !== patterns.length)
         throw new TypeError("search_files requires a string or 1–64 literal patterns with unique ids");
-      if (count_only && (lines || hydrate || enclosing))
-        throw new TypeError("count_only cannot include lines or hydration");
-      integer(match_context, 0, 1000, "match_context");
+      if (count_only && (lines || hydrate || enclosing)) {
+        const conflict = `count_only cannot include lines or hydration; use result:"${SearchResult.Count}" without line options for totals or result:"${SearchResult.Lines}" for previews`;
+        throw new TypeError(conflict);
+      }
       if (match_context && (count_only || hydrate || enclosing))
         throw new TypeError("match_context cannot be combined with count_only or hydration");
       const paths = typeof path === "string" ? [path] : path;
@@ -69,22 +71,7 @@ function installSearchFiles({fail, integer, capped, bytes, capability}) {
           "glob must be a nonempty string or at most 64 nonempty strings",
         );
       }
-      for (const [name, value] of Object.entries({
-        hidden,
-        no_ignore,
-        lines,
-        force_fresh,
-        hydrate,
-        enclosing,
-        count_only,
-      })) {
-        if (typeof value !== "boolean")
-          throw new TypeError(`${name} must be boolean`);
-      }
-      integer(max_per_file, 1, 1000, "max_per_file");
       context_lines = capped(context_lines, 20);
-      integer(context_lines, 0, 20, "context_lines");
-      integer(max_hydrated_files, 1, 32, "max_hydrated_files");
       if (!Array.isArray(preferred_paths) || preferred_paths.length > 32 ||
           preferred_paths.some(path => typeof path !== "string" || !path.trim()))
         throw new TypeError("preferred_paths must be an array of at most 32 nonempty search-result paths");
@@ -142,28 +129,7 @@ function installSearchFiles({fail, integer, capped, bytes, capability}) {
           },
         });
       } catch (cause) {
-        evidence.cause = cause;
-        const refusal = cause?.tool_failure;
-        if (refusal?.dispatch_state === ToolDispatchState.NotAdmitted) {
-          // A dispatch refusal says nothing about rg. Keep the native status
-          // accessible to paged and direct callers as well as the scope evidence.
-          throw Object.assign(new Error(`search_files not dispatched: ${refusal.message}`, { cause }),
-            { tool_failure: refusal, evidence });
-        }
-        const capture = refusal?.details;
-        if (capture?.search_backend === "native_file_search" &&
-            capture.capture_failure === "exact_capture_overflow") {
-          evidence.result = capture;
-          evidence.coverage = { ...capture.coverage,
-            scope: __codex_search_scope(scopeOptions, capture) };
-          evidence.delivery = capture.delivery;
-          evidence.recovery = capture.captures;
-          fail("search output exceeded exact capture; recover retained prefixes, then narrow paths or globs", evidence);
-        }
-        fail(
-          `search_files could not run rg (ripgrep): ${cause?.message ?? cause}`,
-          evidence,
-        );
+        throw __codex_search_failure(cause, "search_files", scopeOptions, evidence);
       }
       const result = evidence.result;
       if (result?.execution_suppressed === true || result?.session_id != null)
@@ -190,7 +156,7 @@ function installSearchFiles({fail, integer, capped, bytes, capability}) {
           reasons: ["exact_capture_incomplete"] };
         evidence.delivery = { complete: false, truncated: true, exact_capture_complete: false };
         fail(
-          "search output exceeded exact capture; narrow path or glob, or omit lines",
+          `search output did not provide exact capture. ${searchCaptureRecovery}`,
           evidence,
         );
       }
@@ -351,7 +317,10 @@ function installSearchFiles({fail, integer, capped, bytes, capability}) {
               files.set(key, entry);
               continue;
             }
-            const counts = literal ? classify(data.lines.text.replace(/\n$/, "")) : [data.submatches?.length];
+            const excerptMatches = literal ? excerpts?.capture() : undefined;
+            const counts = literal
+              ? classify(data.lines.text.replace(/\n$/, ""), excerptMatches?.record)
+              : [data.submatches?.length];
             if (counts.some(count => !Number.isSafeInteger(count) || count < 0)) {
               unparsed = true;
               continue;
@@ -368,7 +337,7 @@ function installSearchFiles({fail, integer, capped, bytes, capability}) {
                 hits.push({ line: data.line_number, start: data.absolute_offset,
                   text: data.lines.text });
             }
-            const windows = excerpts?.rows(data.line_number, text, data.submatches);
+            const windows = excerpts?.rows(data.line_number, text, data.submatches, excerptMatches?.offsets);
             if (windows) {
               entry.lines.push(...windows);
             } else if (lines) {
@@ -496,9 +465,11 @@ function installSearchFiles({fail, integer, capped, bytes, capability}) {
         }
       }
       const previewTruncated = sorted.some(entry => entry.lines?.some(line => line.truncated));
-      const delivery = { complete: !previewTruncated && (!hydration || hydration.complete),
-        truncated: previewTruncated || hydration?.truncated === true,
+      const excerptsOmitted = excerpts?.summary.omitted ?? 0;
+      const delivery = { complete: !previewTruncated && !excerptsOmitted && (!hydration || hydration.complete),
+        truncated: previewTruncated || excerptsOmitted > 0 || hydration?.truncated === true,
         exact_capture_complete: true, preview_truncated: previewTruncated,
+        ...(excerptsOmitted > 0 && { excerpts_omitted: excerptsOmitted }),
         hydration_truncated: hydration?.truncated === true };
       return {
         pattern,
@@ -533,6 +504,6 @@ function installSearchFiles({fail, integer, capped, bytes, capability}) {
           ? { hint: result.repair }
           : {}),
       };
-    }),
+    }, {integer, capped}),
   });
 }

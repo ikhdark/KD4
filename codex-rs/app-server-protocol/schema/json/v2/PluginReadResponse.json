@@ -756,6 +756,16 @@
     }
   },
   "properties": {
+    "capabilityWarnings": {
+      "description": "Problems loading local hooks, apps or MCP declarations. Available capabilities are still returned.",
+      "items": {
+        "type": "string"
+      },
+      "type": [
+        "array",
+        "null"
+      ]
+    },
     "plugin": {
       "$ref": "#/definitions/PluginDetail"
     }

@@ -333,6 +333,16 @@ pub(super) fn process_responses_event(
                     "response.completed event missing response",
                 ))
             })?;
+            // Older envelopes can omit status, but an explicit non-success
+            // status cannot establish completion or response ancestry.
+            if response.status.as_ref().is_some_and(|status| status.as_str() != Some("completed"))
+                || response.error.as_ref().is_some_and(|error| !error.is_null())
+                || response.incomplete_details.as_ref().is_some_and(|details| !details.is_null())
+            {
+                return Err(ResponsesEventError::Api(ApiError::invalid_response(
+                    "response.completed contradicts the response envelope",
+                )));
+            }
             // Decode only the required fields. Rebuilding a JSON object here
             // clones optional usage trees and the response id on every completion.
             let (response_id, end_turn) = (|| -> serde_json::Result<(String, Option<bool>)> {

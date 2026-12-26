@@ -38,6 +38,9 @@ use toml::Value as TomlValue;
 use managed_requirements::requirements_layers_from_legacy_scheme;
 use crate::loader::project::boundary::discover_project_layers;
 
+const MISSING_PROFILE_CONFIG: &str =
+    "Selected profile configuration file not found; using the remaining configuration layers";
+
 /// To build up the set of admin-enforced constraints, requirements layers are
 /// collected in ascending precedence order, matching config layers, and then
 /// composed with config-style TOML merging plus field-specific handling for
@@ -232,18 +235,26 @@ pub async fn load_config_layers_state(
         .await?;
         layers.push(base_user_layer);
 
-        if active_user_file != base_user_file {
-            layers.push(
-                load_user_config_layer(
-                    fs,
-                    &active_user_file,
-                    active_user_profile.as_ref(),
-                    ignore_user_config,
-                    strict_config,
-                )
-                .await?,
-            );
-        }
+        let missing_profile_warning = if active_user_file != base_user_file {
+            let profile_layer = load_user_config_layer(
+                fs,
+                &active_user_file,
+                active_user_profile.as_ref(),
+                ignore_user_config,
+                strict_config,
+            )
+            .await?;
+            // A missing selected profile remains writable as an empty overlay.
+            // Warn only for a real miss, not a present empty file or an ignored layer.
+            let warning = (active_user_profile.is_some()
+                && !profile_layer.is_disabled()
+                && profile_layer.raw_toml().is_none())
+                .then(|| format!("{MISSING_PROFILE_CONFIG}: {}", active_user_file.display()));
+            layers.push(profile_layer);
+            warning
+        } else {
+            None
+        };
 
         let cli_layer = cli_overrides_layer
             .map(|config| ConfigLayerEntry::new(ConfigLayerSource::SessionFlags, config));
@@ -273,7 +284,7 @@ pub async fn load_config_layers_state(
             None
         };
 
-        let (startup_warnings, project_discovery) = discover_project_layers(
+        let (mut startup_warnings, project_discovery) = discover_project_layers(
             fs,
             codex_home,
             cwd,
@@ -284,6 +295,10 @@ pub async fn load_config_layers_state(
             &managed_layer,
         )
         .await?;
+
+        if let Some(warning) = missing_profile_warning {
+            startup_warnings.get_or_insert_with(Vec::new).push(warning);
+        }
 
         // Add a layer for runtime overrides from the CLI or UI, if any exist.
         layers.extend(cli_layer);

@@ -1,5 +1,8 @@
 // Bounded composition over the admitted tools. Projections retain their
 // owner evidence; they neither grant authority nor turn a miss into success.
+const LITERAL_EXCERPTS_OVER_BUDGET =
+  "literal_context: excerpt budget exceeded; batch the original paths with the same literal, radius and limit, or derive the excerpts from the retained full text";
+
 function installBatchWorkflows(walkStructured) {
   const WindowStatus = Object.freeze({Complete: "complete", Clipped: "clipped"});
   const define = (name, value) => Object.defineProperty(globalThis, name, { value });
@@ -107,19 +110,16 @@ function installBatchWorkflows(walkStructured) {
     }
   });
 
+  const GIT_CHANGE_CHECK_UNAVAILABLE = "git_change_check is unavailable under Full .5: git diff --check is forbidden";
+  // Keep the legacy envelope without observing status or dispatching a check.
   define("git_change_check", async function git_change_check(paths) {
     const scope = distinct(paths, 64);
     check(scope.every(p => p.split(/[\\/]/).every(part => part && part !== "." && part !== ".." &&
       !part.includes(":"))), "use repository-relative literal paths");
-    const status = await capability("inspect_git")({ operation: "status", arguments: {
-      paths: scope, include_ownership: true, ownership_only: true, compact_files: true, max_files: 50,
-    } });
-    check(string(status.repository_root) && status.ownership_hints, "status unavailable", status);
-    const [unstaged, staged] = await settle([[], ["--cached"]], flags => run_command({
-      program: "git", args: ["--no-optional-locks", "--literal-pathspecs", "-C", status.repository_root,
-        "-c", "core.fsmonitor=false", "diff", "--no-ext-diff", "--no-textconv", "--check", ...flags, "--", ...scope],
-    }));
-    return { status, unstaged, staged, coherent_snapshot_verified: false };
+    const rejected = input_index => ({
+      status: BatchStatus.Rejected, reason: new Error(GIT_CHANGE_CHECK_UNAVAILABLE), input_index,
+    });
+    return { status: null, unstaged: rejected(0), staged: rejected(1), coherent_snapshot_verified: false };
   });
 
   define("recent_files", async function recent_files(options, limit = 10) {
@@ -148,12 +148,13 @@ function installBatchWorkflows(walkStructured) {
     const groups = new Map(), sources = [];
     let matched = 0, missing = 0, groupChars = 0;
     const request = { ...selector, fields: keys };
+    const counts = () => ({ fields: keys, groups: [...groups.values()], matched, missing });
     try {
       for (const path of inputs) {
         const evidence = await walkStructured(path, request, {}, rows => {
           for (const { value } of rows) {
-            ++matched;
             if (!keys.every(key => Object.hasOwn(value, key))) {
+              ++matched;
               ++missing;
               continue;
             }
@@ -167,6 +168,7 @@ function installBatchWorkflows(walkStructured) {
               groups.set(id, { values, count: 0 });
             }
             groups.get(id).count++;
+            ++matched;
           }
         });
         sources.push({ path, environment_id: evidence.initial.environment_id,
@@ -175,9 +177,10 @@ function installBatchWorkflows(walkStructured) {
       }
     } catch (error) {
       throw Object.assign(new Error("aggregate_rows: " + error.message, { cause: error }),
-        { evidence: { sources, current: error.evidence } });
+        { evidence: { sources, current: error.evidence, path: inputs[sources.length],
+          partial: { ...counts(), complete: false } } });
     }
-    return { fields: keys, groups: [...groups.values()], matched, missing, sources,
+    return { ...counts(), sources,
       complete: sources.every(s => s.malformed_rows === 0) };
   });
 
@@ -200,14 +203,16 @@ function installBatchWorkflows(walkStructured) {
       if (value.search_exhausted === true && next == null) break;
       check(value.search_exhausted === false && next?.kind === "search" &&
         Number.isSafeInteger(next.start_byte) && next.start_byte > start &&
-        pages.length < 64 && first.retained_artifact_complete === true && string(artifact_id) &&
+        first.retained_artifact_complete === true && string(artifact_id) &&
         string(canonical_sha256) && Number.isSafeInteger(canonical_bytes),
-        fileReadFailure(page, "unavailable, stalled or excessive search continuation"), pages);
+        fileReadFailure(page, "no verified advancing search cursor; see error.evidence.at(-1).results[0] and keep the delivered matches"), pages);
+      check(pages.length < 64,
+        "search page limit reached; call not sent. Use tools.read_tool_output with error.evidence[0].artifact_id and [error.evidence.at(-1).results[0].continuation] as selectors. Keep the same snapshot and earlier pages.", pages);
       start = next.start_byte;
       try {
         page = await capability("read_tool_output")({ artifact_id, selectors: [next], max_bytes: 1024 * 1024 });
       } catch (cause) {
-        throw Object.assign(new Error("search continuation failed", { cause }), { evidence: pages });
+        throw Object.assign(new Error("search continuation failed; see error.cause and the attempted selector at error.evidence.at(-1).results[0].continuation for artifact error.evidence[0].artifact_id. Keep earlier pages; do not repeat unless the cause permits it", { cause }), { evidence: pages });
       }
       pages.push(page);
       check(sameSnapshotPage(page, artifact_id, canonical_sha256, canonical_bytes) &&
@@ -313,7 +318,7 @@ function installBatchWorkflows(walkStructured) {
         if (start && /[\uDC00-\uDFFF]/.test(text[start])) --start;
         if (end < text.length && /[\uDC00-\uDFFF]/.test(text[end])) ++end;
         remaining -= end - start;
-        check(remaining >= 0, "narrow the excerpt scope");
+        check(remaining >= 0, LITERAL_EXCERPTS_OVER_BUDGET);
         excerpts.push({ at, start, end, text: text.slice(start, end) });
       });
       const { hits, ...source } = file;

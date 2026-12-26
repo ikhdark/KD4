@@ -42,13 +42,22 @@ impl Session {
         clippy::await_holding_invalid_type,
         reason = "The held receipt is the pending-barrier witness that shutdown try-locks and keeps newer failures from being erased"
     )]
-    pub(crate) async fn flush_rollout_durable(&self) -> std::io::Result<()> {
+    pub(super) async fn flush_rollout_durable(&self) -> std::io::Result<Option<String>> {
         // Serialize the barrier and its receipt together. An older successful
         // waiter must never erase a newer failure after releasing the store lock.
         // Order: receipt -> existing artifact/store locks; shutdown only try-locks.
         let mut outcome = self.rollout_durability_error.lock().await;
-        let result = self.flush_rollout_with_durability(/*durable*/ true).await;
-        *outcome = result.as_ref().err().map(ToString::to_string);
+        let result = async {
+            self.prepare_rollout_flush().await?;
+            let settlement = self.live_thread().flush_durable_with_metadata_result().await
+                .map_err(std::io::Error::other)?;
+            Ok::<_, std::io::Error>(settlement.err().map(|error| error.to_string()))
+        }.await;
+        *outcome = match &result {
+            Ok(Some(error)) => Some(format!("rollout metadata settlement failed: {error}")),
+            Ok(None) => None,
+            Err(error) => Some(error.to_string()),
+        };
         result
     }
 
@@ -94,12 +103,7 @@ impl Session {
     }
 
     pub(super) async fn flush_rollout_with_durability(&self, durable: bool) -> std::io::Result<()> {
-        self.persist_startup_diagnostics().await?;
-        crate::tools::command_output_artifact::sync_tool_output_artifacts(
-            self.codex_home().await.as_path(),
-            &self.thread_id.to_string(),
-        )
-        .await?;
+        self.prepare_rollout_flush().await?;
         let live_thread = self.live_thread();
         if durable {
             live_thread.flush_durable().await
@@ -107,6 +111,14 @@ impl Session {
             live_thread.flush().await
         }
         .map_err(std::io::Error::other)
+    }
+
+    async fn prepare_rollout_flush(&self) -> std::io::Result<()> {
+        self.persist_startup_diagnostics().await?;
+        crate::tools::command_output_artifact::sync_tool_output_artifacts(
+            self.codex_home().await.as_path(),
+            &self.thread_id.to_string(),
+        ).await
     }
 
 

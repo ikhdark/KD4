@@ -12,6 +12,12 @@ const DEV_NULL: &str = "/dev/null";
 // content-exact diff without stalling tool completion.
 const DIFF_TIMEOUT: Duration = Duration::from_millis(100);
 
+impl TrackedContent {
+    pub(super) fn blob_oid(&self) -> &str {
+        self.blob_oid.get_or_init(|| git_blob_oid(self.content.as_bytes()))
+    }
+}
+
 impl TurnDiffTracker {
     pub(super) fn render_diff(
         &self,
@@ -53,18 +59,8 @@ impl TurnDiffTracker {
                 return Some(diff);
             }
         }
-        let left_oid = left_content.map_or(ZERO_OID, |content| {
-            content
-                .blob_oid
-                .get_or_init(|| git_blob_oid(content.content.as_bytes()))
-                .as_str()
-        });
-        let right_oid = right_content.map_or(ZERO_OID, |content| {
-            content
-                .blob_oid
-                .get_or_init(|| git_blob_oid(content.content.as_bytes()))
-                .as_str()
-        });
+        let left_oid = left_content.map_or(ZERO_OID, TrackedContent::blob_oid);
+        let right_oid = right_content.map_or(ZERO_OID, TrackedContent::blob_oid);
         match (left_content, right_content) {
             (None, Some(_)) => {
                 if let Some(mode) = right_content

@@ -1,4 +1,5 @@
 use codex_code_mode::CellId;
+use codex_protocol::ThreadId;
 use codex_tool_artifacts::{HistoricalAuthenticity, ToolOutputSelectorResult, ToolOutputSelectorStatus};
 use serde_json::Value as JsonValue;
 use sha2::Digest;
@@ -8,8 +9,9 @@ use super::super::CodeModeService;
 use super::super::delivery_recovery::DeliveryArtifactCoverage;
 use super::super::delivery_recovery::LinePage;
 use super::super::delivery_recovery::command_log_byte_range;
-use super::super::delivery_recovery::delivery_recovery_refusal;
+use super::super::delivery_recovery::next_delivery_recovery;
 use super::super::delivery_recovery::retained_command_log;
+use super::super::delivery_recovery::recovery_source_owner;
 use super::super::delivery_recovery::recoverable_command_log_byte_omissions;
 
 // Missing context describes this page's exact byte gaps. A match cursor,
@@ -39,6 +41,7 @@ impl CodeModeService {
     pub(in crate::tools::code_mode) fn record_delivery_evidence(
         &self,
         cell_id: &CellId,
+        current_thread: ThreadId,
         native_name: Option<&str>,
         (artifact_required, artifact): (bool, Option<(String, String, u64)>),
         signal: Option<&JsonValue>,
@@ -63,7 +66,13 @@ impl CodeModeService {
             }
             _ => false,
         };
-        let log_bytes = (native_name == Some("read_tool_output"))
+        // Only the native recovery handler supplies a verified foreign route.
+        let source_owner = if native_name == Some("read_tool_output") {
+            recovery_source_owner(value, current_thread)
+        } else {
+            Some(None)
+        };
+        let log_bytes = (native_name == Some("read_tool_output") && source_owner.is_some())
             .then(|| retained_command_log(value)).flatten();
         let parsed_lines = log_bytes.and_then(|bytes| {
             value["results"].as_array()?.iter()
@@ -94,7 +103,7 @@ impl CodeModeService {
                         bytes,
                         ..Default::default()
                     });
-                if coverage.sha256 == sha256 && coverage.bytes == bytes {
+                if coverage.matches_source(None, &sha256, bytes) {
                     coverage.required_ranges.clear();
                     coverage.pending_lines.clear();
                     if exact {
@@ -115,7 +124,8 @@ impl CodeModeService {
             None
         };
         if !recovery_only && native_name.is_some() && value["complete"] == false
-            && let (Some(id), Some(sha256), Some(bytes), Some(results)) = (
+            && let (Some(owner), Some(id), Some(sha256), Some(bytes), Some(results)) = (
+                source_owner,
                 value["artifact_id"].as_str(),
                 value["canonical_sha256"].as_str(),
                 value["canonical_bytes"].as_u64(),
@@ -191,7 +201,7 @@ impl CodeModeService {
                         let mut coverage = DeliveryArtifactCoverage {
                             sha256: sha256.to_string(),
                             bytes,
-                            source_thread_id: log_bytes.and_then(|_| value["source_thread_id"].as_str()).map(str::to_owned),
+                            source_thread_id: owner,
                             ..Default::default()
                         };
                         coverage.add_required_ranges(required_ranges);
@@ -199,8 +209,8 @@ impl CodeModeService {
                     }
                     std::collections::hash_map::Entry::Occupied(entry) => {
                         let coverage = entry.into_mut();
-                        if coverage.sha256 != sha256 || coverage.bytes != bytes {
-                            // Never merge selections from inconsistent coordinate spaces.
+                        if !coverage.matches_source(owner, sha256, bytes) {
+                            // Never merge selections from different owners or byte spaces.
                             metrics.delivery_blocked = true;
                         } else if !coverage.required_ranges.is_empty() {
                             coverage.add_required_ranges(required_ranges);
@@ -208,7 +218,7 @@ impl CodeModeService {
                         coverage
                     }
                 };
-                if coverage.sha256 == sha256 && coverage.bytes == bytes {
+                if coverage.matches_source(owner, sha256, bytes) {
                     coverage.cover(delivered_ranges);
                     for &page in line_pages {
                         coverage.record_line(page, true);
@@ -216,21 +226,21 @@ impl CodeModeService {
                 }
             }
         }
-        let artifact_evidence = signal
-            .and_then(|signal| signal.get("semantic_evidence"))
-            .filter(|evidence| evidence["source"] == "artifact")
-            .and_then(|evidence| Some((evidence["scope"].as_str()?, evidence)));
-        if let Some((id, evidence)) = artifact_evidence
+        let artifact_evidence = source_owner.and_then(|owner| {
+            let evidence = signal?.get("semantic_evidence")?;
+            (evidence["source"] == "artifact")
+                .then_some((evidence["scope"].as_str()?, evidence, owner))
+        });
+        if let Some((id, evidence, owner)) = artifact_evidence
             && let Some(coverage) = metrics.delivery_recovery.get_mut(id)
         {
-            coverage.observe(evidence);
+            coverage.observe(evidence, owner);
         }
         // Reuse the scoped missing-range planner after crediting exact bytes.
         // Even a whole-artifact obligation only needs its remaining gaps.
         let recovery = originating_artifact_id.and_then(|id| {
             let coverage = metrics.delivery_recovery.get(&id)?;
-            let refusal = delivery_recovery_refusal(std::iter::once((&id, coverage)));
-            refusal["recovery"].as_array()?.first().cloned()
+            next_delivery_recovery(std::iter::once((&id, coverage)))
         });
         // Keep only unresolved ownership. Exact data and resolved recovery stay
         // in the existing evidence/history owners, not a growing cell ledger.
@@ -240,7 +250,7 @@ impl CodeModeService {
         let byte_ranges = parsed_bytes.as_deref().unwrap_or_default();
         let log_id = value["artifact_id"].as_str()
             .filter(|_| !line_pages.is_empty() || !byte_ranges.is_empty());
-        if let Some(id) = log_id.or_else(|| artifact_evidence.map(|(id, _)| id))
+        if let Some(id) = log_id.or_else(|| artifact_evidence.map(|(id, _, _)| id))
             && let Some(turn_id) = admission.metrics(cell_id.as_str()).and_then(|cell| cell.turn_id.clone())
         {
             // Authenticated recovery is turn evidence, not a property of the
@@ -248,11 +258,13 @@ impl CodeModeService {
             // under the same owner/lock as closed obligations.
             let observe = |coverage: &mut std::collections::HashMap<String, DeliveryArtifactCoverage>| {
                 if let Some(required) = coverage.get_mut(id) {
-                    if let Some((scope, evidence)) = artifact_evidence && scope == id {
-                        required.observe(evidence);
+                    if let Some((scope, evidence, owner)) = artifact_evidence && scope == id {
+                        required.observe(evidence, owner);
                     }
-                    if log_id == Some(id) && log_bytes == Some(required.bytes)
-                        && value["canonical_sha256"].as_str() == Some(required.sha256.as_str())
+                    if log_id == Some(id)
+                        && let (Some(owner), Some(sha256), Some(bytes)) =
+                            (source_owner, value["canonical_sha256"].as_str(), log_bytes)
+                        && required.matches_source(owner, sha256, bytes)
                     {
                         if !byte_ranges.is_empty() {
                             required.cover(byte_ranges.iter().copied());

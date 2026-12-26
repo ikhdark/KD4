@@ -20,6 +20,15 @@ pub struct PluginManifestPaths<Resource> {
     pub mcp_servers: Option<PluginManifestMcpServers<Resource>>,
     pub apps: Option<Resource>,
     pub hooks: Option<PluginManifestHooks<Resource>>,
+    pub warnings: PluginManifestDiscoveryWarnings,
+}
+
+/// Rejected component declarations, independent of the surviving resources.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PluginManifestDiscoveryWarnings {
+    pub mcp_servers: Vec<String>,
+    pub apps: Vec<String>,
+    pub hooks: Vec<String>,
 }
 
 /// MCP server declarations embedded in or referenced by a plugin manifest.
@@ -106,6 +115,7 @@ impl<Resource> PluginManifest<Resource> {
             mcp_servers,
             apps,
             hooks,
+            warnings,
         } = paths;
         let hooks = match hooks {
             Some(PluginManifestHooks::Paths(paths)) => Some(PluginManifestHooks::Paths(
@@ -178,6 +188,7 @@ impl<Resource> PluginManifest<Resource> {
                 mcp_servers,
                 apps: apps.map(&mut map).transpose()?,
                 hooks,
+                warnings,
             },
             interface,
         })

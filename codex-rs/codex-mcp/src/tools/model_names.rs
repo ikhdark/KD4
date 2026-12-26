@@ -1,6 +1,7 @@
 //! Owns model-visible names for MCP tools.
 
 use std::collections::HashMap;
+use std::collections::HashSet;
 
 use codex_protocol::ToolName;
 use codex_utils_string::sha1_hex;
@@ -17,18 +18,20 @@ const LEGACY_MCP_TOOL_NAME_PREFIX: &str = "mcp__";
 ///
 /// Raw MCP server/tool names are kept on each [`ToolInfo`] for protocol calls, while
 /// `callable_namespace` / `callable_name` are sanitized and, when necessary, hashed so
-/// every model-visible name is unique and <= 64 bytes.
+/// every model-visible name is unique and <= 64 bytes. Servers whose
+/// incompatible definitions are quarantined are returned alongside the tools.
 ///
 /// When `prefix_mcp_tool_names` is true, the historical `mcp__` namespace
 /// prefix is added without restoring the old trailing `__` namespace suffix.
 pub(crate) fn normalize_tools_for_model_with_prefix<I>(
     tools: I,
     prefix_mcp_tool_names: bool,
-) -> Vec<ToolInfo>
+) -> (Vec<ToolInfo>, HashSet<String>)
 where
     I: IntoIterator<Item = ToolInfo>,
 {
     let mut raw = std::collections::BTreeMap::<String, Option<ToolInfo>>::new();
+    let mut partial_servers = HashSet::new();
     for tool in tools {
         // Keep the retained stdio hash domain stable for existing callables.
         let identity = format!(
@@ -48,6 +51,7 @@ where
                     .as_ref()
                     .is_some_and(|previous| previous != &tool)
                 {
+                    partial_servers.insert(tool.server_name);
                     entry.insert(None);
                 }
             }
@@ -99,11 +103,12 @@ where
     candidates.retain(|tool| {
         let valid = counts[&tool.canonical_tool_name()] == 1;
         if !valid {
+            partial_servers.insert(tool.server_name.clone());
             warn!(target: super::LOG_TARGET, name = %tool.canonical_tool_name(), "quarantining ambiguous MCP callable name");
         }
         valid
     });
-    candidates
+    (candidates, partial_servers)
 }
 
 // Keep existing durable dispatch names and JS aliases stable. The raw

@@ -84,10 +84,16 @@ function makeSourceRetrieval(search) {
     if (capped) {
       try {
         const receipt = await search(exactPatterns, { ...searchOptions, path: capped });
-        // rg searches a named file whatever the globs and ignore rules say. Its
-        // own count must still show every capped file was read before those
-        // files' exact coverage replaces the whole-scope pass.
-        if (receipt.coverage?.observed?.files_searched === capped.length) narrowed = receipt;
+        // The count alone does not identify a nonmatching operand: a path can
+        // now name a directory with one searched child. Only substitute named
+        // file observations from this environment for the capped files.
+        const coverage = receipt.coverage;
+        const scope = combined.coverage.scope;
+        const paths = new Set(capped);
+        if (scope?.environment_id && scope.cwd && coverage?.scope?.environment_id === scope.environment_id &&
+            coverage.scope.cwd === scope.cwd && coverage.observed?.files_searched === paths.size &&
+            (receipt.search_complete || cappedFiles(receipt)) &&
+            receipt.files.length === paths.size && receipt.files.every(file => paths.has(file.path))) narrowed = receipt;
       } catch {
         // The whole-scope pass below runs as before and reports what failed.
       }

@@ -15,7 +15,6 @@ pub use exec_command::ExecCommandHandler;
 pub(crate) use exec_command::ExecCommandHandlerOptions;
 pub use write_stdin::WriteStdinHandler;
 
-use failure_output::bounded_failure_read;
 use failure_output::nested_failure_return_bound;
 pub(crate) use arguments::ExecCommandArgs;
 pub(crate) use arguments::validate_exec_command_arguments;

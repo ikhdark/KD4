@@ -11,13 +11,13 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 use tokio::time::Instant;
 
-use crate::historical::{read_git, read_git_command, relative_git_path, relative_git_paths, spawn_git_read};
+use crate::historical::{git_diagnostic, read_git_command, relative_git_path, relative_git_paths, spawn_git_read};
 use crate::inspection::repository_root;
 use crate::operations::GitCommandControl;
 
 const INVALID_INDEX_ENTRY: &str = "invalid index entry";
 pub(crate) const INVALID_WORKING_TREE_PATH: &str = "invalid working-tree path";
-const TOO_MANY_OBSERVED_FILES: &str = "working-tree observation exceeds 10000 selected files; narrow paths";
+const TOO_MANY_OBSERVED_FILES: &str = "working-tree observation exceeds 10000 selected files; no whole-selection baseline or wait result";
 
 /// The watch clock excludes setup. Each capture owns two sequential
 /// controls (porcelain status then state digest). A notification just
@@ -176,7 +176,7 @@ fn candidate_gitlinks(
     let mut arg_bytes = 0;
     let mut gitlinks = BTreeSet::new();
     let mut collect = |args: &[&str]| {
-        let listing = read_git(root, args, 8 * 1024 * 1024, control)?;
+        let listing = read_state_inventory(root, args, b'\0', control)?;
         for entry in listing.split_terminator('\0') {
             let (header, name) = entry.split_once('\t').ok_or(INVALID_INDEX_ENTRY)?;
             if header.starts_with("160000 ") {
@@ -488,13 +488,13 @@ async fn capture(
         }
         field(&symbolic.stdout);
         field(
-            read_git(
+            read_state_inventory(
                 &root,
                 &[
                     "for-each-ref",
                     "--format=%(refname) %(objectname) %(symref)",
                 ],
-                8 * 1024 * 1024,
+                b'\n',
                 control,
             )?
             .as_bytes(),
@@ -508,7 +508,7 @@ async fn capture(
             "--",
         ];
         args.extend(paths.iter().map(String::as_str));
-        let listing = read_git(&root, &args, 8 * 1024 * 1024, control)?;
+        let listing = read_state_inventory(&root, &args, b'\0', control)?;
         field(listing.as_bytes());
         let mut names = BTreeMap::new();
         let mut insert_name = |name: &str, kind: ObservedPath| -> Result<(), String> {
@@ -541,7 +541,7 @@ async fn capture(
             "--",
         ];
         args.extend(paths.iter().map(String::as_str));
-        let untracked = read_git(&root, &args, 8 * 1024 * 1024, control)?;
+        let untracked = read_state_inventory(&root, &args, b'\0', control)?;
         field(untracked.as_bytes());
         for name in untracked.split_terminator('\0') {
             let kind = if let Some(directory) = name.strip_suffix('/') {
@@ -605,6 +605,25 @@ async fn capture(
         files,
         watch_routes: routes,
     })
+}
+
+// Git can skip an unreadable directory or broken ref with a warning and a
+// successful exit. Neither state identity nor gitlink exclusion can use a
+// potentially incomplete inventory. An empty, diagnostic-free stream is valid.
+fn read_state_inventory(
+    root: &Path,
+    args: &[&str],
+    terminator: u8,
+    control: &GitCommandControl,
+) -> Result<String, String> {
+    let output = read_git_command(root, args, 8 * 1024 * 1024, control)?;
+    if !output.status.success() || !output.stderr.is_empty() {
+        return Err(format!("Git state inventory unavailable: {}", git_diagnostic(&output.stderr)));
+    }
+    if output.stdout.last().is_some_and(|&byte| byte != terminator) {
+        return Err("Git state inventory has an unterminated record".into());
+    }
+    String::from_utf8(output.stdout).map_err(|_| "Git state inventory requires UTF-8 paths and refs".into())
 }
 
 pub(crate) fn hex(bytes: impl AsRef<[u8]>) -> String {

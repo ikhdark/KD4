@@ -323,4 +323,9 @@ impl RawOutputArtifact {
 /// omitted byte count is recorded as an explicit gap.
 pub const MAX_COMMAND_LOG_BYTES: u64 = 1024 * 1024 * 1024;
 
-pub(super) const COMMAND_LOG_CEILING_RECOVERY_HINT: &str = "Bytes after the per-command log ceiling were not captured and cannot be recovered from this artifact. Read the retained prefix with read_tool_output. Do not repeat the same command to see later output; run a narrower one (filter, limit, or write to a file) only if it is read-only or safely repeatable.";
+pub(super) const COMMAND_LOG_CEILING_RECOVERY_HINT: &str = concat!(
+    "Bytes after the per-command log ceiling were not captured and cannot be recovered from this artifact. ",
+    "Read the retained prefix with read_tool_output. Do not repeat the same command to see later output. ",
+    "If the request requires missing bytes, a new acquisition is permitted only for authorized read-only or safely repeatable work. Capture the required scope to an authorized file when the operation supports it; otherwise use bounded output partitions covering that scope. ",
+    "Report any remaining gap; new output is not recovery of the original bytes.",
+);

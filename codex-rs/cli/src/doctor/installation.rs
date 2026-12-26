@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use codex_install_context::CodexPackageLayout;
 use codex_install_context::InstallContext;
+use codex_install_context::InstallDiscoveryIssue;
 use codex_install_context::InstallMethod;
 
 use super::CheckStatus;
@@ -32,6 +33,7 @@ pub(super) const MANAGED_BY_PNPM_LABEL: &str = "managed by pnpm";
 pub(super) const MANAGED_PACKAGE_ROOT_LABEL: &str = "managed package root";
 pub(super) const PATH_CODEX_ENTRIES_LABEL: &str = "PATH codex entries";
 pub(super) const PATH_CODEX_ENTRY_PREFIX: &str = "PATH codex #";
+const INSTALL_DISCOVERY_INCOMPLETE: &str = "Installation discovery reported incomplete or conflicting evidence";
 
 pub(super) fn installation_check(show_details: bool) -> DoctorCheck {
     let mut details = Vec::new();
@@ -66,8 +68,14 @@ pub(super) fn installation_check(show_details: bool) -> DoctorCheck {
         "CODEX_MANAGED_PACKAGE_ROOT",
     );
 
-    let mut status = CheckStatus::Ok;
-    let mut summary = "installation looks consistent".to_string();
+    let discovery_issues = InstallContext::current_discovery_issues().iter()
+        .filter(|issue| !inherited_managed_env || !matches!(issue, InstallDiscoveryIssue::ConflictingPackageManagers))
+        .collect::<Vec<_>>();
+    let (mut status, mut summary) = if discovery_issues.is_empty() {
+        (CheckStatus::Ok, "installation looks consistent".to_string())
+    } else {
+        (CheckStatus::Warning, INSTALL_DISCOVERY_INCOMPLETE.to_string())
+    };
     let mut path_probe_issue = None;
 
     match codex_path_entries() {
@@ -102,6 +110,9 @@ pub(super) fn installation_check(show_details: bool) -> DoctorCheck {
     }
 
     let mut check = DoctorCheck::new("installation", "install", status, summary).details(details);
+    for issue in discovery_issues {
+        check = check.issue(DoctorIssue::new(CheckStatus::Warning, issue.to_string()));
+    }
     if let Some(issue) = path_probe_issue {
         check = check.issue(issue);
     }

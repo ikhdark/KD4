@@ -18,6 +18,7 @@ use super::ProjectDocCandidate;
 use super::ProjectDocOmission;
 use super::ProjectDocRead;
 use super::RetainedProjectDoc;
+use super::omission_recovery::RECOVERY_UNAVAILABLE;
 use super::project_instruction_source_header;
 
 const MAX_UTF8_BOUNDARY_LOOKAHEAD_BYTES: usize = 3;
@@ -28,6 +29,16 @@ const PROJECT_DOC_RENDERED_OVERHEAD_BYTES: usize = 4 * 1024;
 
 const INVALID_UTF8_NOTICE: &str =
     "\n\n[Project documentation encoding notice: invalid UTF-8 bytes were replaced with U+FFFD; instructions may be incomplete.]";
+const OMITTED_DOC_GUIDANCE: &str =
+    "Before working in their scope, read applicable omitted files listed below or in the recovered manifest.";
+const TRUNCATED_DOC_GUIDANCE: &str =
+    "Before working in this file's scope, read the missing instructions.";
+const LIVE_SOURCE_GUIDANCE: &str =
+    "This reads the live source; if it changed, reread this file in full.";
+const BLOCKED_RECOVERY_GUIDANCE: &str =
+    "If recovery is blocked, pause only affected work and continue permitted independent work.";
+const UNREAD_DOC_GUIDANCE: &str =
+    "The following instruction files were found but could not be read completely. Before affected work, read the exact live files in their named environments; any cached bodies are not a fresh read.";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum RetainedUtf8Boundary {
@@ -117,7 +128,12 @@ pub(super) const fn project_doc_rendered_max_bytes(source_bytes: usize) -> usize
 }
 
 pub(super) fn aggregate_project_doc_omission_notice(documents: &[ProjectDocOmission]) -> String {
-    project_doc_omission_notice(documents, "").0
+    let (notice, overflow) = project_doc_omission_notice(documents, "");
+    if overflow {
+        project_doc_omission_notice(documents, RECOVERY_UNAVAILABLE).0
+    } else {
+        notice
+    }
 }
 
 pub(super) fn project_doc_omission_notice(documents: &[ProjectDocOmission], recovery: &str) -> (String, bool) {
@@ -127,17 +143,37 @@ pub(super) fn project_doc_omission_notice(documents: &[ProjectDocOmission], reco
         .fold(0u64, u64::saturating_add);
     let manifest = serde_json::to_vec(documents).unwrap_or_default();
     let manifest_sha256 = hex::encode(Sha256::digest(&manifest));
-    let mut notice = format!(
-        "{PROJECT_DOC_OMISSION_PREFIX} count={} bytes={} manifest_sha256={}; read these exact paths before relying on their instructions:",
+    let notice = format!(
+        "{PROJECT_DOC_OMISSION_PREFIX} count={} bytes={} manifest_sha256={}. {OMITTED_DOC_GUIDANCE} {BLOCKED_RECOVERY_GUIDANCE}",
         documents.len(),
         source_bytes,
         manifest_sha256,
     );
+    project_doc_path_rows(notice, documents, recovery, "omitted")
+}
+
+pub(super) fn project_doc_read_failure_notice(
+    documents: &[ProjectDocOmission],
+    recovery: &str,
+) -> (String, bool) {
+    let notice = format!("{UNREAD_DOC_GUIDANCE} {BLOCKED_RECOVERY_GUIDANCE}");
+    project_doc_path_rows(notice, documents, recovery, "unread")
+}
+
+fn project_doc_path_rows(
+    mut notice: String,
+    documents: &[ProjectDocOmission],
+    recovery: &str,
+    label: &str,
+) -> (String, bool) {
     let mut displayed = 0;
     for document in documents {
         let row = format!(
             "\n{}",
             serde_json::json!({"environment_id":document.environment_id,"path":document.path})
+                .to_string()
+                .replace('<', "\\u003c")
+                .replace('>', "\\u003e")
         );
         // Reserve a bounded overflow count plus the executable recovery call.
         if ContextUserInstructions::escaped_text_len(&notice)
@@ -155,7 +191,7 @@ pub(super) fn project_doc_omission_notice(documents: &[ProjectDocOmission], reco
     let overflow = displayed < documents.len();
     if overflow {
         notice.push_str(&format!(
-            "\nAdditional omitted paths: {}.",
+            "\nAdditional {label} paths: {}.",
             documents.len() - displayed
         ));
         notice.push_str(recovery);
@@ -444,7 +480,7 @@ fn project_doc_truncation_notice(
         arguments["encoding"] = serde_json::json!("base64");
     }
     notice.push_str(&format!(
-        "\nBefore relying on the missing instructions, in environment {environment_id}, continue with read_file: {arguments}. Use any returned continuation and the remaining byte range through {original_bytes}. This reads the live source; if it changed, reread the complete file."
+        "\n{TRUNCATED_DOC_GUIDANCE} In environment {environment_id}, continue with read_file: {arguments}. Follow any continuation and read the remaining bytes through {original_bytes}. {LIVE_SOURCE_GUIDANCE} {BLOCKED_RECOVERY_GUIDANCE}"
     ));
     notice
 }

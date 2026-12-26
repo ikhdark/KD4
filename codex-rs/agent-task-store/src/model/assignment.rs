@@ -4,6 +4,7 @@ mod admission_overlap;
 
 use chrono::DateTime;
 use chrono::Utc;
+use codex_protocol::validation::NativeValidation;
 use serde::Deserialize;
 use serde::Serialize;
 use std::borrow::Cow;
@@ -127,7 +128,7 @@ impl AcceptanceCriterion {
                     ))?;
                 if policy.freshness != EvidenceFreshness::Current
                     || !requirement.starts_with('[')
-                    || codex_protocol::validation::NativeValidation::parse(&argv).is_none()
+                    || NativeValidation::parse(&argv).is_none()
                 {
                     return Err(StoreError::InvalidAssignment(
                         codex_protocol::validation::NATIVE_VALIDATION_HELP.into(),
@@ -135,6 +136,18 @@ impl AcceptanceCriterion {
                 }
             }
             CriterionEvidenceRequirement::ReportOnly => unreachable!(),
+        }
+        Ok(())
+    }
+
+    // Called after the evidence shape and exact assignment binding were validated.
+    fn require_fresh_evidence(&self) -> StoreResult<()> {
+        let policy = &self.evidence_policy;
+        if policy.kind == CriterionEvidenceRequirement::ValidationExecution
+            && let Some(argv) = policy.required_evidence.as_deref().and_then(required_command_argv)
+            && let Some(command) = NativeValidation::parse(&argv)
+        {
+            command.require_fresh_evidence().map_err(|reason| StoreError::InvalidAssignment(reason.into()))?;
         }
         Ok(())
     }
@@ -367,8 +380,14 @@ impl Assignment {
     // stored read-only contracts or prevent a historical attempt from sealing.
     fn require_admissible_contract(&self, amendment: Option<&AttemptAmendment>) -> StoreResult<()> {
         crate::require_write_contract(self, amendment)?;
+        let criteria = self.effective_criteria(amendment);
         if self.capability_profile != CapabilityProfile::ScopedSourceWrite {
-            self.require_evidence_bindings(&self.effective_criteria(amendment))?;
+            self.require_evidence_bindings(&criteria)?;
+        }
+        for criterion in criteria.iter().filter(|criterion| {
+            amendment.is_none() || !self.acceptance_criteria.contains(criterion)
+        }) {
+            criterion.require_fresh_evidence()?;
         }
         // Every effective criterion is bound to the immutable requirements.
         let targets = self.required_evidence.iter()

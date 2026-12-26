@@ -517,7 +517,7 @@ function Get-LocalPublishBuildRecipeFingerprint {
         }
         else {
             $archiveLocator = if (-not [string]::IsNullOrWhiteSpace($RustyV8Archive) -or [IO.Path]::IsPathRooted($selectedArchive)) { $selectedArchive } else { Join-Path $codexRs $selectedArchive }
-            $archivePath = [IO.Path]::GetFullPath($archiveLocator)
+            $archivePath = Resolve-AbsolutePath $archiveLocator
             $identity.nativeArchive = [ordered]@{
                 path = $archivePath
                 sha256 = if (Test-Path -LiteralPath $archivePath -PathType Leaf) { Get-FileSha256 -Path $archivePath } else { 'unavailable' }
@@ -544,27 +544,15 @@ function Get-RepoRoot {
     )
 
     if (-not [string]::IsNullOrWhiteSpace($Override)) {
-        return [System.IO.Path]::GetFullPath($Override)
+        return Resolve-AbsolutePath $Override
     }
 
     return [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot "../.."))
 }
 
-function Resolve-AbsolutePath {
-    param(
-        [string]$Path
-    )
-
-    if ([string]::IsNullOrWhiteSpace($Path)) {
-        throw "Path cannot be empty."
-    }
-
-    return [System.IO.Path]::GetFullPath($Path)
-}
-
 function Get-DefaultInstallDir {
     if (-not [string]::IsNullOrWhiteSpace($env:CODEX_LOCAL_PUBLISH_DIR)) {
-        return [System.IO.Path]::GetFullPath($env:CODEX_LOCAL_PUBLISH_DIR)
+        return Resolve-AbsolutePath $env:CODEX_LOCAL_PUBLISH_DIR
     }
 
     if ([string]::IsNullOrWhiteSpace($env:USERPROFILE)) {
@@ -729,7 +717,7 @@ function Resolve-SourceBundleManifest {
 
 function Get-DefaultLocalCodexHome {
     if (-not [string]::IsNullOrWhiteSpace($env:CODEX_LOCAL_CODEX_HOME)) {
-        return [System.IO.Path]::GetFullPath($env:CODEX_LOCAL_CODEX_HOME)
+        return Resolve-AbsolutePath $env:CODEX_LOCAL_CODEX_HOME
     }
 
     if ([string]::IsNullOrWhiteSpace($env:USERPROFILE)) {
@@ -747,7 +735,7 @@ function Get-DefaultLocalCodexSqliteHome {
     )
 
     if (-not [string]::IsNullOrWhiteSpace($env:CODEX_LOCAL_CODEX_SQLITE_HOME)) {
-        return [System.IO.Path]::GetFullPath($env:CODEX_LOCAL_CODEX_SQLITE_HOME)
+        return Resolve-AbsolutePath $env:CODEX_LOCAL_CODEX_SQLITE_HOME
     }
 
     if ([string]::IsNullOrWhiteSpace($LocalCodexHome)) {
@@ -825,12 +813,12 @@ function Get-LocalPublishPgoConfiguration {
         if ($ProfileData) {
             throw "Instrumented PGO builds require only -PgoGenerateDirectory."
         }
-        return [ordered]@{ mode = "generate"; target = $target; path = [IO.Path]::GetFullPath($GenerateDirectory); sha256 = $null }
+        return [ordered]@{ mode = "generate"; target = $target; path = (Resolve-AbsolutePath $GenerateDirectory); sha256 = $null }
     }
     if ([string]::IsNullOrWhiteSpace($ProfileData) -or $GenerateDirectory) {
         throw "Optimized PGO builds require only -PgoProfileData."
     }
-    $path = [IO.Path]::GetFullPath($ProfileData)
+    $path = Resolve-AbsolutePath $ProfileData
     $hash = Get-CachedLocalPublishFileSha256 -Path $path -ForceRefresh
     if (-not (Test-Sha256Text -Value $hash)) { throw "PGO profile data is missing or unreadable: $path" }
     # Cargo fingerprints flags, not the contents of an external profile file.
@@ -3801,7 +3789,7 @@ function Assert-RustyV8ArchiveReadyForPublish {
     if (-not [string]::IsNullOrWhiteSpace($ArchivePath)) {
         # CLI selection wins over inherited archive and mirror selectors. The
         # child receives this checked file and digest, not merely a cache hint.
-        $resolvedArchivePath = [System.IO.Path]::GetFullPath($ArchivePath)
+        $resolvedArchivePath = Resolve-AbsolutePath $ArchivePath
         Write-ProofLine "v8ArchiveInput" $resolvedArchivePath
         if (-not (Test-Path -LiteralPath $resolvedArchivePath -PathType Leaf)) {
             Write-ProofLine "v8ArchiveStatus" "input-missing"
@@ -5070,6 +5058,15 @@ if (-not [string]::IsNullOrWhiteSpace($SourceBundleManifest)) {
         throw "-SourceBundleManifest requires -SkipBuild."
     }
     $sourceBundle = Resolve-SourceBundleManifest -ManifestPath $SourceBundleManifest
+    foreach ($selection in @(
+        @{ Flag = "-SourceExe"; Explicit = $SourceExe; Manifest = $sourceBundle.Codex }
+        @{ Flag = "-SourceCodeModeHostExe"; Explicit = $SourceCodeModeHostExe; Manifest = $sourceBundle.CodeModeHost }
+    )) {
+        if (-not [string]::IsNullOrWhiteSpace($selection.Explicit) -and
+            (Resolve-AbsolutePath $selection.Explicit) -ine (Resolve-AbsolutePath $selection.Manifest)) {
+            throw "$($selection.Flag) conflicts with the corresponding file in -SourceBundleManifest."
+        }
+    }
     $SourceExe = Resolve-AbsolutePath $sourceBundle.Codex
     $SourceCodeModeHostExe = Resolve-AbsolutePath $sourceBundle.CodeModeHost
     Write-ProofLine "sourceBundleId" $sourceBundle.BundleId

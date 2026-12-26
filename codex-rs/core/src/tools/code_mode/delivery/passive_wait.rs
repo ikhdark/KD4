@@ -33,7 +33,7 @@ pub(in crate::tools::code_mode) fn cancelled_passive_delivery_wait(
     payload: &ToolPayload,
     failure: &codex_protocol::tool_failure::ToolFailure,
 ) -> Option<DeliveryObservation> {
-    use codex_protocol::tool_failure::{ToolEffectsState, ToolFailureCode};
+    use codex_protocol::tool_failure::{ToolEffectsState, ToolFailureCode, ToolOperationHandle};
     let (args, intent) = passive_delivery_args(tool, payload)?;
     if failure.code != ToolFailureCode::Cancelled
         || failure.effects == ToolEffectsState::Reported
@@ -41,7 +41,20 @@ pub(in crate::tools::code_mode) fn cancelled_passive_delivery_wait(
     {
         return None;
     }
-    let [operation] = failure.live_operations.as_slice() else { return None };
+    // A cancelled wait still owes a receipt even when the owner retired
+    // during handback. The passive lookup binds the same debt without
+    // asserting liveness. Keep recognizing older owner-issued live handles.
+    let passive_poll;
+    let operation = match failure.live_operations.as_slice() {
+        [operation] => operation,
+        [] => {
+            passive_poll = serde_json::from_value::<ToolOperationHandle>(
+                failure.details.as_ref()?.get("passive_poll")?.clone()
+            ).ok()?;
+            &passive_poll
+        }
+        _ => return None,
+    };
     let interaction = operation.process_interaction_arguments()?;
     if interaction["chars"] != "" {
         return None;

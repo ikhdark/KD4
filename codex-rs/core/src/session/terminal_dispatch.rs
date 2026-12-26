@@ -72,7 +72,7 @@ impl Session {
         published: &mut Option<EventMsg>,
         dispatch_source: &mut Option<EventMsg>,
         recovering_publication: bool,
-        durable_barrier: impl AsyncFnOnce() -> std::io::Result<()>,
+        durable_barrier: impl AsyncFnOnce() -> std::io::Result<Option<String>>,
     ) -> EventMsg {
         if let Some(event) = published.as_ref() {
             return event.clone();
@@ -177,6 +177,7 @@ impl Session {
         // consumers may stop as soon as they see this event, so its persistence
         // outcome must already be known (or explicitly uncertain) at delivery.
         let live_thread = self.live_thread();
+        let mut metadata_error = None;
         if live_thread.should_persist_event(&msg) {
             // A blocked recorder must not strand interruption or successor
             // admission. Timeout means unknown, not a successful durable write;
@@ -206,7 +207,7 @@ impl Session {
             })
             .await
             {
-                Ok(Ok(())) => {}
+                Ok(Ok(settlement_error)) => metadata_error = settlement_error,
                 Ok(Err(error)) => {
                     persistence_error.get_or_insert_with(|| format!("terminal record ({error})"));
                 }
@@ -217,8 +218,13 @@ impl Session {
                 }
             }
         }
-        if let Some(error) = persistence_error {
-            let warning = crate::tasks::unsaved_turn_record_warning(&turn_context.sub_id, &error);
+        const METADATA_SETTLEMENT_FAILED: &str =
+            "The rollout reached stable storage, but index, projection or metadata settlement failed";
+        let warnings = persistence_error
+            .map(|error| (crate::tasks::unsaved_turn_record_warning(&turn_context.sub_id, &error), true))
+            .into_iter()
+            .chain(metadata_error.map(|error| (format!("{METADATA_SETTLEMENT_FAILED}: {error}"), false)));
+        for (warning, canonical_failure) in warnings {
             warn!(target: "codex_core::session", turn_id = %turn_context.sub_id, "{warning}");
             let timing = match &mut msg {
                 EventMsg::TurnComplete(event) => &mut event.timing,
@@ -232,7 +238,7 @@ impl Session {
             let already_reported = assessment
                 .verification_gaps
                 .iter()
-                .any(|gap| gap.contains(RECORD_NOT_SAVED));
+                .any(|gap| gap == &warning || (canonical_failure && gap.contains(RECORD_NOT_SAVED)));
             if !assessment.verification_gaps.contains(&warning) {
                 assessment.verification_gaps.push(warning.clone());
             }
@@ -254,6 +260,7 @@ impl Session {
         // Channel acceptance is a separate receipt. Even if the channel
         // refuses the event, post-dispatch owns this exact, annotated payload.
         *dispatch_source = Some(msg.clone());
+        crate::turn_diff_tracker::analytics::record_before_terminal(self, turn_context, &msg);
         let post_dispatch = self
             .send_event_before_post_dispatch(turn_context, msg, false, Some(published))
             .await;

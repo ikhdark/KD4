@@ -199,7 +199,8 @@ impl ConfigBuilder {
                 config_layer_stack.requirements().clone(),
                 config_layer_stack.requirements_toml().clone(),
             )?
-            .with_project_discovery_from(&config_layer_stack);
+            .with_project_discovery_from(&config_layer_stack)
+            .with_startup_warnings_from(&config_layer_stack);
             let mut config = Config::load_config_with_layer_stack(
                 LOCAL_FS.as_ref(),
                 lock_config_toml,

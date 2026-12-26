@@ -8,6 +8,7 @@ use schemars::schema::Schema;
 use serde::Deserialize;
 use serde::Serialize;
 use ts_rs::TS;
+pub use native_command::CHECK_EXECUTION_REFUSAL;
 pub use native_command::NATIVE_VALIDATION_HELP;
 pub use native_command::NativeValidation;
 

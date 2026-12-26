@@ -40,7 +40,10 @@ pub(in crate::loader) fn discover_plugin_hooks(
     plugin_data_root: &AbsolutePathBuf,
     manifest_paths: &PluginManifestPaths,
 ) -> PluginHookDiscovery {
-    let mut discovery = PluginHookDiscovery::default();
+    let mut discovery = PluginHookDiscovery {
+        warnings: manifest_paths.warnings.hooks.clone(),
+        ..Default::default()
+    };
     match &manifest_paths.hooks {
         Some(PluginManifestHooks::Paths(paths)) => {
             for path in paths {

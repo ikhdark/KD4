@@ -22,7 +22,7 @@ const UNPRODUCTIVE_WAIT_THRESHOLD: u32 = 2;
 const WAIT_ADVICE: &str = "Wait advice:";
 const WAIT_ADVICE_CALLS: &str = "Use a longer wait: await_command collects the end; manage_process/interact with empty chars and wait_for_output:true returns on the next output or exit.";
 const PROGRESS_ASSESSMENT: &str = "Progress assessment:";
-const PROGRESS_ASSESSMENT_STEP: &str = "Decide from what you have, or name what is missing. This is not a limit.";
+const PROGRESS_ASSESSMENT_STEP: &str = "Use evidence already established. If material evidence is missing, take a concrete authorized action to recover it and continue independent work. Report a gap as blocked only when no authorized route remains. This is not a limit.";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum ConvergenceGuardKind {

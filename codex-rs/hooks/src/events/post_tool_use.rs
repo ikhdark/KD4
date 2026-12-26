@@ -235,7 +235,11 @@ fn parse_completed(
                         additional_context,
                     );
                 }
+                if let Some(reason) = parsed.invalid_reason {
+                    status = common::record_failure(&mut entries, reason);
+                }
                 if !parsed.universal.continue_processing {
+                    common::record_stop_block_diagnostic(&mut entries, &parsed.decision);
                     status = HookRunStatus::Stopped;
                     let stop_text = parsed
                         .universal
@@ -254,9 +258,6 @@ fn parse_completed(
                     };
                     feedback_messages_for_model.push(model_feedback.unwrap_or(stop_text));
                 } else {
-                    if let Some(reason) = parsed.invalid_reason {
-                        status = common::record_failure(&mut entries, reason);
-                    }
                     // A valid independent block still takes effect. Do not
                     // apply the unsupported output options or context.
                     if let Some(reason) =

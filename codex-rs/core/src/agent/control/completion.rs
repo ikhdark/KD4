@@ -22,6 +22,8 @@ pub(crate) use codex_tools::builtin_specs::ChildCompletionReason as CompletionRe
 pub(crate) use codex_tools::builtin_specs::CompletionMode;
 use codex_turn_timing::CausalAgentKind;
 use futures::StreamExt;
+use futures::TryStreamExt;
+use serde::Deserialize;
 use serde::Serialize;
 use serde_json::Value;
 use serde_json::json;
@@ -40,7 +42,29 @@ pub(crate) const COMPLETE_ATTEMPT: &str =
 pub(crate) const PARTIAL_ATTEMPT: &str =
     "Partial attempt; not acceptance. Use the pinned agent_task/get for the complete seal.";
 
-// Keep the validated thread identity alongside the original durable binding.
+/// The remaining exact producer attempts, in subscription order. The binding
+/// for each assignment is reauthorized on use; this is not a grant of access.
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SelectedContinuation {
+    pub(crate) mode: CompletionMode,
+    pub(crate) pending: Vec<SelectedAttempt>,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SelectedAttempt {
+    assignment_id: AssignmentId,
+    attempt_id: AttemptId,
+    thread_id: ThreadId,
+}
+
+pub(crate) enum ChildCompletionSelection<'a> {
+    Threads { children: &'a [ThreadId], targets: &'a [String], mode: CompletionMode },
+    Resume(&'a SelectedContinuation),
+}
+
+// Keep the validated thread identity alongside the durable binding.
 #[derive(Debug, Serialize, PartialEq, Eq)]
 #[serde(transparent)]
 struct SelectedChild {
@@ -78,7 +102,9 @@ pub(crate) struct ChildCompletionWait {
     mode: CompletionMode,
     outcomes: Vec<ChildOutcome>,
     #[serde(flatten)]
-    obligations: Obligations,
+    obligations: Option<Obligations>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) continuation: Option<SelectedContinuation>,
     // A sealed producer receipt is not an integration/review verdict.
     acceptance: Acceptance,
 }
@@ -89,7 +115,19 @@ impl ChildCompletionWait {
             reason,
             mode,
             outcomes: Vec::new(),
-            obligations: Obligations::UnresolvedTargets(targets.to_vec()),
+            obligations: Some(Obligations::UnresolvedTargets(targets.to_vec())),
+            continuation: None,
+            acceptance: Acceptance::NotEvaluated,
+        }
+    }
+
+    pub(crate) fn unopened_resume(reason: CompletionReason, continuation: &SelectedContinuation) -> Self {
+        Self {
+            reason,
+            mode: continuation.mode,
+            outcomes: Vec::new(),
+            obligations: None,
+            continuation: Some(continuation.clone()),
             acceptance: Acceptance::NotEvaluated,
         }
     }
@@ -100,8 +138,8 @@ impl ChildCompletionWait {
 
     pub(crate) fn receiver_threads(&self) -> impl Iterator<Item = ThreadId> + '_ {
         let pending = match &self.obligations {
-            Obligations::Pending(children) => children.as_slice(),
-            Obligations::UnresolvedTargets(_) => &[],
+            Some(Obligations::Pending(children)) => children.as_slice(),
+            Some(Obligations::UnresolvedTargets(_)) | None => &[],
         };
         self.outcomes.iter().map(|row| row.thread_id)
             .chain(pending.iter().map(|child| child.thread_id))
@@ -116,16 +154,26 @@ impl ChildCompletionWait {
     }
 }
 
+pub(crate) struct SelectedWaitError {
+    pub(crate) error: StoreError,
+    pub(crate) partial_completion: Option<Value>,
+}
+
+impl From<StoreError> for SelectedWaitError {
+    fn from(error: StoreError) -> Self {
+        Self { error, partial_completion: None }
+    }
+}
+
 impl AgentControl {
     pub(crate) async fn wait_for_child_completions(
         &self,
         caller: &AgentPath,
-        children: &[ThreadId],
-        mode: CompletionMode,
+        selection: ChildCompletionSelection<'_>,
         cancellation: &CancellationToken,
         deadline: Option<Instant>,
         mut on_omitted_receipt: impl FnMut(codex_agent_task_store::AgentReceipt),
-    ) -> StoreResult<ChildCompletionWait> {
+    ) -> Result<ChildCompletionWait, SelectedWaitError> {
         let coordinator = self.task_coordinator();
         let root = coordinator.root_session_id().ok_or_else(|| {
             StoreError::InvalidAssignment(
@@ -135,36 +183,71 @@ impl AgentControl {
         let store = coordinator.store().ok_or_else(|| {
             StoreError::InvalidAssignment("completion wait task store is unavailable".into())
         })?;
-        let mut bindings = HashMap::with_capacity(children.len());
-        for (thread_id, binding) in coordinator.bindings_for_threads(children) {
-            if binding.root_session_id == root
-                && super::is_strict_descendant(&binding.agent_path, caller.as_str())
-            {
-                bindings.entry(thread_id).or_insert(SelectedChild { thread_id, binding });
+        let timeout = || async {
+            match deadline {
+                Some(deadline) => tokio::time::sleep_until(deadline).await,
+                None => std::future::pending().await,
             }
-        }
-        let mut seen = HashSet::with_capacity(bindings.len());
-        let mut pending = children
-            .iter()
-            .filter(|child| seen.insert(**child))
-            .map(|child| {
-                // Preserve the caller's order for Any and result envelopes.
-                bindings.remove(child).ok_or_else(|| {
-                    StoreError::InvalidAssignment(format!(
-                        "completion target {child} is not a bound descendant of {caller}"
-                    ))
-                })
-            })
-            .collect::<StoreResult<Vec<_>>>()?;
+        };
+        let (mode, mut pending) = match selection {
+            ChildCompletionSelection::Threads { children, targets, mode } => {
+                let selected = async {
+                    let threads = children.iter().map(ToString::to_string).collect::<Vec<_>>();
+                    let bindings = store.select_agent_task_bindings(&root, &threads).await?;
+                    select_threads(bindings, children, caller, &root)
+                };
+                let pending = tokio::select! {
+                    biased;
+                    _ = cancellation.cancelled() => return Ok(ChildCompletionWait::unopened(
+                        CompletionReason::Cancelled, mode, targets,
+                    )),
+                    _ = timeout() => return Ok(ChildCompletionWait::unopened(
+                        CompletionReason::TimedOut, mode, targets,
+                    )),
+                    selected = selected => {
+                        if cancellation.is_cancelled() {
+                            return Ok(ChildCompletionWait::unopened(CompletionReason::Cancelled, mode, targets));
+                        }
+                        if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                            return Ok(ChildCompletionWait::unopened(CompletionReason::TimedOut, mode, targets));
+                        }
+                        selected?
+                    },
+                };
+                (mode, pending)
+            }
+            ChildCompletionSelection::Resume(continuation) => {
+                let pending = tokio::select! {
+                    biased;
+                    _ = cancellation.cancelled() => return Ok(ChildCompletionWait::unopened_resume(
+                        CompletionReason::Cancelled, continuation,
+                    )),
+                    _ = timeout() => return Ok(ChildCompletionWait::unopened_resume(
+                        CompletionReason::TimedOut, continuation,
+                    )),
+                    selected = select_exact_attempts(&store, continuation, caller, &root) => {
+                        if cancellation.is_cancelled() {
+                            return Ok(ChildCompletionWait::unopened_resume(CompletionReason::Cancelled, continuation));
+                        }
+                        if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                            return Ok(ChildCompletionWait::unopened_resume(CompletionReason::TimedOut, continuation));
+                        }
+                        selected?
+                    },
+                };
+                (continuation.mode, pending)
+            }
+        };
         if pending.is_empty() {
             return Err(StoreError::InvalidAssignment(
                 "completion targets cannot be empty".into(),
-            ));
+            ).into());
         }
         let mut outcomes = Vec::new();
         let mut receipt_budget = INLINE_RECEIPT_BYTES;
         let mut completed = vec![false; pending.len()];
         let mut remaining = completed.len();
+        let mut failed_attempt = None;
         let work = async {
             // Snapshot before state inspection: events committed during inspection
             // are replayed by wait_for_wake_events, including before registration.
@@ -200,11 +283,8 @@ impl AgentControl {
                         let (assignment, attempt) = (binding.assignment_id, binding.attempt_id);
                         let store = &store;
                         in_flight.push(async move {
-                            let read = store
-                                .get_agent_attempt(assignment, attempt)
-                                .await
-                                .map(|(attempt, receipt)| (index, attempt, receipt));
-                            (position, read)
+                            let read = store.get_agent_attempt(assignment, attempt).await;
+                            (position, (index, read))
                         });
                     }
                     let Some(read) = arrived.remove(&next) else {
@@ -217,8 +297,19 @@ impl AgentControl {
                         continue;
                     };
                     next += 1;
-                    let (index, attempt, receipt) = read?;
+                    let (index, read) = read;
                     let SelectedChild { thread_id, binding } = &pending[index];
+                    let (attempt, receipt) = match read {
+                        Ok(snapshot) => snapshot,
+                        Err(error) => {
+                            failed_attempt = Some(SelectedAttempt {
+                                assignment_id: binding.assignment_id,
+                                attempt_id: binding.attempt_id,
+                                thread_id: *thread_id,
+                            });
+                            return Err(error);
+                        }
+                    };
                     let receipt = receipt.filter(|receipt| receipt_matches_binding(receipt, binding));
                     let join_state = match attempt.state {
                         AttemptState::Active => continue,
@@ -313,29 +404,111 @@ impl AgentControl {
                 };
             }
         };
-        let timeout = async {
-            match deadline {
-                Some(deadline) => tokio::time::sleep_until(deadline).await,
-                None => std::future::pending().await,
-            }
-        };
         let reason = tokio::select! {
             biased;
-            _ = cancellation.cancelled() => CompletionReason::Cancelled,
-            _ = timeout => CompletionReason::TimedOut,
-            outcome = work => {
-                outcome?;
-                CompletionReason::Completed
-            }
+            _ = cancellation.cancelled() => Ok(CompletionReason::Cancelled),
+            _ = timeout() => Ok(CompletionReason::TimedOut),
+            outcome = work => outcome.map(|()| CompletionReason::Completed),
         };
         let mut completed = completed.into_iter();
         pending.retain(|_| !completed.next().unwrap_or_else(|| unreachable!("one state per selected binding")));
-        Ok(ChildCompletionWait {
-            reason,
+        let continuation = (!pending.is_empty()).then(|| SelectedContinuation {
             mode,
-            outcomes,
-            obligations: Obligations::Pending(pending),
-            acceptance: Acceptance::NotEvaluated,
-        })
+            pending: pending.iter().map(|child| SelectedAttempt {
+                assignment_id: child.binding.assignment_id,
+                attempt_id: child.binding.attempt_id,
+                thread_id: child.thread_id,
+            }).collect(),
+        });
+        match reason {
+            Ok(reason) => Ok(ChildCompletionWait {
+                reason,
+                mode,
+                outcomes,
+                obligations: Some(Obligations::Pending(pending)),
+                continuation,
+                acceptance: Acceptance::NotEvaluated,
+            }),
+            // Preserve known outcomes and all unfinished exact obligations;
+            // neither the failed read nor a missing row is terminal evidence.
+            Err(error) => Err(SelectedWaitError {
+                error,
+                partial_completion: Some(json!({
+                    "mode": mode, "outcomes": outcomes, "pending": pending,
+                    "continuation": continuation, "failed_attempt": failed_attempt,
+                    "acceptance": Acceptance::NotEvaluated,
+                })),
+            }),
+        }
     }
+}
+
+fn is_bound_descendant(binding: &AgentTaskBinding, caller: &AgentPath, root: &str) -> bool {
+    binding.root_session_id == root
+        && super::is_strict_descendant(&binding.agent_path, caller.as_str())
+}
+
+fn select_threads(
+    bindings: Vec<AgentTaskBinding>,
+    children: &[ThreadId],
+    caller: &AgentPath,
+    root: &str,
+) -> StoreResult<Vec<SelectedChild>> {
+    let mut by_thread = HashMap::with_capacity(children.len());
+    for binding in bindings {
+        if is_bound_descendant(&binding, caller, root)
+            && let Some(thread_id) = binding.thread_id.as_deref().and_then(|id| ThreadId::from_string(id).ok())
+        {
+            by_thread.entry(thread_id).or_insert(SelectedChild { thread_id, binding });
+        }
+    }
+    let mut seen = HashSet::with_capacity(by_thread.len());
+    children
+        .iter()
+        .filter(|child| seen.insert(**child))
+        .map(|child| {
+            // Preserve the caller's order for Any and result envelopes.
+            by_thread.remove(child).ok_or_else(|| StoreError::InvalidAssignment(format!(
+                "completion target {child} is not a bound descendant of {caller}"
+            )))
+        })
+        .collect()
+}
+
+async fn select_exact_attempts(
+    store: &codex_agent_task_store::LocalAgentTaskStore,
+    continuation: &SelectedContinuation,
+    caller: &AgentPath,
+    root: &str,
+) -> StoreResult<Vec<SelectedChild>> {
+    let mut seen = HashSet::with_capacity(continuation.pending.len());
+    for target in &continuation.pending {
+        if !seen.insert(target.assignment_id) {
+            return Err(StoreError::InvalidAssignment(
+                "completion continuation cannot repeat an assignment".into(),
+            ));
+        }
+    }
+    futures::stream::iter(continuation.pending.iter().copied())
+        .map(|target| async move {
+            // Resolve authority by immutable assignment identity, not by the
+            // path/thread alias or by the current attempt on the binding.
+            let unavailable = || StoreError::InvalidAssignment(format!(
+                "completion continuation assignment {} no longer has the selected descendant thread binding for {caller}",
+                target.assignment_id,
+            ));
+            let mut binding = store.get_agent_task_binding(target.assignment_id).await?
+                .filter(|binding| is_bound_descendant(binding, caller, root))
+                .ok_or_else(unavailable)?;
+            if binding.thread_id.as_deref() != Some(target.thread_id.to_string().as_str()) {
+                return Err(unavailable());
+            }
+            binding.attempt_id = target.attempt_id;
+            // The shared completion loop reads this exact pair. It never
+            // treats a valid assignment as evidence that an attempt matches.
+            Ok(SelectedChild { thread_id: target.thread_id, binding })
+        })
+        .buffered(ATTEMPT_READS_IN_FLIGHT)
+        .try_collect()
+        .await
 }

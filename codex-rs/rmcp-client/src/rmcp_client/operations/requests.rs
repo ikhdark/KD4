@@ -37,7 +37,6 @@ use crate::rmcp_client::ClientOperationError;
 use crate::rmcp_client::RmcpClient;
 use crate::rmcp_client::RunningClientService;
 use crate::rmcp_client::ToolCallObservation;
-use crate::rmcp_client::is_timeout_error;
 use crate::rmcp_client::operation_service_error;
 
 /// Only a pending SDK request (not pre-dispatch waits) is evidence of a timeout.
@@ -308,10 +307,18 @@ impl RmcpClient {
                     operation_service_error(&source),
                     Some(rmcp::service::ServiceError::McpError(_))
                 );
-            if attempted.load(Ordering::Acquire) && !received_terminal_error && !is_timeout_error(&source) {
-                ClientOperationError::CompletionUnknown { source }.into()
-            } else {
+            if !attempted.load(Ordering::Acquire) {
                 source
+            } else if received_terminal_error {
+                ClientOperationError::TerminalToolError { source }.into()
+            } else if matches!(
+                source.downcast_ref::<ClientOperationError>(),
+                Some(ClientOperationError::Timeout { completion_unknown: true, .. })
+            ) {
+                // The operation deadline already carries the dispatch evidence.
+                source
+            } else {
+                ClientOperationError::CompletionUnknown { source }.into()
             }
         })
     }

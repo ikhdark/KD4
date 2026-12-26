@@ -11,8 +11,11 @@ const DESCRIPTION: &str = concat!(
     "Start protected work only on status `acquired` for that resource, and keep lock.token for release. ",
     "After a lost acquire response, call acquire again. ",
     "Acquire several resources in ascending case-sensitive name order, or release what you hold first. ",
-    "recover is root-only and refuses active holders; a finished turn alone does not end a holder. ",
     "list is a snapshot, not proof that you hold a lock.",
+);
+const RECOVERY: &str = concat!(
+    " recover is root-only and refuses active holders; ",
+    "a finished turn alone does not end a holder.",
 );
 const RESOURCE: &str = "Case-sensitive name of 1..256 UTF-8 bytes, without surrounding whitespace or control characters; not a filesystem path or write permission.";
 const WAIT: &str = concat!(
@@ -20,12 +23,16 @@ const WAIT: &str = concat!(
     "True waits for a release until the call deadline, or 30 seconds without one; cancelled and timed_out give no ownership. ",
     "Never wait while holding a resource the owner needs.",
 );
-const LOCK_TOKEN: &str =
-    "Per-acquisition UUID returned by acquire/list. Required to fence delayed release/recovery.";
+const LOCK_TOKEN: &str = concat!(
+    "Per-acquisition UUID returned by acquire/list. ",
+    "A stale token cannot act on a later acquisition.",
+);
 const INVALID_LOCK_RESOURCE: &str =
     "resource must be 1..256 UTF-8 bytes without surrounding whitespace or control characters";
 
-pub(crate) struct Handler;
+pub(crate) struct Handler {
+    pub(crate) worker: bool,
+}
 
 #[derive(Deserialize)]
 #[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
@@ -54,6 +61,9 @@ impl ToolExecutor<ToolInvocation> for Handler {
     fn spec(&self) -> ToolSpec {
         let mut variants = Vec::new();
         for operation in ["acquire", "release", "recover", "list"] {
+            if self.worker && operation == "recover" {
+                continue;
+            }
             let mut properties = BTreeMap::from([(
                 "operation".into(),
                 JsonSchema {
@@ -82,9 +92,13 @@ impl ToolExecutor<ToolInvocation> for Handler {
                 Some(false.into()),
             ));
         }
+        let mut description = DESCRIPTION.to_string();
+        if !self.worker {
+            description.push_str(RECOVERY);
+        }
         schema::function_spec(
             TOOL,
-            DESCRIPTION,
+            &description,
             JsonSchema {
                 one_of: Some(variants),
                 ..JsonSchema::object(BTreeMap::new(), None, None)

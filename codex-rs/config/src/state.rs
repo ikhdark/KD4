@@ -239,6 +239,12 @@ impl ConfigLayerStack {
         self
     }
 
+    /// Retain diagnostics from the layer discovery that supplied this stack.
+    pub fn with_startup_warnings_from(mut self, other: &Self) -> Self {
+        self.startup_warnings = other.startup_warnings.clone();
+        self
+    }
+
     pub fn startup_warnings(&self) -> Option<&[String]> {
         self.startup_warnings.as_deref()
     }

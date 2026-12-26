@@ -1,6 +1,7 @@
 //! Project recorded read coverage without opening or refreshing the source.
 
 mod status_page;
+mod worker;
 
 use codex_tool_artifacts::ToolOutputSelectorResult;
 use codex_tool_artifacts::ToolOutputSelectorStatus;

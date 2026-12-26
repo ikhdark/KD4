@@ -1,5 +1,6 @@
 //! Owns reading the app declarations of a plugin in an execution environment.
 
+use codex_connectors::canonical_connector_id;
 use codex_connectors::parse_plugin_app_config;
 use codex_core_plugins::ResolvedExecutorPlugin;
 use codex_plugin::AppDeclaration;
@@ -54,13 +55,26 @@ pub(super) async fn load_executor_plugin_connectors(
             source,
         })?;
 
-    parse_plugin_app_config(&contents).map_err(|source| {
+    let mut declarations = parse_plugin_app_config(&contents).map_err(|source| {
         LoadExecutorPluginConnectorsError::ParseConfig {
             plugin_id: plugin_id.to_string(),
             path: config_path.clone(),
             source,
         }
-    })
+    })?;
+    declarations.retain(|declaration| {
+        if canonical_connector_id(&declaration.connector_id.0).is_some() {
+            return true;
+        }
+        tracing::warn!(
+            plugin = plugin_id,
+            path = %config_path,
+            app = declaration.name,
+            "ignoring selected executor plugin connector without an app id"
+        );
+        false
+    });
+    Ok(declarations)
 }
 
 async fn read_app_config(

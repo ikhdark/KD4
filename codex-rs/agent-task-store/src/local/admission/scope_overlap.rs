@@ -23,8 +23,10 @@ fn first_scope_overlap<'scope, 'case>(
     None
 }
 
-const WRITE_CONFLICT_ACTION: &str =
-    "Run in sequence, split the declared write scopes, or have the root integrate the changes.";
+const WRITE_CONFLICT_ACTION: &str = concat!(
+    "Run the writers in sequence or have the root integrate their changes. ",
+    "For fresh assignments, partition write scopes only if the full work and required evidence remain covered.",
+);
 const READ_WRITE_DEPENDENCY_ACTION: &str =
     "Coordinate the writers and recheck affected inputs after the other writer's changes.";
 const CONTRACT_OVERLAP_ACTION: &str = "Reconcile the shared contract before integrating the changes.";

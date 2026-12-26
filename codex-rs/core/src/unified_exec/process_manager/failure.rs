@@ -103,11 +103,10 @@ impl UnifiedExecProcessManager {
         // Observe terminal publication before taking the final snapshot, not
         // after consuming any bytes. A pending publisher retains its own work.
         let snapshot_bound = bound - OUTPUT_FINALIZATION_RESERVE / 2;
-        let terminal_error = if process.has_exited() && !process.shutdown_is_pending() {
+        let terminal_completion = if process.has_exited() && !process.shutdown_is_pending() {
             tokio::time::timeout_at(snapshot_bound, process.wait_for_terminal_completion())
                 .await
                 .ok()
-                .and_then(Result::err)
         } else {
             None
         };
@@ -166,7 +165,8 @@ impl UnifiedExecProcessManager {
             output.collector_complete = buffer.pending_output().map(|report| report.output_is_exact());
             output.stream_ranges = buffer.pending_stream_ranges();
             buffer.acknowledge_pending_output();
-            if output.process_exited
+            if terminal_completion.is_some()
+                && output.process_exited
                 && output.process_output.as_ref().is_some_and(|snapshot| snapshot.output_closed)
                 && Self::process_can_retire(process, &buffer)
             {
@@ -200,14 +200,17 @@ impl UnifiedExecProcessManager {
         }
         output.raw_output.push(b'\n');
         output.raw_output.extend_from_slice(message.as_bytes());
-        output.error = Some(message.clone());
+        output.error = Some(match &terminal_completion {
+            Some(Err(error)) => format!("{message}; tool-history persistence failed: {error}"),
+            _ => message.clone(),
+        });
         if let Some(mut store) = retired {
             store.retire(process_id, &output);
         }
-        if let Some(error) = terminal_error {
+        if let Some(Err(error)) = terminal_completion {
             return UnifiedExecError::ToolHistoryPersistence {
                 message: error,
-                exit_code: output.exit_code.unwrap_or(-1),
+                exit_code: output.exit_code,
                 duration: output.wall_time,
                 event_call_id: Some(output.event_call_id.clone()),
                 output: Some(Box::new(output)),

@@ -18,6 +18,7 @@ use crate::config::Config;
 use crate::project_discovery::DiscoveryConsumer;
 use crate::project_discovery::DiscoveryOutcome;
 use crate::environment_selection::TurnEnvironmentSnapshot;
+use crate::session::turn_context::TurnEnvironment;
 use super::nested::NestedScope;
 
 /// Default filename scanned for AGENTS.md instructions.
@@ -37,6 +38,10 @@ enum ProjectDiscoveryReuse {
 pub(super) struct ProjectDocCandidate {
     pub(super) path: PathUri,
     pub(super) size: u64,
+    /// Directory whose candidate precedence selected this source.
+    /// In-memory discovery evidence; the accepted source format is unchanged.
+    #[serde(skip)]
+    pub(super) lookup_directory: Option<AbsolutePathBuf>,
 }
 
 pub(crate) struct ProjectInstructionsDiscovery {
@@ -150,6 +155,7 @@ pub(super) async fn find_candidate(
                 return Ok(Some(ProjectDocCandidate {
                     path: candidate,
                     size: metadata.size,
+                    lookup_directory: Some(directory.clone()),
                 }));
             }
             Ok(_) => {}
@@ -208,6 +214,35 @@ pub fn project_doc_candidate_filenames(config: &Config) -> Vec<&str> {
     names
 }
 
+fn make_nested_scope(
+    environment: &TurnEnvironment,
+    filesystem: Arc<dyn ExecutorFileSystem>,
+    root: &AbsolutePathBuf,
+) -> NestedScope {
+    NestedScope {
+        owner: super::nested::NestedOwner::capture(environment),
+        cwd: environment.cwd().clone(),
+        root: root.clone(),
+        filesystem,
+    }
+}
+
+pub(super) async fn rediscover_nested_scope(
+    config: &Config,
+    environment: &TurnEnvironment,
+    project_root_markers: &[String],
+) -> io::Result<NestedScope> {
+    let filesystem = environment.environment.get_filesystem();
+    let covered = covered_directories(
+        config,
+        environment.native_cwd(),
+        filesystem.as_ref(),
+        project_root_markers,
+    )
+    .await?;
+    Ok(make_nested_scope(environment, filesystem, &covered[0]))
+}
+
 pub(crate) async fn discover_project_instructions_with_markers(
     config: Arc<Config>,
     environments: &TurnEnvironmentSnapshot,
@@ -235,15 +270,10 @@ pub(crate) async fn discover_project_instructions_with_markers(
             project_root_markers,
         )
         .await;
-        nested_scope = covered.as_ref().ok().and_then(|covered| covered.first()).map(|root| {
-            NestedScope {
-                environment_id: environment.environment_id.clone(),
-                cwd: environment.cwd().clone(),
-                native_cwd: environment.native_cwd().clone(),
-                root: root.clone(),
-                filesystem: Arc::clone(&filesystem),
-            }
-        });
+        nested_scope = covered
+            .as_ref()
+            .ok()
+            .map(|covered| make_nested_scope(environment, Arc::clone(&filesystem), &covered[0]));
         let result = match covered {
             Ok(covered) => {
                 let names = owned_candidate_filenames(config.as_ref());

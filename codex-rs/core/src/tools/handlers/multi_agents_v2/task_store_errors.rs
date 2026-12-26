@@ -114,9 +114,5 @@ pub(super) fn task_store_context_error(
 }
 
 pub(super) fn assignment_local_failure(error: &codex_agent_task_store::StoreError) -> bool {
-    matches!(error, codex_agent_task_store::StoreError::Io(_)
-        | codex_agent_task_store::StoreError::Json(_)
-        | codex_agent_task_store::StoreError::CorruptData(_)
-        | codex_agent_task_store::StoreError::AssignmentNotFound(_)
-        | codex_agent_task_store::StoreError::AttemptNotFound(_))
+    error.is_assignment_local_read_failure()
 }

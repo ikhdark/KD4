@@ -181,9 +181,10 @@ def main() -> int:
     spec = TARGET_SPECS[getattr(args, "target", None) or default_target()]
     variant = PACKAGE_VARIANTS[args.variant]
     release_dir = getattr(args, "release_dir", None)
+    if release_dir is not None and variant.name != "codex":
+        raise RuntimeError("--release-dir supports only the codex package variant")
+    validate_release_request(args, spec, archives=bool(args.archive_output) or release_dir is not None)
     if release_dir is not None:
-        if variant.name != "codex":
-            raise RuntimeError("--release-dir supports only the codex package variant")
         release_dir = release_dir.resolve()
         release_archive = release_dir / f"codex-package-{spec.target}.tar.gz"
         args.archive_output = [*args.archive_output, release_archive]
@@ -982,6 +983,24 @@ def resolve_package_inputs(
     )
 
 
+def validate_release_request(args: argparse.Namespace, spec: TargetSpec, *, archives: bool) -> None:
+    # Reject invalid release requests before any output directory or recovery.
+    release_version = args.release_version
+    if release_version is not None and SEMANTIC_VERSION.fullmatch(release_version) is None:
+        raise RuntimeError("--release-version must be a semantic version")
+    if not archives:
+        return
+    if not release_version:
+        raise RuntimeError("Distributable archives require --release-version")
+    if args.entrypoint_bin is not None and not host_can_probe_entrypoint_version(spec):
+        raise RuntimeError(
+            "Prebuilt distributable entrypoints require a matching Windows host "
+            "for release-version verification; build the distributable from source"
+        )
+    if args.cargo_profile != "release":
+        raise RuntimeError("Distributable archives require --cargo-profile release")
+
+
 def validate_cli_request(
     args: argparse.Namespace,
     spec: TargetSpec,
@@ -1015,25 +1034,6 @@ def validate_cli_request(
     )
 
     compression = getattr(args, "archive_compression", "default")
-    release_version = getattr(args, "release_version", None)
-    if release_version is not None and SEMANTIC_VERSION.fullmatch(release_version) is None:
-        raise RuntimeError("--release-version must be a semantic version")
-    if getattr(args, "archive_output", []) and not release_version:
-        raise RuntimeError("Distributable archives require --release-version")
-    if (
-        getattr(args, "archive_output", [])
-        and getattr(args, "entrypoint_bin", None) is not None
-        and not host_can_probe_entrypoint_version(spec)
-    ):
-        raise RuntimeError(
-            "Prebuilt distributable entrypoints require a matching Windows host "
-            "for release-version verification; build the distributable from source"
-        )
-    if (
-        getattr(args, "archive_output", [])
-        and getattr(args, "cargo_profile", "release") != "release"
-    ):
-        raise RuntimeError("Distributable archives require --cargo-profile release")
     seen_outputs: set[Path] = set()
     release_dir = getattr(args, "release_dir", None)
     release_dir = release_dir.resolve() if release_dir is not None else None

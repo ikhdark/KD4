@@ -84,6 +84,8 @@ pub use inspection::DiffEndpointKind;
 pub use inspection::DiffInspection;
 pub use inspection::DiffRequest;
 pub use inspection::LiteralDirection;
+pub use inspection::MAX_INSPECTION_ENTRIES;
+pub use inspection::MAX_PATCH_BYTES;
 pub use inspection::PatchEncoding;
 pub use inspection::RangeTraversal;
 pub use inspection::inspect_diff;

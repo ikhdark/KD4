@@ -173,6 +173,13 @@ def _turn_result(
     turn = completed.turn
     # Only a full terminal view can supply missing item evidence.
     terminal_items = turn.items if turn.items_view == TurnItemsView.full else []
+    result_items = items or terminal_items
+    if items and terminal_items:
+        # Use snapshot order while preserving richer streamed items and any
+        # streamed-only evidence.
+        observed = {item.root.id: item for item in items}
+        result_items = [observed.pop(item.root.id, item) for item in terminal_items]
+        result_items.extend(observed.values())
     surfaced_result = completed.surfaced_result or turn.surfaced_result
     timing = completed.timing if completed.timing is not None else turn.timing
     if surfaced_result is not None:
@@ -182,11 +189,7 @@ def _turn_result(
         message = timing.final_answer.message
         final_response = message.text if message is not None else None
     else:
-        final_response = _final_assistant_response_from_items(items)
-        if final_response is None and terminal_items:
-            # Some runtimes include items on the terminal snapshot instead
-            # of emitting every item/completed notification.
-            final_response = _final_assistant_response_from_items(terminal_items)
+        final_response = _final_assistant_response_from_items(result_items)
     return TurnResult(
         id=turn.id,
         status=turn.status,
@@ -195,7 +198,7 @@ def _turn_result(
         completed_at=turn.completed_at,
         duration_ms=turn.duration_ms,
         final_response=final_response,
-        items=items or terminal_items,
+        items=result_items,
         usage=usage,
         surfaced_result=surfaced_result,
         timing=timing,

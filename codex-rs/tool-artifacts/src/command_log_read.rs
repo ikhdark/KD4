@@ -1,5 +1,6 @@
 //! Owns reading one finished command log: selector order, the shared byte budget and the envelope.
 
+use std::fs::File;
 use std::io::BufReader;
 use std::path::Path;
 
@@ -20,7 +21,10 @@ use byte_ranges::deliver_bytes;
 use capture_status::CaptureCeiling;
 use capture_status::CaptureStatus;
 use capture_status::read_capture_status;
-use line_index::{CommandLogReader, check_read_cancellation, open_command_log, retain_command_log_index};
+use line_index::{
+    CommandLogIdentity, CommandLogReader, check_read_cancellation, command_log_identity,
+    retain_command_log_index,
+};
 use line_ranges::deliver_lines;
 use search_page::SearchPages;
 use structured_page::select_structured;
@@ -28,11 +32,11 @@ use tail_page::select_tail;
 use undelivered_rows::invalid;
 use undelivered_rows::line_past_end;
 
-/// One finished log under one read. Each step reopens the path and rejects a
-/// length other than the recorded one.
+/// One finished log under one read. All selectors use the same pinned file.
 #[derive(Clone, Copy)]
 struct FinishedLog<'a> {
-    path: &'a Path,
+    file: &'a File,
+    identity: Option<&'a CommandLogIdentity>,
     capture: &'a CaptureStatus,
     cancellation: Option<&'a CancellationToken>,
 }
@@ -103,10 +107,20 @@ pub async fn read_command_log_with_origin(
     tokio::task::spawn_blocking(move || {
         let cancellation = cancellation.as_ref();
         check_read_cancellation(cancellation).map_err(io_error)?;
-        let Some(capture) = read_capture_status(&path, &thread_id, &artifact_id)? else {
+        let Some((file, capture)) = read_capture_status(&path, &thread_id, &artifact_id)? else {
             return Ok(None);
         };
-        let log = FinishedLog { path: &path, capture: &capture, cancellation };
+        let identity = if capture.write_excluded() && selectors.iter().any(|selector| matches!(
+            selector,
+            ToolOutputSelector::Lines { .. } | ToolOutputSelector::Structured {
+                format: crate::structured::Format::Jsonl, ..
+            }
+        )) {
+            command_log_identity(&file, &path, capture.retained_bytes)
+        } else {
+            None
+        };
+        let log = FinishedLog { file: &file, identity: identity.as_ref(), capture: &capture, cancellation };
         let mut remaining = max_bytes;
         let mut search_pages = SearchPages::new(wire_bytes);
         let mut results = Vec::new();
@@ -151,24 +165,11 @@ pub async fn read_command_log_with_origin(
             }
             ranges.push((*start, *end));
         }
-        let (mut reader, identity) = if remaining == 0 || (ranges.is_empty() && byte_ranges.is_empty()) {
-            (None, None)
-        } else {
-            let (file, identity) = if ranges.is_empty() {
-                let (file, len) = super::open_regular_artifact(&path)?;
-                if len != capture.retained_bytes {
-                    return Err(super::ReadToolOutputError::Io(
-                        "command log changed during byte read".into(),
-                    ));
-                }
-                (file, None)
-            } else {
-                open_command_log(&path).map_err(io_error)?
-            };
-            (Some(BufReader::new(CommandLogReader { file, cancellation })), identity)
-        };
+        let line_identity = log.identity.filter(|_| !ranges.is_empty() && remaining != 0);
+        let mut reader = (remaining != 0 && (!ranges.is_empty() || !byte_ranges.is_empty()))
+            .then(|| BufReader::new(CommandLogReader { file: &file, cancellation }));
         let line_index = deliver_lines(
-            ranges, &mut reader, identity.as_ref(), max_bytes, &mut remaining, &mut results,
+            ranges, &mut reader, line_identity, max_bytes, &mut remaining, &mut results,
         )?;
         deliver_bytes(byte_ranges, &mut reader, &mut remaining, &mut results)?;
         results.sort_by_key(|result| result["canonical_range"]["start"].as_u64().unwrap_or(u64::MAX));
@@ -184,7 +185,8 @@ pub async fn read_command_log_with_origin(
             }
         }
         log.check_cancelled()?;
-        if let Some(identity) = identity { retain_command_log_index(identity, line_index); }
+        capture.recheck_shared_read(&file)?;
+        if let Some(identity) = line_identity { retain_command_log_index(identity.clone(), line_index); }
         let complete = results.iter().all(|result| result["complete"] == true);
         let mut response = serde_json::json!({
             "artifact_id":artifact_id,

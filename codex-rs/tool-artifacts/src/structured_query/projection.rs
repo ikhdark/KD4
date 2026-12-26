@@ -81,11 +81,19 @@ pub(super) fn project(expr: &Expression, row: &Value) -> Result<Value> {
 }
 
 fn alias_returned_container(alias: &str, first: impl std::fmt::Display) -> String {
-    format!("select alias {alias} at line {first} returned a container; point to a scalar field or array element")
+    format!(
+        "select alias {alias} at line {first} returned a container. \
+         Use a scalar pointer only when that scalar is the required result. \
+         For the complete container recover the exact original record and apply the original selection."
+    )
 }
 
 fn alias_too_large(alias: &str, first: impl std::fmt::Display, bytes: usize) -> String {
-    format!("select alias {alias} at line {first} returned {bytes} UTF-8 bytes (maximum {MAX_SCALAR_BYTES}); use {{op:'prefix',pointer,n:160}} for a preview or {{op:'byte_len',pointer}} for the size")
+    format!(
+        "select alias {alias} at line {first} returned {bytes} UTF-8 bytes (maximum {MAX_SCALAR_BYTES}). \
+         For a requested preview use {{op:'prefix',pointer,n:160}}; for a requested size use {{op:'byte_len',pointer}}. \
+         For the full value recover the exact original record and apply the original expression."
+    )
 }
 
 pub(super) fn project_fields(

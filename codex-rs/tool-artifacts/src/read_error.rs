@@ -2,7 +2,11 @@
 
 use std::fmt;
 
-const ARTIFACT_EXPIRED_MESSAGE: &str = "artifact handle could not be resolved in this thread. This does not establish execution, failure or absence of effects. Use available output or reconcile state with the owner; do not replay the producer for recovery.";
+const ARTIFACT_EXPIRED_MESSAGE: &str = concat!(
+    "artifact handle could not be resolved in this thread. This does not establish execution, failure or absence of effects. ",
+    "Keep output already delivered and reconcile missing evidence with the original owner; that output does not cover missing selections. ",
+    "Inspect affected state only to verify effects, not to recover output. Do not replay the producer for recovery.",
+);
 
 // A command's output writer holds its artifact until the process exits; a
 // yielded poll does not release it.
@@ -65,8 +69,8 @@ impl ReadToolOutputError {
                     ))
                 } else {
                     message("", format_args!(
-                        "For a verified descendant, use read_tool_output with source_thread_id; \
-                         otherwise ask the owner for the needed evidence; output already in context remains usable."
+                        "If the owner is independently verified as a descendant, use read_tool_output with that source_thread_id, the same artifact_id and the original selectors. \
+                         Otherwise ask the owning thread to recover those selectors. Output already in context covers only what it delivered."
                     ))
                 }
             }

@@ -138,13 +138,6 @@ impl AnalyticsReducer {
                     turn_state.started_at = Some(started_at);
                 }
             }
-            AnalyticsNotification::TurnDiffUpdated { thread_id, turn_id, counts } => {
-                let Some(turn_state) = self.turn_state(&turn_id, out).await else {
-                    return;
-                };
-                turn_state.thread_id = Some(thread_id);
-                turn_state.accepted_line_counts = Some(counts);
-            }
             AnalyticsNotification::TurnCompleted {
                 thread_id, turn_id, status, error, started_at, completed_at, duration_ms,
                 timing, timing_completed_at_ms,

@@ -277,8 +277,9 @@ fn add_core_utility_tools(context: &CoreToolPlanContext<'_>, planned_tools: &mut
         );
     }
 
+    let is_worker = turn_context.session_source.is_non_root_agent();
     planned_tools.add_with_authorization_class(
-        PlanHandler,
+        PlanHandler::for_role(is_worker),
         TypedToolClass::OwnTask,
     );
 
@@ -291,7 +292,7 @@ fn add_core_utility_tools(context: &CoreToolPlanContext<'_>, planned_tools: &mut
 
     if context.exposure_identity.request_user_input_eligible {
         planned_tools.add_with_exposure_and_authorization_class(
-            RequestUserInputHandler,
+            RequestUserInputHandler::for_role(is_worker),
             ToolExposure::DirectModelOnly,
             TypedToolClass::OwnTask,
         );

@@ -130,6 +130,32 @@ impl AnalyticsEventsClient {
         )));
     }
 
+    /// Record counts only from the owning turn's complete final diff.
+    /// Interactive diff notifications are previews, not accounting evidence.
+    pub fn track_final_turn_diff<'a>(
+        &self,
+        thread_id: &str,
+        turn_id: &str,
+        fragments: impl Iterator<Item = &'a str>,
+    ) {
+        let Some(queue) = &self.queue else { return; };
+        let Some(permit) = queue.try_reserve() else { return; };
+        let mut counts = crate::accepted_lines::AcceptedLineCounts {
+            accepted_added_lines: 0,
+            accepted_deleted_lines: 0,
+        };
+        for fragment in fragments {
+            let next = crate::accepted_lines::accepted_line_counts_from_unified_diff(fragment);
+            counts.accepted_added_lines = counts.accepted_added_lines.saturating_add(next.accepted_added_lines);
+            counts.accepted_deleted_lines = counts.accepted_deleted_lines.saturating_add(next.accepted_deleted_lines);
+        }
+        permit.send(AnalyticsFact::Custom(CustomAnalyticsFact::FinalTurnDiff {
+            thread_id: thread_id.to_owned(),
+            turn_id: turn_id.to_owned(),
+            counts,
+        }));
+    }
+
     pub fn track_turn_delivery(&self, fact: TurnDeliveryFact) {
         self.record_fact(AnalyticsFact::Custom(CustomAnalyticsFact::TurnDelivery(
             Box::new(fact),

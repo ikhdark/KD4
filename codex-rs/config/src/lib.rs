@@ -149,6 +149,7 @@ pub use state::ConfigLayerStack;
 pub use state::ConfigLayerStackOrdering;
 pub use loader::options::ConfigLoadOptions;
 pub use loader::options::LoaderOverrides;
+pub use loader::options::resolve_profile_v2_config_path;
 pub use state::ProjectDiscoveryContext;
 pub use strict_config::validate_user_config_fragment;
 pub use thread_config::NoopThreadConfigLoader;

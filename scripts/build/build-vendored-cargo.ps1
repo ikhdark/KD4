@@ -1,3 +1,5 @@
+# Build the pinned upstream Cargo with an already-installed matching Windows toolchain.
+#Requires -Version 7.1
 param()
 
 Set-StrictMode -Version Latest

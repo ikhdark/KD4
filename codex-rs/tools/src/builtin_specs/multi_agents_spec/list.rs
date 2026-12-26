@@ -16,7 +16,6 @@ const LIST_AGENTS: &str = concat!(
     "List live agents of this root, including /root and possibly yourself. ",
     "status_only:true with since_revision is enough for polling; finished reports are delivered automatically. ",
     "Recover an omitted report with its completed_report_recovery arguments through read_tool_output instead of waking the worker. ",
-    "When interrupting, pass only the agents you mean to agent_control/interrupt, never every row. ",
     "A completed status proves neither task completion nor fresh sources.",
 );
 const LIST_STATUS_ONLY: &str = concat!(
@@ -41,7 +40,7 @@ const LISTED_RUNTIME_LOADED: &str =
     "Whether the agent's thread is currently loaded in this process.";
 const LISTED_AGENTS: &str = "Live agents visible in the current root thread tree.";
 const LISTED_TYPED_TASKS: &str =
-    "Durable typed-task status including workspace identity, progress, lease, pending gates, stale reason, and next action.";
+    "Durable typed-task status: bound_thread_id is null before a thread is bound. attempt_state and receipt_status describe the matching attempt, not acceptance; unavailable or changed rows instead carry health. Includes workspace identity, progress, lease, pending gates, stale reason and next action.";
 const LISTED_REPORT_RETRIEVAL: &str =
     "Host-recorded child handoff kind and full-report acquisition (not_recorded, partial, complete or unknown), independent of completed lifecycle status. Complete means the full canonical bytes or root JSON value reached a native caller; it does not prove model-visible delivery, semantic review or integration. Recovery uses immutable parent-owned artifacts.";
 const LISTED_REVISION: &str =

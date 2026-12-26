@@ -1,3 +1,5 @@
+pub(crate) mod analytics;
+mod behavior;
 mod export;
 mod render;
 mod patch;
@@ -83,6 +85,7 @@ pub(crate) struct ReviewEndpoints(std::sync::Arc<std::sync::Mutex<EndpointSet>>)
 #[derive(Default)]
 struct EndpointSet {
     paths: BTreeSet<PathBuf>,
+    behavior: behavior::BehaviorEdits,
     incomplete: bool,
 }
 
@@ -397,6 +400,7 @@ impl TurnDiffTracker {
             let early = self.review.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             let mut retained = previous.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             retained.paths.extend(early.paths.iter().cloned());
+            retained.behavior.inherit_early(&early.behavior);
             retained.incomplete |= early.incomplete;
         }
         self.review = previous.clone();

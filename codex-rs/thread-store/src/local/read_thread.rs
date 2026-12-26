@@ -16,6 +16,17 @@ use crate::StoredThreadHistory;
 use crate::ThreadStoreError;
 use crate::ThreadStoreResult;
 
+impl LocalThreadStore {
+    /// Observe archive status using only this thread's row certificate.
+    /// `None` is inconclusive: use the ordinary thread read when ready to
+    /// consume this row, after earlier mutations have settled.
+    pub async fn preflight_archived_status(&self, thread_id: ThreadId) -> Option<bool> {
+        indexed_metadata_certified_alone(self, thread_id)
+            .await
+            .map(|metadata| metadata.archived_at.is_some())
+    }
+}
+
 pub(super) async fn read_thread(
     store: &LocalThreadStore,
     params: ReadThreadParams,

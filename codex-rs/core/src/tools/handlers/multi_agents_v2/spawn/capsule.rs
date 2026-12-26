@@ -85,7 +85,7 @@ pub(super) async fn construct_and_attach_task_capsule(
     if !ModelContextBudget::default().try_take(&rendered) {
         let entries = capsule.source_manifest.as_ref().map_or(0, |manifest| manifest.entries.len());
         return Err(StoreError::InvalidTaskCapsule(format!(
-            "canonical TaskCapsuleV1 exceeds the model context-size policy: {} bytes remain after omitting its {entries} source manifest entries (objective {} bytes, {} criteria, {} handles, {} scopes); shorten those fields",
+            "canonical TaskCapsuleV1 exceeds the model context-size policy: {} rendered bytes after launch projection (canonical manifest: {entries} entries; objective {} bytes, {} criteria, {} handles, {} scopes).",
             rendered.len(),
             capsule.objective.len(),
             capsule.requirements.len(),

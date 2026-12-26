@@ -32,49 +32,68 @@ pub fn node_typescript_args(args: &[String]) -> Option<&[String]> {
         .then_some(tail)
 }
 
-pub(super) fn operation(binary: &str, args: &[String]) -> Option<ValidationOperation> {
-    let (binary, args) = if binary == "node" && let Some(tail) = node_typescript_args(args) {
-        ("tsc", tail)
-    } else if binary == "node" {
-        // Only the literal script position: flags for eval, preload, syntax
-        // checks or the test runner must stay with Node's own parser.
-        let (script, tail) = args.split_first()?;
-        if script.starts_with('-') {
-            return None;
+/// A diff option, not a global option value, a pickaxe operand or a pathspec.
+pub(super) fn git_validation_check(args: &[String]) -> bool {
+    let Some((index, command)) = crate::git::subcommand(args, |flag, _| {
+        !matches!(flag, "--" | "--help" | "-h" | "--version" | "-v")
+    }) else { return false; };
+    if !matches!(command, "apply" | "diff" | "diff-files" | "diff-index" | "diff-tree" | "log" | "show") {
+        return false;
+    }
+    const VALUE_OPTIONS: &[&str] = &[
+        "-G", "-I", "-O", "-S", "-U", "-l", "--anchored", "--color-moved-ws",
+        "--diff-algorithm", "--diff-filter", "--dst-prefix", "--ignore-matching-lines",
+        "--inter-hunk-context", "--line-prefix", "--output", "--rotate-to",
+        "--skip-to", "--src-prefix", "--unified", "--word-diff-regex",
+    ];
+    const APPLY_VALUES: &[&str] = &[
+        "-p", "-C", "--directory", "--exclude", "--include", "--whitespace",
+    ];
+    let values = if command == "apply" { APPLY_VALUES } else { VALUE_OPTIONS };
+    let mut tail = args[index + 1..].iter().map(String::as_str);
+    let mut check = false;
+    while let Some(arg) = tail.next() {
+        match arg {
+            "--" => break,
+            "--help" | "-h" => return false,
+            "--check" => check = true,
+            "--no-check" => check = false,
+            value_option if values.contains(&value_option) => { tail.next(); }
+            _ => {}
         }
-        let script = std::path::Path::new(script);
-        let tool = if script.ends_with("node_modules/eslint/bin/eslint.js") {
-            "eslint"
-        } else if script.ends_with("node_modules/prettier/bin/prettier.cjs")
-            || script.ends_with("node_modules/prettier/bin-prettier.js")
-        {
-            "prettier"
-        } else {
-            return None;
-        };
-        (tool, tail)
+    }
+    check
+}
+
+/// Only the literal script position; flags still belong to Node's CLI.
+pub(super) fn node_package_tool(args: &[String]) -> Option<(&'static str, &[String])> {
+    if let Some(tail) = node_typescript_args(args) { return Some(("tsc", tail)); }
+    let (script, tail) = args.split_first()?;
+    if script.starts_with('-') { return None; }
+    let script = std::path::Path::new(script);
+    let tool = if script.ends_with("node_modules/eslint/bin/eslint.js") {
+        "eslint"
+    } else if script.ends_with("node_modules/prettier/bin/prettier.cjs")
+        || script.ends_with("node_modules/prettier/bin-prettier.js")
+    {
+        "prettier"
     } else {
-        (binary, args)
+        return None;
     };
+    Some((tool, tail))
+}
+
+pub(super) fn operation(binary: &str, args: &[String]) -> Option<ValidationOperation> {
+    let (binary, args) = if binary == "node" { node_package_tool(args)? } else { (binary, args) };
 
     // TypeScript consumes dash-prefixed option values, even a literal "--".
     if matches!(binary, "tsc" | "vue-tsc") {
         return super::typescript::is_check(args).then_some(ValidationOperation::Check);
     }
-    let options = args.split(|arg| arg == "--").next().unwrap_or_default();
     if binary == "git" {
-        // A pathspec named --check or an ordinary diff is not a check.
-        let (command, tail) = options.split_first()?;
-        return (command == "diff"
-            && tail
-                .iter()
-                .find(|arg| !matches!(arg.as_str(), "--cached" | "--staged"))
-                .is_some_and(|arg| arg == "--check")
-            && !tail
-                .iter()
-                .any(|arg| matches!(arg.as_str(), "--no-check" | "--help" | "-h")))
-        .then_some(ValidationOperation::Check);
+        return git_validation_check(args).then_some(ValidationOperation::Check);
     }
+    let options = args.split(|arg| arg == "--").next().unwrap_or_default();
     let values: &[&str] = match binary {
         "eslint" => &[
             "--config",

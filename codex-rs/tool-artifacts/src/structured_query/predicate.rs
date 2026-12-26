@@ -40,12 +40,15 @@ pub(super) type Patterns = BTreeMap<String, regex::Regex>;
 
 const MAX_REGEX_BYTES: usize = 1024;
 
+const REGEX_FILTER_RECOVERY: &str =
+    "Use a supported equivalent predicate. An exact in filter is equivalent only for membership in a complete set of whole string values. If no supported equivalent is available, evaluate the original predicate on the full fields of the original record population.";
+
 fn invalid_query_regex(error: impl std::fmt::Display) -> String {
-    format!("Invalid Rust regex (1 MiB compile limit, no lookaround or backreferences): {error}. Simplify or use an exact in filter.")
+    format!("Invalid Rust regex (1 MiB compile limit, no lookaround or backreferences): {error}. {REGEX_FILTER_RECOVERY}")
 }
 
 fn regex_field_too_large() -> String {
-    format!("Regex field exceeds {} bytes; choose a smaller field or an exact in filter", crate::ARTIFACT_REGEX_MAX_SEARCH_BYTES)
+    format!("Regex field exceeds {} bytes. {REGEX_FILTER_RECOVERY}", crate::ARTIFACT_REGEX_MAX_SEARCH_BYTES)
 }
 
 impl Predicate {
@@ -59,7 +62,7 @@ impl Predicate {
             Self::Not { not } => not.prepare(paths, patterns)?,
             Self::Regex { pointer, regex } => {
                 if regex.len() > MAX_REGEX_BYTES || patterns.len() >= 8 {
-                    return Err(format!("Use at most eight regex filters of at most {MAX_REGEX_BYTES} bytes each, or use an exact in filter"));
+                    return Err(format!("Use at most eight regex filters of at most {MAX_REGEX_BYTES} bytes each. {REGEX_FILTER_RECOVERY}"));
                 }
                 patterns.insert(
                     regex.clone(),

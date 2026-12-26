@@ -17,6 +17,7 @@ pub(crate) async fn load_project_instructions_with_fallback(
         remaining_rendered_bytes.min(PROJECT_DOC_AGGREGATE_NOTICE_RESERVE_BYTES);
     remaining_rendered_bytes = remaining_rendered_bytes.saturating_sub(aggregate_reserve);
     let mut omitted_documents = Vec::new();
+    let mut unread_sources = Vec::new();
     let mut fallback_notice = None;
     let mut retained_sources = Vec::new();
     let mut complete = discovery.complete;
@@ -25,6 +26,7 @@ pub(crate) async fn load_project_instructions_with_fallback(
             loaded: (!loaded.is_empty()).then_some(loaded),
             complete,
             retained_sources,
+            unread_sources,
         };
     }
 
@@ -90,6 +92,7 @@ pub(crate) async fn load_project_instructions_with_fallback(
                     previous.map(|(_, sources)| (sources, environment_id.as_str(), &cwd)),
                 ).await;
                 complete &= failed_sources.is_empty();
+                unread_sources.extend(failed_sources.iter().map(omitted_candidate));
                 omitted_documents.extend(skipped.iter().map(omitted_candidate));
                 project_docs
             };
@@ -144,6 +147,7 @@ pub(crate) async fn load_project_instructions_with_fallback(
         loaded: (!loaded.is_empty()).then_some(loaded),
         complete,
         retained_sources,
+        unread_sources,
     }
 }
 
@@ -188,6 +192,7 @@ fn retain_failed_environment(
                 candidate: ProjectDocCandidate {
                     path: source.candidate.path.clone(),
                     size: source.read.original_bytes,
+                    lookup_directory: source.candidate.lookup_directory.clone(),
                 },
                 read: source.read.clone(),
             });
@@ -201,7 +206,7 @@ async fn read_discovered_project_docs<'a>(
     paths: &'a [ProjectDocCandidate],
     max_total: usize,
     fallback: Option<(&[RetainedProjectDoc], &str, &PathUri)>,
-) -> (Vec<LoadedProjectDoc>, Vec<PathUri>, &'a [ProjectDocCandidate]) {
+) -> (Vec<LoadedProjectDoc>, Vec<ProjectDocCandidate>, &'a [ProjectDocCandidate]) {
     const BODY_READ_WINDOW: usize = 2;
 
     let remaining = std::sync::atomic::AtomicUsize::new(max_total);
@@ -227,7 +232,7 @@ async fn read_discovered_project_docs<'a>(
             Ok(None) => continue,
             Err(err) => {
                 error!(target: "codex_core::agents_md", path = %candidate.path, "error reading instruction source: {err:#}");
-                failed_sources.push(candidate.path.clone());
+                failed_sources.push(candidate.clone());
                 let cached = fallback.and_then(|(previous, environment_id, cwd)| {
                     retained_source(previous, environment_id, cwd, &candidate.path)
                 });

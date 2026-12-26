@@ -356,6 +356,9 @@ function installPatchPlans({
         openHunk(edit).push("@@ codex-replace " + count + " sha256:" + hash +
           "\n-" + JSON.stringify(from) + "\n+" + JSON.stringify(to) + "\n");
       }
+      // Preview omits deletion reads. Never expose bare deletion headers
+      // as a publishable body, even to the private reviewed-plan path.
+      if (preview && deletions.size) return {draft};
       const body = [...guards, ...updates.map(parts => parts.join("")), ...additions, ...removals].join("");
       return {body, draft, updateOrdinals};
     },

@@ -91,6 +91,7 @@ pub struct ExecCommandToolOutput {
     pub tool_cwd: Option<codex_utils_path_uri::PathUri>,
     pub raw_output_artifact: Option<RawOutputArtifact>,
     pub repair_notice: Option<String>,
+    pub(crate) end_publication: Option<crate::tools::command_execution::EndPublication>,
     pub(crate) validation_receipt_id: Option<String>,
     pub(crate) criterion_evidence: Option<codex_agent_task_store::CriterionEvidenceRef>,
     /// Deferred results already in history that no request has carried yet.
@@ -102,6 +103,13 @@ pub struct ExecCommandToolOutput {
 }
 
 impl ExecCommandToolOutput {
+    pub(super) fn completion_provenance(&self) -> Option<JsonValue> {
+        self.end_publication.map(|status| serde_json::json!({
+            "source": "direct_command_end",
+            "end_publication": status,
+        }))
+    }
+
     fn exit_evidence(&self) -> CommandExitEvidence<'_> {
         let eligible = self.process_exited && self.process_id.is_none()
             && self.error.is_none()

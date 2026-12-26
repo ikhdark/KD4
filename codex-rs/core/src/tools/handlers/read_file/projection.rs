@@ -21,15 +21,15 @@ use super::snapshot::snapshot_failure;
 use super::snapshot::without_snapshot;
 
 const SELECTOR_DIAGNOSTICS_BOUNDED: &str =
-    "Selector diagnostics were bounded for exact delivery. omitted_candidates and *_omitted count details not delivered; retry a smaller original-selector batch for complete diagnostics.";
+    "Selector diagnostics were bounded for exact delivery. omitted_candidates and *_omitted count undelivered details. Split the original selectors into batches to recover those diagnostics.";
 const REFITTED_WITHOUT_SNAPSHOT: &str =
-    "The selection was refitted without a retained snapshot. Use smaller read_file selections; original-selector coverage is incomplete.";
+    "The selection was refitted without a retained snapshot. Use smaller read_file batches for the undelivered original selectors, preserving the path and read settings. Do not combine different source identities.";
 const REFITTED_WITH_SNAPSHOT: &str =
-    "The requested envelope exceeded delivery capacity. Exact selections were refitted; when no selector resolved, a source prefix is provided. This is not complete original-selector coverage. Recover the immutable continuation; retry a smaller original-selector batch for omitted diagnostics.";
+    "The requested envelope exceeded delivery capacity. Exact selections were refitted; when no selector resolved, a source prefix is provided. This is not complete original-selector coverage. Pass recovery.arguments to read_tool_output when provided. A source prefix does not resolve a failed selector. Recover omitted diagnostics in batches of the original selectors against the same source identity.";
 const PREVIEW_SHORTENED_WITH_SNAPSHOT: &str =
-    "The preview was shortened to fit delivery. Recover the remaining bytes from this immutable snapshot.";
+    "The preview was shortened to fit delivery. Pass recovery.arguments to read_tool_output for the remaining snapshot bytes.";
 const PREVIEW_SHORTENED_WITHOUT_SNAPSHOT: &str =
-    "The preview was shortened and snapshot recovery is unavailable. Use smaller selections on the current source.";
+    "The preview was shortened and snapshot recovery is unavailable. Use read_file with bounded bytes selectors for the missing range on the same source. Do not combine different source identities.";
 
 pub(super) fn compact_file_diagnostics(value: &mut serde_json::Value, invocation: &ToolInvocation) {
     if let Some(errors) = value.get_mut("selector_errors").and_then(serde_json::Value::as_array_mut) {

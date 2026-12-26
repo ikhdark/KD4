@@ -317,6 +317,7 @@ impl ModelClientSession {
                     .clone()
                     .unwrap_or_else(new_sampling_request_id);
                 telemetry.websocket_response = Some((attempt_identity.clone(), attempt_clock.clone()));
+                telemetry.possibly_sent = Some(Arc::clone(&evidence.possibly_sent));
                 telemetry.websocket_response_timing = transport_timing.clone();
                 Arc::new(telemetry) as Arc<dyn WebsocketTelemetry>
             };
@@ -385,9 +386,9 @@ impl ModelClientSession {
                     },
                 )
                 .await;
-            // Payload preparation and queue admission precede the final auth
-            // guard. Only entering the send operation proves possible dispatch.
-            let may_have_sent = evidence.send_started.load(Ordering::Acquire);
+            // Send entry is conservative. The socket owner can subsequently
+            // prove no write and publish that before resolving the send.
+            let may_have_sent = evidence.possibly_sent.load(Ordering::Acquire);
             self.request_entered_transport = may_have_sent;
             if may_have_sent {
                 self.websocket_session.cached_accepted_ancestry = false;

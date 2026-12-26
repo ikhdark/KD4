@@ -63,7 +63,12 @@ pub fn code_mode_tool_search_result(
     })
 }
 
-const CODE_MODE_TOOL_SEARCH_RESULT_GUIDANCE: &str = "In code mode, inspect `status` and `search_complete` before reusing a discovery result. `completed` is complete; `incomplete` remains retryable, including bounded matches or an unavailable catalog even with zero omitted contracts. `omitted_result_count` counts omitted contracts when known; `aborted` has a null count. Reuse complete results only for the same catalog version, query, limit, scope, and permissions. Resolve returned or `activated_omitted_tools` names with `resolve_tool(name)`; repeat or refine discovery when enumeration is incomplete. A returned namespace tool is callable as `resolve_tool(\"<namespace>.<name>\")`.";
+const CODE_MODE_TOOL_SEARCH_RESULT_GUIDANCE: &str =
+    "`completed` with `search_complete: true` means this call returned a complete enumeration. \
+    `incomplete` remains retryable, including bounded matches or an unavailable catalog even with zero omitted contracts. \
+    `omitted_result_count` counts omitted contracts when known; `aborted` has a null count. \
+    Resolve returned or `activated_omitted_tools` names with `resolve_tool(name)`. \
+    A returned namespace tool is callable as `resolve_tool(\"<namespace>.<name>\")`.";
 
 pub fn code_mode_tool_search_output_schema() -> serde_json::Value {
     let completed = CodeModeToolSearchStatus::Completed.as_str();

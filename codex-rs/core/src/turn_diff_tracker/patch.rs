@@ -144,6 +144,7 @@ impl TurnDiffTracker {
         if !self.patch_tracking_complete() || (self.observed_patch_mutation && self.native_patch_paths.is_empty()) {
             self.review.record(None);
         }
+        self.record_behavior(changed.iter());
         self.refresh_unified_diff(changed);
         self.patch_modes.clear();
     }
@@ -157,6 +158,7 @@ impl TurnDiffTracker {
                 self.unavailable_paths.insert(TrackedPath::new(environment_id, endpoint.path));
             }
         }
+        self.record_behavior(self.unavailable_paths.iter());
     }
 
     fn set_patch_modes(

@@ -2916,9 +2916,8 @@ def source_tree_files(
 
     for name in (*SOURCE_TREE_FILES, *SOURCE_WORKSPACE_FILES):
         add_root_file(root / name)
-    # Cargo includes this file from codex-rs/.cargo/config.toml.
-    shared = root / "scripts/build/cargo-config.toml"
-    for parent in (shared.parent.parent, shared.parent):
+    scripts_build = root / "scripts/build"
+    for parent in (scripts_build.parent, scripts_build):
         if (observed := _lane_path_observation(parent)) is None:
             break
         if _observation_is_indirect(observed):
@@ -2926,7 +2925,9 @@ def source_tree_files(
         if not stat.S_ISDIR(observed.st_mode):
             break
     else:
-        add_root_file(shared)
+        # Cargo's configuration include and codex-core's compile-time pin input.
+        for name in ("cargo-config.toml", "build-vendored-cargo.ps1"):
+            add_root_file(scripts_build / name)
     for name in SOURCE_TREE_DIRS:
         path = root / name
         observation = _lane_path_observation(path)

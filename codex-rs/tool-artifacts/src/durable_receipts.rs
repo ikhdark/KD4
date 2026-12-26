@@ -175,7 +175,7 @@ impl DurableReceiptLoadError {
     pub fn model_reason(self) -> &'static str {
         match self {
             Self::InvalidId => "native validation receipt ID is invalid; use the original receipt ID",
-            Self::Missing => "native validation receipt is missing from this thread's receipt store; recover the original receipt through its owner",
+            Self::Missing => "no native validation proof was loaded: that receipt ID is absent from this thread's durable receipt store; keep the obligation unresolved until the original receipt is available and verifies current inputs",
             Self::Unreadable => "native validation receipt could not be read; resolve access at the original receipt store before rechecking",
             Self::Unauthenticated => "native validation receipt is incomplete or could not be authenticated; do not use it as proof",
             Self::Incompatible => "native validation receipt format is incompatible; use a supported receipt from the original owner",

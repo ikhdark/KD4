@@ -219,18 +219,6 @@ impl AgentTaskCoordinator {
         self.mark_attempt_terminal_inner(assignment_id, attempt_id, /*abandoned*/ false);
     }
 
-    /// Live hint only: the tracked attempt and whether it reached a terminal
-    /// boundary. `None` after the runtime was finalized or never created; the
-    /// durable task stays the authority for any decision.
-    pub(crate) fn tracked_attempt_terminal(&self, assignment_id: AssignmentId) -> Option<(AttemptId, bool)> {
-        self.metrics
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .runtimes
-            .get(&assignment_id)
-            .map(|runtime| (runtime.attempt_id, runtime.terminal))
-    }
-
     fn mark_attempt_terminal_inner(&self, assignment_id: AssignmentId, attempt_id: AttemptId, abandoned: bool) {
         let mut metrics = self
             .metrics

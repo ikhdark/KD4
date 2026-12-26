@@ -9,6 +9,7 @@ use codex_rollout::ensure_rollout_source_integrity;
 
 use super::LiveThread;
 use crate::ThreadStoreError;
+use crate::StoredThreadHistory;
 use crate::ThreadStoreResult;
 
 pub(super) struct TerminalEventIndex {
@@ -196,15 +197,15 @@ fn terminal_event_turn_id(event: &EventMsg) -> Option<&str> {
 
 impl LiveThread {
     /// Proves input custody without materializing history on the trusted live
-    /// path. Serialize the readable persistence barrier with canonical appends;
-    /// an accepted in-memory append alone is never a durable receipt.
+    /// path. Serialize the stable-storage barrier with canonical appends;
+    /// acceptance or process-visible bytes alone cannot transfer input custody.
     #[expect(
         clippy::await_holding_invalid_type,
-        reason = "Binds the input receipt to the successfully flushed canonical prefix"
+        reason = "Binds the input receipt to the synced canonical prefix"
     )]
     pub async fn durable_input_recorded(&self, turn_id: &str) -> ThreadStoreResult<Option<bool>> {
         let mut metadata_sync = self.metadata_sync.lock().await;
-        self.thread_store.flush_thread(self.thread_id).await?;
+        self.thread_store.flush_thread_durable(self.thread_id).await?;
         self.settle_due_metadata_after_barrier(&mut metadata_sync).await?;
         let index = self
             .terminal_events
@@ -223,11 +224,25 @@ impl LiveThread {
         Ok((data.inputs_trusted || data.fresh_input_owners.contains(turn_id)).then_some(recorded))
     }
 
+    /// A rollback-aware consumer must replay the same stable prefix that the
+    /// writer certified, not a later process-visible read after releasing its gate.
+    #[expect(
+        clippy::await_holding_invalid_type,
+        reason = "Binds replay history to the stable-storage barrier"
+    )]
+    pub async fn load_durable_input_history(&self) -> ThreadStoreResult<StoredThreadHistory> {
+        let mut metadata_sync = self.metadata_sync.lock().await;
+        self.thread_store.flush_thread_durable(self.thread_id).await?;
+        self.settle_due_metadata_after_barrier(&mut metadata_sync).await?;
+        self.load_history(/*include_archived*/ false).await
+    }
+
     /// Returns the first terminal event accepted into the canonical stream for `turn_id`.
     /// An indexed result does not itself establish durability.
     ///
     /// Successful live appends and resume history keep this lookup process-local. A full history
-    /// read is reserved for an ambiguous append whose future was cancelled or returned an error.
+    /// read is reserved for an uncertain append or a known reconstruction gap
+    /// that may now be repairable.
     #[expect(
         clippy::await_holding_invalid_type,
         reason = "Serializes canonical history, metadata commits and recovery across asynchronous store operations"
@@ -237,14 +252,14 @@ impl LiveThread {
         turn_id: &str,
         include_archived: bool,
     ) -> ThreadStoreResult<Option<EventMsg>> {
-        if let Some(event) = self.trusted_terminal_event(turn_id) {
-            return event.map(|event| event.as_deref().cloned());
+        if let Some(Ok(event)) = self.trusted_terminal_event(turn_id) {
+            return Ok(event.as_deref().cloned());
         }
 
         let mut metadata_sync = self.metadata_sync.lock().await;
-        if let Some(event) = self.trusted_terminal_event(turn_id) {
+        if let Some(Ok(event)) = self.trusted_terminal_event(turn_id) {
             // An append or another recovery may have repaired the index while we waited.
-            return event.map(|event| event.as_deref().cloned());
+            return Ok(event.as_deref().cloned());
         }
         // Persist lazy writers on this cold path; a trusted lookup never
         // forces persistence. Successful retirement already flushed the prefix.
@@ -281,7 +296,7 @@ impl LiveThread {
                 .terminal_events
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if index.trusted_data().is_some() {
+            if index.trusted_data().is_some_and(|data| data.source_complete) {
                 return;
             }
             index.revision

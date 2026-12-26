@@ -249,7 +249,7 @@ function Resolve-PgoProfdataTool {
         Push-Location -LiteralPath (Join-Path $RepoRoot "codex-rs")
         try {
             $target = Get-LocalPublishBuildTarget -RepoRoot $RepoRoot -Profile "pgo"
-            $sysroot = @(& rustc --print sysroot)
+            $sysroot = @(& (Get-LocalPublishCompilerPath) --print sysroot)
             if ($LASTEXITCODE -ne 0 -or $sysroot.Count -ne 1) { throw "Could not resolve the pinned Rust sysroot." }
         }
         finally { Pop-Location }
@@ -346,13 +346,18 @@ if ($Stage -eq "Train") {
     if ([IO.Path]::GetExtension($TrainingScript) -ine ".ps1") { throw "TrainingScript must be a PowerShell .ps1 file." }
 }
 if (-not $WorkDir) { $WorkDir = Join-Path $script:PgoRepoRoot "codex-rs/target/pgo" }
-$WorkDir = [IO.Path]::GetFullPath($WorkDir)
+$paths = Invoke-PgoOwner -Options @{ LocalCodexHome = $LocalCodexHome } -Action {
+    [pscustomobject]@{
+        WorkDir = Resolve-AbsolutePath $WorkDir
+        LocalCodexHome = if ([string]::IsNullOrWhiteSpace($LocalCodexHome)) { Get-DefaultLocalCodexHome } else { Resolve-AbsolutePath $LocalCodexHome }
+    }
+}
+$WorkDir = $paths.WorkDir
 $repoPrefix = $script:PgoRepoRoot.TrimEnd('\', '/') + [IO.Path]::DirectorySeparatorChar
 if ($WorkDir -ieq $script:PgoRepoRoot -or $WorkDir.StartsWith($repoPrefix, [StringComparison]::OrdinalIgnoreCase)) {
     Assert-PgoChildPath -Parent (Join-Path $script:PgoRepoRoot "codex-rs/target") -Path $WorkDir
 }
-if (-not $LocalCodexHome) { $LocalCodexHome = Invoke-PgoOwner -Action { Get-DefaultLocalCodexHome } }
-$LocalCodexHome = [IO.Path]::GetFullPath($LocalCodexHome)
+$LocalCodexHome = $paths.LocalCodexHome
 # Refuse flag overrides before doing expensive builds or making state directories.
 foreach ($item in Get-ChildItem Env:) {
     if ($item.Name -like "CARGO_PROFILE_*" -or $item.Name -in @("CARGO_INCREMENTAL", "RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS")) {

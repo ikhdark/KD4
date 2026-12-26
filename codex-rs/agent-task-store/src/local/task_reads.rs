@@ -24,6 +24,42 @@ impl LocalAgentTaskStore {
         Ok(task)
     }
 
+    /// Observe the durable current attempt for each open spawn, without loading its receipt,
+    /// dependencies or capsule. Missing or unreadable rows do not authorize settlement.
+    pub async fn observe_spawn_attempts(
+        &self, root: &str, assignments: &[AssignmentId],
+    ) -> StoreResult<HashMap<AssignmentId, (AttemptId, AttemptState)>> {
+        let rows = sqlx::query(
+            "SELECT a.assignment_id, t.attempt_id, t.state, t.sealed_at
+             FROM json_each(?) selected
+             JOIN assignments a ON a.assignment_id = selected.value
+             JOIN attempts t USING (assignment_id)
+             WHERE a.root_session_id = ?
+               AND CASE WHEN json_valid(a.body_json)
+                        THEN json_extract(a.body_json, '$.assignment_record_version') = ? ELSE 0 END
+               AND t.ordinal = (SELECT MAX(current.ordinal) FROM attempts current WHERE current.assignment_id = a.assignment_id)",
+        )
+        .bind(encode(&assignments)?)
+        .bind(root)
+        .bind(ASSIGNMENT_RECORD_VERSION)
+        .fetch_all(&self.pool)
+        .await?;
+        let mut observed = HashMap::with_capacity(rows.len());
+        for row in rows {
+            let decode = || {
+                let assignment = parse_persisted_id(&row.get::<String, _>("assignment_id"), "attempts.assignment_id")?;
+                let attempt = parse_persisted_id(&row.get::<String, _>("attempt_id"), "attempts.attempt_id")?;
+                let (state, _) = super::attempt_records::attempt_state_from_row(attempt, &row)?;
+                Ok::<_, StoreError>((assignment, (attempt, state)))
+            };
+            match decode() {
+                Ok((assignment, attempt)) => { observed.insert(assignment, attempt); }
+                Err(error) => tracing::warn!(target: LOCAL_TRACE_TARGET, %error, "spawn attempt observation unavailable"),
+            }
+        }
+        Ok(observed)
+    }
+
     /// Hold the same source-sensitive snapshot through plan publication.
     /// Settlement consumes the receipt, not the separately hydrated capsule.
     pub async fn guard_spawn_settlement(
@@ -298,7 +334,30 @@ LIMIT 1
         assignment_id: AssignmentId,
         attempt_id: AttemptId,
     ) -> StoreResult<(Attempt, Option<AgentReceipt>)> {
+        self.read_exact_attempt(assignment_id, attempt_id, None).await
+    }
+
+    /// Authorize tool-facing historical reads without consulting the successor.
+    pub async fn get_agent_attempt_in_root(
+        &self,
+        root: &str,
+        assignment_id: AssignmentId,
+        attempt_id: AttemptId,
+    ) -> StoreResult<(Attempt, Option<AgentReceipt>)> {
+        self.read_exact_attempt(assignment_id, attempt_id, Some(root)).await
+    }
+
+    async fn read_exact_attempt(
+        &self,
+        assignment_id: AssignmentId,
+        attempt_id: AttemptId,
+        root: Option<&str>,
+    ) -> StoreResult<(Attempt, Option<AgentReceipt>)> {
         let mut tx = self.pool.begin().await?;
+        if let Some(root) = root {
+            let assignment = load_assignment_tx(&mut tx, assignment_id).await?;
+            TaskActor::RootSession(root.to_owned()).require_root_for(&assignment.root_session_id)?;
+        }
         let attempt = load_attempt_tx(&mut tx, attempt_id).await?;
         if attempt.assignment_id != assignment_id {
             return Err(StoreError::InvalidAssignment("attempt belongs to a different assignment".into()));

@@ -13,7 +13,7 @@ use super::ToolInvocation;
 use super::boxed_tool_output;
 
 const SELECTION_EXCEEDS_BUDGET: &str =
-    "Exact selection cannot fit the current model delivery budget. Request fewer or narrower selectors; no complete-range claim was delivered.";
+    "Exact result exceeds the current model delivery budget; no complete result was delivered. When the producer supports partitioning, cover the original request with bounded calls and verify coverage. When no authorized recovery route exists, report the undelivered evidence.";
 const EXACT_RETENTION_UNAVAILABLE: &str =
     "The read completed, but its result did not fit and exact retention was unavailable. No recovery artifact was published.";
 

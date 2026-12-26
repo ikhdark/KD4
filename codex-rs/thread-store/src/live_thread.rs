@@ -195,30 +195,38 @@ impl LiveThread {
         self.flush_with_metadata_result().await?
     }
 
-    /// An outer success confirms the store flushed the canonical history. An inner
-    /// error is from metadata settlement after that barrier: retry settlement with
-    /// a later barrier, not by appending the same items again.
-    #[expect(
-        clippy::await_holding_invalid_type,
-        reason = "Serializes canonical history, metadata commits and recovery across asynchronous store operations"
-    )]
+    /// An outer success confirms the store flushed the canonical history. An
+    /// inner error is from index, projection or metadata settlement after
+    /// that barrier. Retry settlement, not the already accepted append.
     pub async fn flush_with_metadata_result(&self) -> ThreadStoreResult<ThreadStoreResult<()>> {
-        let mut metadata_sync = self.metadata_sync.lock().await;
-        self.thread_store.flush_thread(self.thread_id).await?;
-        Ok(self.settle_due_metadata_after_barrier(&mut metadata_sync).await)
+        self.flush_with_store_barrier(/*durable*/ false).await
     }
 
-    /// [`Self::flush`] with the store's stable-storage barrier, for terminal checkpoints.
+    /// [`Self::flush`] with the store's stable-storage barrier before transferring custody.
+    pub async fn flush_durable(&self) -> ThreadStoreResult<()> {
+        self.flush_durable_with_metadata_result().await?
+    }
+
+    /// Like [`Self::flush_with_metadata_result`], with the recorder's stable-storage
+    /// barrier. A settlement error does not invalidate the synced rollout receipt.
+    pub async fn flush_durable_with_metadata_result(&self) -> ThreadStoreResult<ThreadStoreResult<()>> {
+        self.flush_with_store_barrier(/*durable*/ true).await
+    }
+
     #[expect(
         clippy::await_holding_invalid_type,
         reason = "Serializes canonical history, metadata commits and recovery across asynchronous store operations"
     )]
-    pub async fn flush_durable(&self) -> ThreadStoreResult<()> {
+    async fn flush_with_store_barrier(
+        &self,
+        durable: bool,
+    ) -> ThreadStoreResult<ThreadStoreResult<()>> {
         let mut metadata_sync = self.metadata_sync.lock().await;
-        self.thread_store
-            .flush_thread_durable(self.thread_id)
-            .await?;
-        self.settle_due_metadata_after_barrier(&mut metadata_sync).await
+        let settlement = self.thread_store.flush_thread_with_durability(self.thread_id, durable).await?;
+        Ok(match settlement {
+            Ok(()) => self.settle_due_metadata_after_barrier(&mut metadata_sync).await,
+            Err(error) => Err(error),
+        })
     }
 
     pub async fn shutdown(&self) -> ThreadStoreResult<()> {

@@ -4,7 +4,7 @@ use codex_protocol::ThreadId;
 use std::path::Path;
 use tracing::warn;
 
-use super::reconcile_rollout;
+use super::row_repair::reconcile_rollout_for_coverage;
 
 /// A live writer commits a publication witness before it publishes rollout
 /// bytes its row does not cover, and removes it once its metadata settled. A
@@ -105,6 +105,12 @@ pub async fn settle_abandoned_rollout_publication(
     let Some((recorded, _)) = witnesses.last() else {
         return Ok(());
     };
+    // This lease proves the previous owner is gone even if a reader's lease
+    // probe now sees us as a live holder. Withdraw coverage before recovery:
+    // a failed or cancelled reconciliation must not leave the old certificate.
+    for (_, generation) in &witnesses {
+        runtime.mark_rollout_publication_abandoned(id, *generation).await?;
+    }
     // Archival may have moved the file after the witness named its active path.
     let plain = crate::plain_rollout_path(recorded);
     let active = crate::try_existing_rollout_path(&plain).await?;
@@ -120,8 +126,15 @@ pub async fn settle_abandoned_rollout_publication(
     let (path, archived) = match (active, archived) {
         (Some(path), None) => (Some(path), false),
         (None, Some(path)) => (Some(path), true),
-        // The witness preceded every byte, so a crash can leave no rollout at all.
-        (None, None) => (None, false),
+        (None, None) => {
+            // A first publication can crash before writing any bytes. An
+            // indexed row, however, means absence does not prove that case.
+            anyhow::ensure!(
+                runtime.get_thread(id).await?.is_none(),
+                "indexed rollout is missing for an unsettled publication"
+            );
+            (None, false)
+        }
         // A writer resumed in the archive recorded the archived path itself, so
         // both probes can name one file. Only two distinct files are ambiguous.
         (Some(active), Some(archived)) => {
@@ -138,7 +151,7 @@ pub async fn settle_abandoned_rollout_publication(
             "unsettled rollout publication path belongs to a different thread"
         );
         anyhow::ensure!(
-            reconcile_rollout(runtime, &path, Some(archived)).await,
+            reconcile_rollout_for_coverage(runtime, &path, archived).await,
             "failed to reconcile the published rollout"
         );
     }

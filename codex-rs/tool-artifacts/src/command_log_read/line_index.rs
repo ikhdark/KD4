@@ -1,5 +1,5 @@
 //! Generation-bound command-log line checkpoints and cancellable positioning.
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
@@ -111,28 +111,23 @@ pub(super) fn retain_command_log_index(identity: CommandLogIdentity, mut index: 
 // path/mtime or the unauthenticated status digest. Deny writes only during this
 // read; retain no file handles in the cache and do not block rename/cleanup.
 #[cfg(not(windows))]
-pub(super) fn open_command_log(path: &Path) -> std::io::Result<(File, Option<CommandLogIdentity>)> {
+pub(super) fn command_log_identity(
+    _file: &File, _path: &Path, _bytes: u64,
+) -> Option<CommandLogIdentity> {
     // Advisory-lock platforms do not share Windows' file cache pin contract.
-    crate::open_regular_artifact(path)
-        .map(|(file, _)| (file, None))
-        .map_err(|error| std::io::Error::other(error.for_model()))
+    None
 }
 
 #[cfg(windows)]
-pub(super) fn open_command_log(path: &Path) -> std::io::Result<(File, Option<CommandLogIdentity>)> {
+pub(super) fn command_log_identity(
+    file: &File, path: &Path, bytes: u64,
+) -> Option<CommandLogIdentity> {
     use std::mem::MaybeUninit;
-    use std::os::windows::fs::OpenOptionsExt;
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::{
-        FILE_BASIC_INFO, FILE_ID_INFO, FILE_SHARE_DELETE, FILE_SHARE_READ,
-        FileBasicInfo, FileIdInfo, GetFileInformationByHandleEx,
+        FILE_BASIC_INFO, FILE_ID_INFO, FileBasicInfo, FileIdInfo, GetFileInformationByHandleEx,
     };
 
-    let file = match OpenOptions::new().read(true).share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE).open(path) {
-        Ok(file) => file,
-        // An active writer or unsupported pin uses the original uncached read.
-        Err(_) => return File::open(path).map(|file| (file, None)),
-    };
     let mut id = MaybeUninit::<FILE_ID_INFO>::zeroed();
     let mut basic = MaybeUninit::<FILE_BASIC_INFO>::zeroed();
     // SAFETY: the live pinned file owns this handle; both aligned buffers and
@@ -143,16 +138,17 @@ pub(super) fn open_command_log(path: &Path) -> std::io::Result<(File, Option<Com
             && GetFileInformationByHandleEx(file.as_raw_handle(), FileBasicInfo, basic.as_mut_ptr().cast(),
                 std::mem::size_of::<FILE_BASIC_INFO>() as u32) != 0
     };
-    let identity = if identified {
-        // SAFETY: both successful queries initialized these complete buffers.
-        let (id, basic) = unsafe { (id.assume_init(), basic.assume_init()) };
-        file.metadata().ok().filter(std::fs::Metadata::is_file).map(|metadata| CommandLogIdentity {
+    if !identified {
+        return None;
+    }
+    // SAFETY: both successful queries initialized these complete buffers.
+    let (id, basic) = unsafe { (id.assume_init(), basic.assume_init()) };
+    (basic.CreationTime > 0 && basic.ChangeTime > 0
+        && (id.VolumeSerialNumber != 0 || id.FileId.Identifier.iter().any(|byte| *byte != 0)))
+        .then(|| CommandLogIdentity {
             path: path.to_owned(), volume: id.VolumeSerialNumber, file_id: id.FileId.Identifier,
-            created: basic.CreationTime, changed: basic.ChangeTime, bytes: metadata.len(),
-        }).filter(|identity| identity.created > 0 && identity.changed > 0
-            && (identity.volume != 0 || identity.file_id.iter().any(|byte| *byte != 0)))
-    } else { None };
-    Ok((file, identity))
+            created: basic.CreationTime, changed: basic.ChangeTime, bytes,
+        })
 }
 
 pub(super) fn check_read_cancellation(cancellation: Option<&CancellationToken>) -> std::io::Result<()> {
@@ -163,7 +159,7 @@ pub(super) fn check_read_cancellation(cancellation: Option<&CancellationToken>) 
 }
 
 pub(super) struct CommandLogReader<'a> {
-    pub(super) file: File,
+    pub(super) file: &'a File,
     pub(super) cancellation: Option<&'a CancellationToken>,
 }
 
@@ -184,7 +180,7 @@ impl Seek for CommandLogReader<'_> {
 }
 
 pub(super) fn position_command_jsonl_reader<'a>(
-    file: File,
+    file: &'a File,
     cancellation: Option<&'a CancellationToken>,
     start_row: usize,
     length: u64,

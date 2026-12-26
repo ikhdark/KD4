@@ -67,6 +67,31 @@ const EDIT_BYTE_LIMIT: usize = 128 * 1024;
 
 type Hash = [u8; 32];
 
+#[derive(Clone, Copy, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum RepairBudgetLimit {
+    Files,
+    Literals,
+    Bytes,
+    ReferencesPerFile,
+}
+
+impl RepairBudgetLimit {
+    pub(super) fn diagnostic(self) -> &'static str {
+        match self {
+            Self::Files | Self::Literals | Self::Bytes =>
+                "automatic repair budget exceeded; matching references not rewritten",
+            Self::ReferencesPerFile => "references exceed per-file automatic replacement budget",
+        }
+    }
+}
+
+#[derive(serde::Serialize)]
+pub(super) struct SkippedRepair {
+    pub(super) path: String,
+    limit: RepairBudgetLimit,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Kind {
     Path,
@@ -139,6 +164,7 @@ impl SourceScope {
 
 pub(super) struct Scan {
     pub edits: Vec<Edit>,
+    pub(super) skipped_repairs: Vec<SkippedRepair>,
     pub diagnostics: Vec<String>,
     pub(super) unresolved: bool,
     pub unrelated: Vec<String>,
@@ -466,14 +492,17 @@ pub(super) fn scan(
             .iter()
             .map(|(_, change)| change.from.len() + change.to.len())
             .sum();
-        if edits.len() == super::FILE_LIMIT
-            || literals + changes.len() > super::REPLACEMENT_LIMIT
-            || edit_bytes + size > EDIT_BYTE_LIMIT
-        {
-            notes.gap(
-                &path,
-                "automatic repair budget exceeded; matching references not rewritten",
-            );
+        let limit = if edits.len() == super::FILE_LIMIT {
+            Some(RepairBudgetLimit::Files)
+        } else if literals + changes.len() > super::REPLACEMENT_LIMIT {
+            Some(RepairBudgetLimit::Literals)
+        } else if edit_bytes + size > EDIT_BYTE_LIMIT {
+            Some(RepairBudgetLimit::Bytes)
+        } else {
+            None
+        };
+        if let Some(limit) = limit {
+            notes.skip_repair(&path, limit);
             continue;
         }
         let mut after = String::with_capacity(source.len());
@@ -500,6 +529,7 @@ pub(super) fn scan(
     let membership_complete = census_complete && expected.len() == eligible_count;
     Scan {
         edits,
+        skipped_repairs: std::mem::take(&mut notes.skipped_repairs),
         unresolved: notes.unresolved,
         diagnostics: notes.finish(),
         expected,
@@ -543,6 +573,7 @@ fn projected_only(
     deleted.retain(|path| !present.contains(&case.path(path)));
     Scan {
         edits: Vec::new(),
+        skipped_repairs: Vec::new(),
         gap: notes.gap.take(),
         scope: scope.clone(),
         membership_complete: false,

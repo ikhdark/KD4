@@ -31,11 +31,11 @@ const NOT_A_REGULAR_FILE: &str = "blame requires a regular file, not a tree, sym
 const NOT_A_WORKING_TREE_FILE: &str = "working-tree blame requires a regular file inside the repository";
 const SNAPSHOT_PATH_NOT_UTF8: &str = "snapshot path is not UTF-8";
 const INVALID_INDEX_ENTRY: &str = "invalid Git index entry";
-const MERGE_IN_PROGRESS: &str = "working-tree attribution is unavailable while a merge is in progress (MERGE_HEAD exists); use committed attribution";
+const MERGE_IN_PROGRESS: &str = "working-tree attribution is unavailable while a merge is in progress (MERGE_HEAD exists); committed attribution is a separate view";
 const PATH_NOT_ATTRIBUTABLE: &str = "path is neither tracked at the baseline commit or in the index nor exactly an untracked file of this repository (check case, symlinked directories and submodules)";
 const HISTORY_INCOMPLETE: &str = "history stops at a boundary with unavailable parents; boundary commit IDs are observations, not definitive origins";
-const ATTRIBUTES_PREVENT_ATTRIBUTION: &str = "working-tree attribution is unavailable for files with filter, working-tree-encoding or ident attributes; use committed attribution";
-const NORMALIZATION_CHANGED: &str = "working-tree blame normalization inputs changed during capture; retry or use committed attribution";
+const ATTRIBUTES_PREVENT_ATTRIBUTION: &str = "working-tree attribution is unavailable for files with filter, working-tree-encoding or ident attributes; committed attribution is a separate view";
+const NORMALIZATION_CHANGED: &str = "working-tree blame normalization inputs changed during capture; take a fresh working-tree observation of the same selection";
 
 #[derive(Clone, Copy, serde::Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -628,5 +628,5 @@ fn parse_blame(output: &str) -> Result<Vec<BlameGroup>, String> {
 }
 
 fn attribute_file_unreadable(name: &str) -> String {
-    format!("working-tree attribution is unavailable while {name} is in the index but missing or unreadable in the working tree; use committed attribution")
+    format!("working-tree attribution is unavailable while {name} is in the index but missing or unreadable in the working tree; committed attribution is a separate view")
 }

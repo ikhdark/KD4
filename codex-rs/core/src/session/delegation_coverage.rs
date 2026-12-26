@@ -1,3 +1,7 @@
+//! Durable delegation coverage from dispatch through receipt settlement.
+
+mod plan_status;
+
 use super::*;
 use codex_verification::delegation::Settlement;
 use std::sync::Arc;
@@ -267,6 +271,29 @@ impl Session {
             return;
         }
         let coordinator = self.services.agent_control.task_coordinator();
+        // Runtime metrics and cached bindings can miss a receipt or correction committed
+        // by another owner. Use them neither to prove liveness nor to skip a newer attempt.
+        let observed;
+        let eligible = match selected {
+            Some(attempts) => attempts,
+            None => {
+                let (Some(store), Some(root)) = (coordinator.store(), coordinator.root_session_id()) else {
+                    return;
+                };
+                let assignments = bindings.values().map(|binding| binding.assignment_id).collect::<Vec<_>>();
+                let attempts = match store.observe_spawn_attempts(&root, &assignments).await {
+                    Ok(attempts) => attempts,
+                    Err(error) => {
+                        debug!(target: "codex_core::session", %error, "spawn attempt observations unavailable; coverage stays open");
+                        return;
+                    }
+                };
+                observed = attempts.into_iter().filter_map(|(assignment, (attempt, state))| {
+                    state.is_terminal().then_some((assignment, attempt))
+                }).collect();
+                &observed
+            }
+        };
         let dispatches = self.services.session_extension_data.get_or_init(DelegationDispatches::default);
         let candidates = {
             let mut cached = dispatches.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -286,20 +313,13 @@ impl Session {
                 assignment_id: binding.assignment_id, examined_attempt: None,
             }));
             cached.iter()
-                .filter(|dispatch| match selected {
-                    Some(attempts) => attempts.get(&dispatch.assignment_id)
-                        .is_some_and(|id| dispatch.examined_attempt != Some(*id)),
-                    None => match coordinator.tracked_attempt_terminal(dispatch.assignment_id) {
-                        Some((_, false)) => false,
-                        Some((attempt, true)) => dispatch.examined_attempt != Some(attempt),
-                        None => coordinator.binding_for_assignment(dispatch.assignment_id)
-                            .is_none_or(|binding| dispatch.examined_attempt != Some(binding.attempt_id)),
-                    },
+                .filter_map(|dispatch| {
+                    let attempt = *eligible.get(&dispatch.assignment_id)?;
+                    (dispatch.examined_attempt != Some(attempt)).then(|| (dispatch.clone(), attempt))
                 })
-                .cloned()
                 .collect::<Vec<_>>()
         };
-        for dispatch in candidates {
+        for (dispatch, expected_attempt) in candidates {
             let task = match coordinator.get_agent_task(dispatch.assignment_id, Some(0)).await {
                 Ok(task) => task,
                 Err(error) => {
@@ -307,11 +327,7 @@ impl Session {
                     continue;
                 }
             };
-            if !task.current_attempt.state.is_terminal()
-                || selected.is_some_and(|attempts| {
-                    attempts.get(&dispatch.assignment_id) != Some(&task.current_attempt.attempt_id)
-                })
-            {
+            if !task.current_attempt.state.is_terminal() || task.current_attempt.attempt_id != expected_attempt {
                 continue;
             }
             match task.delegation_coverage.map(|coverage| coverage.settlement) {
@@ -329,7 +345,6 @@ impl Session {
             }
             let session = Arc::clone(self);
             let staged_dispatch = dispatch.clone();
-            let expected_attempt = task.current_attempt.attempt_id;
             let stop = cancellation.map(|token| token.child_token()).unwrap_or_default();
             let _stop_on_drop = stop.clone().drop_guard();
             let commit = self.retain_tool_dispatch_commit();

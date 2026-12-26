@@ -14,6 +14,7 @@ use codex_http_client::Response;
 use codex_http_client::TransportError;
 use http::HeaderMap;
 use http::Method;
+use http::StatusCode;
 use serde_json::Value;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -50,6 +51,17 @@ fn unknown_dispatch_outcome(error: TransportError, bounded_search: bool) -> ApiE
         format!("Request outcome is unknown after dispatch ({error}); automatic replay was stopped.")
     };
     ApiError::dispatch_outcome_unknown(message)
+}
+
+// These endpoints return whole, final representations, not an async job or range.
+// The HTTP transport still owns status-based retries and bounded body collection.
+fn require_complete_response(response: Response) -> Result<Response, ApiError> {
+    match response.status {
+        StatusCode::ACCEPTED | StatusCode::PARTIAL_CONTENT => Err(ApiError::invalid_response(
+            format!("endpoint returned HTTP {} instead of a complete response", response.status),
+        )),
+        _ => Ok(response),
+    }
 }
 
 async fn prepare_request(request: Request) -> Result<Request, TransportError> {
@@ -200,7 +212,7 @@ impl<T: HttpTransport> EndpointSession<T> {
             Err(error) if dispatch_outcome_is_unknown(&error) => {
                 Err(unknown_dispatch_outcome(error, deadline.is_some()))
             }
-            result => Ok(result?),
+            result => require_complete_response(result?),
         }
     }
 
@@ -220,7 +232,7 @@ impl<T: HttpTransport> EndpointSession<T> {
         configure: C,
     ) -> Result<Response, ApiError>
     where
-        C: Fn(&mut Request),
+        C: FnOnce(&mut Request),
     {
         let mut request =
             self.make_request(&method, path, &extra_headers, body.map(RequestBody::Json));
@@ -251,6 +263,6 @@ impl<T: HttpTransport> EndpointSession<T> {
         )
         .await?;
 
-        Ok(response)
+        require_complete_response(response)
     }
 }

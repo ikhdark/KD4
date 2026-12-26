@@ -4,6 +4,7 @@ use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
+use std::sync::OnceLock;
 use std::sync::Weak;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
@@ -50,19 +51,37 @@ pub(crate) struct LiveDeferredCatalog {
     pub(crate) client: Weak<RmcpClient>,
     pub(crate) catalog: Arc<ArcSwap<NegotiatedCatalog>>,
     pub(crate) refreshed_revision: AtomicU64,
+    pub(crate) transport_closed: OnceLock<()>,
 }
 
 impl LiveDeferredCatalog {
+    async fn is_healthy(&self) -> bool {
+        if self.cancel_token.is_cancelled() || self.transport_closed.get().is_some() {
+            return false;
+        }
+        let Some(client) = self.client.upgrade() else {
+            return false;
+        };
+        if !client.is_healthy().await {
+            self.transport_closed.get_or_init(|| ());
+            return false;
+        }
+        !self.cancel_token.is_cancelled() && self.transport_closed.get().is_none()
+    }
+
     fn snapshot(&self) -> Option<Arc<NegotiatedCatalog>> {
         let revision = self.registration.revision();
         if self.cancel_token.is_cancelled()
+            || self.transport_closed.get().is_some()
             || self.refreshed_revision.load(Ordering::Acquire) != revision
         {
             return None;
         }
         let _client = self.client.upgrade()?;
         let catalog = self.catalog.load_full();
-        (self.registration.revision() == revision && !self.cancel_token.is_cancelled())
+        (self.registration.revision() == revision
+            && !self.cancel_token.is_cancelled()
+            && self.transport_closed.get().is_none())
             .then_some(catalog)
     }
 
@@ -100,13 +119,20 @@ pub(crate) struct BorrowedDeferredCatalog {
 }
 
 impl BorrowedDeferredCatalog {
+    pub(crate) async fn donor_is_healthy(&self) -> bool {
+        match self.donor.upgrade() {
+            Some(donor) => donor.is_healthy().await,
+            None => false,
+        }
+    }
+
     pub(crate) fn current(&self) -> Option<&NegotiatedCatalog> {
         let current = self.donor.upgrade()?.snapshot()?;
         Arc::ptr_eq(&self.snapshot, &current).then_some(self.snapshot.as_ref())
     }
 }
 
-pub(super) fn find_deferred_catalog(
+pub(super) async fn find_deferred_catalog(
     key: &DeferredCatalogKey,
 ) -> Option<Arc<BorrowedDeferredCatalog>> {
     let entry = {
@@ -126,6 +152,9 @@ pub(super) fn find_deferred_catalog(
         });
         matched
     }?;
+    if !entry.is_healthy().await {
+        return None;
+    }
     Some(Arc::new(BorrowedDeferredCatalog {
         snapshot: entry.snapshot()?,
         donor: Arc::downgrade(&entry),

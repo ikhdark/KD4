@@ -8,6 +8,8 @@ use codex_utils_absolute_path::AbsolutePathBuf;
 use crate::CloudConfigBundleLoader;
 use crate::ProfileV2Name;
 
+const CONFIG_PROFILE_V2_SUFFIX: &str = ".config.toml";
+
 /// User-facing config loading behavior that is not part of the config document.
 #[derive(Debug, Default, Clone)]
 pub struct ConfigLoadOptions {
@@ -41,12 +43,24 @@ pub struct LoaderOverrides {
 
 impl LoaderOverrides {
     pub fn user_config_path(&self, codex_home: &Path) -> std::io::Result<AbsolutePathBuf> {
-        match self.user_config_path.as_ref() {
-            Some(path) => Ok(path.clone()),
-            None => Ok(AbsolutePathBuf::resolve_path_against_base(
+        match (self.user_config_path.as_ref(), self.user_config_profile.as_ref()) {
+            (Some(path), _) => Ok(path.clone()),
+            (None, Some(profile)) => Ok(resolve_profile_v2_config_path(codex_home, profile)),
+            (None, None) => Ok(AbsolutePathBuf::resolve_path_against_base(
                 crate::CONFIG_TOML_FILE,
                 codex_home,
             )),
         }
     }
+}
+
+/// Resolve a named profile to its standard overlay file under Codex home.
+pub fn resolve_profile_v2_config_path(
+    codex_home: &Path,
+    profile_name: &ProfileV2Name,
+) -> AbsolutePathBuf {
+    AbsolutePathBuf::resolve_path_against_base(
+        format!("{profile_name}{CONFIG_PROFILE_V2_SUFFIX}"),
+        codex_home,
+    )
 }

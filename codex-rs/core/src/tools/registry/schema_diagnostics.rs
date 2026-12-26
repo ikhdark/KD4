@@ -19,8 +19,12 @@ const CHOOSE_ALLOWED_VALUE: &str =
     "Choose one of the allowed values without changing other arguments.";
 const SATISFY_CONSTRAINT: &str = "Set this field to a value satisfying the stated constraint.";
 const SEE_FIRST_FIELD: &str = "See the first field in this schema diagnostic for accepted inputs.";
-const VALIDATOR_LIMITATION: &str =
-    "This is a validator limitation on the advertised pattern, not a proved argument error; changing other arguments cannot resolve it. Resubmit only with a shorter or simpler equivalent value for the reported field if one is legitimate; otherwise continue without this call and report the unevaluable pattern to the tool contract's owner.";
+const VALIDATOR_LIMITATION: &str = concat!(
+    "This is a validator limitation on the advertised pattern, not a proved argument error; changing other arguments cannot resolve it. ",
+    "Resubmit only with a shorter or simpler equivalent value for the reported field if one is legitimate. ",
+    "Otherwise report the unevaluable pattern to the tool contract's owner. ",
+    "Continue authorized work; use another permitted route only if it meets the same requirements and verification, or leave the affected requirement open.",
+);
 
 /// Property names an object schema accepts.
 ///

@@ -3,9 +3,14 @@
 use std::sync::Arc;
 
 use codex_agent_task_store::AgentGate;
+use codex_agent_task_store::AssignmentId;
 use codex_agent_task_store::AttemptId;
 use codex_agent_task_store::GateKind;
 use codex_agent_task_store::GateStatus;
+use codex_agent_task_store::StoreError;
+use codex_protocol::tool_failure::ToolFailure;
+use codex_protocol::tool_failure::ToolFailureCode;
+use serde_json::json;
 
 use super::SET_AGENT_GATE_TOOL;
 use super::WAIVE_AGENT_GATE_TOOL;
@@ -14,9 +19,80 @@ use super::require_typed_store;
 use super::super::*;
 use super::task_store_error;
 
+mod batch;
+
+pub(super) use batch::MAX_BATCH_VERDICTS;
+pub(super) use batch::is_batch_status;
+
+const WRONG_GATE_ATTEMPT: &str = "requested attempt is not the current attempt";
+const UNSEALED_GATE_ATTEMPT: &str = "requested attempt is current but not sealed; this batch requires a seal";
+const NO_GATE_RETARGET: &str = "Do not substitute a newer attempt or replay a recorded verdict.";
+
+enum GateAttemptRefusal {
+    Wrong { observed_current: Option<AttemptId> },
+    Unsealed,
+}
+
+fn gate_attempt_refusal(
+    tool: &str,
+    assignment_id: AssignmentId,
+    expected_attempt_id: AttemptId,
+    refusal: GateAttemptRefusal,
+) -> FunctionCallError {
+    let (code, reason, observed_current) = match refusal {
+        GateAttemptRefusal::Wrong { observed_current } => (
+            ToolFailureCode::StaleInput, WRONG_GATE_ATTEMPT, observed_current,
+        ),
+        GateAttemptRefusal::Unsealed => (
+            ToolFailureCode::RequiredOperationBlocked, UNSEALED_GATE_ATTEMPT, Some(expected_attempt_id),
+        ),
+    };
+    let action = format!(
+        "Use agent_task/get with assignment_id={assignment_id} and omit attempt_id to read current_attempt, receipt and gates. {NO_GATE_RETARGET}"
+    );
+    let mut failure = ToolFailure::no_effects(
+        code,
+        format!("{tool}: assignment_id={assignment_id}, expected_attempt_id={expected_attempt_id}: {reason}."),
+    );
+    failure.safe_next_actions.push(action);
+    failure.details = Some(json!({
+        "assignment_id": assignment_id,
+        "expected_attempt_id": expected_attempt_id,
+        "observed_current_attempt_id": observed_current,
+        "current_task_recovery": super::lookup::task_recovery(assignment_id, None),
+    }));
+    FunctionCallError::structured(failure)
+}
+
+fn gate_write_error(
+    tool: &'static str,
+    assignment_id: AssignmentId,
+    expected_attempt_id: AttemptId,
+    error: StoreError,
+) -> FunctionCallError {
+    match error {
+        StoreError::AttemptNotActive(attempt_id) if attempt_id == expected_attempt_id => {
+            gate_attempt_refusal(
+                tool,
+                assignment_id,
+                expected_attempt_id,
+                GateAttemptRefusal::Wrong { observed_current: None },
+            )
+        }
+        error => task_store_error(tool, error),
+    }
+}
+
 pub(super) async fn handle_set_agent_gate(
     invocation: ToolInvocation,
 ) -> Result<Box<dyn ToolOutput>, FunctionCallError> {
+    if let Some(parsed) =
+        crate::tools::handlers::ParsedFunctionArguments::from_payload(&invocation.payload)
+        && let Ok(input) = parsed.checked_value()
+        && input.get("verdicts").is_some()
+    {
+        return batch::handle_batch(&invocation, input).await;
+    }
     let ToolInvocation {
         session,
         step_context,
@@ -46,7 +122,7 @@ pub(super) async fn handle_set_agent_gate(
             args.reason,
         )
         .await
-        .map_err(|error| task_store_error(SET_AGENT_GATE_TOOL, error))?;
+        .map_err(|error| gate_write_error(SET_AGENT_GATE_TOOL, assignment_id, expected_attempt_id, error))?;
     coordinator
         .maybe_emit_terminal_metrics(assignment_id, &turn.session_telemetry)
         .await;
@@ -81,7 +157,7 @@ pub(super) async fn handle_waive_agent_gate(
             args.reason,
         )
         .await
-        .map_err(|error| task_store_error(WAIVE_AGENT_GATE_TOOL, error))?;
+        .map_err(|error| gate_write_error(WAIVE_AGENT_GATE_TOOL, assignment_id, expected_attempt_id, error))?;
     coordinator
         .maybe_emit_terminal_metrics(assignment_id, &turn.session_telemetry)
         .await;

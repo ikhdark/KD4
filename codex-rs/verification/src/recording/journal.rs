@@ -157,12 +157,9 @@ impl Journal {
                 linked += 1;
                 match record {
                     Record::Prepared(value) => {
-                        if session
-                            .native
-                            .prepared
-                            .insert((turn.clone(), op.clone()), (at, value))
-                            .is_some()
-                        {
+                        if !register_evidence(
+                            &mut session.native.prepared, (turn.clone(), op.clone()), (at, value),
+                        ) {
                             report.gap(at, "duplicate_prepared_command", &op);
                         }
                     }

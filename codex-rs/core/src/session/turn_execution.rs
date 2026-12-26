@@ -75,6 +75,7 @@ use dispatch::DeterministicDispatchLedger;
 use dispatch::RepeatedFailureGate;
 use tool_outcomes::SamplingToolOutcome;
 use validation_settlement::PendingValidation;
+pub(crate) use validation_settlement::ValidationLaunch;
 use wait_owner::AuthoritativeWaitObservation;
 
 #[derive(Default)]

@@ -33,11 +33,9 @@ pub(super) async fn validate_declared_changes_tx(
         return Ok(None);
     }
     let before = crate::dispatch_manifest(assignment, attempt.amendment.as_ref())?;
-    let scopes = assignment.write_scope.clone();
-    let capture_root = canonical_root.clone();
-    let after = tokio::task::spawn_blocking(move ||
-        crate::capture_source_manifest(Path::new(&capture_root), &scopes))
-        .await.map_err(|error| StoreError::CorruptData(error.to_string()))??;
+    let after = crate::write_contract::capture_assignment_write_manifest(
+        PathBuf::from(canonical_root.as_str()), assignment,
+    ).await?;
     validate_completion_manifest_delta(Path::new(&canonical_root), assignment, attempt, &before, &after, &declared, draft)?;
     Ok(Some(after))
 }
@@ -68,25 +66,7 @@ fn validate_completion_manifest_delta(
     draft: &mut ReceiptDraft,
 ) -> StoreResult<()> {
     let mut authorizer = crate::write_contract::SourceWriteAuthorizer::new(root, assignment, attempt.amendment.as_ref())?;
-    let old = before.entries.iter().map(|entry|
-        (entry.path.as_str(), entry.content_hash.as_deref())).collect::<BTreeMap<_, _>>();
-    let new = after.entries.iter().map(|entry|
-        (entry.path.as_str(), entry.content_hash.as_deref())).collect::<BTreeMap<_, _>>();
-    let mut changed = Vec::new();
-    // Diff each path once, in canonical order, including creations and deletions.
-    let mut paths = old.keys().copied().collect::<BTreeSet<_>>();
-    paths.extend(new.keys().copied());
-    for path in paths {
-        let left = old.get(path).copied().flatten();
-        let right = new.get(path).copied().flatten();
-        if left == right { continue; }
-        let operation = match (left.is_some(), right.is_some()) {
-            (false, true) => crate::SourceWriteOperation::Create,
-            (true, false) => crate::SourceWriteOperation::Delete,
-            _ => crate::SourceWriteOperation::Update,
-        };
-        changed.push((path, operation));
-    }
+    let changed = before.changes_to(after);
 
     let written = draft.host_written_paths.take();
     let paths = changed.iter().map(|(path, _)| (*path).to_owned())

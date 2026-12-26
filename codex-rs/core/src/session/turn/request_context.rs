@@ -25,11 +25,19 @@ const PENDING_COLLECTIONS_OWNERSHIP: &str =
 const MCP_CATALOG_UNAVAILABLE: &str = concat!(
     "The MCP tool catalog was temporarily unavailable when this notice was recorded. ",
     "This does not mean no MCP tools are configured and is not evidence of availability on later requests. ",
-    "Continue independent local work; if needed, retry discovery on a subsequent step or report the unavailable capability.",
+    "Continue permitted independent work. ",
+    "If the missing capability is required, use an authorized alternative or retry discovery when it can resolve the gap. ",
+    "If neither can finish the affected work, report that work as blocked.",
 );
 
 pub(super) fn developer_message(text: String) -> ResponseItem {
     ContextualUserFragment::into(RenderedContextFragment::new("developer", text))
+}
+
+fn turn_advice(text: String) -> ResponseItem {
+    let mut item = developer_message(text);
+    item.set_id(Some(codex_protocol::ResponseItemId::new(TURN_ADVICE_ITEM_ID_BASE)));
+    item
 }
 
 /// Record steering diagnostics only after publication. Callers own cadence
@@ -40,7 +48,7 @@ pub(super) async fn record_developer_steering(
     kind: &'static str,
     text: String,
 ) -> std::io::Result<()> {
-    sess.record_conversation_items(turn, &[developer_message(text)]).await?;
+    sess.record_conversation_items(turn, &[turn_advice(text)]).await?;
     sess.note_steering(turn, "developer_message", kind).await;
     Ok(())
 }
@@ -154,7 +162,7 @@ fn spawned_agent_context_budget_notice(turn: &TurnContext, events: u32) -> Strin
     let used = if events == 0 { String::new() } else { format!(" Compactions so far: {events}.") };
     format!(
         "Context budget: {capacity}at {MAX_SUBAGENT_CONTEXT_PRESSURE_EVENTS} compactions this turn you must hand back.{used} \
-        Cover exactly the files or ranges your assignment names, never a sample; list what stays unread, so the parent can split it."
+        Cover the assigned files and ranges, not a sample. Follow relevant evidence beyond the named inputs within existing authority. At handback, list unread ranges and unfinished work exactly so the parent retains the remainder."
     )
 }
 
@@ -206,9 +214,7 @@ pub(super) async fn record_sampling_interventions(
         text.push('\n');
         text.push_str(&summary);
     }
-    let mut item = developer_message(text);
-    item.set_id(Some(codex_protocol::ResponseItemId::new(TURN_ADVICE_ITEM_ID_BASE)));
-    sess.record_conversation_items(turn, &[item]).await?;
+    sess.record_conversation_items(turn, &[turn_advice(text)]).await?;
     for notice in notices {
         sess.note_steering(turn, "developer_message", notice.kind()).await;
     }

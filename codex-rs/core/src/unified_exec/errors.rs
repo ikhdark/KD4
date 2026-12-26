@@ -32,11 +32,12 @@ pub(crate) enum UnifiedExecError {
         output: Box<crate::tools::context::ExecCommandToolOutput>,
     },
     #[error(
-        "command completed with exit code {exit_code}; tool-history persistence failed: {message}. Do not repeat completed effects"
+        "command completed with exit code {}; tool-history persistence failed: {message}. Do not repeat completed effects",
+        display_exit_code(*.exit_code)
     )]
     ToolHistoryPersistence {
         message: String,
-        exit_code: i32,
+        exit_code: Option<i32>,
         duration: std::time::Duration,
         event_call_id: Option<String>,
         output: Option<Box<crate::tools::context::ExecCommandToolOutput>>,
@@ -64,6 +65,10 @@ pub(crate) enum UnifiedExecError {
     MissingCommandLine,
     #[error("{path} is not valid on {}", std::env::consts::OS)]
     ForeignPath { path: PathUri },
+}
+
+fn display_exit_code(code: Option<i32>) -> String {
+    code.map_or_else(|| "unavailable".to_string(), |code| code.to_string())
 }
 
 impl UnifiedExecError {

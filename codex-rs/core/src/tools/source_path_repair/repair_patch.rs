@@ -15,6 +15,7 @@ use codex_apply_patch::GUARD_ENDPOINT_FIELD;
 use codex_apply_patch::GUARD_FILE_MARKER;
 use codex_apply_patch::SourceHashRef;
 use codex_apply_patch::UPDATE_FILE_MARKER;
+use codex_utils_absolute_path::AbsolutePathBuf;
 use codex_utils_path_uri::PathUri;
 use serde::Deserialize;
 
@@ -23,6 +24,7 @@ use crate::tools::runtimes::apply_patch::ApplyPatchRuntime;
 use crate::tools::sandboxing::ToolCtx;
 use super::checkout::Checkout;
 use super::checkout::portable_relative;
+use super::checkout::relative_path;
 use super::inventory;
 
 #[derive(Clone, Deserialize)]
@@ -45,25 +47,60 @@ const INVALID_REPAIR_ENDPOINT: &str = "invalid repair endpoint";
 
 const REPAIR_ENCODING_FAILED: &str = "cannot encode repair patch";
 
+pub(super) async fn authorize_edit_endpoints<'a>(
+    action: &ApplyPatchAction,
+    ctx: &ToolCtx,
+    environment: &TurnEnvironment,
+    checkout: &Checkout,
+    paths: impl Iterator<Item = &'a str>,
+) -> Result<Vec<PathUri>, &'static str> {
+    let root = checkout.root.as_path();
+    let policy = ctx.turn.file_system_sandbox_policy();
+    let permission_cwd = environment.native_cwd();
+    let write_access = policy.prepare_access_with_cwd(permission_cwd.as_path());
+    let fs = environment.environment.get_filesystem();
+    let case = inventory::CaseKeys::new(root);
+    let mut seen = action.changes().keys().filter_map(|path| relative_path(root, path))
+        .chain(action.revision_guards().iter().filter_map(|guard| {
+            let endpoint = action.cwd.join(guard.path.to_str()?).ok()?;
+            relative_path(root, &endpoint)
+        }))
+        .map(|path| case.path(&path))
+        .collect::<BTreeSet<_>>();
+    let mut endpoints = Vec::new();
+    for path in paths {
+        if !portable_relative(path)
+            || inventory::is_historical(path)
+            || !seen.insert(case.path(path))
+        {
+            return Err("invalid repair endpoint or source guard");
+        }
+        let target = AbsolutePathBuf::from_absolute_path(root.join(path))
+            .map_err(|_| INVALID_REPAIR_ENDPOINT)?;
+        let target_uri = PathUri::from_abs_path(&target);
+        if !write_access.can_write_path(target.as_path())
+            || target.parent().is_none_or(|parent| !write_access.can_write_path(parent.as_path()))
+            || fs.canonicalize(&target_uri).await.ok().as_ref() != Some(&target_uri)
+        {
+            return Err("a repair endpoint lacks write authority or resolves elsewhere");
+        }
+        endpoints.push(target_uri);
+    }
+    checkout.validate_endpoints(endpoints.clone()).await?;
+    if !ApplyPatchRuntime::automatic_updates_authorized(ctx, endpoints.clone()).await {
+        return Err("repair endpoints are outside the active assignment");
+    }
+    Ok(endpoints)
+}
+
 pub(super) async fn append_edits(
     action: &ApplyPatchAction,
     ctx: &ToolCtx,
     environment: &TurnEnvironment,
     checkout: &Checkout,
-    excluded: BTreeSet<String>,
     edits: Vec<Edit>,
 ) -> Result<ApplyPatchAction, &'static str> {
-    let root = checkout.root.as_path();
-    let turn = &ctx.turn;
-    let policy = turn.file_system_sandbox_policy();
-    let permission_cwd = environment.native_cwd();
-    let write_access = policy.prepare_access_with_cwd(permission_cwd.as_path());
     let fs = environment.environment.get_filesystem();
-    let case = inventory::CaseKeys::new(root);
-    let mut seen = excluded
-        .iter()
-        .map(|path| case.path(path))
-        .collect::<BTreeSet<_>>();
     let mut guards = String::new();
     // The dependency plan depends on the original operation's exact inputs,
     // not only the referencers' bytes. Do not let a rebased operation publish
@@ -95,12 +132,11 @@ pub(super) async fn append_edits(
     }
     let mut suffix = String::new();
     let bind_endpoints = action.revision_guards().iter().any(|guard| guard.endpoint.is_some());
-    let mut endpoints = Vec::with_capacity(edits.len());
-    for edit in edits {
-        if !portable_relative(&edit.path)
-            || inventory::is_historical(&edit.path)
-            || !seen.insert(case.path(&edit.path))
-            || edit.source_sha256.len() != 64
+    let endpoints = authorize_edit_endpoints(
+        action, ctx, environment, checkout, edits.iter().map(|edit| edit.path.as_str()),
+    ).await?;
+    for (edit, target_uri) in edits.into_iter().zip(endpoints) {
+        if edit.source_sha256.len() != 64
             || !edit
                 .source_sha256
                 .bytes()
@@ -109,23 +145,7 @@ pub(super) async fn append_edits(
         {
             return Err("invalid repair endpoint or source guard");
         }
-        let target =
-            codex_utils_absolute_path::AbsolutePathBuf::from_absolute_path(root.join(&edit.path))
-                .map_err(|_| INVALID_REPAIR_ENDPOINT)?;
-        let target_uri = PathUri::from_abs_path(&target);
-        if !write_access.can_write_path(target.as_path())
-            || target
-                .parent()
-                .is_none_or(|parent| !write_access.can_write_path(parent.as_path()))
-            || fs
-                .canonicalize(&target_uri)
-                .await
-                .ok()
-                .as_ref()
-                != Some(&target_uri)
-        {
-            return Err("a repair endpoint lacks write authority or resolves elsewhere");
-        }
+        let target = target_uri.to_abs_path().map_err(|_| INVALID_REPAIR_ENDPOINT)?;
         // Native patch textual paths are absolute and use forward slashes on
         // Windows; JSON serialization keeps literal data out of patch syntax.
         let label = target.as_path().to_str()
@@ -143,7 +163,6 @@ pub(super) async fn append_edits(
                 SourceHashRef::SCHEME, edit.source_sha256, target_uri.as_str(),
             ).map_err(|_| REPAIR_ENCODING_FAILED)?;
         }
-        endpoints.push(target_uri);
         writeln!(suffix, "{UPDATE_FILE_MARKER}{label}").map_err(|_| REPAIR_ENCODING_FAILED)?;
         for change in edit.changes {
             if change.from.is_empty() || change.from == change.to || change.count != 1 {
@@ -161,10 +180,6 @@ pub(super) async fn append_edits(
             )
             .map_err(|_| REPAIR_ENCODING_FAILED)?;
         }
-    }
-    checkout.validate_endpoints(endpoints.clone()).await?;
-    if !ApplyPatchRuntime::automatic_updates_authorized(ctx, endpoints).await {
-        return Err("repair endpoints are outside the active assignment");
     }
 
     let body = action

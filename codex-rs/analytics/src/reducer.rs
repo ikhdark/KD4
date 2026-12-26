@@ -184,7 +184,7 @@ struct TurnState {
     timing: Option<TurnTiming>,
     completed: Option<CompletedTurnState>,
     codex_error: Option<TurnCodexError>,
-    accepted_line_counts: Option<crate::accepted_lines::AcceptedLineCounts>,
+    final_diff_counts: Option<(String, crate::accepted_lines::AcceptedLineCounts)>,
     steer_count: usize,
     tool_counts: TurnToolCounts,
 }
@@ -332,6 +332,11 @@ impl AnalyticsReducer {
                 }
                 CustomAnalyticsFact::TurnProfile(input) => {
                     self.ingest_turn_profile(*input, out).await;
+                }
+                CustomAnalyticsFact::FinalTurnDiff { thread_id, turn_id, counts } => {
+                    if let Some(turn_state) = self.turn_state(&turn_id, out).await {
+                        turn_state.final_diff_counts = Some((thread_id, counts));
+                    }
                 }
                 CustomAnalyticsFact::TurnDelivery(input) => {
                     out.push(TrackEventRequest::TurnDelivery(Box::new(

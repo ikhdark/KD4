@@ -35,7 +35,8 @@ use gates::handle_set_agent_gate;
 use gates::handle_waive_agent_gate;
 use lookup::GetAgentTaskResult;
 use lookup::handle_get_agent_task;
-use lookup::load_authorized_task;
+pub(super) use lookup::current_action_recovery;
+pub(super) use lookup::task_recovery;
 use projection::canonical_task_json;
 
 // Child modules log under this module's path, so existing log filters keep matching.
@@ -48,7 +49,9 @@ const AMEND_AGENT_TASK_TOOL: &str = "amend_agent_task";
 const WAIVE_AGENT_GATE_TOOL: &str = "waive_agent_gate";
 const ABANDON_AGENT_TASK_TOOL: &str = "abandon_agent_task";
 
-pub(crate) struct GetAgentTaskHandler;
+pub(crate) struct GetAgentTaskHandler {
+    pub(crate) worker: bool,
+}
 pub(crate) use partial_result::GetAgentPartialResultHandler;
 pub(crate) use partial_result::GroupAgentFindingsHandler;
 pub(crate) use partial_result::PublishAgentPartialResultHandler;
@@ -59,14 +62,14 @@ pub(crate) struct WaiveAgentGateHandler;
 pub(crate) struct AbandonAgentTaskHandler;
 
 macro_rules! define_handler {
-    ($handler:ident, $tool_name:expr, $spec:ident, $handle:ident, $parallel:expr) => {
+    ($handler:ident, $tool_name:expr, $spec:ident $(($field:ident))?, $handle:ident, $parallel:expr) => {
         impl ToolExecutor<ToolInvocation> for $handler {
             fn tool_name(&self) -> ToolName {
                 ToolName::plain($tool_name)
             }
 
             fn spec(&self) -> ToolSpec {
-                $spec()
+                $spec($(self.$field)?)
             }
 
             fn supports_parallel_tool_calls(&self) -> bool {
@@ -89,7 +92,7 @@ macro_rules! define_handler {
 define_handler!(
     GetAgentTaskHandler,
     GET_AGENT_TASK_TOOL,
-    get_agent_task_spec,
+    get_agent_task_spec(worker),
     handle_get_agent_task,
     true
 );

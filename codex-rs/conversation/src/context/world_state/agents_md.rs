@@ -42,6 +42,7 @@ const REPLACEMENT_NOTICE: &str =
 pub struct AgentsMdState {
     instructions: Option<UserInstructions>,
     freshness: AgentsMdFreshness,
+    unread_sources_notice: Option<Arc<str>>,
     source_snapshot: Option<Arc<serde_json::Value>>,
     retained_contributions: Vec<LegacyAgentsMd>,
     recovered_current: Option<LegacyAgentsMd>,
@@ -61,6 +62,8 @@ pub struct AgentsMdSnapshot {
     text: Option<String>,
     #[serde(default)]
     freshness: AgentsMdFreshness,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    unread_sources_notice: Option<Arc<str>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     source_snapshot: Option<Arc<serde_json::Value>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -108,6 +111,11 @@ impl AgentsMdState {
         let mut state = Self::from_instructions(instructions, freshness);
         state.source_snapshot = source_snapshot;
         state
+    }
+
+    pub fn with_unread_sources_notice(mut self, notice: Option<Arc<str>>) -> Self {
+        self.unread_sources_notice = notice;
+        self
     }
 
     /// Recover an accepted body after resume when the manager has no in-memory
@@ -180,6 +188,7 @@ impl AgentsMdState {
         Self {
             instructions,
             freshness,
+            unread_sources_notice: None,
             source_snapshot: None,
             retained_contributions: Vec::new(),
             recovered_current: None,
@@ -230,6 +239,7 @@ impl WorldStateSection for AgentsMdState {
                     instructions.text
                 )),
                 freshness: self.freshness,
+                unread_sources_notice: self.unread_sources_notice.clone(),
                 source_snapshot: self.source_snapshot.clone(),
                 legacy_retained: None,
                 retained_contributions: self.retained_contributions.clone(),
@@ -246,6 +256,7 @@ impl WorldStateSection for AgentsMdState {
             },
             None => AgentsMdSnapshot {
                 freshness: self.freshness,
+                unread_sources_notice: self.unread_sources_notice.clone(),
                 ..AgentsMdSnapshot::default()
             },
         }
@@ -389,6 +400,7 @@ impl AgentsMdState {
                 unreachable!()
             };
             return (previous.freshness != current.freshness
+                || previous.unread_sources_notice != current.unread_sources_notice
                 || previous.has_retained_contributions() != current.has_retained_contributions())
             .then(|| {
                 Box::new(codex_context_fragments::RenderedContextFragment::new(

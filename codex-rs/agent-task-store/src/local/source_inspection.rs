@@ -64,10 +64,10 @@ pub(super) async fn assess_selected_tx(
     cited_call_ids: &[String],
     allow_uncited: bool,
     selected: Option<&[String]>,
-) -> StoreResult<(Vec<CriterionAssessment>, bool)> {
+) -> StoreResult<(Vec<CriterionAssessment>, EvidenceObservation)> {
     assess_selected_observed_tx(
         transaction, assignment, attempt, results, cited_call_ids, allow_uncited, selected, None,
-    ).await.map(|(assessed, observation)| (assessed, observation.live))
+    ).await
 }
 
 /// `assess_tx_with_freshness` for one assessment of a larger operation.

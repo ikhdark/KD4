@@ -10,6 +10,7 @@ use crate::FunctionCallError;
 use crate::agent::task_capabilities::CapabilityRefusals;
 use crate::agent::task_capabilities::TypedToolClass;
 use crate::client_common::ToolSchemaArtifact;
+use crate::context::ApprovalPromptContext;
 use crate::session::session::Session;
 use crate::session::step_context::StepContext;
 use crate::tools::context::SharedTurnDiffTracker;
@@ -334,6 +335,14 @@ impl ToolRouter {
         invocation: ToolInvocation,
         dispatch_state: &ToolDispatchState,
     ) -> Result<(ToolCall, Option<String>), FunctionCallError> {
+        // Both direct and nested dispatch prepare their invocation here before
+        // any tool preparation or PreToolUse hook can have effects.
+        let turn = &invocation.step_context.turn;
+        if let Err(message) = ApprovalPromptContext::from_model_info(&turn.model_info)
+            .custom_on_request_policy(turn.approval_policy.value())
+        {
+            return Err(FunctionCallError::RequiredOperationBlocked(message.to_string()));
+        }
         let (invocation, notice) = self.registry.prepare_hook_input(invocation, dispatch_state).await?;
         Ok((
             ToolCall {

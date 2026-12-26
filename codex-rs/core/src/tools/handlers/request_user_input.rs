@@ -4,7 +4,6 @@ mod arguments;
 mod artifact_handoff;
 
 use crate::FunctionCallError;
-use crate::plan_store::SCOPE_REDUCTION_QUESTION_PREFIX;
 use crate::state::UserInputOutcome;
 use crate::tools::context::ToolCallSource;
 use crate::tools::context::ToolInvocation;
@@ -12,12 +11,12 @@ use crate::tools::context::ToolPayload;
 use crate::tools::context::boxed_tool_output;
 use codex_tools::builtin_specs::ArtifactHandoffStatus;
 use codex_tools::builtin_specs::REQUEST_USER_INPUT_TOOL_NAME;
-use codex_tools::builtin_specs::create_request_user_input_tool;
-use codex_tools::builtin_specs::normalize_request_user_input_args;
+use codex_tools::builtin_specs::create_request_user_input_tool_for_role;
 use crate::tools::registry::CoreToolRuntime;
 use crate::tools::registry::ToolExecutionTiming;
 use crate::tools::registry::ToolExecutor;
 use crate::tools::handlers::unsupported_payload;
+use codex_protocol::request_user_input::RequestUserInputArgs;
 use codex_protocol::request_user_input::RequestUserInputDisposition;
 use codex_protocol::request_user_input::RequestUserInputQuestion;
 use codex_protocol::request_user_input::RequestUserInputResponse;
@@ -26,6 +25,7 @@ use codex_protocol::tool_failure::ToolFailureCode;
 use codex_tools::JsonToolOutput;
 use codex_tools::ToolName;
 use codex_tools::ToolSpec;
+use arguments::InputRequest;
 use arguments::parse_tool_args;
 use arguments::scope_reduction_error;
 use artifact_handoff::ARTIFACT_PICKER_TIMEOUT_MS;
@@ -34,7 +34,9 @@ use artifact_handoff::observe_artifacts;
 use artifact_handoff::same_artifacts;
 use artifact_handoff::offer_artifacts;
 
-pub struct RequestUserInputHandler;
+pub struct RequestUserInputHandler {
+    is_worker: bool,
+}
 
 impl ToolExecutor<ToolInvocation> for RequestUserInputHandler {
     fn tool_name(&self) -> ToolName {
@@ -42,7 +44,7 @@ impl ToolExecutor<ToolInvocation> for RequestUserInputHandler {
     }
 
     fn spec(&self) -> ToolSpec {
-        create_request_user_input_tool()
+        create_request_user_input_tool_for_role(self.is_worker)
     }
 
     fn handle(&self, invocation: ToolInvocation) -> codex_tools::ToolExecutorFuture<'_> {
@@ -51,6 +53,10 @@ impl ToolExecutor<ToolInvocation> for RequestUserInputHandler {
 }
 
 impl RequestUserInputHandler {
+    pub fn for_role(is_worker: bool) -> Self {
+        Self { is_worker }
+    }
+
     async fn handle_call(
         &self,
         invocation: ToolInvocation,
@@ -71,39 +77,34 @@ impl RequestUserInputHandler {
             }
         };
 
-        let (args, handoff, scope_reduction) = parse_tool_args(arguments)?;
-        let mut args =
-            normalize_request_user_input_args(args).map_err(|error| {
-                user_input_not_started(ToolFailureCode::InvalidInput, error, "invalid_questions")
-            })?;
-        if args.questions.iter().any(|question| question.id.starts_with(SCOPE_REDUCTION_QUESTION_PREFIX)) {
-            return Err(scope_reduction_error("the generated question ID namespace is reserved"));
-        }
         let direct_root = !turn.session_source.is_non_root_agent()
             && invocation.source == ToolCallSource::Direct;
-        let (reduction_question, handoff) = match (scope_reduction, handoff) {
-            (Some(reduction), None) if direct_root && args.questions.len() == 1 => {
+        let (mut args, handoff, reduction) = match parse_tool_args(arguments)? {
+            InputRequest::Questions(args) => (args, None, None),
+            InputRequest::ArtifactHandoff(args, artifacts) => {
+                if !direct_root {
+                    return Err(handoff_error("artifact handoff requires the ordinary root turn"));
+                }
+                (args, Some(artifacts), None)
+            }
+            InputRequest::ScopeReduction { binding, legacy_question_id } => {
+                if !direct_root {
+                    return Err(scope_reduction_error("requires a direct root tool call"));
+                }
                 let question = session.services.plan_store.scope_reduction_question(
-                    &reduction.expected_revision, reduction.target_ids,
+                    &binding.expected_revision, binding.target_ids,
                 ).await.map_err(|error| scope_reduction_error(&error))?;
-                (Some(question), None)
+                let args = RequestUserInputArgs {
+                    questions: vec![question.clone()],
+                    auto_resolution_ms: None,
+                };
+                (args, None, Some((question, legacy_question_id)))
             }
-            (Some(_), _) => {
-                return Err(scope_reduction_error("requires one declared question in a direct root tool call and cannot be combined with artifact handoff"));
-            }
-            (None, Some(_)) if !direct_root => {
-                return Err(handoff_error("artifact handoff requires the ordinary root turn"));
-            }
-            (None, handoff) => (None, handoff),
         };
         let offered = offer_artifacts(&invocation, &mut args, &handoff).await?;
         // A user-owned decision stays pending even if no plan has been
         // recorded. Keep the dedicated artifact picker's lifecycle separate.
         let auto_resolution_ms = offered.as_ref().map(|_| ARTIFACT_PICKER_TIMEOUT_MS);
-        let questions = args.questions.clone();
-        if let Some(question) = &reduction_question {
-            args.questions = vec![question.clone()];
-        }
         let response = session
             .request_user_input_with_optional_dismissal(
                 turn.as_ref(),
@@ -143,24 +144,19 @@ impl RequestUserInputHandler {
             let (_guard, inputs) = session.plan_scope_inputs().await.map_err(|error| {
                 FunctionCallError::Fatal(format!("failed to reconcile native input provenance: {error}"))
             })?;
-            let mut provenance = inputs.reconciliation_value();
-            if !reduction_question.as_ref().is_some_and(|question| {
-                selected_option(question, &response) == Some(crate::plan_store::APPROVE_REDUCTION_INDEX as usize)
-            }) && let Some(fields) = provenance.as_object_mut()
-            {
-                fields.remove("scope_reduction_approval");
-            }
-            content["scope_input_provenance"] = provenance;
+            // Offer the approval only if this proposal produced the latest
+            // structured decision still recognized by the history owner.
+            let proposed_decision_id = reduction.as_ref().and(decision_id.as_deref());
+            content["scope_input_provenance"] = inputs.reconciliation_value(proposed_decision_id);
         }
 
         // The native index is for dispatch only; preserve the ordinary provider
         // response shape and the accepted-input provenance for legacy callers.
         if let Some(answers) = content["answers"].as_object_mut() {
-            if let Some(question) = &reduction_question
+            if let Some((question, Some(legacy_question_id))) = reduction
                 && let Some(answer) = answers.remove(&question.id)
-                && let [declared] = questions.as_slice()
             {
-                answers.insert(declared.id.clone(), answer);
+                answers.insert(legacy_question_id, answer);
             }
             for answer in answers.values_mut().filter_map(serde_json::Value::as_object_mut) {
                 answer.remove("selectedOptionIndex");

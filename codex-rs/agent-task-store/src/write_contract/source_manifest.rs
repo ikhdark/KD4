@@ -1,6 +1,7 @@
 //! Owns the bounded, content-hashed manifest of a set of source scopes.
 
 use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::collections::HashSet;
 use std::io::Read;
 use std::path::Path;
@@ -32,6 +33,29 @@ pub struct SourceManifest {
 }
 
 impl SourceManifest {
+    /// Net operations on the same scopes, independent of writer attribution.
+    pub fn changes_to<'a>(&'a self, after: &'a Self) -> Vec<(&'a str, crate::SourceWriteOperation)> {
+        let old = self.entries.iter().map(|entry|
+            (entry.path.as_str(), entry.content_hash.as_deref())).collect::<BTreeMap<_, _>>();
+        let new = after.entries.iter().map(|entry|
+            (entry.path.as_str(), entry.content_hash.as_deref())).collect::<BTreeMap<_, _>>();
+        let mut changed = Vec::new();
+        // Diff each path once, in canonical order, including creations and deletions.
+        let mut paths = old.keys().copied().collect::<BTreeSet<_>>();
+        paths.extend(new.keys().copied());
+        for path in paths {
+            let left = old.get(path).copied().flatten();
+            let right = new.get(path).copied().flatten();
+            if left == right { continue; }
+            let operation = match (left.is_some(), right.is_some()) {
+                (false, true) => crate::SourceWriteOperation::Create,
+                (true, false) => crate::SourceWriteOperation::Delete,
+                _ => crate::SourceWriteOperation::Update,
+            };
+            changed.push((path, operation));
+        }
+        changed
+    }
     pub fn verify(&self) -> StoreResult<()> {
         let bytes = serde_json::to_vec(&(self.schema_version, &self.repository_id,
             &self.workspace_id, &self.scopes, &self.entries))?;
@@ -40,33 +64,113 @@ impl SourceManifest {
         }
         Ok(())
     }
+
+    /// Same ownership and capture scope, independent of the observed contents.
+    pub fn matches_source_scope(&self, repository: &str, workspace: &str, scopes: &[RepoScope]) -> bool {
+        self.repository_id == repository && self.workspace_id == workspace && self.scopes == scopes
+    }
+    pub(crate) fn matches_assignment_binding(&self, assignment: &Assignment, diagnostic: bool) -> bool {
+        self.repository_id == assignment.repository_id
+            && self.workspace_id == assignment.workspace_id
+            && (diagnostic || self.scopes == assignment.write_scope)
+    }
 }
 
 const MAX_MANIFEST_DEPTH: usize = 64;
 const MANIFEST_INCLUDES_GIT_DIRECTORY: &str =
-    "source manifest includes a repository administration directory (.git); declare scopes that exclude it";
+    "source manifest includes a repository administration directory (.git)";
 const MANIFEST_TRAVERSAL_LIMIT_EXCEEDED: &str =
-    "source manifest exceeds cumulative traversal budget; declare narrower scopes";
+    "source manifest exceeds cumulative traversal budget";
+const FILE_LIMIT: usize = 4096;
+const FILE_BYTES: u64 = 8 * 1024 * 1024;
+const MANIFEST_CAPTURE_LIMITATION: &str = concat!(
+    "No partial manifest is returned. ",
+    "Ignored and untracked files inside declared recursive scopes count toward capture limits.",
+);
 
-fn manifest_too_deep() -> String {
-    format!("source manifest exceeds the maximum depth of {MAX_MANIFEST_DEPTH}; declare narrower scopes")
+fn manifest_scope_error(detail: impl std::fmt::Display) -> StoreError {
+    StoreError::InvalidScope(format!("{detail}. {MANIFEST_CAPTURE_LIMITATION}"))
+}
+
+fn manifest_too_deep() -> StoreError {
+    manifest_scope_error(format_args!("source manifest exceeds the maximum depth of {MAX_MANIFEST_DEPTH}"))
 }
 
 /// Complete within the declared scopes or an error; never a partial manifest.
 /// File count, file size, cumulative bytes and cumulative discovered nodes
 /// bound both capture and memory.
 pub fn capture_source_manifest(root: &Path, scopes: &[RepoScope]) -> StoreResult<SourceManifest> {
-    const FILE_LIMIT: usize = 4096;
-    const NODE_LIMIT: usize = 8192;
-    const FILE_BYTES: u64 = 8 * 1024 * 1024;
-    const TOTAL_BYTES: u64 = 64 * 1024 * 1024;
-    let file_limit_exceeded = || StoreError::InvalidScope("source manifest exceeds bounded file count".into());
     let root = std::fs::canonicalize(root)?;
     let identity = crate::scope::repository_identity(&root)?;
     if scopes.len() > FILE_LIMIT {
-        return Err(file_limit_exceeded());
+        return Err(manifest_file_limit_exceeded());
     }
     let scopes = crate::normalize_repo_scopes(&root, scopes)?;
+    let mut diagnostic_entries = BTreeMap::new();
+    let entries = capture_entries(&root, &scopes, &mut diagnostic_entries);
+    if !diagnostic_entries.is_empty() {
+        return Err(manifest_oversized_files(&diagnostic_entries, entries.is_err()));
+    }
+    let mut manifest = SourceManifest { schema_version: 1,
+        repository_id: identity.id,
+        workspace_id: identity.workspace_id,
+        scopes, entries: entries?.into_values().collect(), sha256: String::new(), captured_at: Utc::now() };
+    manifest.sha256 = hex::encode(Sha256::digest(serde_json::to_vec(&(manifest.schema_version,
+        &manifest.repository_id, &manifest.workspace_id, &manifest.scopes, &manifest.entries))?));
+    Ok(manifest)
+}
+
+const SOURCE_CAPTURE_BINDING_CHANGED: &str =
+    "captured source manifest no longer matches the admitted repository, workspace or write scope";
+
+/// Capture the admitted write scopes, not newly resolved authority for the same path spelling.
+pub(crate) async fn capture_assignment_write_manifest(
+    root: std::path::PathBuf,
+    assignment: &Assignment,
+) -> StoreResult<SourceManifest> {
+    let scopes = assignment.write_scope.clone();
+    let manifest = tokio::task::spawn_blocking(move || capture_source_manifest(&root, &scopes))
+        .await.map_err(|error| StoreError::CorruptData(error.to_string()))??;
+    if !manifest.matches_assignment_binding(assignment, false) {
+        return Err(StoreError::InvalidScope(SOURCE_CAPTURE_BINDING_CHANGED.into()));
+    }
+    Ok(manifest)
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum DiagnosticEntry {
+    Oversized,
+    NotHashed,
+}
+
+fn manifest_file_limit_exceeded() -> StoreError {
+    manifest_scope_error("source manifest exceeds bounded file count")
+}
+
+fn manifest_oversized_files(entries: &BTreeMap<String, DiagnosticEntry>, scan_stopped: bool) -> StoreError {
+    const SHOWN_PATHS: usize = 8;
+    let mut paths = entries.iter().filter_map(|(path, entry)|
+        (*entry == DiagnosticEntry::Oversized).then_some(path.as_str()));
+    let shown = paths.by_ref().take(SHOWN_PATHS).collect::<Vec<_>>();
+    let total = shown.len() + paths.count();
+    let status = if scan_stopped {
+        "; scan stopped early and other paths may also prevent capture"
+    } else {
+        ""
+    };
+    manifest_scope_error(format_args!(
+        "source manifest found {total} files exceeding the {} MiB per-file limit (showing {}): {shown:?}{status}",
+        FILE_BYTES / (1024 * 1024), shown.len(),
+    ))
+}
+
+fn capture_entries(
+    root: &Path,
+    scopes: &[RepoScope],
+    diagnostic_entries: &mut BTreeMap<String, DiagnosticEntry>,
+) -> StoreResult<BTreeMap<String, WorkspaceManifestEntry>> {
+    const NODE_LIMIT: usize = 8192;
+    const TOTAL_BYTES: u64 = 64 * 1024 * 1024;
     let mut pending = scopes.iter().map(|scope| (scope.path.clone(), scope.recursive, 0_usize)).collect::<Vec<_>>();
     // DFS from the shallowest roots first: if a narrower recursive scope
     // overlaps one, the wider traversal applies its depth limit before reuse.
@@ -80,15 +184,19 @@ pub fn capture_source_manifest(root: &Path, scopes: &[RepoScope]) -> StoreResult
     let mut buffer = [0_u8; 65536];
     while let Some((path, recursive, depth)) = pending.pop() {
         if depth > MAX_MANIFEST_DEPTH {
-            return Err(StoreError::InvalidScope(manifest_too_deep()));
+            return Err(manifest_too_deep());
         }
-        if pending.len() + entries.len() >= FILE_LIMIT {
-            return Err(file_limit_exceeded());
+        if pending.len() + entries.len() + diagnostic_entries.len() >= FILE_LIMIT {
+            return Err(manifest_file_limit_exceeded());
         }
         if contains_git_directory(&path) {
-            return Err(StoreError::InvalidScope(MANIFEST_INCLUDES_GIT_DIRECTORY.into()));
+            return Err(manifest_scope_error(MANIFEST_INCLUDES_GIT_DIRECTORY));
         }
-        if entries.contains_key(&path) || recursive && scanned.contains(&path) { continue; }
+        if entries.contains_key(&path) || diagnostic_entries.contains_key(&path)
+            || recursive && scanned.contains(&path)
+        {
+            continue;
+        }
         let target = root.join(&path);
         let metadata = match std::fs::symlink_metadata(&target) {
             Ok(metadata) => metadata,
@@ -108,26 +216,36 @@ pub fn capture_source_manifest(root: &Path, scopes: &[RepoScope]) -> StoreResult
                 let child = child?;
                 discovered += 1;
                 if discovered > NODE_LIMIT {
-                    return Err(StoreError::InvalidScope(MANIFEST_TRAVERSAL_LIMIT_EXCEEDED.into()));
+                    return Err(manifest_scope_error(MANIFEST_TRAVERSAL_LIMIT_EXCEEDED));
                 }
                 if child.file_type()?.is_symlink() {
                     return Err(StoreError::InvalidScope("source manifest encountered a symlink entry".into()));
                 }
                 let native = child.path();
-                let relative = native.strip_prefix(&root)
+                let relative = native.strip_prefix(root)
                     .map_err(|error| StoreError::InvalidScope(error.to_string()))?;
                 let child = crate::scope::native_relative_path(relative)?;
-                let child = crate::normalize_repo_path(&root, &child)?;
+                let child = crate::normalize_repo_path(root, &child)?;
                 pending.push((child, true, depth + 1));
-                if pending.len() + entries.len() > FILE_LIMIT {
-                    return Err(file_limit_exceeded());
+                if pending.len() + entries.len() + diagnostic_entries.len() > FILE_LIMIT {
+                    return Err(manifest_file_limit_exceeded());
                 }
             }
             continue;
         }
-        let (mut file, before) = codex_file_system::open_confined_file_with_metadata(&root, &target)?;
-        if !before.is_file() || before.len() > FILE_BYTES {
-            return Err(StoreError::InvalidScope(format!("source manifest file unsupported or exceeds {} MiB: {path}", FILE_BYTES / (1024 * 1024))));
+        let (mut file, before) = codex_file_system::open_confined_file_with_metadata(root, &target)?;
+        if !before.is_file() {
+            return Err(manifest_scope_error(format_args!("source manifest requires a regular file: {path}")));
+        }
+        if before.len() > FILE_BYTES {
+            diagnostic_entries.insert(path, DiagnosticEntry::Oversized);
+            continue;
+        }
+        if !diagnostic_entries.is_empty() {
+            // A manifest can no longer succeed. Identify other oversized paths
+            // within the same traversal limits without reading more file bodies.
+            diagnostic_entries.insert(path, DiagnosticEntry::NotHashed);
+            continue;
         }
         let file_id = codex_file_system::file_identity(&file)?;
         let mut digest = Sha256::new();
@@ -138,16 +256,16 @@ pub fn capture_source_manifest(root: &Path, scopes: &[RepoScope]) -> StoreResult
             count += n as u64;
             total += n as u64;
             if count > FILE_BYTES || total > TOTAL_BYTES {
-                return Err(StoreError::InvalidScope("source manifest exceeds bounded byte budget".into()));
+                return Err(manifest_scope_error("source manifest exceeds bounded byte budget"));
             }
             digest.update(&buffer[..n]);
         }
         let after = file.metadata()?;
-        let (named_file, named) = codex_file_system::open_confined_file_with_metadata(&root, &target)?;
+        let (named_file, named) = codex_file_system::open_confined_file_with_metadata(root, &target)?;
         if codex_file_system::file_identity(&named_file)? != file_id
             || before.len() != count || after.len() != count || named.len() != count
             || before.modified()? != after.modified()? || named.modified()? != after.modified()?
-            || crate::normalize_repo_path(&root, &path)? != path
+            || crate::normalize_repo_path(root, &path)? != path
         {
             return Err(StoreError::InvalidScope(format!("source changed during manifest capture: {path}")));
         }
@@ -155,13 +273,7 @@ pub fn capture_source_manifest(root: &Path, scopes: &[RepoScope]) -> StoreResult
             path, content_hash: Some(hex::encode(digest.finalize())), existed: true,
         });
     }
-    let mut manifest = SourceManifest { schema_version: 1,
-        repository_id: identity.id,
-        workspace_id: identity.workspace_id,
-        scopes, entries: entries.into_values().collect(), sha256: String::new(), captured_at: Utc::now() };
-    manifest.sha256 = hex::encode(Sha256::digest(serde_json::to_vec(&(manifest.schema_version,
-        &manifest.repository_id, &manifest.workspace_id, &manifest.scopes, &manifest.entries))?));
-    Ok(manifest)
+    Ok(entries)
 }
 
 pub fn dispatch_manifest(assignment: &Assignment, amendment: Option<&AttemptAmendment>)
@@ -178,10 +290,10 @@ pub(crate) fn intent_manifest(assignment: &Assignment, amendment: Option<&Attemp
 }
 
 const CORRECTION_HAS_NO_BASELINE: &str =
-    "correction attempt has no host source baseline; create a replacement assignment";
+    "correction attempt has no host source baseline; delegating this work again requires a root-admitted replacement assignment";
 const DISPATCH_NEEDS_SOURCE_CAPSULE: &str = "writable dispatch requires its immutable source capsule";
 const DISPATCH_HAS_NO_MANIFEST: &str =
-    "historical dispatch has no source manifest; create a replacement typed assignment";
+    "historical dispatch has no source manifest; delegating this work again requires a root-admitted replacement typed assignment";
 
 fn bound_manifest(assignment: &Assignment, amendment: Option<&AttemptAmendment>, diagnostic: bool)
     -> StoreResult<SourceManifest>
@@ -201,9 +313,7 @@ fn bound_manifest(assignment: &Assignment, amendment: Option<&AttemptAmendment>,
         manifest
     };
     manifest.verify()?;
-    if manifest.repository_id != assignment.repository_id || manifest.workspace_id != assignment.workspace_id
-        || (!diagnostic && manifest.scopes != assignment.write_scope)
-    {
+    if !manifest.matches_assignment_binding(assignment, diagnostic) {
         return Err(StoreError::InvalidTaskCapsule("dispatch source manifest is not bound to this assignment".into()));
     }
     Ok(manifest)

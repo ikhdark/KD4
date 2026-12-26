@@ -25,6 +25,20 @@ pub struct AcceptanceReadiness {
     pub cursor: String,
     pub satisfied: bool,
     pub observations: Vec<AcceptanceObservation>,
+    #[serde(skip)]
+    terminal_gap: Option<TerminalGap>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum TerminalGap {
+    LiveEvidence,
+    Fixed,
+}
+
+impl AcceptanceReadiness {
+    pub fn has_fixed_terminal_gap(&self) -> bool {
+        self.terminal_gap == Some(TerminalGap::Fixed)
+    }
 }
 
 /// Reuses the root-state poller, with no task lifetime beyond the caller's wait.
@@ -67,6 +81,7 @@ impl LocalAgentTaskStore {
 }
 
 const REPORT_ONLY_REASON: &str = "explicit report_only policy; sealed claim, not independent verification";
+const REPORT_ONLY_UNMET: &str = "explicit report_only policy; no applicable sealed passing claim";
 
 impl AcceptanceSubscription {
     pub async fn observe(&mut self) -> StoreResult<AcceptanceReadiness> {
@@ -80,6 +95,7 @@ impl AcceptanceSubscription {
             }
         }
         let mut observations = Vec::new();
+        let mut terminal_gap = None;
         for target in &self.targets {
             let assignment = load_assignment_tx(&mut transaction, target.assignment_id).await?;
             if assignment.root_session_id != self.root {
@@ -102,24 +118,39 @@ impl AcceptanceSubscription {
             let receipt = load_receipt_tx(&mut transaction, &attempt).await?
                 .map(|(receipt, _)| receipt)
                 .filter(|receipt| receipt.supports_current_contract(&assignment, &attempt));
-            let (assessed, observes_live_source) = source_inspection::assess_selected_tx(
+            let (assessed, evidence) = source_inspection::assess_selected_tx(
                 &mut transaction, &assignment, &attempt,
                 receipt.as_ref().map_or(&[], |receipt| receipt.criterion_results.as_slice()),
                 receipt.as_ref().map_or(&[], |receipt| receipt.validation_call_ids.as_slice()),
                 receipt.is_none() && attempt.state == AttemptState::Active,
                 Some(&target.criterion_ids),
             ).await?;
-            self.wake.observes_live_source |= observes_live_source;
-            let selected = target.criterion_ids.iter().map(|id| {
+            self.wake.observes_live_source |= evidence.live;
+            let mut report_only_unmet = false;
+            let selected: Vec<_> = target.criterion_ids.iter().map(|id| {
                 assessed.iter().find(|assessment| assessment.criterion_id == *id).cloned()
-                    .unwrap_or_else(|| crate::CriterionAssessment {
-                        criterion_id: id.clone(),
-                        satisfied: receipt.as_ref().is_some_and(|receipt|
+                    .unwrap_or_else(|| {
+                        let satisfied = receipt.as_ref().is_some_and(|receipt|
                             receipt.criterion_results.iter().any(|result|
-                                result.criterion_id == *id && result.status == CriterionStatus::Passed)),
-                        reason: REPORT_ONLY_REASON.into(),
+                                result.criterion_id == *id && result.status == CriterionStatus::Passed));
+                        report_only_unmet |= !satisfied;
+                        crate::CriterionAssessment {
+                            criterion_id: id.clone(),
+                            satisfied,
+                            reason: if satisfied { REPORT_ONLY_REASON } else { REPORT_ONLY_UNMET }.into(),
+                        }
                     })
             }).collect();
+            if attempt.state.is_terminal() && selected.iter().any(|criterion| !criterion.satisfied) {
+                // A terminal worker cannot add proof. Only a live evidence
+                // gap may heal without a different attempt. A fixed gap on
+                // any target blocks readiness for the entire selection.
+                if report_only_unmet || evidence.fixed_gap || !evidence.live {
+                    terminal_gap = Some(TerminalGap::Fixed);
+                } else if terminal_gap.is_none() {
+                    terminal_gap = Some(TerminalGap::LiveEvidence);
+                }
+            }
             observations.push(AcceptanceObservation { target: target.clone(), criteria: selected });
         }
         transaction.rollback().await?;
@@ -128,15 +159,19 @@ impl AcceptanceSubscription {
             cursor,
             satisfied: observations.iter().all(|observation| observation.criteria.iter().all(|criterion| criterion.satisfied)),
             observations,
+            terminal_gap,
         })
     }
 
-    /// Initial status, then one notification per distinct satisfied selection.
+    /// Initial status, a terminal fixed blocker, or a distinct satisfied selection.
     /// No receipt, gate, sibling operation or task state is changed by a wake.
     pub async fn next(&mut self, after_cursor: Option<&str>) -> StoreResult<AcceptanceReadiness> {
         loop {
             let state = self.observe().await?;
-            if after_cursor.is_none() || state.satisfied && after_cursor != Some(state.cursor.as_str()) {
+            if after_cursor.is_none()
+                || state.terminal_gap == Some(TerminalGap::Fixed)
+                || state.satisfied && after_cursor != Some(state.cursor.as_str())
+            {
                 return Ok(state);
             }
             self.wake.wait_for_change().await?;

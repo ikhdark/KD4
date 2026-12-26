@@ -12,6 +12,11 @@ const EXECUTION_UNKNOWN: &str = "; execution may have completed; check its state
 pub(super) enum ClientOperationError {
     #[error(transparent)]
     Service(#[from] rmcp::service::ServiceError),
+    #[error("MCP server returned a terminal tools/call error: {source}")]
+    TerminalToolError {
+        #[source]
+        source: anyhow::Error,
+    },
     #[error("MCP tools/call response unavailable; completion unknown{}: {source}", EXECUTION_UNKNOWN)]
     CompletionUnknown {
         #[source]
@@ -56,6 +61,16 @@ pub fn is_transport_failure(error: &anyhow::Error) -> bool {
         operation_service_error(error),
         Some(rmcp::service::ServiceError::TransportClosed | rmcp::service::ServiceError::TransportSend(_))
     )
+}
+
+/// Whether the server answered a tools/call with a terminal protocol error.
+pub fn is_terminal_tool_error(error: &anyhow::Error) -> bool {
+    error.chain().any(|source| {
+        matches!(
+            source.downcast_ref::<ClientOperationError>(),
+            Some(ClientOperationError::TerminalToolError { .. })
+        )
+    })
 }
 
 pub fn is_timeout_error(error: &anyhow::Error) -> bool {

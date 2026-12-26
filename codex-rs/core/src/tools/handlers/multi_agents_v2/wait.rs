@@ -3,7 +3,6 @@
 use super::*;
 use crate::agent::control::completion::CompletionReason;
 use codex_tools::builtin_specs::WaitAgentTimeoutOptions;
-use codex_tools::builtin_specs::create_wait_agent_tool_v2;
 use codex_agent_task_store::WakeEventId;
 use codex_tools::ToolSpec;
 use serde_json::json;
@@ -57,13 +56,12 @@ const WAIT_TRACE_TARGET: &str = module_path!();
 #[derive(Default)]
 pub(crate) struct Handler {
     options: WaitAgentTimeoutOptions,
+    worker: bool,
 }
 
 impl Handler {
-    pub(crate) fn new(options: WaitAgentTimeoutOptions) -> Self {
-        Self {
-            options,
-        }
+    pub(crate) fn new(options: WaitAgentTimeoutOptions, worker: bool) -> Self {
+        Self { options, worker }
     }
 }
 
@@ -73,7 +71,7 @@ impl ToolExecutor<ToolInvocation> for Handler {
     }
 
     fn spec(&self) -> ToolSpec {
-        create_wait_agent_tool_v2(self.options)
+        self.options.tool_spec(self.worker)
     }
 
     fn supports_parallel_tool_calls(&self) -> bool {
@@ -187,8 +185,8 @@ impl Handler {
         }
         let observation = codex_protocol::timing::observations::Span::start_queued(
             "agent_wait", &session.thread_id.to_string(), &turn.sub_id, &call_id,
-            json!({"explicit_targets":args.targets.is_some(), "mailbox_only":args.mailbox_only,
-                "dependencies_only":args.dependencies_only}));
+            json!({"explicit_targets":args.targets.is_some(), "selected_continuation":args.continuation.is_some(),
+                "mailbox_only":args.mailbox_only, "dependencies_only":args.dependencies_only}));
 
         // Once admitted, finish this paired lifecycle publication. It cannot
         // be dropped safely between the rollout append and live delivery.

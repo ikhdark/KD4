@@ -258,24 +258,32 @@ impl UnifiedExecProcessManager {
     }
 
     pub(crate) async fn terminate_process(&self, process_id: u32) -> bool {
-        self.terminate_process_inner(process_id, None).await
+        self.terminate_process_inner(process_id, None).await.is_ok()
     }
 
     /// Keep the output consumer alive so write_stdin can deliver the final bytes
     /// and retire the process through its ordinary completion path.
-    pub(crate) async fn terminate_process_for_poll(&self, process_id: u32, incarnation: Uuid) -> bool {
+    pub(crate) async fn terminate_process_for_poll(
+        &self,
+        process_id: u32,
+        incarnation: Uuid,
+    ) -> Result<(), ProcessTerminationError> {
         self.terminate_process_inner(process_id, Some(incarnation)).await
     }
 
-    async fn terminate_process_inner(&self, process_id: u32, poll_incarnation: Option<Uuid>) -> bool {
+    async fn terminate_process_inner(
+        &self,
+        process_id: u32,
+        poll_incarnation: Option<Uuid>,
+    ) -> Result<(), ProcessTerminationError> {
         let process = {
             let store = self.process_store.lock().await;
             let Some(entry) = store.processes.get(&process_id) else {
-                return false;
+                return Err(ProcessTerminationError::Unavailable);
             };
             if let Some(incarnation) = poll_incarnation {
                 if entry.process.incarnation() != incarnation {
-                    return false;
+                    return Err(ProcessTerminationError::Unavailable);
                 }
                 if entry.validation_launch {
                     entry.process.request_validation_cancellation();
@@ -290,23 +298,23 @@ impl UnifiedExecProcessManager {
 
         // Root exit does not imply output custody has finished. The same
         // termination owner also aborts remaining readers/finalization.
-        if self.terminate_stored_process(process_id, &process).await.is_err() {
-            return false;
-        }
+        self.terminate_stored_process(process_id, &process)
+            .await
+            .map_err(|error| ProcessTerminationError::Unconfirmed(error.to_string()))?;
         if poll_incarnation.is_some() {
-            return true;
+            return Ok(());
         }
 
         let entry = {
             let store = self.process_store.lock().await;
             let Some(entry) = store.processes.get(&process_id) else {
-                return true;
+                return Ok(());
             };
             if !Arc::ptr_eq(&entry.process, &process) {
-                return true;
+                return Ok(());
             }
             if entry.initial_exec_command_active.load(Ordering::Acquire) {
-                return true;
+                return Ok(());
             }
             entry.clone()
         };
@@ -324,8 +332,13 @@ impl UnifiedExecProcessManager {
                 .flatten()
         };
         drop(removed);
-        true
+        Ok(())
     }
+}
+
+pub(crate) enum ProcessTerminationError {
+    Unavailable,
+    Unconfirmed(String),
 }
 
 pub(in crate::unified_exec) type PendingProcessCleanupOwners = std::sync::Mutex<Vec<PendingProcessOwner>>;

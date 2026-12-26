@@ -21,9 +21,22 @@ fn tool_search_limit_description(default_limit: impl std::fmt::Display) -> Strin
     )
 }
 
+const TOOL_SEARCH_REUSE_GUIDANCE: &str =
+    "Repeat a search when you need a current enumeration. \
+    The runtime may reuse a complete result only when it matches the current request and discovery context. \
+    Failed or incomplete discovery remains retryable; refine the query or increase the limit for omitted matches, and resolve exact names for omitted contracts.";
+
 fn tool_search_description() -> String {
     format!(
-        "# Tool discovery\n\nSearches deferred tool metadata with BM25. Discovery runs inside exec: matches can be resolved and invoked in the same cell when their arguments are already known, and activated capabilities stay available inside exec. Discovery never adds top-level tools. Inside exec, an exact deferred-tool name may be resolved and called without a prior search; the router resolves and activates that registered capability atomically.\n\nRepeated discovery is allowed. Reuse a previous enumeration only when it was complete and the catalog version, query (including limit), scope, and permissions match. Failed or incomplete discovery remains retryable; refine the query or increase the limit for omitted matches, and resolve exact names for omitted contracts.\n\nAvailable sources are listed in the latest <tool_search_sources> context message, not in this stable contract. Use `{TOOL_SEARCH_TOOL_NAME}` to discover or disambiguate deferred capabilities. For MCP tool discovery, always use `{TOOL_SEARCH_TOOL_NAME}` instead of `mcp_resources`."
+        "# Tool discovery\n\n\
+        Searches deferred tool metadata with BM25. \
+        Discovery runs inside exec: matches can be resolved and invoked in the same cell when their arguments are already known, and activated capabilities stay available inside exec. \
+        Discovery never adds top-level tools. \
+        Inside exec, an exact deferred-tool name may be resolved and called without a prior search; the router resolves and activates that registered capability atomically.\n\n\
+        {TOOL_SEARCH_REUSE_GUIDANCE}\n\n\
+        Available sources are listed in the latest <tool_search_sources> context message, not in this stable contract. \
+        Use `{TOOL_SEARCH_TOOL_NAME}` to discover or disambiguate deferred capabilities. \
+        For MCP tool discovery, always use `{TOOL_SEARCH_TOOL_NAME}` instead of `mcp_resources`."
     )
 }
 

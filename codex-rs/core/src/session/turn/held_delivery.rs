@@ -24,15 +24,15 @@ use super::generation_budget::ForcedTerminalReason;
 use super::loop_state::TurnLoopState;
 use super::request_context::record_developer_steering;
 
-const STALE_VALIDATION_HOLDS_DELIVERY: &str = concat!(
-    "Native final delivery is held: a retained validation receipt does not verify the current inputs. ",
-    "Keep the affected inventory IDs unresolved until current evidence is available.",
-);
 const OPEN_PLAN_HOLDS_DELIVERY: &str = concat!(
     "Native final delivery is held by open plan obligations. ",
-    "If the exact result is still final and the evidence already supports closing the remaining obligations, make only the native plan status update now (with no prose or cell output). ",
-    "The runtime can publish the original result after reconciliation. ",
-    "If evidence is missing, facts changed, or interpretation is needed, continue normally; do not close obligations just to release the result.",
+    "If the exact result is still final and existing evidence supports closing all remaining obligations in one status-changing update, ",
+    "call only update_plan, directly or as the sole tool in a Code Mode cell with no output; emit no prose. ",
+    "Use plan_revision as expected_revision and set[].step_id from unfinished_steps (or the listed indexes in set_plan_status). ",
+    "If needed, include only fulfilled IDs listed as resolve obligations, even when a step happens to have the same ID. Never put inventory IDs in resolve. ",
+    "For the eligible checked input-closure path, arm require_checks then call set_plan_status with completed status pairs and omitted resolve IDs (undefined with a clean self_review). Otherwise use explicit fulfilled IDs as permitted. ",
+    "Resolve-only, inventory changes, structural edits, recovery reads, or missing or stale proof require normal continuation. ",
+    "The runtime checks whether it can publish the original; do not close obligations just to release it.",
 );
 
 /// Tool-owned final text held for one ordinary plan-only reconciliation.
@@ -71,13 +71,12 @@ pub(super) async fn announce_held_delivery(
     next_delivery_proof: Option<BlockedNativeDelivery>,
     turn_execution: &TurnExecutionControl,
 ) -> CodexResult<()> {
-    if next_delivery_proof.is_some() {
-        let notice = if turn_execution.plan_snapshot().is_some_and(|plan| !plan.stale_validation_ids.is_empty()) {
-            STALE_VALIDATION_HOLDS_DELIVERY
-        } else {
-            OPEN_PLAN_HOLDS_DELIVERY
-        };
-        record_developer_steering(sess, turn_context, "delivery_held", notice.into()).await?;
+    if next_delivery_proof.is_some()
+        && let Some(plan) = turn_execution.unresolved_plan()
+    {
+        let obligations = sess.open_work_repair(plan).await;
+        let notice = format!("{OPEN_PLAN_HOLDS_DELIVERY}\n{obligations}");
+        record_developer_steering(sess, turn_context, "delivery_held", notice).await?;
     }
     state.blocked_delivery = next_delivery_proof;
     Ok(())

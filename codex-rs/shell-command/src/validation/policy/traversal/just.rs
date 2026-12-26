@@ -23,6 +23,11 @@ pub(super) fn policy_just(args: &[String], runners: &[RepositoryRunner], depth: 
 ) -> ValidationPolicyClassification {
     use ValidationPolicyClassification as Policy;
     if depth > MAX_WRAPPER_DEPTH { return Policy::Opaque; }
+    // An initial argument terminator does not select a different Justfile.
+    let args = match args {
+        [end, recipe, ..] if end == "--" && !recipe.starts_with('-') => &args[1..],
+        _ => args,
+    };
     // Reuse the manifest's constrained numeric --set grammar; arbitrary
     // overrides must not gain compile eligibility through a known recipe.
     let owner = runners.iter().find(|runner| runner.matches("just", args));
@@ -59,6 +64,15 @@ pub(super) fn policy_just(args: &[String], runners: &[RepositoryRunner], depth: 
             runner.is_rust_build_status() && runner.passthrough_args == Some(2)
         });
         return policy.through_lane(owned_lane);
+    }
+    if !changed_owner
+        && let Some((program, args)) = owner.and_then(|runner| runner.forwarded_args(tail))
+            .and_then(|child| child.split_first())
+    {
+        let start = leaves.len();
+        let policy = policy_argv(program, args, &[], depth + 1, leaves).refusal_only();
+        if policy.full_dot_five_refusal().is_some() { return policy; }
+        leaves.truncate(start);
     }
     if !changed_owner && recipe == "check-lane"
         && owner.is_some_and(|runner| {

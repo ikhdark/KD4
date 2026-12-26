@@ -13,8 +13,18 @@ const LIST_RESOURCES_STOP_PREFIX_DESCRIPTION: &str =
     "For concrete resources on an explicit server, without a cursor or `page_only: true`: collect complete pages through the first page containing a URI with this exact nonempty prefix. Keep all visited rows in order and use nextCursor for any unvisited suffix. With no match, collect to the ordinary end, bound or failure.";
 const LIST_RESOURCES_KIND_DESCRIPTION: &str =
     "Catalog to list: `resources` (default) returns concrete resources; `templates` returns parameterized URI templates under `resourceTemplates`. Cursors are specific to one server and kind.";
-const LIST_MCP_RESOURCES_DESCRIPTION: &str =
-    "Lists resources (default), or parameterized URI templates with `kind: \"templates\"`, provided by MCP servers. Use a known relevant resource or template for the requested source and scope. Do not list entries as a prerequisite for public web research or tool discovery. If an aggregate response includes `remainingServers`, those servers were omitted from the inline preview. Recover their retained entries with read_tool_output using the supplied artifact before listing them again. Use each server's cursor only to fetch pages not yet collected. In Code Mode, inspect the returned resource or template fields directly; printing the entire result shows a bounded preview.";
+const LIST_MCP_RESOURCES_DESCRIPTION: &str = concat!(
+    "Lists resources (default), or parameterized URI templates with `kind: \"templates\"`, provided by MCP servers. ",
+    "Use a known relevant resource or template for the requested source and scope. ",
+    "Do not list entries as a prerequisite for public web research or tool discovery. ",
+    "truncated, omittedCount, remainingServers and omittedMetadataCount describe preview limits, not unvisited pages. ",
+    "To fetch unvisited pages, pass a returned nextCursor (single server) or nextCursors[server] (aggregate) unchanged as cursor with that exact server and kind. ",
+    "In Code Mode, inspect the returned rows and cursor fields directly; printing the entire result shows a bounded preview. ",
+    "If a needed cursor is missing from a truncated preview, use read_tool_output with the supplied artifact_id (in Code Mode, canonical_recovery.artifact_id) and json_pointer /nextCursor or /nextCursors. ",
+    "For one aggregate server select /nextCursors/<server>, escaping ~ as ~0 and / as ~1 in the server name. ",
+    "A missing preview field is not evidence that paging is complete. ",
+    "Recover needed omitted rows from the same artifact with json_pointer /resources or /resourceTemplates (or exact rows).",
+);
 const LIST_RESOURCES_PAGE_ONLY_DESCRIPTION: &str =
     "With an explicit server, request just one page: the first page without a cursor or the continuation page with a cursor. Omit or set false without a cursor for bounded collection subject to any prefix stop.";
 const READ_RESOURCE_SERVER_DESCRIPTION: &str =

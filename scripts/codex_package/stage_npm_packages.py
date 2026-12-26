@@ -47,6 +47,7 @@ from scripts.common.process_owner import (  # noqa: E402
     operation,
 )
 from scripts.codex_package.targets import BINARY_TARGETS  # noqa: E402
+from scripts.codex_package.version import SEMANTIC_VERSION  # noqa: E402
 from scripts.common.file_digest import sha256_file as file_sha256  # noqa: E402
 
 from scripts.codex_package.stage_npm_archives import (  # noqa: E402
@@ -1561,6 +1562,8 @@ def main() -> int:
 
 def _main() -> int:
     args = parse_args()
+    if SEMANTIC_VERSION.fullmatch(args.release_version) is None:
+        raise ValueError(f"Invalid --release-version {args.release_version!r}: expected a semantic version.")
     vendor_src_arg = getattr(args, "vendor_src", None)
 
     output_dir = (args.output_dir or (REPO_ROOT / "dist" / "npm")).resolve()

@@ -125,6 +125,7 @@ impl ProcessStore {
             tool_cwd: response.tool_cwd.clone(),
             raw_output_artifact: response.raw_output_artifact.clone(),
             repair_notice: response.repair_notice.clone(),
+            end_publication: response.end_publication,
             validation_receipt_id: response.validation_receipt_id.clone(),
             criterion_evidence: response.criterion_evidence.clone(),
             pending_deferred_completions: response.pending_deferred_completions.clone(),

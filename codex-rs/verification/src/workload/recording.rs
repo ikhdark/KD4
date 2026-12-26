@@ -78,7 +78,9 @@ impl Binding {
                 continue;
             }
             total += 1;
-            if row["complete"] != true || !row["cwd"].as_str().is_some_and(|s| recorded_dir(s, cwd))
+            if row["complete"] != true
+                || row["program_exit_observed"] != true
+                || !row["cwd"].as_str().is_some_and(|s| recorded_dir(s, cwd))
             {
                 continue;
             }

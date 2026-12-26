@@ -196,10 +196,11 @@ impl CodeModeDispatchBroker {
                                     cell.environment_scope.as_ref().is_none_or(|scope| scope == &environment_scope),
                                     cell.user_intent_epoch,
                                     cell.plan_sampling.clone(),
+                                    cell.nested_guidance.clone(),
                                     Arc::clone(&cell.launches),
                                     launch_bound.map(|bound| (bound, cell.ready.subscribe())),
                                 ));
-                            let Some((scope_matches, authoring_epoch, authoring_plan, launches, launch)) = binding else {
+                            let Some((scope_matches, authoring_epoch, authoring_plan, nested_guidance, launches, launch)) = binding else {
                                 observation.progress = DispatchProgress::GateCancelled;
                                 let _ = response_tx.send((Err(super::nested_tool_cancelled(&cell_id, false)), None));
                                 return;
@@ -291,6 +292,7 @@ impl CodeModeDispatchBroker {
                                         cancellation,
                                         authoring_epoch,
                                         authoring_plan,
+                                        nested_guidance,
                                         &mut release_on_handoff,
                                     ),
                                 );

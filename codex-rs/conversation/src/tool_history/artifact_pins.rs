@@ -15,7 +15,7 @@ use super::receipts::json_object_matches_artifact_reference;
 use super::sha256;
 
 const ARTIFACT_PINS_HELP: &str =
-    "Follow each reference_check and its recovery route; unavailable or mismatched references are not usable evidence. Checks are point-in-time and deliver no content. Recovered selectors record historical delivery, not semantic examination. Use read_tool_output with original selectors only when needed; preserve continuations and never replay producers to recover output.";
+    "Read each required reference_check. Run its audit_only recovery arguments unchanged. Once access and recorded identity are verified, pass the artifact_id, any recovery.arguments.source_thread_id and the missing original selectors to read_tool_output. Follow continuations. Audit and recovered_selectors are not examination. Reject mismatches; never replay producers.";
 const ARTIFACT_DIRECTORY_ORIGIN: &str = "context:artifact_directory";
 
 pub const COMPACTION_ARTIFACT_PIN_TOKEN_BUDGET: usize = 2_000;

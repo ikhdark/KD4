@@ -141,7 +141,7 @@ async fn list_resources(
                         .await
                 } else {
                     manager
-                        .list_all_resources(|candidate| candidate == server_name)
+                        .list_resources_for_server(&server_name)
                         .await
                 };
                 take_server_result(

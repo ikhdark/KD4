@@ -28,8 +28,11 @@ use crate::tools::handlers::read_file::failed_read::uses_project_doc_discovery_r
 
 const SOURCE_INSPECTION_TARGET_UNBOUND: &str =
     "Native read did not bind the opened source to the assignment's canonical inspection target; no source_inspection receipt was recorded.";
-const RETRY_READ_ONLY_IF_REQUIRED: &str =
-    "If the file is required, verify the intended path and retry only that read; otherwise continue without it.";
+const RETRY_READ_ONLY_IF_REQUIRED: &str = concat!(
+    "If the file is required, resolve its path from a known reference or use inspect_files with operation:\"list\" ",
+    "on a known existing parent in the same environment, if available. Treat suggested paths as unverified. ",
+    "Repeat only read_file at the confirmed path; otherwise continue without this file.",
+);
 const PREFIX_DOES_NOT_ESTABLISH_FORMAT: &str =
     "file exceeds the 8 MiB text snapshot limit; readable prefix does not establish whole-file encoding or format";
 const DECODED_UTF16_IS_NOT_INSPECTION: &str =
@@ -43,12 +46,19 @@ fn path_not_found(native_path: impl std::fmt::Display) -> String {
 
 fn path_is_directory(entries: impl std::fmt::Display) -> String {
     format!(
-        "read_file requires a regular file; this path is a directory. Immediate entries (not file contents): {entries}. Use a file path, or inspect_files with operation 'list' if available for a larger listing."
+        concat!(
+            "read_file requires a regular file; this path is a directory. ",
+            "Immediate entries (not file contents): {}. ",
+            "Pass the intended file path to read_file. ",
+            "For a larger immediate listing, pass the shown directory path to inspect_files with ",
+            "operation:\"list\", max_depth:0 and include_ignored:true, if available."
+        ),
+        entries
     )
 }
 
 fn file_over_snapshot_limit() -> String {
-    format!("file exceeds the {MAX_FILE_MIB} MiB snapshot limit; use bounded byte selectors")
+    format!("later metadata shows the file exceeds the {MAX_FILE_MIB} MiB snapshot limit; resolve the original read error before attempting a range read")
 }
 
 /// Reads an ordinary path through the selected environment's filesystem.

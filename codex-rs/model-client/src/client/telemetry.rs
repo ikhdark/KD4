@@ -178,6 +178,7 @@ pub(super) fn api_error_http_status(error: &ApiError) -> Option<u16> {
 pub(super) struct ApiTelemetry {
     pub(super) websocket_response: Option<(ResponseAttemptIdentity, ModelAttemptClock)>,
     pub(super) websocket_response_timing: Option<std::sync::Weak<TurnTimingState>>,
+    pub(super) possibly_sent: Option<Arc<AtomicBool>>,
     first_response_event: AtomicBool,
     websocket_poll_count: AtomicU64,
     session_telemetry: SessionTelemetry,
@@ -189,6 +190,7 @@ impl ApiTelemetry {
         Self {
             websocket_response: None,
             websocket_response_timing: None,
+            possibly_sent: None,
             first_response_event: AtomicBool::new(false),
             websocket_poll_count: AtomicU64::new(0),
             session_telemetry,
@@ -254,6 +256,9 @@ impl WebsocketTelemetry for ApiTelemetry {
     }
 
     fn on_ws_request_not_sent(&self) {
+        if let Some(possibly_sent) = &self.possibly_sent {
+            possibly_sent.store(false, Ordering::Release);
+        }
         if let Some((identity, _)) = &self.websocket_response
             && let Some(timing) = self.websocket_response_timing.as_ref().and_then(std::sync::Weak::upgrade)
         {

@@ -15,8 +15,13 @@ use codex_agent_task_store::NonproductiveRecovery;
 use std::sync::Arc;
 use std::time::Duration;
 
-const STALLED_NUDGE: &str =
-    "Coordination nudge: no durable progress has been observed. Continue the assigned work if possible; if blocked, seal a receipt naming the blocker before your final report. Do not send progress messages or restart a stale validation loop.";
+const STALLED_NUDGE: &str = concat!(
+    "Coordination nudge: no durable progress has been observed. ",
+    "Continue each ready part of the assignment, including required verification. ",
+    "If any part remains blocked, use agent_task/submit_receipt before your final report. ",
+    "Name the exact blocker in blockers and include the affected criterion_results and available evidence. ",
+    "Do not send progress messages or restart a stale validation loop.",
+);
 
 pub(super) async fn nudge_stalled_assignments(
     session: &Arc<crate::session::session::Session>,

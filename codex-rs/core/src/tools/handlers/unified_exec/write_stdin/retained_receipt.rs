@@ -1,4 +1,4 @@
-//! Owns presenting the durable receipt of a process that already finished.
+//! Owns presenting retained process evidence without implying End publication.
 
 use crate::session::turn_execution::SamplingToolOutcomeKind;
 use crate::tools::context::boxed_tool_output;

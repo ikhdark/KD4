@@ -8,7 +8,7 @@ use super::super::UnifiedExecProcessManager;
 const BUILD_WAIT_EXPIRED: &str =
     "This request already owns a matching managed build whose collection wait expired. No replacement was started; collect the original handle.";
 const RESUME_BUILD_WAIT: &str =
-    "Resume the original await_command observations or use the owner-issued manage_process/interact handle; do not restart the build.";
+    "Pass the matching live_operations entry's arguments unchanged to manage_process. Keep the original await_command observations; do not restart the build.";
 
 // The process manager supplies thread ownership; the turn's request id
 // remains stable across its Code Mode cells without joining unrelated turns.

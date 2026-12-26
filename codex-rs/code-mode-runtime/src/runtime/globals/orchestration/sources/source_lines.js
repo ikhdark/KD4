@@ -22,10 +22,18 @@ function numberedSourceLines({ start, text, offsets }) {
   return rows;
 }
 
+const maxSourceBatchBytes = 8 * 1024 * 1024;
+const maxLiveLineRecoveryPages = 64;
+
+function exactSourceLineSpan(text, start, end) {
+  const offsets = sourceLineOffsets(text);
+  return offsets.length - 1 === end - start + 1 ? { start, end, text, offsets } : null;
+}
+
 // The live line scan has already located the exact byte extents. Use its
 // revision and only the gaps between delivered bodies; never repeat the
 // scan, alter a native receipt, or issue a snapshot/whole-file proof.
-async function completeLiveLines(evidence, requested, dispatch, reserve, fail) {
+async function completeLiveLines(evidence, requested, { path, dispatch, reserve, admitPage, fail, locator = "error.evidence" }) {
   const {initial, pages} = evidence;
   const reject = message => fail("incomplete live line selection: " + message, evidence);
   const revision = liveFileRevision(initial);
@@ -82,12 +90,20 @@ async function completeLiveLines(evidence, requested, dispatch, reserve, fail) {
     const fill = async end => {
       while (offset < end) {
         const selector = {kind:"bytes", start:offset, end};
+        const request = { tool: "read_file", arguments: {
+          path, if_file_revision: revision, selectors: [selector],
+        } };
+        if (!admitPage()) {
+          evidence.recovery = request;
+          reject(`live line recovery call limit reached; call not sent. Use tools.read_file(${locator}.recovery.arguments) for these bytes only, and keep the same file revision`);
+        }
         let page;
         try {
-          page = await dispatch(selector);
+          page = await dispatch(request.arguments);
         } catch (cause) {
           evidence.cause = cause;
-          reject("byte continuation failed");
+          evidence.attempted = request;
+          reject(`byte continuation failed; see ${locator}.cause and ${locator}.attempted.arguments for the failed revision-bound read. Do not continue without that revision`);
         }
         pages.push(page);
         const row = page?.results?.[0], range = row?.canonical_range;
@@ -127,7 +143,12 @@ async function completeLiveLines(evidence, requested, dispatch, reserve, fail) {
       }
     }
   }
-  return spans;
+  return spans.map(({selector: {start, end: requestedEnd}, text}) => {
+    const end = Math.min(requestedEnd, initial.total_lines);
+    if (!exactSourceLineSpan(text, start, end))
+      fail("incomplete file selection: native line span cannot be sliced exactly", evidence);
+    return {start, end, text, ...(end !== requestedEnd && {requested_end: requestedEnd})};
+  });
 }
 
 function installSourceLines({fail, isLineWindow, arrayMap}) {
@@ -139,15 +160,16 @@ function installSourceLines({fail, isLineWindow, arrayMap}) {
     const end = totalLines === undefined ? requestedEnd : Math.min(requestedEnd, totalLines);
     const text = row?.text;
     if (!isLineWindow(kind, start, end) || typeof text !== "string") return null;
-    const offsets = sourceLineOffsets(text);
-    return offsets.length - 1 === end - start + 1 ? { start, end, text, offsets } : null;
+    return exactSourceLineSpan(text, start, end);
   }
 
   Object.defineProperty(globalThis, "bindSourceLines", {
     value: function bindSourceLines(read, index = 0) {
       const row = read?.results?.[index];
       const revision = liveFileRevision(read);
-      if (read?.complete !== true || row?.complete !== true || row.status !== SelectorStatus.Ok ||
+      // The selected row owns its coverage. An oversized sibling does not
+      // invalidate the exact lines and source identity already delivered.
+      if (!row || !selectorComplete(row) ||
           typeof read.path !== "string" || !read.path ||
           typeof read.environment_id !== "string" || !read.environment_id ||
           (!revision && (typeof read.source_sha256 !== "string" || !/^[a-f0-9]{64}$/.test(read.source_sha256))))

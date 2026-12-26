@@ -11,15 +11,17 @@ const VIEW_IMAGE_DETAIL_DESCRIPTION: &str =
     "Image detail level. Defaults to `high`; use `low` for lower-cost overview inspection. When available, `original` retains source resolution within safety limits (6000 pixels per side and 10000 32-pixel patches); any resizing is disclosed with the image.";
 const VIEW_IMAGE_REGION_DESCRIPTION: &str =
     "Optional source-pixel rectangle (origin top-left) to view instead of the whole image; it must lie inside the source. `detail` then applies to the region, and the result states the region and source dimensions.";
-const VIEW_IMAGE_DESCRIPTION: &str =
-    "View a local image file from the filesystem when visual inspection is needed. Use this for images already available on disk.";
+const VIEW_IMAGE_DESCRIPTION: &str = concat!(
+    "View a local image file from the filesystem when visual inspection is needed. Use this for images already available on disk. ",
+    "In Code Mode, pass the intact result to image(result) to show the image with any crop notice.",
+);
 const VIEW_IMAGE_URL_DESCRIPTION: &str = "Data URL for the loaded image.";
 const VIEW_IMAGE_RESULT_DETAIL_DESCRIPTION: &str =
     "Requested image detail: `low` for overview inspection, `high` for default resized behavior, or `original` for the larger bounded resolution budget. Preparation discloses any original-detail resizing.";
 const VIEW_IMAGE_RESULT_REGION_DESCRIPTION: &str =
     "Only with a requested region: the source-pixel rectangle that `image_url` contains.";
 const VIEW_IMAGE_RESULT_NOTICE_DESCRIPTION: &str =
-    "Only with a requested region: what it shows and omits. Emit it with the image.";
+    "Only with a requested region: what it shows and omits. Code Mode's image(result) emits this notice from the intact result, not from image_url alone.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ViewImageToolOptions {

@@ -101,8 +101,7 @@ use completion_repair::MissingAnswerRepair;
 use completion_repair::StopHookRepair;
 use completion_repair::recover_pending_validation;
 use completion_repair::repair_after_stop_hook;
-use completion_repair::repair_missing_answer;
-use completion_repair::repair_rejected_schema;
+use completion_repair::repair_answer;
 use context_maintenance::overflow_relief::RefusedRequestRelief;
 use context_maintenance::overflow_relief::refused_request_can_be_relieved;
 use context_maintenance::overflow_relief::relieve_refused_checkpoint;
@@ -207,6 +206,7 @@ pub(crate) fn run_turn<'a>(
         } else {
             Arc::clone(turn_context.extension_data.get_or_init(new_tracker).as_ref())
         };
+        crate::turn_diff_tracker::analytics::note_tracker(&turn_context, &turn_diff_tracker);
         let mut preparation_timing_guard = None;
         let mut client_session =
             Box::pin(open_client_session(&sess, &turn_context, continuing_client_session)).await;
@@ -519,10 +519,10 @@ pub(crate) fn run_turn<'a>(
                 .remove::<AdmissionRefusedProjection>();
             match sampling_request_result {
                 Ok((sampling_request_output, _)) => {
-                    crate::compact::ahead::confirm(&sess);
                     state.soft_limit_waiver.request_completed();
                     state.unsampled_overflow_relief = None;
                     let SamplingRequestResult {
+                        provider_context_observed,
                         needs_follow_up: model_needs_follow_up,
                         generation_cache_warm,
                         last_agent_message: sampling_request_last_agent_message,
@@ -534,6 +534,11 @@ pub(crate) fn run_turn<'a>(
                         required_tool_terminal,
                         background_completions,
                     } = sampling_request_output;
+                    if provider_context_observed {
+                        // A local steer neither confirms the checkpoint nor opens a new overflow episode.
+                        crate::compact::ahead::confirm(&sess);
+                        state.provider_overflow_recovery_attempted = false;
+                    }
                     let (progress_kinds, progressed) = Box::pin(settle_request_evidence(
                         &sess,
                         &turn_context,
@@ -727,7 +732,8 @@ pub(crate) fn run_turn<'a>(
                             &turn_context,
                             ordinary_root,
                             allows_ordinary_final_reconciliation,
-                            &turn_execution,
+                            &mut turn_execution,
+                            &turn_diff_tracker,
                             logical_generation_budget,
                             &settled_state,
                         ))
@@ -739,21 +745,7 @@ pub(crate) fn run_turn<'a>(
                         // A delivery candidate has no publication authority until this
                         // completion attempt survives hooks and pending-input admission.
                         let candidate = authoritative_wait_terminal_surface;
-                        match Box::pin(repair_rejected_schema(
-                            &mut state,
-                            &sess,
-                            &turn_context,
-                            &candidate,
-                            &turn_execution,
-                            logical_generation_budget,
-                            &settled_state,
-                        ))
-                        .await?
-                        {
-                            AnswerRepair::Repair => continue 'sampling_loop,
-                            AnswerRepair::Proceed => {}
-                        }
-                        match Box::pin(repair_missing_answer(
+                        match Box::pin(repair_answer(
                             &mut state,
                             &sess,
                             &turn_context,
@@ -762,6 +754,7 @@ pub(crate) fn run_turn<'a>(
                             &turn_diff_tracker,
                             logical_generation_budget,
                             &settled_state,
+                            allows_ordinary_final_reconciliation,
                         ))
                         .await?
                         {
@@ -797,6 +790,8 @@ pub(crate) fn run_turn<'a>(
                             &turn_diff_tracker,
                             logical_generation_budget,
                             authored_receipt_sealed,
+                            ordinary_root,
+                            allows_ordinary_final_reconciliation,
                             &settled_state,
                         ))
                         .await?

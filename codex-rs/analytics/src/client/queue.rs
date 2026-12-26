@@ -150,6 +150,10 @@ impl AnalyticsEventsQueue {
                 let caught_up = receiver.capacity() == ANALYTICS_EVENTS_QUEUE_SIZE;
                 if caught_up {
                     reducer.delivery_queue_drained(drained_epoch);
+                } else if expired_prefix_drained {
+                    // Grace fallback may publish without observing the next
+                    // queued fact. Mark intervening loss without clearing it.
+                    reducer.observe_delivery_loss(drained_epoch);
                 }
                 next_finalization = reducer.flush_completed_turns(
                     &mut events, caught_up, expired_prefix_drained, closing,

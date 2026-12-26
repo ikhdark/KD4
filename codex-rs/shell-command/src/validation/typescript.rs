@@ -11,6 +11,8 @@ pub enum TypeScriptArgument<'a> {
     NoResolve(bool),
     IgnoreConfig(bool),
     NonCheck,
+    /// An informational, setup or dry-run mode that does not compile.
+    NonExecuting,
     Unknown,
 }
 
@@ -69,9 +71,10 @@ pub fn typescript_arguments(args: &[String]) -> impl Iterator<Item = TypeScriptA
                     "checkjs" => CheckJs(enabled),
                     "noresolve" => NoResolve(enabled),
                     "ignoreconfig" => IgnoreConfig(enabled),
-                    "watch" | "w" | "all" | "help" | "h" | "?" | "version" | "v"
-                    | "init" | "showconfig" | "listfilesonly" if enabled => NonCheck,
-                    "clean" | "dry" | "d" if build && enabled => NonCheck,
+                    "watch" | "w" if enabled => NonCheck,
+                    "all" | "help" | "h" | "?" | "version" | "v"
+                    | "init" | "showconfig" | "listfilesonly" if enabled => NonExecuting,
+                    "clean" | "dry" | "d" if build && enabled => NonExecuting,
                     "d" | "clean" if !build => Unknown,
                     "dry" if !build => NonCheck,
                     _ => CompilerOption,
@@ -92,12 +95,26 @@ pub fn typescript_arguments(args: &[String]) -> impl Iterator<Item = TypeScriptA
     })
 }
 
+/// Admission only: watch and other receipt-ineligible options do not
+/// neutralize an explicit no-emit check. The last no-emit flag wins.
+pub(super) fn runs_type_check_only(args: &[String]) -> bool {
+    let mut check = false;
+    for arg in typescript_arguments(args) {
+        match arg {
+            TypeScriptArgument::NoEmit(value) => check = value,
+            TypeScriptArgument::NonExecuting => return false,
+            _ => {}
+        }
+    }
+    check
+}
+
 pub(super) fn is_check(args: &[String]) -> bool {
     let mut check = false;
     for arg in typescript_arguments(args) {
         match arg {
             TypeScriptArgument::NoEmit(true) => check = true,
-            TypeScriptArgument::NoEmit(false) | TypeScriptArgument::NonCheck => return false,
+            TypeScriptArgument::NoEmit(false) | TypeScriptArgument::NonCheck | TypeScriptArgument::NonExecuting => return false,
             TypeScriptArgument::Source(_)
             | TypeScriptArgument::CompilerOption
             | TypeScriptArgument::Project(_)

@@ -1,8 +1,18 @@
-//! Recognizes a natively supported validation command.
+//! Recognizes native validation receipts and limits new evidence bindings.
 
-/// Exact named inputs for fresh native execution evidence, never a cache key.
-/// This is a receipt grammar, not permission to execute the command.
-pub const NATIVE_VALIDATION_HELP: &str = "Use an absolute executable. Supported: node.exe --check|-c FILE.cjs|FILE.mjs; cargo.exe check --manifest-path ABS/Cargo.toml -p PACKAGE [--locked]; tsc.exe (or node.exe ABS/node_modules/typescript/bin/tsc) --noEmit --project ABS/tsconfig.json. Project receipts cover the named project tree minus .git, target (Cargo) or node_modules (TypeScript), plus tool and explicit script, up to 256 files/256 MiB. External dependencies and environment are not certified.";
+pub const CHECK_EXECUTION_REFUSAL: &str =
+    "Full .5 prohibits running checks, including syntax, compile-only and schema checks, linters, format verification, and aliases or wrappers that run them.";
+
+/// Exact named inputs for recognizing retained native receipts, not execution guidance or a cache key.
+pub const NATIVE_VALIDATION_HELP: &str = concat!(
+    "Retained native receipts have an absolute executable and exact argv: ",
+    "node.exe --check|-c FILE.cjs|FILE.mjs; ",
+    "cargo.exe check --manifest-path ABS/Cargo.toml -p|--package PACKAGE [--locked]; ",
+    "tsc.exe (or node.exe ABS/node_modules/typescript/bin/tsc) --noEmit -p|--project ABS/tsconfig.json. ",
+    "Project receipts cover the named project tree minus .git and target (Cargo) or node_modules (TypeScript), ",
+    "plus tool and explicit script, up to 256 files/256 MiB. ",
+    "External dependencies and environment are not certified.",
+);
 
 #[derive(Clone, Copy, Debug)]
 pub enum NativeValidation<'a> {
@@ -12,6 +22,7 @@ pub enum NativeValidation<'a> {
 }
 
 impl<'a> NativeValidation<'a> {
+    /// Recognize the retained receipt grammar independently of execution policy.
     pub fn parse(argv: &'a [String]) -> Option<Self> {
         use std::path::{Component, Path};
         let (program, args) = argv.split_first()?;
@@ -54,6 +65,13 @@ impl<'a> NativeValidation<'a> {
         (check == "--noEmit" && matches!(project.as_str(), "-p" | "--project")
             && config.is_absolute() && literal(config) && config.ends_with("tsconfig.json"))
             .then_some(Self::TypeScript { config, script })
+    }
+
+    /// Apply only when binding a new criterion, never when verifying a receipt.
+    pub fn require_fresh_evidence(self) -> Result<(), &'static str> {
+        match self {
+            Self::Syntax(_) | Self::Cargo(_) | Self::TypeScript { .. } => Err(CHECK_EXECUTION_REFUSAL),
+        }
     }
 
     pub fn source(self) -> &'a std::path::Path {

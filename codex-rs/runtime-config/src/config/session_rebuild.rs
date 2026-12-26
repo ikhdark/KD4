@@ -67,15 +67,13 @@ impl Config {
                 .clone(),
         )?
         .with_project_discovery_from(&refreshed_config.config_layer_stack)
+        .with_startup_warnings_from(&refreshed_config.config_layer_stack)
         .with_user_and_project_exec_policy_rules_ignored(
             refreshed_config
                 .config_layer_stack
                 .ignore_user_and_project_exec_policy_rules(),
         );
-        let cfg: ConfigToml = config_layer_stack
-            .effective_config()
-            .try_into()
-            .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
+        let cfg: ConfigToml = config_layer_stack.deserialize_effective_config()?;
         let mut rebuilt = Self::load_config_with_layer_stack(
             LOCAL_FS.as_ref(),
             cfg,

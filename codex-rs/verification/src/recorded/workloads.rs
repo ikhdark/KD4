@@ -11,6 +11,7 @@ pub(super) fn derive(population: &Value) -> (Value, Value) {
     let mut check_only = 0usize;
     let mut selected = 0usize;
     let mut incomplete = 0usize;
+    let mut without_program_exit = 0usize;
     for (i, request) in population["requests"]
         .as_array()
         .into_iter()
@@ -40,8 +41,12 @@ pub(super) fn derive(population: &Value) -> (Value, Value) {
             incomplete += 1;
             continue;
         };
-        if row["complete"] != true || !row["exit_code"].is_i64() || !row["cwd"].is_string() {
+        if row["complete"] != true || !row["cwd"].is_string() {
             incomplete += 1;
+            continue;
+        }
+        if row["program_exit_observed"] != true {
+            without_program_exit += 1;
             continue;
         }
         if crate::assurance::check_only(program, &argv) {
@@ -102,6 +107,7 @@ pub(super) fn derive(population: &Value) -> (Value, Value) {
         );
     }
     let summary = json!({"eligible":selected,"check_or_wrapper":check_only,"incomplete":incomplete,
+        "without_program_exit":without_program_exit,
         "without_grouping_identity":missing,"representatives":workloads.len(),
         "basis":"Only fully identified equal observations can share a representative. Inspect command and request indices before supplying independently authorized literal cases."});
     (summary, Value::Array(workloads))

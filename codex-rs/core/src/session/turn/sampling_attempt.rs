@@ -678,6 +678,8 @@ pub(super) fn try_run_sampling_request<'a>(
             }
         };
         let outcome = outcome.map(|result| SamplingRequestResult {
+            provider_context_observed: attempt_progress.response_completed
+                || attempt_progress.continued_after_interruption,
             needs_follow_up: result.needs_follow_up,
             generation_cache_warm: result.generation_cache_warm,
             last_agent_message: result.last_agent_message,
@@ -708,6 +710,7 @@ pub(super) fn try_run_sampling_request<'a>(
 
 #[derive(Debug)]
 pub(super) struct SamplingRequestResult {
+    pub(super) provider_context_observed: bool,
     pub(super) needs_follow_up: bool,
     pub(super) generation_cache_warm: bool,
     pub(super) last_agent_message: Option<String>,

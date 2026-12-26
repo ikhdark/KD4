@@ -1,3 +1,5 @@
+# Apply guarded KD4 overlays to the privately staged upstream Cargo source.
+#Requires -Version 7.1
 param(
     [Parameter(Mandatory)]
     [string]$Source

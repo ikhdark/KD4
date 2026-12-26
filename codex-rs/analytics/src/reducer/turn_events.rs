@@ -22,6 +22,8 @@ use crate::option_i64_to_u64;
 use codex_protocol::config_types::Personality;
 use codex_protocol::config_types::ReasoningSummary;
 use codex_protocol::models::PermissionProfile;
+use codex_protocol::protocol::TokenUsage;
+use codex_protocol::protocol::TokenUsageCoverage;
 use std::path::Path;
 use std::path::PathBuf;
 use tokio::time::Instant;
@@ -30,19 +32,22 @@ pub(super) fn accepted_line_event_input(
     turn_id: &str,
     turn_state: &TurnState,
 ) -> Option<(AcceptedLineFingerprintEventInput, PathBuf)> {
-    let summary = turn_state.accepted_line_counts?;
+    let (source_thread, summary) = turn_state.final_diff_counts.as_ref()?;
+    let thread_id = turn_state.thread_id.as_ref()?;
+    if source_thread != thread_id {
+        return None;
+    }
     if summary.accepted_added_lines == 0 && summary.accepted_deleted_lines == 0 {
         return None;
     }
 
-    let thread_id = turn_state.thread_id.clone()?;
     let resolved_config = turn_state.resolved_config.as_ref()?;
 
     Some((
         AcceptedLineFingerprintEventInput {
             event_type: "codex.accepted_line_fingerprints",
             turn_id: turn_id.to_string(),
-            thread_id,
+            thread_id: thread_id.clone(),
             product_surface: Some("codex".to_string()),
             model_slug: Some(resolved_config.model.clone()),
             // The receiving field is required; without an authoritative
@@ -78,6 +83,20 @@ pub(super) fn codex_turn_event_params(
     let config = turn_state.resolved_config.as_ref();
     let profile = turn_state.profile.as_ref();
     let token_usage = turn_state.token_usage.as_ref();
+    let token_usage_coverage = token_usage.and_then(|usage| usage.coverage);
+    let known_empty_ledger = token_usage_coverage.is_some_and(|coverage| {
+        coverage.receipts == 0 && coverage.reported_receipts == Some(0)
+    }) && token_usage.and_then(TokenUsage::known_input) == Some(0);
+    let subtotal = |value: fn(&TokenUsage) -> i64, observed: fn(&TokenUsageCoverage) -> u64| {
+        let value = value(token_usage?);
+        // Keep observed partial sums and nonzero opaque subtotals. An
+        // unreported component's zero placeholder is not an observation.
+        let reported = match token_usage_coverage.as_ref() {
+            Some(coverage) => observed(coverage) != 0 || known_empty_ledger,
+            None => value > 0,
+        };
+        (reported && value >= 0).then_some(value)
+    };
     let codex_error = turn_state.codex_error.as_ref();
     let tool_counts_complete =
         turn_state.start_baseline_seen && !turn_state.tool_counts_incomplete;
@@ -133,12 +152,18 @@ pub(super) fn codex_turn_event_params(
         web_search_count: tool_counts_complete.then_some(turn_state.tool_counts.web_search),
         image_generation_count: tool_counts_complete.then_some(turn_state.tool_counts.image_generation),
         token_usage_scope: "turn",
-        token_usage_coverage: token_usage.and_then(|usage| usage.coverage),
-        input_tokens: token_usage.map(|usage| usage.input_tokens),
-        cached_input_tokens: token_usage.map(|usage| usage.cached_input_tokens),
-        output_tokens: token_usage.map(|usage| usage.output_tokens),
-        reasoning_output_tokens: token_usage.map(|usage| usage.reasoning_output_tokens),
-        total_tokens: token_usage.map(|usage| usage.total_tokens),
+        token_usage_coverage,
+        input_tokens: subtotal(|usage| usage.input_tokens, |coverage| coverage.input_tokens),
+        cached_input_tokens: subtotal(
+            |usage| usage.cached_input_tokens,
+            |coverage| coverage.cached_input_tokens,
+        ),
+        output_tokens: subtotal(|usage| usage.output_tokens, |coverage| coverage.output_tokens),
+        reasoning_output_tokens: subtotal(
+            |usage| usage.reasoning_output_tokens,
+            |coverage| coverage.reasoning_output_tokens,
+        ),
+        total_tokens: subtotal(|usage| usage.total_tokens, |coverage| coverage.total_tokens),
         before_first_sampling_ms: profile.map(|profile| profile.before_first_sampling_ms),
         sampling_ms: profile.map(|profile| profile.sampling_ms),
         between_sampling_overhead_ms: profile.map(|profile| profile.between_sampling_overhead_ms),

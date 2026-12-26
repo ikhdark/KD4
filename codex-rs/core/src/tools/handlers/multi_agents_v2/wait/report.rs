@@ -1,5 +1,8 @@
 //! Owns the result an ordinary wait builds from the progress it found.
 
+use codex_agent_task_store::AttemptState;
+use serde_json::json;
+
 use crate::FunctionCallError;
 
 use super::activity::WaitOutcome;
@@ -15,9 +18,20 @@ use super::open_wait::EndedWait;
 use super::open_wait::OpenWait;
 use super::owner_state::current_owner_assignments;
 use super::progress::Progress;
+use super::result::DeltaReceiver;
+use super::result::DurableReceiptObservation;
 use super::result::SETTLED_OWNER_MESSAGE;
 use super::result::WaitAgentResult;
+use super::result::WaitDelta;
+use super::result::durable_receipt_pointer;
 use super::result::record_delivered_wait;
+
+const NEEDS_MAIN_MESSAGE: &str = concat!(
+    "Owned agent work is blocked on main intervention, not accepted. ",
+    "In typed_deltas, use receipt.result_recovery on each state=needs_main row to read that exact attempt. ",
+    "If projected, recover /typed_deltas from the retained result. ",
+    "Resolve or report the blocker; do not wait again on the unchanged state.",
+);
 
 pub(super) async fn report_progress(
     open: &mut OpenWait<'_>,
@@ -40,6 +54,38 @@ pub(super) async fn report_progress(
     let mut typed_deltas = assignment_deltas(coordinator, open.turn, progress, &owner_assignments)?;
     let unresolved_descendants = coordinator.unavailable_descendants();
     typed_deltas.extend(unavailable_descendant_deltas(&unresolved_descendants));
+    let settled = wait_owner_is_settled(&owner_assignments);
+    let mut needs_main = false;
+    if settled {
+        for (assignment_id, task) in &owner_assignments.tasks {
+            let attempt = &task.current_attempt;
+            if attempt.state != AttemptState::NeedsMain {
+                continue;
+            }
+            needs_main = true;
+            // A settled observation need not have a new event. Bind the
+            // recovery route to the authoritative snapshot, not a wake row.
+            let action = &task.workspace_status.next_required_action;
+            let mut delta = json!({
+                "state": attempt.state,
+                "assignment_id": assignment_id,
+                "attempt_id": attempt.attempt_id,
+                "receipt": durable_receipt_pointer(
+                    *assignment_id,
+                    DurableReceiptObservation::Current {
+                        attempt_id: attempt.attempt_id,
+                        state: attempt.state,
+                        available: task.receipt.is_some(),
+                    },
+                ),
+                "next_required_action": action,
+            });
+            if let Some(recovery) = super::super::task::current_action_recovery(task) {
+                delta["current_task_recovery"] = recovery;
+            }
+            typed_deltas.push(WaitDelta::new(delta, Some(DeltaReceiver::Assignment(*assignment_id))));
+        }
+    }
     let mut result = WaitAgentResult::from_outcome(
         *outcome,
         wake_read
@@ -49,10 +95,17 @@ pub(super) async fn report_progress(
         wake_read.truncated_count,
         open.nudged_assignment_ids.clone(),
     );
-    if *outcome == WaitOutcome::MaintenanceActivity
+    if needs_main {
+        if *outcome == WaitOutcome::MaintenanceActivity && result.nudged_assignment_ids.is_empty() {
+            result.message = NEEDS_MAIN_MESSAGE.into();
+        } else {
+            result.message.push(' ');
+            result.message.push_str(NEEDS_MAIN_MESSAGE);
+        }
+    } else if *outcome == WaitOutcome::MaintenanceActivity
         && result.nudged_assignment_ids.is_empty()
         && result.typed_deltas.is_empty()
-        && wait_owner_is_settled(&owner_assignments)
+        && settled
     {
         result.message = SETTLED_OWNER_MESSAGE.to_string();
     }

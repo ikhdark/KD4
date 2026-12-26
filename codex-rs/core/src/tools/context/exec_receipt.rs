@@ -120,6 +120,9 @@ impl ExecCommandToolOutput {
                 "raw_output_artifact_retention_limit_hit": raw_output_artifact_retention_limit_hit,
                 "raw_output_artifact_retention_limit_reason": raw_output_artifact_retention_limit_reason,
                 });
+                if let Some(provenance) = self.completion_provenance() {
+                    metadata["completion_provenance"] = provenance;
+                }
                 if let Some(search) = self.mixed_search_summary() {
                     metadata["mixed_search"] = search;
                 }
@@ -176,6 +179,9 @@ impl ExecCommandToolOutput {
         fields.insert("output_reference".into(), RawOutputArtifact::output_reference(self.raw_output_artifact.as_ref()));
         fields.insert("process_exited".into(), self.process_exited.into());
         fields.insert("execution_state".into(), serde_json::json!(self.execution_state()));
+        if let Some(provenance) = self.completion_provenance() {
+            fields.insert("completion_provenance".into(), provenance);
+        }
         if let Some(drained) = self.output_drained() {
             fields.insert("output_drained".into(), drained.into());
         }
@@ -201,6 +207,9 @@ impl ExecCommandToolOutput {
         }
         if let Some(code) = self.exit_code {
             fields.insert("exit_code".into(), code.into());
+        }
+        if let Some(handle) = self.collection_handle() {
+            fields.insert("continuation".into(), serde_json::json!(handle));
         }
         if let Some(id) = self.process_id {
             fields.insert("session_id".into(), id.into());

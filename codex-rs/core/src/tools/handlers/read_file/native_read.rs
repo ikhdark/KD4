@@ -1,5 +1,6 @@
 //! Owns measuring which literal source bytes a result actually delivered.
 
+use codex_tool_artifacts::HistoricalAuthenticity;
 use codex_tool_artifacts::ToolOutputSelectorResult;
 use codex_tool_artifacts::ToolOutputSelectorStatus;
 use codex_tool_artifacts::source::UNCHANGED_SELECTION_STATUS;
@@ -39,16 +40,41 @@ fn delivered_span(row: &serde_json::Value, size: u64) -> Option<(u64, u64)> {
 /// selections to exact delivered source-byte extents.
 pub(in crate::tools::handlers) fn native_read_measurement(packet: &serde_json::Value, scope: &serde_json::Value) -> Option<serde_json::Value> {
     use sha2::Digest;
+    // A persisted checksum claim is not a hash-bound read. Live file
+    // snapshots compute their own digest and do not carry this field.
+    if packet.get("historical_authenticity").is_some_and(|authenticity|
+        authenticity.as_str() != Some(HistoricalAuthenticity::Authenticated.as_str()))
+    {
+        return None;
+    }
     let hash = packet.get("canonical_sha256").or_else(|| packet.get("source_sha256"))?.as_str()?;
     let bytes = packet["canonical_bytes"].as_u64()?;
     if hash.len() != 64 || !hash.bytes().all(|byte| byte.is_ascii_hexdigit()) { return None; }
+    let snapshot_id = packet["artifact_id"].as_str()
+        .filter(|_| scope["path"].is_string() && packet["retained_artifact_complete"] == true);
+    let ranges = literal_read_ranges(packet, snapshot_id.is_some())?;
+    let resource = hex::encode(sha2::Sha256::digest(serde_json::to_vec(scope).ok()?));
+    let mut receipt = json!({"resourceId":resource, "contentSha256":hash, "contentBytes":bytes,
+        "selectionComplete":packet["complete"], "ranges":ranges,
+        "basis":"exact_immutable_delivered_snapshot_ranges"});
+    if let Some(id) = snapshot_id {
+        receipt["snapshotArtifactId"] = json!(id);
+    }
+    Some(receipt)
+}
+
+/// Coordinates bound to the actual delivered bodies, not authentication of
+/// the underlying capture. Command recovery uses these only for its observation.
+pub(in crate::tools::handlers) fn literal_read_ranges(
+    packet: &serde_json::Value,
+    recoverable_file_snapshot: bool,
+) -> Option<Vec<(u64, u64)>> {
+    let bytes = packet["canonical_bytes"].as_u64()?;
     let results = packet["results"].as_array()?;
     // A matched freshness guard returns no selection, not a missing receipt.
     // Its empty delivery must never confer inspection or semantic evidence.
     let unchanged = packet["unchanged"] == true && packet["selection_status"] == UNCHANGED_SELECTION_STATUS;
     if results.len() > 2048 || (results.is_empty() && !unchanged) { return None; }
-    let snapshot_id = packet["artifact_id"].as_str()
-        .filter(|_| scope["path"].is_string() && packet["retained_artifact_complete"] == true);
     let mut known_empty = unchanged;
     let mut ranges = Vec::new();
     for result in results {
@@ -58,7 +84,7 @@ pub(in crate::tools::handlers) fn native_read_measurement(packet: &serde_json::V
         if status != ToolOutputSelectorStatus::Ok {
             // Even a wholly omitted first page can bind a retained file to
             // later recovery. Its requested coordinates are not coverage.
-            known_empty |= status.is_resumable() && snapshot_id.is_some() && packet["complete"] == false;
+            known_empty |= status.is_resumable() && recoverable_file_snapshot && packet["complete"] == false;
             continue;
         }
         if result["selector"]["kind"] == "search" {
@@ -72,7 +98,7 @@ pub(in crate::tools::handlers) fn native_read_measurement(packet: &serde_json::V
                 known_empty |= ToolOutputSelectorResult::is_complete_row(result)
                     && value["coverage_complete"] == true && value["search_exhausted"] == true
                     && value["matches_returned"] == 0 && value["total_matches"] == 0;
-                known_empty |= snapshot_id.is_some() && result["complete"] == false
+                known_empty |= recoverable_file_snapshot && result["complete"] == false
                     && value["missing_context"].as_array().is_some_and(|missing| !missing.is_empty());
                 continue;
             }
@@ -100,12 +126,5 @@ pub(in crate::tools::handlers) fn native_read_measurement(packet: &serde_json::V
         if let Some(last) = merged.last_mut() && start <= last.1 { last.1 = last.1.max(end); }
         else { merged.push((start, end)); }
     }
-    let resource = hex::encode(sha2::Sha256::digest(serde_json::to_vec(scope).ok()?));
-    let mut receipt = json!({"resourceId":resource, "contentSha256":hash, "contentBytes":bytes,
-        "selectionComplete":packet["complete"], "ranges":merged,
-        "basis":"exact_immutable_delivered_snapshot_ranges"});
-    if let Some(id) = snapshot_id {
-        receipt["snapshotArtifactId"] = json!(id);
-    }
-    Some(receipt)
+    Some(merged)
 }

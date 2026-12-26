@@ -3,6 +3,7 @@ use codex_execpolicy::Policy;
 use codex_protocol::models::PermissionProfile;
 use codex_protocol::models::format_allow_prefixes;
 use codex_protocol::openai_models::ApprovalMessages;
+use codex_protocol::openai_models::ModelInfo;
 use codex_protocol::protocol::AskForApproval;
 use codex_protocol::protocol::GranularApprovalConfig;
 use std::path::Path;
@@ -27,7 +28,10 @@ const COMMAND_APPROVAL_REQUESTS: &str =
 - Only when advertised by the command tool, put a short user-facing question in `justification`, for example: "Do you want to delete the generated build directory?" It is shown only when approval is requested.
 - If the tool advertises it, optionally propose a reusable `prefix_rule` when a reasonably scoped rule would help with similar future commands.
 
-If a command is rejected or fails, retry the whole command only when safe to repeat; otherwise resume the failed portion with its required inputs and working directory. Use the returned result to avoid replaying completed effects; inspect state only when uncertainty about those effects matters.
+Do not retry to bypass a policy denial or approval refusal.
+After a failed execution, use the returned result to avoid replaying completed effects. Inspect state when uncertainty about those effects matters.
+Resume the failed portion with its required inputs and working directory when it can run separately.
+If the command cannot be resumed in parts, retry the whole command only when still needed, authorized and safe to repeat.
 
 ## Command segmentation
 
@@ -69,6 +73,33 @@ impl<'a> ApprovalPromptContext<'a> {
     pub fn new(messages: Option<&'a ApprovalMessages>) -> Self {
         Self { messages }
     }
+
+    pub fn from_model_info(model_info: &'a ModelInfo) -> Self {
+        Self::new(
+            model_info
+                .model_messages
+                .as_ref()
+                .and_then(|messages| messages.approvals.as_ref()),
+        )
+    }
+
+    /// Returns the selected replacement, or the configuration error if it cannot be loaded.
+    /// Other approval policies and absent replacements do not use the model's custom text.
+    pub fn custom_on_request_policy(
+        self,
+        approval_policy: AskForApproval,
+    ) -> Result<Option<&'a str>, &'static str> {
+        if approval_policy != AskForApproval::OnRequest {
+            return Ok(None);
+        }
+        let selected = self
+            .messages
+            .and_then(|messages| messages.on_request.as_deref());
+        match selected {
+            Some(text) if text.len() > MAX_APPROVAL_MESSAGE_BYTES => Err(OVERSIZED_APPROVAL_MESSAGE),
+            selected => Ok(selected),
+        }
+    }
 }
 
 impl PermissionsInstructions {
@@ -85,7 +116,7 @@ impl PermissionsInstructions {
         append_section(&mut text, FULL_ACCESS.trim_end());
         append_section(
             &mut text,
-            &approval_text(approval_policy, approval_context.messages, exec_policy),
+            &approval_text(approval_policy, approval_context, exec_policy),
         );
         if !text.ends_with('\n') {
             text.push('\n');
@@ -127,18 +158,13 @@ fn append_section(text: &mut String, section: &str) {
 
 fn approval_text(
     approval_policy: AskForApproval,
-    approval_messages: Option<&ApprovalMessages>,
+    approval_context: ApprovalPromptContext<'_>,
     exec_policy: &Policy,
 ) -> String {
-    if approval_policy == AskForApproval::OnRequest
-        && let Some(approval_messages) = approval_messages
-        && let Some(selected) = approval_messages.on_request.as_ref()
-    {
-        return if selected.len() > MAX_APPROVAL_MESSAGE_BYTES {
-            OVERSIZED_APPROVAL_MESSAGE.to_string()
-        } else {
-            selected.clone()
-        };
+    match approval_context.custom_on_request_policy(approval_policy) {
+        Ok(Some(text)) => return text.to_string(),
+        Err(message) => return message.to_string(),
+        Ok(None) => {}
     }
 
     match approval_policy {

@@ -139,6 +139,9 @@ function Ensure-WingetApplication([string] $Id, [string] $Name, [string[]] $Fall
   }
   Write-Host "-- Installing $Id" -ForegroundColor DarkCyan
   Install-WingetPackage $Id
+  if (-not (Resolve-SetupApplication $Name $FallbackDirectories)) {
+    throw "$Name is not available after $Id setup. Open a new terminal and rerun setup; if it is still missing, repair the installation."
+  }
 }
 
 function Find-VSInstallation([string] $VsWhere, [string[]] $Filters, [string[]] $Components = @()) {
@@ -422,10 +425,9 @@ if (-not (Resolve-SetupApplication 'cmake.exe' $cmakeDirectories)) {
 Write-Host "==> Building workspace (cargo build)" -ForegroundColor Cyan
 pushd "$PSScriptRoot\.." | Out-Null
 try {
-  # Clear RUSTFLAGS if coming from constrained environments. Remove it rather
-  # than assigning '': PowerShell 7.5+ keeps an empty RUSTFLAGS, which makes
-  # Cargo ignore the target rustflags in .cargo/config.toml.
-  Remove-Item Env:RUSTFLAGS -ErrorAction SilentlyContinue
+  # Both global flag variables suppress the configured target rustflags.
+  # Remove them (even an empty value overrides the target table) for this build.
+  Remove-Item Env:RUSTFLAGS, Env:CARGO_ENCODED_RUSTFLAGS -ErrorAction SilentlyContinue
   # The VS developer environment entered above persists for this process.
   $cargo = 'cargo'
   $rustEnv = Join-Path $PSScriptRoot '..\..\scripts\build\common-rust-env.ps1'

@@ -131,24 +131,55 @@ impl PartialResultDraft {
 
 const PARTIAL_VERSIONS_START_AT_ONE: &str = "partial result versions start at 1";
 
-fn host_partial_versions_hint(first_host_version: impl std::fmt::Display) -> String {
-    format!("; versions from {first_host_version} are host periodic rows numbered apart from a worker's own, which start at 1")
+const PARTIAL_NO_WORKER_PUBLICATION: &str =
+    "No worker publication exists for this attempt; there is no version=0 to read.";
+const PARTIAL_ONLY_WHILE_CURRENT: &str =
+    "Publish reconciled evidence only if this exact bound attempt is still current and active.";
+const PARTIAL_WORKER_RANGE_EXHAUSTED: &str =
+    "This attempt's worker publication range is exhausted; no new version can be appended.";
+
+fn exact_partial_result_lookup(assignment_id: AssignmentId, attempt_id: AttemptId, version: u32) -> String {
+    format!("agent_task/partial_result with assignment_id={assignment_id}, attempt_id={attempt_id}, version={version}")
 }
 
 fn partial_version_conflict(
-    expected_version: impl std::fmt::Display,
-    current_version: impl std::fmt::Display,
-    host_hint: &str,
+    assignment_id: AssignmentId,
+    attempt_id: AttemptId,
+    expected_version: u32,
+    current_version: u32,
 ) -> String {
-    format!("partial result version conflict: expected {expected_version}, current {current_version}; retrieve the retained result before publishing again{host_hint}")
+    let mut message = format!(
+        "partial result version conflict on assignment_id={assignment_id}, attempt_id={attempt_id}: expected {expected_version}, current worker version {current_version}."
+    );
+    if current_version == 0 {
+        message.push(' ');
+        message.push_str(PARTIAL_NO_WORKER_PUBLICATION);
+    } else {
+        let lookup = exact_partial_result_lookup(assignment_id, attempt_id, current_version);
+        message.push_str(&format!(" Read {lookup} and reconcile the draft with the retained publication."));
+    }
+    if expected_version >= HOST_PARTIAL_VERSION_BASE {
+        let first_host_version = HOST_PARTIAL_VERSION_BASE + 1;
+        message.push_str(&format!(
+            " Version {HOST_PARTIAL_VERSION_BASE} is reserved; host checkpoints numbered from {first_host_version} are not worker versions."
+        ));
+    }
+    if current_version + 1 < HOST_PARTIAL_VERSION_BASE {
+        message.push_str(&format!(" {PARTIAL_ONLY_WHILE_CURRENT} Use expected_version={current_version}, never a host checkpoint version."));
+    } else {
+        message.push(' ');
+        message.push_str(PARTIAL_WORKER_RANGE_EXHAUSTED);
+    }
+    message
 }
 
 fn provisional_partial_result_notice(
-    version: impl std::fmt::Display,
+    version: u32,
     assignment_id: AssignmentId,
     attempt_id: AttemptId,
 ) -> String {
-    format!("Provisional partial result v{version}; retrieve with agent_task/partial_result assignment_id={assignment_id} attempt_id={attempt_id} version={version}. This is not accepted evidence or terminal completion.")
+    let lookup = exact_partial_result_lookup(assignment_id, attempt_id, version);
+    format!("Provisional partial result v{version}; retrieve with {lookup}. This is not accepted evidence or terminal completion.")
 }
 
 impl LocalAgentTaskStore {
@@ -175,21 +206,18 @@ impl LocalAgentTaskStore {
             .fetch_optional(&mut *transaction).await?
             .map(|row| checked_partial(&assignment, attempt_id, row)).transpose()?;
         let current_version = latest.as_ref().map_or(0, |result| result.version);
-        let version = expected_version.checked_add(1).ok_or_else(version_exhausted)?;
         if current_version != expected_version {
             if let Some(latest) = latest
-                && latest.version == version
+                && Some(latest.version) == expected_version.checked_add(1)
                 && latest.result == draft
             {
                 return Ok(latest);
             }
-            let host_hint = if expected_version >= HOST_PARTIAL_VERSION_BASE {
-                host_partial_versions_hint(HOST_PARTIAL_VERSION_BASE + 1)
-            } else {
-                String::new()
-            };
-            return Err(StoreError::InvalidAssignment(partial_version_conflict(expected_version, current_version, &host_hint)));
+            return Err(StoreError::InvalidAssignment(partial_version_conflict(
+                assignment.assignment_id, attempt_id, expected_version, current_version,
+            )));
         }
+        let version = expected_version.checked_add(1).ok_or_else(version_exhausted)?;
         if version >= HOST_PARTIAL_VERSION_BASE {
             return Err(version_exhausted());
         }
@@ -360,15 +388,15 @@ impl LocalAgentTaskStore {
 
     /// Read the latest or an exact immutable version, including historical
     /// attempts. Root scope and assignment/attempt identity share one snapshot.
-    /// Without a version, the worker's own latest row is returned if it has
-    /// published, else the latest host periodic row.
+    /// Without a version, prefer the worker's latest publication to a periodic
+    /// host row. Return the observed attempt even when no publication exists.
     pub async fn get_agent_partial_result(
         &self,
-        root_session_id: String,
+        root_session_id: &str,
         assignment_id: AssignmentId,
         attempt_id: Option<AttemptId>,
         version: Option<u32>,
-    ) -> StoreResult<Option<AgentPartialResult>> {
+    ) -> StoreResult<(AttemptId, Option<AgentPartialResult>)> {
         if version == Some(0) {
             return Err(StoreError::InvalidAssignment(
                 PARTIAL_VERSIONS_START_AT_ONE.into(),
@@ -376,7 +404,7 @@ impl LocalAgentTaskStore {
         }
         let mut transaction = self.pool.begin().await?;
         let assignment = load_assignment_tx(&mut transaction, assignment_id).await?;
-        TaskActor::RootSession(root_session_id).require_root_for(&assignment.root_session_id)?;
+        TaskActor::RootSession(root_session_id.to_owned()).require_root_for(&assignment.root_session_id)?;
         let attempt = match attempt_id {
             Some(id) => load_attempt_tx(&mut transaction, id).await?,
             None => load_current_attempt_tx(&mut transaction, assignment_id).await?,
@@ -406,6 +434,7 @@ impl LocalAgentTaskStore {
             }
         };
         transaction.commit().await?;
-        body.map(|row| checked_partial(&assignment, attempt.attempt_id, row)).transpose()
+        let result = body.map(|row| checked_partial(&assignment, attempt.attempt_id, row)).transpose()?;
+        Ok((attempt.attempt_id, result))
     }
 }

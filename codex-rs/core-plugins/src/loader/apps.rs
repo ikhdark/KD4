@@ -3,6 +3,7 @@
 use std::collections::HashSet;
 use std::path::Path;
 
+use codex_connectors::canonical_connector_id;
 use codex_connectors::parse_plugin_app_config;
 use codex_connectors::parse_plugin_app_config_value;
 use codex_plugin::AppDeclaration;
@@ -24,11 +25,15 @@ pub(crate) async fn load_plugin_apps_from_manifest(
         .apps
 }
 
-pub(in crate::loader) async fn discover_plugin_apps_from_manifest(
+pub(crate) async fn discover_plugin_apps_from_manifest(
     plugin_root: &Path,
     manifest_paths: &PluginManifestPaths,
 ) -> PluginAppDiscovery {
     let root = plugin_root.to_path_buf();
+    let mut discovery = PluginAppDiscovery {
+        warnings: manifest_paths.warnings.apps.clone(),
+        ..Default::default()
+    };
     let manifest_paths = manifest_paths.clone();
     let paths = tokio::task::spawn_blocking(move || {
         plugin_app_config_paths(&root, &manifest_paths).map_err(|err| err.to_string())
@@ -43,21 +48,19 @@ pub(in crate::loader) async fn discover_plugin_apps_from_manifest(
                 target: "codex_core_plugins::loader",
                 error = %err, "failed to inspect plugin app paths"
             );
-            return PluginAppDiscovery {
-                warnings: vec!["failed to inspect plugin app config paths".to_string()],
-                retryable_failure: true,
-                ..Default::default()
-            };
+            discovery.warnings.push("failed to inspect plugin app config paths".to_string());
+            discovery.retryable_failure = true;
+            return discovery;
         }
     };
-    load_apps_from_paths(plugin_root, paths).await
+    load_apps_from_paths(plugin_root, paths, discovery).await
 }
 
 pub fn plugin_app_declarations_from_value(value: &JsonValue) -> Vec<AppDeclaration> {
     let Ok(mut apps) = parse_plugin_app_config_value(value.clone()) else {
         return Vec::new();
     };
-    apps.retain(|app| !app.connector_id.0.trim().is_empty());
+    apps.retain(|app| canonical_connector_id(&app.connector_id.0).is_some());
     let mut seen_connector_ids = HashSet::new();
     apps.retain(|app| seen_connector_ids.insert(app.connector_id.0.clone()));
     apps
@@ -76,8 +79,8 @@ fn plugin_app_config_paths(
 async fn load_apps_from_paths(
     plugin_root: &Path,
     app_config_paths: Vec<AbsolutePathBuf>,
+    mut discovery: PluginAppDiscovery,
 ) -> PluginAppDiscovery {
-    let mut discovery = PluginAppDiscovery::default();
     for app_config_path in app_config_paths {
         let contents = match tokio::fs::read_to_string(app_config_path.as_path()).await {
             Ok(contents) => contents,
@@ -110,7 +113,7 @@ async fn load_apps_from_paths(
         };
 
         discovery.apps.extend(declarations.into_iter().filter(|app| {
-            if app.connector_id.0.trim().is_empty() {
+            if canonical_connector_id(&app.connector_id.0).is_none() {
                 warn!(
                     target: "codex_core_plugins::loader",
                     plugin = %plugin_root.display(),
@@ -130,8 +133,8 @@ async fn load_apps_from_paths(
 }
 
 #[derive(Debug, Default)]
-pub(in crate::loader) struct PluginAppDiscovery {
-    pub(in crate::loader) apps: Vec<AppDeclaration>,
-    pub(in crate::loader) warnings: Vec<String>,
+pub(crate) struct PluginAppDiscovery {
+    pub(crate) apps: Vec<AppDeclaration>,
+    pub(crate) warnings: Vec<String>,
     pub(in crate::loader) retryable_failure: bool,
 }

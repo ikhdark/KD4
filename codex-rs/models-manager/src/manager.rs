@@ -16,7 +16,6 @@ use crate::catalog::build_available_models;
 use crate::catalog::default_model_from_available;
 use crate::catalog::prepare_catalog;
 use crate::catalog::require_model;
-use crate::catalog::validate_catalog_capabilities;
 use crate::model_info::construct_model_info_from_selected;
 use codex_http_client::HttpClientFactory;
 use codex_protocol::error::CodexErr;
@@ -528,28 +527,24 @@ impl OpenAiModelsManager {
         let mut write_basis = None;
         match self.cache_manager.load_snapshot_for_identity(&client_version, &scope.identity).await {
             Ok(Some(snapshot)) => {
-                write_basis = snapshot.write_basis;
-                let fresh_until = snapshot
-                    .remaining_freshness
-                    .map(|remaining| Instant::now() + remaining);
-                if let Some(cache) = snapshot.cache {
-                    match prepare_catalog(cache.models) {
+                write_basis = Some(snapshot.write_basis);
+                match snapshot.catalog {
+                    Ok(Some(cache)) => {
+                        let fresh_until = cache
+                            .fresh_until
+                            .and_then(|until| until.checked_duration_since(std::time::Instant::now()))
+                            .map(|remaining| Instant::now() + remaining);
                         // Ahead of expiry, a cache entry replaces the fetch only
                         // if another process refreshed it. This process's own
                         // entry expires a write latency after the in-memory
                         // catalog, so it must outlast twice the margin.
-                        Ok(catalog)
-                            if let RefreshReason::Deadline(margin) = reason
-                                && fresh_until.is_some_and(|until| {
-                                    Instant::now() + margin * 2 < until
-                                }) =>
+                        if let RefreshReason::Deadline(margin) = reason
+                            && fresh_until.is_some_and(|until| Instant::now() + margin * 2 < until)
                         {
-                            if !self.publish_catalog(
-                                &scope,
-                                catalog,
-                                cache.etag.clone(),
-                                fresh_until,
-                            ).await {
+                            if !self
+                                .publish_catalog(&scope, cache.catalog, cache.etag.clone(), fresh_until)
+                                .await
+                            {
                                 return Err(catalog_scope_changed());
                             }
                             if fresh_until.is_some_and(|until| Instant::now() < until) {
@@ -557,13 +552,17 @@ impl OpenAiModelsManager {
                             }
                             // The exact representation aged out while being installed.
                             current_etag = cache.etag;
-                        }
-                        Ok(catalog) if current_etag.is_none() && cache.etag.is_some() => {
+                        } else if current_etag.is_none() && cache.etag.is_some() {
                             current_etag = cache.etag;
-                            disk_catalog = Some(catalog);
+                            disk_catalog = Some(cache.catalog);
                         }
-                        Ok(_) => {}
-                        Err(err) => error!("models cache catalog rejected: {err}"),
+                    }
+                    Ok(None) => {}
+                    Err(_) => {
+                        // A 304 cannot heal a rejected on-disk entry. Ask for
+                        // the body, but keep a still-fresh in-memory catalog
+                        // available until an accepted replacement is published.
+                        current_etag = None;
                     }
                 }
             }
@@ -593,7 +592,6 @@ impl OpenAiModelsManager {
                 .await?;
             match fetched {
                 ModelsFetchResult::Modified { models, etag } => {
-                    validate_catalog_capabilities(&models).map_err(CodexErr::InvalidRequest)?;
                     let catalog = prepare_catalog(models.clone())?;
                     if !self.publish_catalog(
                         &scope,

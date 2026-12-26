@@ -1,8 +1,9 @@
+//! Owns plan update validation and staging before durable publication.
+
 mod checked_delivery;
 mod input_pins;
 mod step_revisions;
 
-use super::APPROVED_PLAN_ID_PREFIX;
 use crate::plan_store::removed_steps::account_for_removed_steps;
 use crate::plan_store::tool_request::replaces_steps;
 use super::mapped_requirement_ids;
@@ -15,7 +16,7 @@ use super::StagedPlanUpdate;
 use codex_protocol::plan_tool::PlanItemArg;
 use codex_protocol::plan_tool::StepStatus;
 use codex_protocol::plan_tool::UpdatePlanArgs;
-use std::collections::HashMap;
+use codex_protocol::plan_tool::pending::Kind;
 use std::collections::HashSet;
 use std::sync::Arc;
 use checked_delivery::certify_checked_delivery;
@@ -77,6 +78,7 @@ impl PlanStore {
         }
         let anchor_input = guard.plan.is_none() || args.anchors_new_work(&guard);
         let closure = args.closure_fingerprint(&guard);
+        let requests_scope_change = args.requests_scope_change();
         let PlanToolArgs {
             explanation,
             expected_revision,
@@ -92,6 +94,7 @@ impl PlanStore {
             superseded,
             scope_change_instructions,
             scope_change_refs,
+            scope_reduction_approval,
             scope_change_reviewed_revision,
             mut resolve,
             scope_inputs,
@@ -102,9 +105,6 @@ impl PlanStore {
         // sources and structural retirement read it. Like a structural
         // replacement without retirement, set/resolve ignore a bare one
         // instead of failing a valid update into a full-plan retry.
-        let requests_scope_change = !superseded.is_empty()
-            || !scope_change_instructions.is_empty()
-            || !scope_change_refs.is_empty();
         const STRUCTURAL_REQUIRED: &str =
             "scope changes require a structural plan replacement; no changes were made";
         if plan.is_none() && requests_scope_change {
@@ -269,7 +269,7 @@ impl PlanStore {
                 )?;
                 let reduction = Self::authorize_scope_changes(
                     &lineage, &revision, &superseded, &scope_change_instructions,
-                    &scope_change_refs, scope_inputs.as_ref(),
+                    &scope_change_refs, scope_reduction_approval.as_ref(), scope_inputs.as_ref(),
                 )?;
                 let lineage = Arc::make_mut(&mut lineage);
                 lineage.revise(current.plan.as_ref(), &plan);
@@ -316,45 +316,39 @@ impl PlanStore {
         // plans, replaced steps, inventory, or a different turn's request.
         certify_checked_delivery(checked_delivery, &mut resolve, scope_inputs, &lineage, &next);
         if !resolve.is_empty() {
-            let lineage = Arc::make_mut(&mut lineage);
-            let mut descendants_completed = HashMap::<&str, bool>::new();
-            for step in &next.plan {
-                let step_id = lineage.step_id(&step.step);
-                for id in lineage.step_requirements.get(&step_id).into_iter().flatten() {
-                    *descendants_completed.entry(id).or_insert(true) &= step.status == StepStatus::Completed;
-                }
-            }
-            for id in resolve {
-                if lineage.authorized_supersession(&id).is_some() {
+            let descendants = lineage.checklist_descendants(&next);
+            for id in &resolve {
+                if lineage.authorized_supersession(id).is_some() {
                     return Err(format!("obligation {id:?} was retired by an immutable user decision and cannot be marked completed; no changes were made"));
                 }
-                if lineage.is_delegation_row(&id) {
+                if lineage.is_delegation_row(id) {
                     return Err(format!("{id:?}: {DELEGATION_ROWS_NOT_RESOLVED} No changes were made."));
                 }
-                if lineage.requirements.get(&id).is_some_and(|r| r.inventory.is_some()) {
+                let Some(requirement) = lineage.requirements.get(id) else {
+                    return Err(format!("unknown requirement {id:?}; {REQUIREMENT_ID_HELP}"));
+                };
+                if requirement.inventory.is_some() {
                     return Err(format!("inventory ID {id:?} requires an explicit disposition; no changes were made"));
                 }
-                let pinned = !id.starts_with(APPROVED_PLAN_ID_PREFIX)
-                    && lineage.requirements.get(&id).is_some_and(|r| r.source.is_some());
-                if !lineage.requirements.contains_key(&id) {
-                    return Err(format!("unknown requirement {id:?}; {REQUIREMENT_ID_HELP}"));
-                }
-                match descendants_completed.get(id.as_str()) {
-                    Some(false) => {
+                match descendants.get(id.as_str()) {
+                    Some(steps) if steps.unfinished != 0 => {
                         let open = next.plan.iter()
                             .filter(|step| step.status != StepStatus::Completed)
                             .map(|step| lineage.step_id(&step.step))
                             .filter(|step| lineage.step_requirements.get(step)
-                                .is_some_and(|ids| ids.iter().any(|candidate| candidate == &id)))
+                                .is_some_and(|ids| ids.iter().any(|candidate| candidate == id)))
                             .take(8)
                             .collect::<Vec<_>>();
                         return Err(format!("requirement {id:?} still has unfinished descendant steps (first eight) {open:?} after the proposed update; {LEAVE_UNRESOLVED_HELP}"));
                     }
-                    None if !pinned => {
+                    None if requirement.checklist_kind(id) != Kind::Pin => {
                         return Err(format!("requirement {id:?} is not pinned and has no mapped checklist steps; {RESTORE_COVERAGE_HELP}"));
                     }
                     _ => {}
                 }
+            }
+            let lineage = Arc::make_mut(&mut lineage);
+            for id in resolve {
                 lineage.resolved_requirements.insert(id.clone());
                 if let Some(requirement) = lineage.requirements.get_mut(&id) {
                     requirement.status = StepStatus::Completed;

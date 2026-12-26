@@ -1,0 +1,151 @@
+//! Owns the continuation credit for model finals with declared work still open.
+
+use std::collections::BTreeSet;
+
+use codex_tools::CanonicalToolResult;
+use serde_json::Value;
+use serde_json::json;
+
+use crate::plan_store::PlanExecutionSnapshot;
+use crate::session::Session;
+use crate::tool_history::CONTEXT_ORIGIN_PREFIX;
+
+const OPEN_WORK_NOTICE: &str = concat!(
+    "Final answer deferred: declared work is still open. ",
+    "Reconcile the listed obligations against current evidence and finish all remaining authorized, actionable work. ",
+    "Do not replay settled actions or close obligations from a prose claim. ",
+    "If a genuine blocker remains, report it and the exact next prerequisite.",
+);
+
+const INVENTORY_SOURCE: &str = "plan_open_work";
+const INVENTORY_POINTER: &str = "/open_obligations";
+const STEPS_POINTER: &str = "/unfinished_steps";
+const INLINE_BYTES: usize = 2_048;
+const INLINE_ROWS: usize = 8;
+const FOLLOW_REPAIR_INVENTORY: &str = concat!(
+    "Read the retained plan rows and steps. Follow each selector's continuation until rows_exhausted. ",
+    "If a row exceeds the read budget, follow read_bytes and its continuations for the exact JSON. ",
+    "These are rows at plan_revision, not permission or proof of closure.",
+);
+const NO_REPAIR_INVENTORY: &str = concat!(
+    "The complete repair inventory could not be retained; the inline rows are not complete. ",
+    "Keep uninspected obligations open and report any unresolved recovery gap.",
+);
+
+#[derive(Default)]
+pub(in crate::session::turn) struct OpenWorkRepair {
+    previous: Option<BTreeSet<String>>,
+}
+
+impl OpenWorkRepair {
+    pub(super) fn admit(&mut self, plan: &PlanExecutionSnapshot) -> bool {
+        let current = plan.completion_work_ids().map(str::to_owned).collect::<BTreeSet<_>>();
+        // Rewriting the checklist, replacing open IDs, or changing answer
+        // format cannot renew credit. Actual closure must reduce known debt.
+        if current.is_empty()
+            || self.previous.as_ref().is_some_and(|previous| {
+                current.len() >= previous.len()
+                    || !current.is_subset(previous)
+                    || !previous.difference(&current).all(|id| plan.completed_requirement_ids.contains(id))
+            })
+        {
+            return false;
+        }
+        self.previous = Some(current);
+        true
+    }
+}
+
+pub(super) async fn notice(session: &Session, plan: &PlanExecutionSnapshot) -> String {
+    let obligations = session.open_work_repair(plan).await;
+    format!("{OPEN_WORK_NOTICE}\n{obligations}")
+}
+
+impl Session {
+    /// Shared refusal guidance, including the worker seal. A preview is not
+    /// an inventory; only publish recovery after exact thread-owned retention.
+    pub(crate) async fn open_work_repair(&self, plan: &PlanExecutionSnapshot) -> Value {
+        let delegations = self
+            .observe_plan_delegations(plan.repair_lineage(), &plan.obligations.unresolved)
+            .await;
+        let mut full = plan.open_work_repair(&delegations);
+        let indexed = full["open_obligations"].as_object().expect("plan repair rows are indexed");
+        let steps = full["unfinished_steps"].as_array().expect("plan repair steps are ordered");
+        if indexed.len() <= INLINE_ROWS && steps.len() <= INLINE_ROWS
+            && full.to_string().len() <= INLINE_BYTES
+        {
+            return full;
+        }
+
+        let ids = plan.completion_work_ids()
+            .chain(plan.obligations.unresolved.iter().map(String::as_str).filter(|id| plan.is_input_pin(id)))
+            .take(INLINE_ROWS)
+            .collect::<Vec<_>>();
+        let mut preview = json!({
+            "plan_revision": plan.revision,
+            "status_and_resolution": full["status_and_resolution"],
+            "open_obligation_ids": [],
+            "open_obligations": {},
+            "unfinished_steps": [],
+            "omitted_open_obligation_count": indexed.len(),
+            "omitted_unfinished_step_count": steps.len(),
+        });
+        // Keep entire identities and advice rows. Large individual rows are
+        // recovered from the same immutable inventory as the rest.
+        for id in &ids {
+            preview["open_obligation_ids"].as_array_mut().expect("ordered IDs").push(json!(id));
+            if preview.to_string().len() > INLINE_BYTES {
+                preview["open_obligation_ids"].as_array_mut().expect("ordered IDs").pop();
+            }
+        }
+        for step in steps.iter().take(INLINE_ROWS) {
+            preview["unfinished_steps"].as_array_mut().expect("ordered preview").push(step.clone());
+            if preview.to_string().len() > INLINE_BYTES {
+                preview["unfinished_steps"].as_array_mut().expect("ordered preview").pop();
+                break;
+            }
+        }
+        for id in ids {
+            if let Some(row) = indexed.get(id) {
+                preview["open_obligations"][id] = row.clone();
+                if preview.to_string().len() > INLINE_BYTES {
+                    preview["open_obligations"].as_object_mut().expect("indexed preview").remove(id);
+                }
+            }
+        }
+        preview["omitted_open_obligation_count"] = json!(
+            indexed.len() - preview["open_obligations"].as_object().expect("indexed preview").len()
+        );
+        preview["omitted_unfinished_step_count"] = json!(
+            steps.len() - preview["unfinished_steps"].as_array().expect("ordered preview").len()
+        );
+
+        // The stored rows are an array, so the native structured selector can
+        // page over all of them rather than treating the map as a single row.
+        let indexed = std::mem::take(&mut full["open_obligations"]);
+        full["open_obligations"] = Value::Array(indexed.as_object().expect("indexed rows")
+            .iter().map(|(id, row)| {
+                let mut row = row.clone();
+                row["obligation_id"] = json!(id);
+                row
+            }).collect());
+        let canonical = CanonicalToolResult::json(full);
+        let origin = format!("{CONTEXT_ORIGIN_PREFIX}{INVENTORY_SOURCE}");
+        match self.retain_exact_source(&origin, &canonical).await {
+            Ok(artifact_id) => {
+                preview["recovery"] = codex_tool_artifacts::recovery_recipe(&artifact_id, [
+                    json!({"kind":"structured","format":"json","pointer":INVENTORY_POINTER,"max_rows":INLINE_ROWS}),
+                    json!({"kind":"structured","format":"json","pointer":STEPS_POINTER,"max_rows":INLINE_ROWS}),
+                ]);
+                let mut bytes = codex_tool_artifacts::byte_recovery_recipe(&artifact_id, canonical.exact_bytes);
+                bytes["arguments"]["max_bytes"] = json!(INLINE_BYTES);
+                preview["read_bytes"] = bytes;
+                preview["canonical_sha256"] = json!(canonical.sha256);
+                preview["canonical_bytes"] = json!(canonical.exact_bytes);
+                preview["recovery_guidance"] = json!(FOLLOW_REPAIR_INVENTORY);
+            }
+            Err(_) => preview["recovery_guidance"] = json!(NO_REPAIR_INVENTORY),
+        }
+        preview
+    }
+}

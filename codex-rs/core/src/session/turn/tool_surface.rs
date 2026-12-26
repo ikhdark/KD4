@@ -13,6 +13,7 @@ use crate::tools::ToolRouter;
 use crate::tools::exposure::AgentSurfaceStage;
 use crate::tools::exposure::DynamicToolExposureIdentity;
 use crate::tools::exposure::ToolExposureIdentity;
+use crate::tools::handlers::multi_agents_v2::SpawnAgentHandler;
 use crate::tools::router::ToolRouterParams;
 use crate::tools::router::extension_tool_surface_revision;
 use crate::tools::router::extension_tool_surface_snapshot;
@@ -98,6 +99,7 @@ async fn current_dynamic_tool_exposure_identity(
         worker_tool_exposure(sess, step_context).await;
     DynamicToolExposureIdentity {
         agent_surface_stage: agent_surface_stage(sess, step_context.turn.as_ref()),
+        spawn_batch_available: spawn_batch_available(sess, step_context),
         extension_tool_surface_revision: extension_tool_surface_revision(sess),
         mcp_tool_catalog_revision: mcp_tool_snapshot.revision,
         mcp_resources_available: mcp_tool_snapshot.resources_available,
@@ -110,6 +112,13 @@ async fn current_dynamic_tool_exposure_identity(
         worker_patch_exposed,
         scoped_read_only_assignment,
     }
+}
+
+// Only sessions that can expose spawn should make router reuse depend on its hooks.
+fn spawn_batch_available(sess: &Session, step_context: &StepContext) -> bool {
+    step_context.turn.session_source.is_non_root_agent()
+        || step_context.environments.primary().is_none()
+        || SpawnAgentHandler::batch_available(&sess.hooks())
 }
 
 /// Resolve worker tool advertisement from the existing assignment lookup.
@@ -417,6 +426,7 @@ fn derive_tool_exposure_identity(
 
     ToolExposureIdentity {
         agent_surface_stage,
+        spawn_batch_available: spawn_batch_available(sess, step_context),
         extension_tool_surface_revision,
         mcp_tool_catalog_revision,
         mcp_resources_available,

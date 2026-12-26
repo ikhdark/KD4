@@ -35,6 +35,7 @@ use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::sync::Mutex;
+pub use coverage::PlanDelegationObservations;
 pub use coverage::PlanSpawnBinding;
 pub use execution_snapshot::PlanExecutionSnapshot;
 pub use execution_snapshot::PlanValidationEvidence;

@@ -68,20 +68,40 @@ pub fn parse_key_path(path: &str) -> Result<Vec<String>, String> {
     Ok(segments)
 }
 
-pub(super) fn value_at_path<'a>(root: &'a TomlValue, segments: &[String]) -> Option<&'a TomlValue> {
+pub(super) enum LayerPathValue<'a> {
+    Present(&'a TomlValue),
+    /// An absent table key leaves earlier layer values in place.
+    Missing,
+    /// A scalar ancestor or array replacement removes earlier values on this path.
+    Replaced,
+}
+
+pub(super) fn layer_path_value<'a>(root: &'a TomlValue, segments: &[String]) -> LayerPathValue<'a> {
     let mut current = root;
+    let mut inside_array = false;
     for segment in segments {
-        match current {
-            TomlValue::Table(table) => {
-                current = table.get(segment)?;
-            }
+        let next = match current {
+            TomlValue::Table(table) => table.get(segment),
             TomlValue::Array(items) => {
-                let idx = segment.parse::<i64>().ok()?;
-                let idx = usize::try_from(idx).ok()?;
-                current = items.get(idx)?;
+                inside_array = true;
+                segment.parse::<i64>().ok()
+                    .and_then(|idx| usize::try_from(idx).ok())
+                    .and_then(|idx| items.get(idx))
             }
-            _ => return None,
-        }
+            _ => return LayerPathValue::Replaced,
+        };
+        current = match next {
+            Some(value) => value,
+            None if inside_array => return LayerPathValue::Replaced,
+            None => return LayerPathValue::Missing,
+        };
     }
-    Some(current)
+    LayerPathValue::Present(current)
+}
+
+pub(super) fn value_at_path<'a>(root: &'a TomlValue, segments: &[String]) -> Option<&'a TomlValue> {
+    match layer_path_value(root, segments) {
+        LayerPathValue::Present(value) => Some(value),
+        LayerPathValue::Missing | LayerPathValue::Replaced => None,
+    }
 }

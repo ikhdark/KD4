@@ -8,7 +8,6 @@ use tokio_util::sync::CancellationToken;
 use codex_agent_task_store::AgentTaskBinding;
 use codex_agent_task_store::AssignmentId;
 use codex_agent_task_store::AttemptId;
-use std::collections::HashMap;
 use std::sync::Arc;
 use super::AssignmentUpdate;
 use tracing::warn;
@@ -19,7 +18,7 @@ const TURN_WITHOUT_ACTIVE_ATTEMPT: &str =
 impl TypedFollowupAttempt {
     // The store lookup is scoped by assignment. A live path alone cannot
     // authorize an earlier turn after its attempt has been replaced.
-    fn is_active(self, current: &Attempt) -> bool {
+    pub(crate) fn is_active(self, current: &Attempt) -> bool {
         current.attempt_id == self.attempt_id && current.state == AttemptState::Active
     }
 }
@@ -194,23 +193,6 @@ impl AgentTaskCoordinator {
             .by_assignment
             .values()
             .cloned()
-            .collect()
-    }
-
-    pub(crate) fn bindings_for_threads(
-        &self,
-        threads: &[ThreadId],
-    ) -> Vec<(ThreadId, AgentTaskBinding)> {
-        let threads = threads.iter().map(|&id| (id.to_string(), id)).collect::<HashMap<_, _>>();
-        self.bindings
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .by_assignment
-            .values()
-            .filter_map(|binding| {
-                let id = threads.get(binding.thread_id.as_ref()?)?;
-                Some((*id, binding.clone()))
-            })
             .collect()
     }
 

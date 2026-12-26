@@ -119,21 +119,14 @@ impl ThreadQueueRequestProcessor {
                 PendingInputOutcome::NotRecorded
             }
         } else {
-            if let Some(thread) = &thread {
-                thread.flush_rollout().await.map_err(QueueAttemptError::io)?;
-            }
-            let history = self
-                .thread_store
-                .read_thread(codex_thread_store::ReadThreadParams {
-                    thread_id: id,
-                    include_archived: false,
-                    include_history: true,
-                })
-                .await
-                .map_err(QueueAttemptError::history)?;
-            let history = history.history.ok_or_else(|| {
-                internal_error("thread store did not return history for pending queue recovery")
-            })?;
+            let history = match &thread {
+                Some(thread) => thread.load_durable_input_history().await,
+                None => self.thread_store
+                    .load_history_without_live_writer(codex_thread_store::LoadThreadHistoryParams {
+                        thread_id: id,
+                        include_archived: false,
+                    }).await,
+            }.map_err(QueueAttemptError::history)?;
             // An incomplete history cannot prove either absence or ownership:
             // an omitted input or rollback can change either conclusion.
             // Keep the pending claim and let a later recovery re-read the store.

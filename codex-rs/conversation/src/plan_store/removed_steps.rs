@@ -17,9 +17,13 @@ const ALREADY_CARRIED_HELP: &str =
 const CONTINUES_ID_HELP: &str =
     "use returned step_ids or unresolved orphan IDs from retained plan obligations. No changes were made.";
 const ORPHAN_NEEDS_ONE_OUTCOME: &str =
-    "an orphan must be continued or superseded with one non-empty reason, not both; no changes were made";
-const REMOVED_STEPS_UNACCOUNTED: &str =
-    "every unfinished step a plan revision removes must be carried forward or superseded; no changes were made. Add each ID to `continues` on the step that carries its obligations, or list it in `superseded` with the user-authorized reason. Compare with the latest full_v1 plan receipt for omitted rows:";
+    "an orphan must be continued or covered by exact native scope-reduction approval and superseded with one non-empty reason, not both; no changes were made";
+const REMOVED_STEPS_UNACCOUNTED: &str = concat!(
+    "every unfinished step a plan revision removes must be carried forward or superseded; no changes were made. ",
+    "Carry each ID via `continues` on its replacement step unless the user explicitly approved retirement of that ID through request_user_input scope_reduction at the exact current revision. ",
+    "List only approved IDs in `superseded` with a reason and cite the native approval. ",
+    "Compare with the latest full_v1 plan receipt for omitted rows:",
+);
 
 pub(in crate::plan_store) fn account_for_removed_steps(
     previous: Option<&UpdatePlanArgs>,

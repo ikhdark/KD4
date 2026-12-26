@@ -10,7 +10,7 @@ use crate::ToolSpec;
 use super::assignment::typed_assignment_schema;
 use serde_json::Value;
 
-const SPAWN_AGENT: &str = concat!(
+const SPAWN_AGENT_COMMON: &str = concat!(
     r#"Root only. Starts a worker in the shared checkout; follow the delegation policy. task_name "task_3" creates `/root/task_3`, and either name addresses it. "#,
     "A registered task name wins over a compact UUID; use a hyphenated UUID for a concrete thread. ",
     "The typed assignment is the worker's only input: no conversation is inherited, so put every fact and user restriction it needs in the assignment. ",
@@ -18,11 +18,21 @@ const SPAWN_AGENT: &str = concat!(
     "An assignment that edits files needs a nonempty write_scope and a source_inspection criterion for a file in it. ",
     "Never infer write authority from natural-language instructions. ",
     "Read-only work has write_scope [] and a nonempty read_scope, and must stay free of writes, including indirect ones. ",
-    "Use report_only criteria for findings and for permitted builds, benchmarks and other checks, and ask for raw evidence and exact inputs.\n",
-    r#"Complete accepted call: {"operation":"spawn","arguments":{"task_name":"fix_parser","assignment":{"objective":"<outcome>","read_scope":[{"path":"src/parser.rs"}],"write_scope":[{"path":"src/parser.rs"}],"acceptance_criteria":[{"id":"edit","text":"<observable result>","evidence_policy":{"kind":"source_inspection","required_evidence":"inspect:src/parser.rs"}},{"id":"findings","text":"<what to report>","evidence_policy":{"kind":"report_only"}}],"stop_condition":"<when to stop>"}}}"#,
+    "Use report_only for findings and reports of permitted builds, benchmarks and behavior observations; ask for raw evidence and exact inputs. ",
+    "Report-only criteria do not replace required native proof or verification at the affected consumer.\n",
+    r#"Complete accepted call: {"operation":"spawn","arguments":{"task_name":"fix_parser","assignment":{"objective":"<outcome>","read_scope":[{"path":"src/parser.rs"}],"write_scope":[{"path":"src/parser.rs"}],"acceptance_criteria":[{"id":"edit","text":"Inspect the full current src/parser.rs after editing.","evidence_policy":{"kind":"source_inspection","required_evidence":"inspect:src/parser.rs"}},{"id":"findings","text":"Report what changed, with exact inputs and raw evidence.","evidence_policy":{"kind":"report_only"}}],"stop_condition":"<when to stop>"}}}"#,
+);
+const SPAWN_AGENT_BATCH: &str = concat!(
     "\nFor several workers pass arguments.assignments, an array of these argument objects without the operation wrapper. ",
     "Results come in input order as spawned with result, or failed with tool_failure. ",
     "A refusal does not undo its siblings: never replay the batch or relaunch a success, and reconcile an uncertain attempt before a retry.\n",
+);
+const SPAWN_AGENT_SINGLE: &str = concat!(
+    "\nMatching spawn hooks require one direct call per assignment. ",
+    "For several workers, use the single-assignment form above in separate calls with no assignments array. ",
+    "Reconcile each outcome and do not relaunch a success.\n",
+);
+const SPAWN_AGENT_HANDOFF: &str = concat!(
     "The host delivers each worker's terminal outcome to you; one that did not complete may carry only the receipt's summary, blockers and next_action. ",
     "Take a completion up in your next substantive step, not in a round of its own. ",
     "Overlap warnings are advisory, never proof of redundancy or completion.",
@@ -46,9 +56,24 @@ const SPAWN_RESULTS: &str = "One launch outcome per requested assignment, in inp
 pub struct SpawnAgentToolOptions {
     pub hide_agent_metadata: bool,
     pub usage_hint_text: Option<String>,
+    pub single_assignment_only: bool,
 }
 
 pub fn create_spawn_agent_tool_v2(options: SpawnAgentToolOptions) -> ToolSpec {
+    ToolSpec::Function(ResponsesApiTool {
+        name: "spawn_agent".to_string(),
+        description: spawn_agent_tool_description_v2(
+            options.usage_hint_text,
+            options.single_assignment_only,
+        ),
+        strict: false,
+        defer_loading: None,
+        parameters: spawn_agent_input_schema_v2(options.single_assignment_only),
+        output_schema: Some(spawn_agent_output_schema_v2(options.hide_agent_metadata).into()),
+    })
+}
+
+fn spawn_agent_input_schema_v2(single_assignment_only: bool) -> JsonSchema {
     let mut properties = spawn_agent_common_properties_v2();
     properties.insert(
         "task_name".to_string(),
@@ -64,6 +89,9 @@ pub fn create_spawn_agent_tool_v2(options: SpawnAgentToolOptions) -> ToolSpec {
         Some(vec!["task_name".into(), "assignment".into()]),
         Some(false.into()),
     );
+    if single_assignment_only {
+        return single;
+    }
     let batch = JsonSchema::object(
         BTreeMap::from([(
             "assignments".into(),
@@ -82,19 +110,10 @@ pub fn create_spawn_agent_tool_v2(options: SpawnAgentToolOptions) -> ToolSpec {
         Some(false.into()),
     );
 
-    ToolSpec::Function(ResponsesApiTool {
-        name: "spawn_agent".to_string(),
-        description: spawn_agent_tool_description_v2(options.usage_hint_text),
-        strict: false,
-        defer_loading: None,
-        parameters: JsonSchema {
-            one_of: Some(vec![single, batch]),
-            ..JsonSchema::object(BTreeMap::new(), None, None)
-        },
-        output_schema: Some(
-            spawn_agent_output_schema_v2(options.hide_agent_metadata).into(),
-        ),
-    })
+    JsonSchema {
+        one_of: Some(vec![single, batch]),
+        ..JsonSchema::object(BTreeMap::new(), None, None)
+    }
 }
 
 fn spawn_agent_common_properties_v2() -> BTreeMap<String, JsonSchema> {
@@ -109,11 +128,21 @@ fn spawn_agent_common_properties_v2() -> BTreeMap<String, JsonSchema> {
 
 // Keep tool/assignment mechanics here; audit policy belongs to the base instructions,
 // and assignment guidance belongs to protocol/src/agent_execution_guidance.rs.
-fn spawn_agent_tool_description_v2(usage_hint_text: Option<String>) -> String {
-    match usage_hint_text {
-        Some(usage_hint_text) => format!("{SPAWN_AGENT}\n{usage_hint_text}"),
-        None => SPAWN_AGENT.to_owned(),
+fn spawn_agent_tool_description_v2(
+    usage_hint_text: Option<String>,
+    single_assignment_only: bool,
+) -> String {
+    let form = if single_assignment_only {
+        SPAWN_AGENT_SINGLE
+    } else {
+        SPAWN_AGENT_BATCH
+    };
+    let mut description = format!("{SPAWN_AGENT_COMMON}{form}{SPAWN_AGENT_HANDOFF}");
+    if let Some(usage_hint_text) = usage_hint_text {
+        description.push('\n');
+        description.push_str(&usage_hint_text);
     }
+    description
 }
 
 pub(in crate::builtin_specs::multi_agents_spec) fn spawn_agent_output_schema_v2(hide_agent_metadata: bool) -> Value {

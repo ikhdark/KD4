@@ -7,6 +7,7 @@ use crate::session::turn_context::TurnContext;
 use serde_json::Value as JsonValue;
 use super::CodeModeDeliveryIntent;
 use super::DeliveryRefusal;
+use super::super::output_budget::packet_output_limit;
 
 const RETAINED_ANSWER_DISCARDED: &str =
     "discarded as stale; recover the evidence and print a new answer.";
@@ -91,8 +92,13 @@ pub(super) fn resolve_retained_answer(
     if required_tokens > limit {
         // A smaller retry budget does not invalidate an otherwise fresh
         // answer. Keep it for another empty retry with an adequate budget.
-        return Err(serde_json::json!({"category":DeliveryRefusal::OutputBudget, "limit":limit,
-            "required_tokens":required_tokens, "retained_answer":"kept"}));
+        return Err(serde_json::json!({
+            "category": DeliveryRefusal::OutputBudget,
+            "limit": limit,
+            "required_tokens": required_tokens,
+            "max_retry_tokens": packet_output_limit(turn),
+            "retained_answer": "kept",
+        }));
     }
     Ok(retained_answers.remove(&turn.sub_id).map(|retained| retained.delivery))
 }

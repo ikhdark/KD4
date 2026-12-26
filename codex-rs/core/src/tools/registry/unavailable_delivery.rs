@@ -15,7 +15,7 @@ use crate::tools::context::ToolPayload;
 use crate::tools::registry::result::AnyToolResult;
 
 const PRIVATE_RESULT_WITHHELD: &str =
-    "Private tool execution completed, but result delivery is unavailable at this size. No generic recovery artifact was created. Use a narrower read, line/character range, or search; do not repeat a mutation merely to recover its response.";
+    "Private tool execution completed, but result delivery is unavailable at this size. No generic recovery artifact was created. Recover the required evidence through the producer's documented read-only interface without dropping scope. If the producer has no authorized read-only route, report the missing evidence. Do not repeat a mutation just to recover its response.";
 
 pub(in crate::tools::registry) struct UnavailableModelProjectionOutput {
     pub(in crate::tools::registry) original: Box<dyn ToolOutput>,
@@ -38,7 +38,7 @@ pub(in crate::tools::registry) fn withhold_private_output(result: &mut AnyToolRe
     });
 }
 
-const CELL_RECOVERY_NOTICE: &str = "Read the omitted output with recovery.arguments.";
+const CELL_RECOVERY_NOTICE: &str = "In Code Mode use await select_output(notice) on this whole notice; otherwise read with recovery.arguments.";
 
 /// A host control, not cell output. Only emitted for a durable, complete
 /// artifact whose exact recovery instructions could not fit inline.

@@ -26,33 +26,27 @@ impl RecoveryContinuationState {
         reason: ContinuationStopReason,
         selector: Option<ToolOutputSelector>,
     ) {
-        let resumable = reason.is_limit() || reason == ContinuationStopReason::Cancelled;
-        let reached_limit = |limit: &str| format!(
-            "Recovery reached its {limit}. \
-             Continue with the unconsumed selector in a new call."
-        );
         let message = match reason {
-            ContinuationStopReason::Budget => reached_limit("output budget"),
-            ContinuationStopReason::PageLimit => reached_limit("automatic page limit"),
-            ContinuationStopReason::Cancelled => "Recovery was cancelled. \
-                Already recovered pages are retained; the unconsumed selector can be retried.".to_owned(),
+            ContinuationStopReason::Budget => "Recovery reached its output budget.",
+            ContinuationStopReason::PageLimit => "Recovery reached its automatic page limit.",
+            ContinuationStopReason::Cancelled => "Recovery was cancelled. Already recovered pages are retained.",
             ContinuationStopReason::IdentityDrift => "The artifact identity or continuation changed. \
-                Re-identify the artifact and start a new recovery; do not combine pages from different identities.".to_owned(),
+                Before recovery, verify the original artifact_id, source_thread_id, canonical_sha256 and canonical_bytes; report any gap. Do not combine pages from a fresh artifact.",
             ContinuationStopReason::EnrichmentUnavailable => "This snapshot has no complete enclosing enrichment. \
-                Ordinary search evidence was retained; repeating this selector cannot add the missing enrichment.".to_owned(),
+                Ordinary search evidence was retained; repeating this selector cannot add the missing enrichment.",
             ContinuationStopReason::IncompleteOwnerResult => "The artifact has unavailable ranges or returned an incomplete continuation result. \
-                Inspect the retained evidence and obtain the missing source before claiming complete recovery.".to_owned(),
+                Keep results. Use unavailable_ranges and continuation_stop.remaining_selectors to separate recoverable scope from gaps on this artifact.",
             ContinuationStopReason::InvalidSelector => "The selector is invalid. \
-                Correct it using the selector result message and the read_tool_output schema.".to_owned(),
+                Correct continuation_stop.selector using its results entry and schema, without changing the target.",
             ContinuationStopReason::SelectorNotFound => "The selector did not find the requested content. \
-                Inspect the artifact structure or revise the selector.".to_owned(),
+                Check the results entry for continuation_stop.selector before retrying; verify its target address, not a substitute.",
             ContinuationStopReason::RepeatedSelector => "The continuation repeated an already consumed selector. \
-                Stop this traversal and choose a different selector.".to_owned(),
+                Stop this traversal. Recover an outstanding extent only through an independently verified exact selection of the same artifact; otherwise report the gap.",
             ContinuationStopReason::NoProgress => "The continuation did not advance within the original selection. \
-                Preserve recovered pages and inspect the remaining selectors; do not rerun the producer.".to_owned(),
-            ContinuationStopReason::PageReadError => "The continuation page could not be read.".to_owned(),
+                Preserve recovered pages; continuation_stop.remaining_selectors lists the outstanding scope. Do not follow a nonresumable cursor or rerun the producer.",
+            ContinuationStopReason::PageReadError => "The continuation page could not be read.",
         };
-        self.set_stop(reason, selector, resumable, message);
+        self.set_stop(reason, selector, false, message.to_owned());
     }
 
     pub(super) fn record_page_read_error(
@@ -60,11 +54,10 @@ impl RecoveryContinuationState {
         error: &ReadToolOutputError,
         selector: ToolOutputSelector,
     ) {
-        let resumable = matches!(error, ReadToolOutputError::StillWriting);
         self.set_stop(
             ContinuationStopReason::PageReadError,
             Some(selector),
-            resumable,
+            matches!(error, ReadToolOutputError::StillWriting),
             error.for_model(),
         );
     }
@@ -73,13 +66,15 @@ impl RecoveryContinuationState {
         &mut self,
         reason: ContinuationStopReason,
         selector: Option<ToolOutputSelector>,
-        resumable: bool,
-        message: String,
+        owner_still_writing: bool,
+        mut message: String,
     ) {
         let remaining_selectors = self.remaining_selectors();
+        let can_continue_selection = reason.is_limit() || reason == ContinuationStopReason::Cancelled;
+        let may_resume = can_continue_selection || owner_still_writing;
         // A child can overlap a delivered sibling, and its end can be only a
         // subdivision boundary. Advertise the actual outstanding extent.
-        let selector = if resumable {
+        let selector = if may_resume {
             remaining_selectors.iter().find(|pending| match (selector.as_ref(), *pending) {
                 (Some(ToolOutputSelector::Bytes { start, .. }), ToolOutputSelector::Bytes { start: left, end }) =>
                     left <= start && start < end,
@@ -90,7 +85,14 @@ impl RecoveryContinuationState {
         } else {
             selector
         };
-        let resumable = resumable && !remaining_selectors.is_empty();
+        let resumable = may_resume && !remaining_selectors.is_empty();
+        if can_continue_selection {
+            message.push_str(if resumable {
+                " read_tool_output: same artifact/owner, selectors=remaining_selectors."
+            } else {
+                " No resumable selector was issued; report any outstanding scope."
+            });
+        }
         self.continuation_stop = Some(RecoveryContinuationStopV1 {
             page_selectors: Vec::new(),
             remaining_selectors,

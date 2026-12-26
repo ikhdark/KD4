@@ -5,6 +5,8 @@ mod kda;
 mod tools;
 mod traversal;
 
+use codex_protocol::validation::CHECK_EXECUTION_REFUSAL;
+
 use super::ExecutionWrapper;
 use super::MAX_WRAPPER_DEPTH;
 use super::RepositoryRunner;
@@ -27,6 +29,7 @@ use traversal::cmd_script_body;
 use traversal::policy_argv;
 use traversal::policy_cmd_script;
 use traversal::policy_script;
+use traversal::rust_build_status_run_lane_command;
 
 /// Launch admission, not receipt evidence. Opaque work is intentionally distinct
 /// from recognized validation so callers need not reserve unrelated scripts.
@@ -42,7 +45,7 @@ pub enum ValidationPolicyClassification {
     Tests,
     /// A recognized command writes test-framework source.
     TestCreation,
-    /// Non-compilation checks, including diagnostic-only lint/format/schema checks.
+    /// Validation checks, including compile-only checks, lint and format verification.
     Checks,
     Restricted,
     Opaque,
@@ -62,7 +65,9 @@ impl ValidationPolicyClassification {
         match self {
             Self::Tests => Some(Self::TEST_EXECUTION_REFUSAL),
             Self::TestCreation => Some(Self::TEST_CREATION_REFUSAL),
-            _ => None,
+            Self::Checks => Some(CHECK_EXECUTION_REFUSAL),
+            Self::Unrelated | Self::ReadOnly | Self::TargetedCompilation | Self::Benchmark
+            | Self::Tooling | Self::Restricted | Self::Opaque => None,
         }
     }
 
@@ -87,8 +92,8 @@ fn combine_policy_classifications(
 ) -> ValidationPolicyClassification {
     use ValidationPolicyClassification as Policy;
     classifications.into_iter().reduce(|left, right| {
-        // A test or check leaf decides the launch even beside opaque, benchmark
-        // or tooling leaves, so it never takes the compile-only path.
+        // A prohibited leaf decides the launch even beside opaque, benchmark
+        // or tooling leaves, before compile eligibility.
         for decisive in [Policy::Tests, Policy::TestCreation, Policy::Checks] {
             if left == decisive || right == decisive { return decisive; }
         }
@@ -330,9 +335,7 @@ fn rust_build_status_lane_child(args: &[String]) -> Option<&[String]> {
     {
         return None;
     }
-    let tail = &args[index + 2..];
-    let separator = tail.iter().position(|arg| arg == "--")?;
-    Some(&tail[separator + 1..])
+    rust_build_status_run_lane_command(&args[index + 2..]).ok()
 }
 
 pub fn analyze_validation_policy_script_with_runner_lookup<R: AsRef<[RepositoryRunner]>>(

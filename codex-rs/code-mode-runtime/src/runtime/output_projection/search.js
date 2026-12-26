@@ -75,8 +75,9 @@
       !['pagination', 'errors', 'regex_rejected'].some(key => hasOwn(original, key));
   }
   function compactRoutineSearch(projected, original, multipattern) {
-    for (const key of ['pattern', 'search_complete', 'coverage', 'semantics', 'delivery'])
+    for (const key of ['pattern', 'search_complete', 'coverage', 'semantics'])
       delete projected[key];
+    if (original.delivery?.complete === true) delete projected.delivery;
     if (!multipattern) delete projected.pattern_counts;
     else if (isArray(projected.pattern_counts))
       projected.pattern_counts = projected.pattern_counts.map(({complete, lower_bound, ...row}) => row);

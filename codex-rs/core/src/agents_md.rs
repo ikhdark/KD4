@@ -21,11 +21,13 @@ mod loading;
 mod accepted_sources;
 mod discovery;
 mod nested;
+mod nested_patch;
 mod omission_recovery;
 
 pub(crate) use crate::agents_md::discovery::discover_project_instructions_with_markers;
 pub(crate) use loading::load_project_instructions_with_fallback;
 pub(crate) use nested::NestedGuidance;
+pub(crate) use nested::NestedObservation;
 
 use budget::aggregate_project_doc_omission_notice;
 use budget::project_doc_rendered_max_bytes;
@@ -48,6 +50,7 @@ pub use discovery::project_doc_candidate_filenames;
 pub(crate) use discovery::ProjectInstructionsDiscovery;
 pub(crate) use discovery::effective_project_root_markers;
 pub(crate) use omission_recovery::ProjectDocOmissionRecovery;
+pub(crate) use omission_recovery::unread_sources_notice;
 use accepted_sources::PROJECT_DOC_AGGREGATE_NOTICE_RESERVE_BYTES;
 use discovery::EnvironmentProjectInstructionsDiscovery;
 use discovery::ProjectDocCandidate;
@@ -75,6 +78,7 @@ pub(crate) struct ProjectInstructionsLoad {
     pub(crate) loaded: Option<LoadedAgentsMd>,
     pub(crate) complete: bool,
     pub(crate) retained_sources: Vec<RetainedProjectDoc>,
+    pub(crate) unread_sources: Vec<ProjectDocOmission>,
 }
 
 pub(crate) use codex_conversation::instruction_snapshot::AgentsMdFreshness;

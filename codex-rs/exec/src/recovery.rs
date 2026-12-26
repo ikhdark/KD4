@@ -4,12 +4,12 @@ use codex_app_server::in_process::InProcessClientSender;
 use codex_app_server_protocol_types::ClientRequest;
 use codex_app_server_protocol_types::ServerNotification;
 use codex_app_server_protocol_types::SortDirection;
-use codex_app_server_protocol_types::Thread as AppServerThread;
 use codex_app_server_protocol_types::ThreadItem;
 use codex_app_server_protocol_types::ThreadReadParams;
 use codex_app_server_protocol_types::ThreadReadResponse;
 use codex_app_server_protocol_types::ThreadTurnsListParams;
 use codex_app_server_protocol_types::ThreadTurnsListResponse;
+use codex_app_server_protocol_types::Turn;
 use codex_app_server_protocol_types::TurnCompletedNotification;
 use codex_app_server_protocol_types::TurnItemsView;
 use codex_app_server_protocol_types::TurnStatus;
@@ -141,6 +141,16 @@ pub(super) async fn recover_completed_turn_items(
         .as_ref()
         .or(terminal.surfaced_result.as_ref());
 
+    let expected_final_item = timing
+        .and_then(|timing| timing.final_answer.as_ref())
+        .and_then(|answer| answer.message.as_ref());
+    let matches_final_item = |turn: &Turn| {
+        expected_final_item.is_none_or(|message| turn.items.iter().any(|item| {
+            item.id() == message.item_id
+                && final_message_candidate(item).is_some_and(|(text, _)| text == message.text)
+        }))
+    };
+
     // thread/items/list has a turn ID filter, but item pages alone cannot
     // prove terminal settlement or distinguish same-ID attempts. Use bounded
     // full turn pages from the real history API and validate its turn receipt.
@@ -173,23 +183,15 @@ pub(super) async fn recover_completed_turn_items(
                 break;
             }
             if let Some(turn) = page.data.into_iter().find(|turn| turn.id == terminal.id) {
-                if turn.items_view == TurnItemsView::Full
+                if is_full_terminal_snapshot(&turn, terminal)
                     && !turn.items.is_empty()
-                    && turn.status == terminal.status
                     && turn.error == terminal.error
                     && turn.started_at == terminal.started_at
                     && turn.completed_at == terminal.completed_at
                     && turn.duration_ms == terminal.duration_ms
                     && turn.timing.as_ref() == timing
                     && turn.surfaced_result.as_ref() == surfaced_result
-                    && timing
-                        .and_then(|timing| timing.final_answer.as_ref())
-                        .and_then(|answer| answer.message.as_ref())
-                        .is_none_or(|message| turn.items.iter().any(|item| {
-                            item.id() == message.item_id
-                                && final_message_candidate(item)
-                                    .is_some_and(|(text, _)| text == message.text)
-                        }))
+                    && matches_final_item(&turn)
                 {
                     return Ok(turn.items);
                 }
@@ -215,8 +217,30 @@ pub(super) async fn recover_completed_turn_items(
         })
         .await
         .map_err(|error| format!("thread/read: {error}"))?;
-    turn_items_for_thread(response.thread, &terminal.id)
-        .ok_or_else(|| format!("thread/read did not contain completed turn {}", terminal.id))
+    if response.thread.id != completion.thread_id {
+        return Err("thread/read returned a different thread".to_owned());
+    }
+    // A legacy history projection may omit supplemental metadata, but a
+    // contradiction or ambiguous match cannot authorize recovered output.
+    let mut matching = response.thread.turns.into_iter().filter(|turn| turn.id == terminal.id);
+    match (matching.next(), matching.next()) {
+        (Some(turn), None)
+            if is_full_terminal_snapshot(&turn, terminal)
+                && compatible_field(turn.started_at.as_ref(), terminal.started_at.as_ref())
+                && compatible_field(turn.completed_at.as_ref(), terminal.completed_at.as_ref())
+                && compatible_field(turn.duration_ms.as_ref(), terminal.duration_ms.as_ref())
+                && compatible_field(turn.error.as_ref(), terminal.error.as_ref())
+                && compatible_field(turn.timing.as_ref(), timing)
+                && compatible_field(turn.surfaced_result.as_ref(), surfaced_result)
+                && matches_final_item(&turn) =>
+        {
+            Ok(turn.items)
+        }
+        _ => Err(format!(
+            "thread/read did not contain a unique full snapshot matching terminal turn {}",
+            terminal.id
+        )),
+    }
 }
 
 /// Returns true only when `exec` can safely recover missing turn items from
@@ -226,13 +250,18 @@ pub(super) fn should_backfill_turn_completed_items(notification: &ServerNotifica
         return false;
     };
 
-    payload.turn.items.is_empty()
+    payload.turn.status != TurnStatus::InProgress && payload.turn.items.is_empty()
 }
 
-fn turn_items_for_thread(thread: AppServerThread, turn_id: &str) -> Option<Vec<ThreadItem>> {
-    thread
-        .turns
-        .into_iter()
-        .find(|turn| turn.id == turn_id)
-        .map(|turn| turn.items)
+fn is_full_terminal_snapshot(candidate: &Turn, terminal: &Turn) -> bool {
+    candidate.id == terminal.id
+        && candidate.status == terminal.status
+        && candidate.items_view == TurnItemsView::Full
+}
+
+fn compatible_field<T: PartialEq>(candidate: Option<&T>, terminal: Option<&T>) -> bool {
+    match (candidate, terminal) {
+        (Some(candidate), Some(terminal)) => candidate == terminal,
+        _ => true,
+    }
 }

@@ -1,9 +1,13 @@
 //! Command dispatch, collection, and the separate wait tool.
 
-const NESTED_COMMANDS: &str =
-    r#"Nested tools: const r = await tools.exec_command({program:"rg",args:["-n","pattern","src"]}); text(r); console.log aliases text. Use `program`/`args` for a known executable and literal arguments; use `cmd` when shell syntax or shell builtins are needed."#;
-const COMMAND_RESULTS: &str = r#"- exec_command waits for the command: r.output is display text and r.exit_code its status; a nonzero exit returns a receipt and does not throw. If r.session_id is present, collect it with `await await_command(r)` before treating the result as final. Require a successful finished receipt before dependent work.
-"#;
+const NESTED_COMMANDS: &str = concat!(
+    r#"Routine commands: `const done = await run_command({program:"git",args:["status","--short"]}); text(done)` launches once and collects noninteractive work. "#,
+    "console.log aliases text. Use `program`/`args` for literal arguments and `cmd` for shell syntax or builtins.",
+);
+const COMMAND_RESULTS: &str = concat!(
+    "- Require successful completion before dependent work. Check done.ok and terminal outcome; compilation_evidence_reused is not a fresh execution. ",
+    "Unexpected exits reject with error.evidence. Use done.output for display, done.stdout and done.stderr for exact data only when done.streams_complete is true.\n",
+);
 const NO_NESTED_COMMANDS: &str = concat!(
     "No native `exec_command` is registered. ",
     "`console.log` aliases `text`.",
@@ -23,7 +27,12 @@ pub(super) fn guidance(has_nested_exec_command: bool) -> (&'static str, &'static
     }
 }
 
-pub(super) const COLLECTION: &str = r#"- `const done = await run_command(args)` launches a noninteractive command and collects it; `await await_command(r)` collects a live receipt r from exec_command or manage_process. Both return {terminal,exit_code,ok,success,output,...} and reject on an unexpected nonzero exit with the receipt in error.evidence. When the failure is the result to read, use exec_command, or await_command(r,{expected_exit_code}). output is display text: for exact data use done.stdout and done.stderr, and only if done.streams_complete is true. If a limit ends collection, resume the live handle; never restart the command. Limits and stdin: `/workflows/processes`."#;
+pub(super) const COLLECTION: &str = concat!(
+    "- For interactive input, readiness, deliberate handback (including broad rg) or inspecting failure, use `const r = await tools.exec_command(args)`. ",
+    "It waits but returns nonzero exits as receipts (r.output, r.exit_code); r.session_id can mean running or unread output. ",
+    "Collect with `await await_command(r)` before treating it as final; pass {expected_exit_code} as second argument for a known nonzero exit. ",
+    "If collection hits a limit and error.evidence.terminal still has an owned polling handle, resume with await_command(error.evidence.terminal); keep error.evidence.observations. Limits, result fields and stdin: `/workflows/processes`.",
+);
 
 pub(super) const WAIT: &str = concat!(
     "Use it only after `exec` reported `",

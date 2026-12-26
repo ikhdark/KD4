@@ -467,6 +467,7 @@ pub(crate) struct ResponsesStreamEvent<'a> {
 #[derive(Debug, Deserialize)]
 struct ResponseEnvelope {
     id: Option<Value>,
+    status: Option<Value>,
     created_at: Option<Value>,
     completed_at: Option<Value>,
     service_tier: Option<Value>,

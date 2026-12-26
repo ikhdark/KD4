@@ -47,7 +47,7 @@ use crate::tools::handlers::multi_agents_v2::spawn::dependency_wait::wait_for_li
 use crate::tools::handlers::multi_agents_v2::spawn::worker_instructions::append_worker_instructions;
 pub(crate) use result::SpawnAgentResult;
 use arguments::SpawnAgentArgs;
-use refusals::batched_launch_failure;
+use refusals::admitted_launch_failure;
 use refusals::pre_effect_capability_refusal;
 use refusals::pre_effect_settings_refusal;
 use reservation::reserve_spawn;
@@ -271,11 +271,9 @@ async fn spawn_agent_with_coverage(
             let error = roll_back_launch(
                 &session, failure.into_error(), turn.session_telemetry.clone(), admitted_launch_guard,
             ).await;
-            return Err(if index.is_some() {
-                batched_launch_failure(error, assignment.assignment_id, attempt.attempt_id, &coverage_id)
-            } else {
-                error
-            });
+            return Err(admitted_launch_failure(
+                error, assignment.assignment_id, attempt.attempt_id, &coverage_id,
+            ));
         }
     };
     drop(admitted_launch_guard.launch_lease.take());

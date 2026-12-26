@@ -11,7 +11,7 @@ use tokio_util::sync::CancellationToken;
 use codex_tool_artifacts::recovery::{drain_recovery_snapshot_with_byte_limit, recovery_envelope};
 
 const RECOVERY_METADATA_OVER_BUDGET: &str =
-    "Recovery metadata cannot fit the current delivery budget; request fewer or narrower selectors.";
+    "Recovery metadata cannot fit the current delivery budget. If recovery is still needed, call read_tool_output with the same artifact_id and source_thread_id (if supplied), splitting the original selectors into smaller batches.";
 const MAX_AUTOMATIC_CONTINUATION_PAGES: u32 = 64;
 
 // Fit and deliver exactly the same snapshot envelope. Authenticity and the

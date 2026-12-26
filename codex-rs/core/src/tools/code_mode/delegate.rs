@@ -19,6 +19,7 @@ use tokio::sync::oneshot;
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
+use crate::agents_md::NestedObservation;
 use crate::session::step_context::StepContext;
 use crate::session::turn_execution::PendingOwnerDrainedContinuation;
 use crate::turn_timing::TurnTimingState;
@@ -48,6 +49,7 @@ struct CellDispatchState {
     user_intent_epoch: u64,
     /// Plan fence of the authoring step; unset until the cell is bound.
     plan_sampling: Option<crate::plan_store::PlanSamplingRevision>,
+    nested_guidance: NestedObservation,
     parent_timing: Option<Weak<TurnTimingState>>,
     verification: CellBinding,
     environment_scope: Option<(u64, Option<codex_utils_absolute_path::AbsolutePathBuf>)>,
@@ -114,6 +116,7 @@ impl CodeModeDispatchBroker {
         cell.environment_scope = Some(environment_scope);
         cell.user_intent_epoch = step.user_intent_epoch;
         cell.plan_sampling = plan_sampling;
+        cell.nested_guidance = step.nested_agents_md.clone();
     }
 
     pub(super) fn bind_cell_parent_timing(&self, cell_id: &CellId, timing: &Arc<TurnTimingState>) {
@@ -229,6 +232,7 @@ fn dispatch_state<'a>(
             launches: Arc::default(),
             user_intent_epoch: 0,
             plan_sampling: None,
+            nested_guidance: NestedObservation::default(),
             parent_timing: None,
             verification: CellBinding::default(),
             environment_scope: None,

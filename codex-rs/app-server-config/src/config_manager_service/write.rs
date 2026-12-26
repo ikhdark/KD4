@@ -1,5 +1,7 @@
 use super::ConfigManagerError;
 use super::key_path::KEY_PATH_EMPTY;
+use super::key_path::LayerPathValue;
+use super::key_path::layer_path_value;
 use super::otel_headers::redact_otel_exporter_headers;
 use super::otel_headers::restore_redacted_otel_headers;
 use super::parse_key_path;
@@ -155,6 +157,7 @@ impl ConfigManager {
                 &mut parsed_segments,
                 &mut segments,
                 parsed_value.as_ref(),
+                original_value.as_ref(),
                 upsert,
             );
         }
@@ -453,14 +456,21 @@ fn record_edit_paths(
     edits: &mut Vec<Vec<String>>,
     segments: &mut Vec<String>,
     value: Option<&TomlValue>,
+    previous: Option<&TomlValue>,
     upsert: bool,
 ) {
     // Upsert inherits existing siblings. Use only the request's leaves, never
     // the final merged table, to choose which settings can be overridden.
     if upsert && let Some(TomlValue::Table(table)) = value {
+        if table.is_empty() && !previous.is_some_and(TomlValue::is_table) {
+            edits.push(segments.clone());
+        }
         for (key, child) in table {
             segments.push(key.clone());
-            record_edit_paths(edits, segments, Some(child), upsert);
+            let previous_child = previous
+                .and_then(TomlValue::as_table)
+                .and_then(|previous| previous.get(key));
+            record_edit_paths(edits, segments, Some(child), previous_child, upsert);
             segments.pop();
         }
         return;
@@ -481,11 +491,16 @@ fn compute_override_metadata(
     // Table merges inherit unrelated lower-precedence leaves. Only requested
     // user leaves that actually differ can be overridden, not the whole table.
     if let Some(TomlValue::Table(table)) = user_value {
-        return table.keys().find_map(|key| {
-            let mut leaf = segments.to_vec();
-            leaf.push(key.clone());
-            compute_override_metadata(layers, effective, &leaf)
-        });
+        if !table.is_empty() {
+            return table.keys().find_map(|key| {
+                let mut leaf = segments.to_vec();
+                leaf.push(key.clone());
+                compute_override_metadata(layers, effective, &leaf)
+            });
+        }
+        if effective_value.is_some_and(TomlValue::is_table) {
+            return None;
+        }
     }
 
     if user_value == effective_value {
@@ -543,8 +558,11 @@ fn find_effective_layer(
         if matches!(layer.name, ConfigLayerSource::User { .. }) {
             break;
         }
-        if let Some(meta) = value_at_path(&layer.config, segments).map(|_| layer.metadata()) {
-            return Some(meta);
+        match layer_path_value(&layer.config, segments) {
+            LayerPathValue::Present(_) | LayerPathValue::Replaced => {
+                return Some(layer.metadata());
+            }
+            LayerPathValue::Missing => {}
         }
     }
 

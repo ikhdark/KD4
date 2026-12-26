@@ -256,7 +256,7 @@ impl PluginRequestProcessor {
         let auth = self.auth_manager.auth().await;
         plugins_manager.set_auth_mode(auth.as_ref().map(CodexAuth::auth_mode));
 
-        let mut plugin = match read_source {
+        let (mut plugin, capability_warnings) = match read_source {
             Ok(marketplace_path) => {
                 let request = PluginReadRequest {
                     plugin_name,
@@ -318,7 +318,7 @@ impl PluginRequestProcessor {
                     &outcome.plugin.app_category_by_id,
                 );
                 let (share_context, app_summaries) = tokio::join!(sharing, apps);
-                PluginDetail {
+                let plugin = PluginDetail {
                     marketplace_name: outcome.marketplace_name,
                     marketplace_path: outcome.marketplace_path,
                     summary: PluginSummary {
@@ -353,7 +353,9 @@ impl PluginRequestProcessor {
                     apps: app_summaries,
                     app_templates: Vec::new(),
                     mcp_servers: outcome.plugin.mcp_server_names,
-                }
+                };
+                let warnings = outcome.plugin.capability_warnings;
+                (plugin, (!warnings.is_empty()).then_some(warnings))
             }
             Err(remote_marketplace_name) => {
                 let remote_plugin_service_config = plugin_service_config(&config);
@@ -381,7 +383,7 @@ impl PluginRequestProcessor {
                     .unwrap_or_default();
                 let app_summaries =
                     load_plugin_app_summaries(&config, &plugin_apps, &app_category_by_id).await;
-                remote_plugin_detail_to_info(remote_detail, app_summaries)
+                (remote_plugin_detail_to_info(remote_detail, app_summaries), None)
             }
         };
 
@@ -390,7 +392,7 @@ impl PluginRequestProcessor {
             vec![&mut plugin.summary],
         )
         .await?;
-        Ok(PluginReadResponse { plugin })
+        Ok(PluginReadResponse { plugin, capability_warnings })
     }
 
     fn marketplace_error(err: MarketplaceError, action: &str) -> JSONRPCErrorError {

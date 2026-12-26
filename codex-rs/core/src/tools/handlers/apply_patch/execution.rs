@@ -197,7 +197,7 @@ pub(in crate::tools::handlers) async fn run_owned_patch(
             && codex_sandboxing::retrieval_fixture().is_none();
         tool_ctx.session.services.agents_md_manager.note_edits(
             &tool_ctx.turn.config,
-            req.turn_environment.native_cwd(),
+            &req.turn_environment,
             runtime.committed_delta().changes().iter().flat_map(edited_paths),
         );
         let home = tool_ctx.turn.config.codex_home.as_path();

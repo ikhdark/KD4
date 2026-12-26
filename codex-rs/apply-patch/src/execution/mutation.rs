@@ -222,9 +222,10 @@ pub(super) async fn rollback_committed_changes(
                 // instead of discarding the rollback error behind the first failure.
                 errors.push(format!("{error:#}"));
                 if fs.uses_host_native_paths() && expected.is_some() {
-                    // Equal bytes cannot reconcile a lost publication identity.
+                    // The inverse already recorded uncertainty for this hunk.
+                    // Do not mark again: the next eligible receipt can belong
+                    // to an earlier update on the same path.
                     delta.exact = false;
-                    delta.manifest.uncertain(path);
                 } else {
                     reconcile_failed_mutation(&error, path, expected, endpoint.as_ref(), fs, &mut delta.exact, &mut delta.manifest).await;
                 }
@@ -232,9 +233,15 @@ pub(super) async fn rollback_committed_changes(
         }
     }
     for (path, files) in retained_deletions.iter() {
-        for (file, _) in files {
-        errors.push(retained_original_object(path, file.path.display()));
-        }
+        let retained = files.iter().map(|(file, _)| {
+            let message = retained_original_object(path, file.path.display());
+            errors.push(message.clone());
+            manifest::PatchCleanupRequired {
+                retained_path: file.path.display().to_string(),
+                message,
+            }
+        }).collect::<Vec<_>>();
+        delta.manifest.record_rollback_custody(path, retained.into_iter());
     }
     errors
 }
@@ -285,9 +292,13 @@ pub(super) async fn reconcile_failed_mutation(
     exact: &mut bool,
     manifest: &mut manifest::PatchManifest,
 ) {
+    // A later path read cannot reconcile a retained-object recovery outcome.
+    if error.is::<PatchRecoveryRequired>() {
+        return;
+    }
     let unchanged = remove_failure_was_side_effect_free(path, expected, endpoint, fs).await;
     *exact &= unchanged;
-    if unchanged && !error.is::<PatchRecoveryRequired>() {
+    if unchanged {
         manifest.confirm_no_write(path, expected);
     }
 }

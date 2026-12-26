@@ -24,6 +24,7 @@ pub(super) use crate::events::run_entries::record_block_decision;
 pub(super) use crate::events::run_entries::record_exit_block;
 pub(super) use crate::events::run_entries::record_failure;
 pub(super) use crate::events::run_entries::record_parse_failure;
+pub(super) use crate::events::run_entries::record_stop_block_diagnostic;
 pub(super) use crate::events::tool_use_runs::preview_tool_handlers;
 
 /// Hook stdin `cwd` for tool events: the local command's execution cwd when the

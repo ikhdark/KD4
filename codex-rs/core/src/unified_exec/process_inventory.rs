@@ -1,6 +1,7 @@
 //! Read-only observations of the existing process owner.
 use super::UnifiedExecProcessManager;
 use crate::codex_thread::BackgroundTerminalInfo;
+use codex_protocol::tool_failure::ToolOperationHandle;
 use serde_json::Value;
 
 mod compaction;
@@ -21,6 +22,11 @@ pub(crate) const MAX_OBSERVATION_ERROR_CHARS: usize = 1024;
 
 pub(crate) fn observation_error(message: &str) -> String {
     message.chars().take(MAX_OBSERVATION_ERROR_CHARS).collect()
+}
+
+pub(crate) struct ProcessOutputRecovery {
+    pub(crate) reference: Value,
+    pub(crate) live_operation: Option<ToolOperationHandle>,
 }
 
 impl UnifiedExecProcessManager {
@@ -120,20 +126,25 @@ impl UnifiedExecProcessManager {
         ))
     }
 
-    /// Observe the existing capture without consuming output or moving custody.
-    pub(crate) async fn process_output_reference(
+    /// Observe capture and collection authority together without consuming output.
+    pub(crate) async fn process_output_recovery(
         &self, process_id: u32, incarnation: uuid::Uuid,
-    ) -> Option<Value> {
+    ) -> Option<ProcessOutputRecovery> {
         let store = self.process_store.lock().await;
         if let Some(entry) = store.processes.get(&process_id) {
-            return (entry.process.incarnation() == incarnation)
-                .then(|| entry.process.output_reference());
+            return (entry.process.incarnation() == incarnation).then(|| ProcessOutputRecovery {
+                reference: entry.process.output_reference(),
+                live_operation: Some(ToolOperationHandle::process_collection(process_id, incarnation)),
+            });
         }
         if store.issued_process_incarnation(process_id) != Some(incarnation) {
             return None;
         }
         store.finished.iter().find(|(id, _, _)| *id == process_id).map(|(_, output, _)| {
-            crate::tools::command_output_artifact::RawOutputArtifact::output_reference(output.raw_output_artifact.as_ref())
+            ProcessOutputRecovery {
+                reference: crate::tools::command_output_artifact::RawOutputArtifact::output_reference(output.raw_output_artifact.as_ref()),
+                live_operation: None,
+            }
         })
     }
 

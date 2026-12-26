@@ -2,7 +2,6 @@
 
 use codex_config::ConfigLayerStack;
 use codex_config::ManagedAuthPolicy;
-use codex_config::ProfileV2Name;
 use codex_config::ResidencyRequirement;
 use codex_config::config_toml::ConfigLockfileToml;
 use codex_config::config_toml::DEFAULT_PROJECT_DOC_MAX_BYTES;
@@ -27,7 +26,6 @@ pub use codex_thread_store::ExtraConfig;
 use codex_utils_absolute_path::AbsolutePathBuf;
 use std::collections::HashMap;
 use std::collections::HashSet;
-use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -90,11 +88,11 @@ use crate::config::permission_admission::permission_profile_is_available;
 pub const AGENTS_MD_MAX_BYTES: usize = DEFAULT_PROJECT_DOC_MAX_BYTES; // 32 KiB
 
 pub use codex_config::CONFIG_TOML_FILE;
+pub use codex_config::resolve_profile_v2_config_path;
 pub use sqlite_home::sqlite_home_environment_applies;
 pub use tool_suggest::resolve_tool_suggest_config_from_layer_stack;
 use sqlite_home::resolve_sqlite_home_env;
 use tool_suggest::resolve_tool_suggest_config;
-const CONFIG_PROFILE_V2_SUFFIX: &str = ".config.toml";
 
 /// Application configuration loaded from disk and merged with overrides.
 #[derive(Debug, Clone, PartialEq)]
@@ -373,16 +371,6 @@ impl Config {
             self.http_client_factory(),
         )
     }
-}
-
-pub fn resolve_profile_v2_config_path(
-    codex_home: &Path,
-    profile_name: &ProfileV2Name,
-) -> AbsolutePathBuf {
-    AbsolutePathBuf::resolve_path_against_base(
-        format!("{profile_name}{CONFIG_PROFILE_V2_SUFFIX}"),
-        codex_home,
-    )
 }
 
 fn dedupe_absolute_paths(paths: &mut Vec<AbsolutePathBuf>) {

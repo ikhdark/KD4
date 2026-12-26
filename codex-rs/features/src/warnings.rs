@@ -6,7 +6,7 @@ use crate::Stage;
 use crate::canonical_feature_for_key;
 use crate::classify_feature_entry;
 use crate::feature_for_key;
-use crate::removed_network_proxy_compatibility;
+use crate::is_ignored_compatibility_feature;
 use codex_protocol::protocol::Event;
 use codex_protocol::protocol::EventMsg;
 use codex_protocol::protocol::WarningEvent;
@@ -36,7 +36,7 @@ pub fn unknown_features_warning_event_with_origins(
         .iter()
         .filter(|(key, value)| {
             key.as_str() != MULTI_AGENT_V2_CONFIG_KEY
-                && removed_network_proxy_compatibility(key, value) != Some(true)
+                && !is_ignored_compatibility_feature(key, value)
                 && canonical_feature_for_key(key).is_none()
         })
         .map(|(key, _)| key.clone())

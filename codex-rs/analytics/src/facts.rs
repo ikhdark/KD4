@@ -267,11 +267,6 @@ pub(crate) enum AnalyticsNotification {
         item: crate::reducer::AnalyticsToolItem,
     },
     SubAgentActivityCompleted { turn_id: String },
-    TurnDiffUpdated {
-        thread_id: String,
-        turn_id: String,
-        counts: crate::accepted_lines::AcceptedLineCounts,
-    },
     Protocol(Box<ServerNotification>),
 }
 
@@ -282,6 +277,11 @@ pub(crate) enum CustomAnalyticsFact {
     TurnResolvedConfig(Box<TurnResolvedConfigFact>),
     TurnTokenUsage(Box<TurnTokenUsageFact>),
     TurnProfile(Box<TurnProfileFact>),
+    FinalTurnDiff {
+        thread_id: String,
+        turn_id: String,
+        counts: crate::accepted_lines::AcceptedLineCounts,
+    },
     TurnDelivery(Box<TurnDeliveryFact>),
     TurnCodexError(Box<TurnCodexErrorFact>),
     HookRun(HookRunInput),

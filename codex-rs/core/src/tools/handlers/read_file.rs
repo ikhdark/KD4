@@ -77,6 +77,7 @@ pub(crate) use crate::tools::handlers::read_file::source_fingerprint::obligation
 pub(super) use crate::tools::handlers::read_file::source_inspection::attach_source_inspection_evidence;
 pub(super) use crate::tools::handlers::read_file::source_inspection::completed_source_inspection_evidence;
 pub(super) use crate::tools::handlers::read_file::native_read::canonical_range;
+pub(super) use crate::tools::handlers::read_file::native_read::literal_read_ranges;
 pub(super) use crate::tools::handlers::read_file::native_read::native_read_measurement;
 pub(super) use crate::tools::handlers::read_file::source_inspection::source_inspection_selectors;
 pub(crate) use spec::eager_read_file_description;

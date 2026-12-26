@@ -235,7 +235,7 @@ impl UnifiedExecProcess {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .as_ref()
-            .is_none_or(|receiver| receiver.borrow().is_some())
+            .is_none_or(|receiver| receiver.has_changed().is_err() || receiver.borrow().is_some())
     }
 
     /// Terminal publication and pipe closure are independent of whether

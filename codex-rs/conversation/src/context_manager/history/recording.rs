@@ -16,8 +16,8 @@ use std::sync::Mutex as StdMutex;
 use std::sync::Weak;
 use crate::context_manager::history::tool_call_class::ToolCallClassification;
 
-const NARROWER_SELECTION_NEEDED: &str =
-    "Exact selection exceeds the current delivery budget; request a narrower selection.";
+const EXACT_SELECTION_OVER_BUDGET: &str =
+    "Exact delivery over budget; split the original selection at its owner.";
 
 impl ContextManager {
     /// `items` is ordered from oldest to newest.
@@ -167,7 +167,7 @@ impl ContextManager {
             // selected bytes while retaining complete=true and the old range.
             let mut notice = serde_json::json!({
                 "complete":false, "delivered_selection_complete":false,
-                "error":NARROWER_SELECTION_NEEDED,
+                "error":EXACT_SELECTION_OVER_BUDGET,
             });
             if let FunctionCallOutputBody::Text(text) = &output.body
                 && let Ok(value) = serde_json::from_str::<serde_json::Value>(text)

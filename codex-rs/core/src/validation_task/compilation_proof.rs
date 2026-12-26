@@ -74,8 +74,8 @@ pub(crate) async fn retain_exec_compilation(
     environment: &crate::session::turn_context::TurnEnvironment,
     validation_targets: Option<Vec<NativeValidationTarget>>,
 ) {
-    if response.exit_code != Some(0) || !response.process_exited || response.error.is_some()
-        || response.process_id.is_some()
+    if response.collected_command_passed() != Some(true)
+        || response.end_publication != Some(crate::tools::command_execution::EndPublication::AppendAccepted)
     {
         return;
     }
@@ -105,7 +105,9 @@ pub(crate) async fn retain_compilation_success(
     validation_targets: Option<Vec<NativeValidationTarget>>,
     still_passed: impl Fn() -> bool,
 ) -> Option<ExecCompilationProof> {
-    if !output.output_closed || !output.aggregated_output_is_exact || !still_passed() {
+    if !output.output_closed || !output.aggregated_output_is_exact || !output.streams_are_exact
+        || !still_passed()
+    {
         return None;
     }
     let owner = reservation_owner(session, turn, call_id);

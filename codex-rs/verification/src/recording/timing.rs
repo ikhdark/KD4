@@ -207,7 +207,7 @@ impl Timing {
             }
             for (index, value) in physical.into_iter().flatten().enumerate() {
                 let pid = key(value);
-                if owners.insert(pid, (request, index)).is_some() {
+                if !register_evidence(&mut owners, pid, (request, index)) {
                     report.gap(at, "duplicate_model_attempt", pid);
                 }
             }
@@ -233,27 +233,31 @@ impl Timing {
             }
             let mut data = json!({"start_ms":start,"end_ms":end,"outcome":outcome,"basis":"physical_transport",
                 "retry":row["recovery_induced"].as_bool()});
-            if let Some((request, index)) = owners.remove(physical) {
-                if key(&request["samplingRequestId"]) != logical
-                    || (index == 0 && offset(epoch, request["dispatchMs"].as_u64()) != Some(start))
-                {
-                    report.gap(at, "dispatch_identity_mismatch", physical);
-                    attempt.conflict = true;
+            match owners.remove(physical) {
+                Some(EvidenceSlot::Unique((request, index))) => {
+                    if key(&request["samplingRequestId"]) != logical
+                        || (index == 0 && offset(epoch, request["dispatchMs"].as_u64()) != Some(start))
+                    {
+                        report.gap(at, "dispatch_identity_mismatch", physical);
+                        attempt.conflict = true;
+                    }
+                    data["wire_sha256"] = json!(sha(&request["requestSha256ByAttempt"][physical]));
+                    data["generation"] = json!(request["generationIndex"].as_u64());
+                    data["usage"] = fields(
+                        &request["tokenUsageByAttempt"][physical],
+                        &[
+                            "inputTokens",
+                            "cachedInputTokens",
+                            "outputExcludingReportedReasoningTokens",
+                            "reasoningTokens",
+                            "totalTokens",
+                        ],
+                    );
                 }
-                data["wire_sha256"] = json!(sha(&request["requestSha256ByAttempt"][physical]));
-                data["generation"] = json!(request["generationIndex"].as_u64());
-                data["usage"] = fields(
-                    &request["tokenUsageByAttempt"][physical],
-                    &[
-                        "inputTokens",
-                        "cachedInputTokens",
-                        "outputExcludingReportedReasoningTokens",
-                        "reasoningTokens",
-                        "totalTokens",
-                    ],
-                );
-            } else {
-                report.gap(at, "attempt_without_model_request", physical);
+                // Independent transport timestamps remain usable; the shared
+                // model request's usage and wire fields cannot be attributed.
+                Some(EvidenceSlot::Ambiguous) => {}
+                None => report.gap(at, "attempt_without_model_request", physical),
             }
             if attempt.dispatch.replace((at, data)).is_some() {
                 report.gap(at, "duplicate_dispatch", physical);
@@ -263,7 +267,10 @@ impl Timing {
         if rows.is_none() {
             report.gap(at, "missing_physical_timing", turn);
         }
-        for (pid, (request, _)) in owners {
+        for (pid, slot) in owners {
+            let EvidenceSlot::Unique((request, _)) = slot else {
+                continue;
+            };
             // A logical envelope cannot safely be assigned to one of many retries.
             let Some(start) = offset(epoch, request["dispatchMs"].as_u64()) else {
                 continue;

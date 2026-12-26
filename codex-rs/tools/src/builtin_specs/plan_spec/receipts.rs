@@ -1,3 +1,4 @@
+//! Owns the result schema for update_plan receipts.
 use codex_protocol::plan_tool::InventoryStatus;
 use codex_protocol::plan_tool::StepStatus;
 use codex_protocol::plan_tool::pending::{Kind, NextOperation, Owner};
@@ -11,6 +12,11 @@ const PLAN_RECEIPT_UNRESOLVED_DESCRIPTION: &str =
     "Same IDs as obligations.unresolved. Only an explicit empty list reports no open ledger entries.";
 const PLAN_RECEIPT_OBLIGATIONS_DESCRIPTION: &str =
     "Derived from the existing requirement owner. Inventory IDs need explicit dispositions or authorized supersession; checklist requirements retain their completion and resolve rules.";
+const PLAN_RECEIPT_REMAINING_OPERATIONS_DESCRIPTION: &str = concat!(
+    "Routes by remaining requirement ID before checklist completion. ",
+    "Use plan.continues to restore coverage, not resolve. ",
+    "For resolve, finish the requirement and all unfinished_descendants first or in the same update.",
+);
 const PLAN_RECEIPT_PENDING_DESCRIPTION: &str =
     "When no checklist step remains unfinished, open obligations by exact ID. For resolve-only use revision as expected_revision. For inventory.dispositions use the qualified key. No entry authorizes automatic closure.";
 const PLAN_RECEIPT_SOURCE_DESCRIPTION: &str =
@@ -35,8 +41,9 @@ const PLAN_RECEIPT_REMAINING_REQUIREMENTS_DESCRIPTION: &str =
     "Unfinished requirement text not already carried by display rows or pinned_requirements, keyed by requirement ID; continues/superseded require returned step_ids or unresolved orphan IDs, not mapped requirement IDs. For inventory scope reduction, use the exact inventory:-qualified obligation ID from the obligation summary.";
 const PLAN_RECEIPT_INVENTORY_DESCRIPTION: &str = "Registered rows keyed by exact inventory ID. \
      A summary_v1 result includes only requested rows here, but unresolved entries still appear in obligations as inventory:<id>. \
-     Ordinary evidence is reported; a successful command covers only the exact check and delegation settlement covers dispatch only. \
-     Neither establishes behavioral verification or acceptance.";
+     Ordinary evidence, including a parent's reconciliation of a delegated handback, is report-only. \
+     A successful command covers only the exact check; automatic delegation settlement covers dispatch only. \
+     None establishes behavioral verification or acceptance.";
 const PLAN_RECEIPT_EVIDENCE_SCOPE_DESCRIPTION: &str =
     "Upper bound on this historical claim: check_only, source_acquisition, delivery_only, not_launched or report_only. Not a guarantee of current freshness.";
 const PLAN_RECEIPT_WORKER_PROOF_DESCRIPTION: &str =
@@ -61,6 +68,11 @@ pub(super) fn update_plan_output_schema() -> Value {
         "completed":{"type":"integer","minimum":0},
         "superseded":{"type":"integer","minimum":0},
         "unresolved":{"type":"array","items":{"type":"string"}},
+        "remaining_operations":{"type":"object","description":PLAN_RECEIPT_REMAINING_OPERATIONS_DESCRIPTION,
+            "additionalProperties":{"type":"object","properties":{
+                "next_operation":{"enum":[NextOperation::Resolve,NextOperation::PlanContinues,NextOperation::RecoverHistory]},
+                "unfinished_descendants":{"type":"integer","minimum":0}
+            },"required":["next_operation","unfinished_descendants"],"additionalProperties":false}},
         "items":unresolved
     },"required":["completed","superseded","unresolved","items"],"additionalProperties":false});
     let pending = json!({
@@ -74,6 +86,7 @@ pub(super) fn update_plan_output_schema() -> Value {
             "required_evidence":{"type":"string"},
             "next_operation":{"enum":NextOperation::ALL},
             "followup":{"type":"object","description":PLAN_RECEIPT_FOLLOWUP_DESCRIPTION},
+            "owner_recovery":{"type":"object"},
             "native_followup":{"const":true,"description":PLAN_RECEIPT_NATIVE_FOLLOWUP_DESCRIPTION},
             "validation_argv":{"type":"array","items":{"type":"string"}},
             "worker_evidence":{"type":"object"},

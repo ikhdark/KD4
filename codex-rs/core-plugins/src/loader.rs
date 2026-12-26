@@ -29,9 +29,9 @@ pub use crate::loader::curated_refresh::curated_plugin_cache_version;
 pub use crate::loader::curated_refresh::refresh_curated_plugin_cache;
 pub(crate) use cache_refresh::refresh_non_curated_plugin_cache_from_marketplaces;
 pub(crate) use cache_refresh::refresh_non_curated_plugin_cache_if_contents_changed_detailed;
-use crate::loader::apps::discover_plugin_apps_from_manifest;
+pub(crate) use crate::loader::apps::discover_plugin_apps_from_manifest;
 use crate::loader::hooks::discover_plugin_hooks;
-use crate::loader::mcp_servers::discover_plugin_mcp_servers_from_manifest;
+pub(crate) use crate::loader::mcp_servers::discover_plugin_mcp_servers_from_manifest;
 pub(crate) use crate::loader::apps::load_plugin_apps_from_manifest;
 pub use crate::loader::hooks::load_plugin_hooks;
 pub(crate) use crate::loader::mcp_servers::load_plugin_mcp_servers_from_manifest;
@@ -59,13 +59,17 @@ pub struct PluginHookLoadOutcome {
 pub(crate) struct LoadedPlugins {
     pub(crate) plugins: Vec<LoadedPlugin<McpServerConfig>>,
     pub(crate) remote_ids: HashMap<String, String>,
+    pub(crate) remote_discovery_incomplete: bool,
     pub(crate) retryable_failure: bool,
 }
 
-pub(crate) fn plugin_load_warnings(plugins: &[LoadedPlugin<McpServerConfig>]) -> Vec<String> {
-    let mut warnings = Vec::new();
+pub(crate) fn plugin_load_warnings(
+    plugins: &[LoadedPlugin<McpServerConfig>],
+) -> (Vec<String>, Vec<String>) {
+    let mut capability_warnings = Vec::new();
+    let mut discovery_warnings = Vec::new();
     for plugin in plugins.iter().filter(|plugin| plugin.enabled) {
-        warnings.extend(plugin.load_warnings.iter().map(|warning| {
+        capability_warnings.extend(plugin.load_warnings.iter().map(|warning| {
             format!(
                 "Plugin `{}`: {warning}. Other plugin capabilities were not disabled by this failure.",
                 plugin.config_name
@@ -77,13 +81,13 @@ pub(crate) fn plugin_load_warnings(plugins: &[LoadedPlugin<McpServerConfig>]) ->
                 path = %plugin.root.display(),
                 "failed to load plugin: {error}"
             );
-            warnings.push(format!(
+            discovery_warnings.push(format!(
                 "Failed to load plugin `{}`: {error}",
                 plugin.config_name
             ));
         }
     }
-    warnings
+    (capability_warnings, discovery_warnings)
 }
 
 /// Load configured plugins without applying auth-dependent runtime policies.
@@ -94,7 +98,8 @@ pub(crate) async fn load_plugins_from_layer_stack(
     store: &PluginStore,
     remote_global_catalog_active: bool,
 ) -> Result<LoadedPlugins, String> {
-    let ProjectedPlugins { configs, mut leases, remote_ids, mut retryable_failure } = extra_plugins;
+    let ProjectedPlugins { configs, mut leases, remote_ids, retryable_failure: remote_discovery_incomplete } = extra_plugins;
+    let mut retryable_failure = remote_discovery_incomplete;
     let stack_for_config = config_layer_stack.clone();
     let store_for_config = store.clone();
     let (configured_plugins, marketplace_sources) = tokio::task::spawn_blocking(move || {
@@ -171,6 +176,7 @@ pub(crate) async fn load_plugins_from_layer_stack(
     Ok(LoadedPlugins {
         plugins,
         remote_ids,
+        remote_discovery_incomplete,
         retryable_failure,
     })
 }
@@ -327,7 +333,12 @@ async fn load_plugin(
             retryable_failure |= hooks.retryable_failure;
         }
         Err(err) => {
-            loaded_plugin.error = Some(plugin_hooks_unreadable(err));
+            // Hook discovery is independent of the successfully loaded app and MCP declarations.
+            loaded_plugin.hook_load_warnings.push(format!(
+                "Plugin `{}`: {}",
+                loaded_plugin.config_name,
+                plugin_hooks_unreadable(err)
+            ));
             retryable_failure = true;
         }
     }

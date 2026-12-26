@@ -21,7 +21,8 @@ pub(super) type PreparedPayload = Arc<StdMutex<Option<(bytes::Bytes, Option<Stri
 /// What the transport callback proves to the dispatcher.
 #[derive(Clone, Default)]
 pub(super) struct SendEvidence {
-    pub(super) send_started: Arc<AtomicBool>,
+    /// Conservative at send entry; the socket owner can prove non-dispatch.
+    pub(super) possibly_sent: Arc<AtomicBool>,
     pub(super) dispatched_request: Arc<OnceLock<bytes::Bytes>>,
     pub(super) measurement_dispatch: Arc<StdMutex<Option<PromptContextMeasurementDispatch>>>,
 }
@@ -44,7 +45,7 @@ pub(super) struct SendEntryRecorder {
 impl SendEntryRecorder {
     pub(super) fn record(&self) {
         let identity = &self.identity;
-        self.evidence.send_started.store(true, Ordering::Release);
+        self.evidence.possibly_sent.store(true, Ordering::Release);
         let payload = self.prepared.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
         if let Some((request_bytes, digest)) = payload {
             let dispatch = self.measurement_owner

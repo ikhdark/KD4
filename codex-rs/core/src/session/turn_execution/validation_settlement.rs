@@ -7,6 +7,12 @@ use crate::session::turn_execution::SamplingToolOutcome;
 use crate::session::turn_execution::SamplingToolOutcomeKind;
 use crate::session::turn_execution::TurnExecutionControl;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct ValidationLaunch {
+    process: u64,
+    execution_order: (u64, u64),
+}
+
 #[derive(Clone, Debug)]
 pub(super) struct PendingValidation {
     execution_order: (u64, u64),
@@ -197,6 +203,13 @@ impl TurnExecutionControl {
 impl TurnExecutionControl {
     pub(crate) fn has_pending_validation_for_stop(&self) -> bool {
         !self.pending_validation_processes.is_empty()
+    }
+
+    pub(crate) fn pending_validation_launches(&self) -> Vec<ValidationLaunch> {
+        self.pending_validation_processes.iter().map(|(&process, pending)| ValidationLaunch {
+            process,
+            execution_order: pending.execution_order,
+        }).collect()
     }
 
     pub(crate) fn pending_validation_process_ids(&self) -> Vec<u32> {

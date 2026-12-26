@@ -282,14 +282,7 @@ impl CodeModeService {
             .or_else(|| metrics.output_budget.is_some_and(|budget| budget < limit)
                 .then(|| serde_json::json!({"category":DeliveryRefusal::OutputBudgetChanged})));
 
-        let obligations = || {
-            admission.turn_cells(&turn.sub_id)
-                .flat_map(|metrics| metrics.delivery_recovery.iter())
-                .chain(
-                    admission.closed_recovery.get(&turn.sub_id).into_iter().flatten()
-                        .flat_map(|cell| cell.iter()),
-                )
-        };
+        let obligations = || admission.turn_recovery_maps(&turn.sub_id).flatten();
         let recovery = (primary.is_none() && obligations().any(|(_, coverage)| !coverage.recovered()))
             .then(|| delivery_recovery_refusal(obligations()));
         let review = review.transpose();

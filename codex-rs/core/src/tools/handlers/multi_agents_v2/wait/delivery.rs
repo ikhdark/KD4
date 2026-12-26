@@ -65,7 +65,14 @@ pub(super) async fn publish_delivery(
         return Err(FunctionCallError::RespondToModel("wait_agent could not retain its delivery; cursor unchanged".to_string()).into());
     }
     let artifact_id = retained_artifact.artifact.artifact_id().ok_or_else(|| FunctionCallError::RespondToModel("wait_agent retained delivery has no identity".to_string()))?;
-    let receipt = json!({"cursor": result.cursor, "artifact_id": artifact_id, "thread_id": session.thread_id, "recovery_tool": "read_tool_output"});
+    let recovery = codex_tool_artifacts::pointer_recovery_recipe(&artifact_id, "");
+    let receipt = json!({
+        "cursor": result.cursor,
+        "artifact_id": artifact_id,
+        "thread_id": session.thread_id,
+        "recovery_tool": codex_tool_artifacts::READ_TOOL_OUTPUT_TOOL_NAME,
+        "recovery": recovery,
+    });
     let publish_error = |error| task_store_context_error(
         "wait_agent", "wait_agent could not publish its retained delivery", error,
     );

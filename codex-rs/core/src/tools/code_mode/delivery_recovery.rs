@@ -2,6 +2,7 @@
 
 mod command_log_page;
 
+use codex_protocol::ThreadId;
 use serde_json::Value as JsonValue;
 pub(crate) use command_log_page::recoverable_command_log_byte_omissions;
 pub(super) use command_log_page::LineCursor;
@@ -13,7 +14,7 @@ pub(super) use command_log_page::retained_command_log;
 pub(super) struct DeliveryArtifactCoverage {
     pub(super) sha256: String,
     pub(super) bytes: u64,
-    pub(super) source_thread_id: Option<String>,
+    pub(super) source_thread_id: Option<ThreadId>,
     pub(super) ranges: Vec<(u64, u64)>,
     // Empty means the whole canonical artifact. Otherwise only these requested
     // selections are required; unrelated source bytes are not an obligation.
@@ -23,7 +24,30 @@ pub(super) struct DeliveryArtifactCoverage {
     pub(super) pending_lines: std::collections::BTreeSet<LineCursor>,
 }
 
+// An omitted owner and an explicit self ID both select the caller's artifact.
+pub(super) fn recovery_source_owner(
+    envelope: &JsonValue,
+    current_thread: ThreadId,
+) -> Option<Option<ThreadId>> {
+    match &envelope["source_thread_id"] {
+        JsonValue::Null => Some(None),
+        JsonValue::String(owner) => ThreadId::from_string(owner)
+            .ok()
+            .map(|owner| (owner != current_thread).then_some(owner)),
+        _ => None,
+    }
+}
+
 impl DeliveryArtifactCoverage {
+    pub(super) fn matches_source(
+        &self,
+        owner: Option<ThreadId>,
+        sha256: &str,
+        bytes: u64,
+    ) -> bool {
+        self.source_thread_id == owner && self.sha256 == sha256 && self.bytes == bytes
+    }
+
     fn missing_ranges(&self, limit: usize) -> (Vec<(u64, u64)>, bool) {
         let full = [(0, self.bytes)];
         let required = if self.required_ranges.is_empty() {
@@ -109,10 +133,12 @@ impl DeliveryArtifactCoverage {
         Some(serde_json::json!({"kind":"lines", "start":cursor.start, "end":cursor.end}))
     }
 
-    pub(super) fn contains_recovery(&self, selectors: &[JsonValue], owner: Option<&str>) -> bool {
+    pub(super) fn contains_recovery(&self, selectors: &[JsonValue], owner: Option<ThreadId>) -> bool {
+        if owner != self.source_thread_id {
+            return false;
+        }
         if let [selector] = selectors && selector["kind"] == "lines" {
-            return owner == self.source_thread_id.as_deref()
-                && self.line_recovery_selector().as_ref() == Some(selector);
+            return self.line_recovery_selector().as_ref() == Some(selector);
         }
         !selectors.is_empty() && selectors.iter().all(|selector| {
             if selector["kind"] != "bytes" {
@@ -145,8 +171,10 @@ impl DeliveryArtifactCoverage {
         normalize_ranges(&mut self.required_ranges);
     }
 
-    pub(super) fn observe(&mut self, evidence: &JsonValue) {
-        if evidence["identity"]["sha256"].as_str() != Some(self.sha256.as_str()) {
+    pub(super) fn observe(&mut self, evidence: &JsonValue, owner: Option<ThreadId>) {
+        if self.source_thread_id != owner
+            || evidence["identity"]["sha256"].as_str() != Some(self.sha256.as_str())
+        {
             return;
         }
         // Parsed values preserve semantic data, not exact source coverage:
@@ -196,24 +224,41 @@ pub(super) fn delivery_recovery_refusal<'a>(
     obligations: impl Iterator<Item = (&'a String, &'a DeliveryArtifactCoverage)>,
 ) -> JsonValue {
     const MAX_RECOVERY_ITEMS: usize = 8;
+    let (recovery, omitted_recovery_count) = plan_delivery_recovery(obligations, MAX_RECOVERY_ITEMS);
+    serde_json::json!({
+        "category": super::delivery::DeliveryRefusal::EvidenceRecoveryPending,
+        "recovery": recovery,
+        "omitted_recovery_count": omitted_recovery_count,
+    })
+}
+
+pub(super) fn next_delivery_recovery<'a>(
+    obligations: impl Iterator<Item = (&'a String, &'a DeliveryArtifactCoverage)>,
+) -> Option<JsonValue> {
+    plan_delivery_recovery(obligations, 1).0.into_iter().next()
+}
+
+fn plan_delivery_recovery<'a>(
+    obligations: impl Iterator<Item = (&'a String, &'a DeliveryArtifactCoverage)>,
+    max_items: usize,
+) -> (Vec<JsonValue>, usize) {
     const MAX_RECOVERY_RANGES: usize = 8;
     let mut pending: Vec<(&String, &DeliveryArtifactCoverage)> = Vec::new();
     let mut count: usize = 0;
     for (id, coverage) in obligations.filter(|(_, coverage)| !coverage.recovered()) {
         count = count.saturating_add(1);
         let index = pending.partition_point(|(other_id, other)| {
-            (*other_id, &other.sha256, &other.required_ranges)
-                <= (id, &coverage.sha256, &coverage.required_ranges)
+            (*other_id, other.source_thread_id, &other.sha256, &other.required_ranges)
+                <= (id, coverage.source_thread_id, &coverage.sha256, &coverage.required_ranges)
         });
-        if index < MAX_RECOVERY_ITEMS {
+        if index < max_items {
             pending.insert(index, (id, coverage));
-            pending.truncate(MAX_RECOVERY_ITEMS);
+            pending.truncate(max_items);
         }
     }
-    let omitted_recovery_count = count.saturating_sub(MAX_RECOVERY_ITEMS);
+    let omitted_recovery_count = count.saturating_sub(max_items);
     let recovery = pending
         .into_iter()
-        .take(MAX_RECOVERY_ITEMS)
         .map(|(id, coverage)| {
             // A single line continuation can itself switch to byte recovery.
             // Don't mix it with unrelated windows or spend their budget first.
@@ -240,9 +285,5 @@ pub(super) fn delivery_recovery_refusal<'a>(
             })
         })
         .collect::<Vec<_>>();
-    serde_json::json!({
-        "category": super::delivery::DeliveryRefusal::EvidenceRecoveryPending,
-        "recovery": recovery,
-        "omitted_recovery_count": omitted_recovery_count,
-    })
+    (recovery, omitted_recovery_count)
 }

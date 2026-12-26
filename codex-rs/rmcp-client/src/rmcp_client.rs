@@ -40,6 +40,7 @@ mod operations;
 pub(crate) use operations::SessionLiveness;
 pub use elicitation_types::Elicitation;
 pub use elicitation_types::ElicitationResponse;
+pub use operation_error::is_terminal_tool_error;
 pub use operation_error::is_timeout_error;
 pub use operation_error::is_transport_failure;
 use operation_error::ClientOperationError;

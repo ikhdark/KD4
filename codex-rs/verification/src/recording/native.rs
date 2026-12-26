@@ -6,10 +6,10 @@ use super::*;
 pub(super) struct Native {
     // Both execution and call identifiers can recur after a process restart.
     commands: BTreeMap<(String, String), Pair>,
-    receipts: BTreeMap<(String, String), At>,
-    calls: BTreeMap<String, (At, Value)>,
-    returns: BTreeMap<String, At>,
-    pub(super) prepared: BTreeMap<(String, String), (At, Value)>,
+    receipts: BTreeMap<(String, String), EvidenceSlot<At>>,
+    calls: BTreeMap<String, EvidenceSlot<(At, Value)>>,
+    returns: BTreeMap<String, EvidenceSlot<At>>,
+    pub(super) prepared: BTreeMap<(String, String), EvidenceSlot<(At, Value)>>,
 }
 
 #[derive(Default)]
@@ -224,12 +224,12 @@ impl Native {
         if call.is_empty() {
             report.gap(at, "missing_call_id", "");
         } else if output {
-            if self.returns.insert(call.to_owned(), at).is_some() {
+            if !register_evidence(&mut self.returns, call.to_owned(), at) {
                 report.gap(at, "duplicate_call_result", call);
             }
         } else {
             let data = fields(p, &["turn_id", "sampling_request_id", "name"]);
-            if self.calls.insert(call.to_owned(), (at, data)).is_some() {
+            if !register_evidence(&mut self.calls, call.to_owned(), (at, data)) {
                 report.gap(at, "duplicate_call", call);
             }
         }
@@ -257,11 +257,11 @@ impl Native {
             );
             return;
         }
-        if self
-            .receipts
-            .insert((turn.to_owned(), call.to_owned()), at)
-            .is_some()
-        {
+        if turn.is_empty() || call.is_empty() {
+            report.gap(at, "missing_nested_result_identity", call);
+            return;
+        }
+        if !register_evidence(&mut self.receipts, (turn.to_owned(), call.to_owned()), at) {
             report.gap(at, "duplicate_nested_result", call);
         }
     }
@@ -382,16 +382,19 @@ impl Native {
                 report.gap(at, "missing_command_cwd", &call);
                 matched = false;
             }
-            if let Some((loc, prepared)) = self.prepared.remove(&identity) {
+            if let Some(EvidenceSlot::Unique((loc, prepared))) = self.prepared.remove(&identity) {
                 command["prepared"] = loc.row(prepared);
             }
             if let Some(parent) = id(&input["parent_call_id"]) {
-                if let Some((_, owner)) =
-                    self.calls.get(parent).filter(|(_, v)| v["turn_id"] == turn)
-                {
-                    command["sampling_request_id"] = owner["sampling_request_id"].clone();
-                } else {
-                    report.gap(at, "missing_command_parent", parent);
+                match self.calls.get(parent) {
+                    Some(EvidenceSlot::Unique((loc, owner)))
+                        if owner["turn_id"] == turn
+                            && command["start_line"].as_u64().is_some_and(|line| loc.line < line) =>
+                    {
+                        command["sampling_request_id"] = owner["sampling_request_id"].clone();
+                    }
+                    Some(EvidenceSlot::Ambiguous) => report.gap(at, "ambiguous_command_parent", parent),
+                    _ => report.gap(at, "missing_command_parent", parent),
                 }
                 if receipt.is_none() {
                     report.gap(at, "missing_nested_result", &call);
@@ -406,30 +409,51 @@ impl Native {
             command["turn"] = turn.into();
             command["thread"] = thread.into();
             command["start_ms"] = json!(start_ms);
-            command["receipt_line"] = json!(receipt.map(|r| r.line));
+            command["receipt_line"] = match receipt {
+                Some(EvidenceSlot::Unique(loc))
+                    if command["start_line"].as_u64().is_some_and(|line| line < loc.line) =>
+                {
+                    loc.line.into()
+                }
+                Some(EvidenceSlot::Unique(loc)) => {
+                    report.gap(loc, "nested_result_without_prior_command_start", &call);
+                    Value::Null
+                }
+                Some(EvidenceSlot::Ambiguous) | None => Value::Null,
+            };
             report.command(at, command, matched && !thread.is_empty(), terminal);
         }
-        for ((_, call), at) in self.receipts {
-            report.gap(at, "nested_result_without_command", &call);
+        for ((_, call), slot) in self.receipts {
+            if let EvidenceSlot::Unique(at) = slot {
+                report.gap(at, "nested_result_without_command", &call);
+            }
         }
-        for ((_, execution), (at, _)) in self.prepared {
-            report.coverage(at, "prepared_without_process", &execution);
+        for ((_, execution), slot) in self.prepared {
+            if let EvidenceSlot::Unique((at, _)) = slot {
+                report.coverage(at, "prepared_without_process", &execution);
+            }
         }
-        for (call, (at, mut data)) in self.calls {
-            if let Some(result) = self.returns.remove(&call) {
-                data["result_line"] = result.line.into();
-                if result.line <= at.line {
-                    report.gap(result, "call_result_out_of_order", &call);
+        for (call, slot) in self.calls {
+            let result = self.returns.remove(&call);
+            let EvidenceSlot::Unique((at, mut data)) = slot else {
+                continue;
+            };
+            match result {
+                Some(EvidenceSlot::Unique(result)) if result.line > at.line => {
+                    data["result_line"] = result.line.into();
                 }
-            } else {
-                report.gap(at, "missing_call_result", &call);
+                Some(EvidenceSlot::Unique(result)) => report.gap(result, "call_result_out_of_order", &call),
+                Some(EvidenceSlot::Ambiguous) => {}
+                None => report.gap(at, "missing_call_result", &call),
             }
             data["thread"] = thread.into();
             data["id"] = call.into();
             report.calls.push(at.row(data));
         }
-        for (call, at) in self.returns {
-            report.gap(at, "orphan_call_result", &call);
+        for (call, slot) in self.returns {
+            if let EvidenceSlot::Unique(at) = slot {
+                report.gap(at, "orphan_call_result", &call);
+            }
         }
     }
 }
@@ -462,6 +486,8 @@ fn terminal(item: &Value, command: &mut Value, report: &mut Report) {
         && meta["output_drained"] == true
         && (meta["shutdown"].is_null() || meta["shutdown"] == "shutdown_confirmed"))
         .into();
+    command["program_exit_observed"] = (command["terminal"] == true
+        && Failure::is_program_exit(failure.as_ref())).into();
     command["exit_code"] = json!(exit);
     command["failure"] = json!(failure);
     command["outcome"] = json!(outcome);

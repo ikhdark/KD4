@@ -118,10 +118,17 @@ impl CatalogRequestProcessor {
                     workspace_span,
                     if workspace_allows_plugins { PhaseOutcome::Allowed } else { PhaseOutcome::Denied },
                 );
+                let mut errors = Vec::new();
                 let plugin_hooks = if workspace_allows_plugins {
                     let plugins_span = phase("hooks_list_plugins");
                     let plugins_input = config.plugins_config_input();
                     let plugin_outcome = plugins_manager.plugins_for_config(&plugins_input).await;
+                    errors.extend(plugin_outcome.discovery_warnings().iter().map(|message| {
+                        codex_app_server_protocol_types::HookErrorInfo {
+                            path: cwd.clone(),
+                            message: message.clone(),
+                        }
+                    }));
                     let hook_outcome = codex_core_plugins::PluginHookLoadOutcome {
                         hook_sources: plugin_outcome.effective_plugin_hook_sources(),
                         hook_load_warnings: plugin_outcome.effective_plugin_hook_warnings(),
@@ -168,11 +175,12 @@ impl CatalogRequestProcessor {
                 let hooks = match hooks {
                     Ok(hooks) => hooks,
                     Err(message) => {
+                        errors.push(codex_app_server_protocol_types::HookErrorInfo {
+                            path: cwd.clone(),
+                            message,
+                        });
                         return codex_app_server_protocol_types::HooksListEntry {
-                            errors: vec![codex_app_server_protocol_types::HookErrorInfo {
-                                path: cwd.clone(),
-                                message,
-                            }],
+                            errors,
                             cwd,
                             hooks: Vec::new(),
                             warnings: Vec::new(),
@@ -183,7 +191,7 @@ impl CatalogRequestProcessor {
                     cwd,
                     hooks: hooks_to_info(&hooks.hooks),
                     warnings: hooks.warnings,
-                    errors: Vec::new(),
+                    errors,
                 }
             }
         });

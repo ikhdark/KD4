@@ -106,10 +106,13 @@ pub(in crate::tools::code_mode) fn retained_nested_output(
 
     let mut controls = serde_json::Map::new();
     if let Some(reference) = failure_reference {
-        // This cancellation can be the only visible observation. Keep the
-        // owner's exact continuation and output reference independently parseable.
+        // Keep output custody and both recovery routes independently
+        // parseable; a passive receipt lookup is not a live operation.
         controls.insert("output_reference".into(), reference.clone());
         controls.insert("live_operations".into(), failure["live_operations"].clone());
+        if let Some(poll) = failure.pointer("/details/passive_poll") {
+            controls.insert("passive_poll".into(), poll.clone());
+        }
     } else {
         for key in ["exit_code", "execution_state", "process_exited", "session_id",
                     "session_capabilities", "output_reference"] {

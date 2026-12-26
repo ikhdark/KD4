@@ -34,6 +34,9 @@ const RETIREMENT_NOT_FREE_FORM: &str =
 const RETIREMENT_NEEDS_USER_CHOICE: &str =
     "scope retirement requires the latest explicit user choice approving the exact current revision and target IDs through request_user_input scope_reduction; no changes were made";
 
+const MAPPED_RETIREMENT_SELECTION: &str =
+    "Select the current checklist step IDs that cover the intended scope.";
+
 pub const SCOPE_REDUCTION_QUESTION_PREFIX: &str = "kd4_scope_reduction_";
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -67,7 +70,13 @@ impl PlanLineage {
         let mut targets = BTreeMap::new();
         for selector in selectors {
             if !self.step_requirements.contains_key(selector) && mapped.contains(selector.as_str()) {
-                return Err(format!("scope reduction ID {selector:?} is mapped; cite its current checklist step ID"));
+                let step_ids = self.step_requirements.iter()
+                    .filter_map(|(step_id, ids)| ids.contains(selector).then_some(step_id))
+                    .collect::<Vec<_>>();
+                return Err(format!(
+                    "scope reduction ID {selector:?} is mapped. {MAPPED_RETIREMENT_SELECTION} Carrier step IDs: {}. No changes were made.",
+                    serde_json::json!(step_ids),
+                ));
             }
             let mut active = false;
             for id in self.step_requirements.get(selector)
@@ -174,27 +183,29 @@ impl PlanStore {
         superseded: &[SupersededStep],
         instructions: &BTreeMap<String, String>,
         references: &BTreeMap<String, PlanInputReference>,
+        approval: Option<&PlanInputReference>,
         inputs: Option<&PlanScopeInputs>,
     ) -> Result<Option<ScopeReduction>, String> {
-        if superseded.is_empty() && instructions.is_empty() && references.is_empty() {
+        if superseded.is_empty() && instructions.is_empty() && references.is_empty() && approval.is_none() {
             return Ok(None);
         }
         if !instructions.is_empty() {
             return Err(RETIREMENT_NOT_FREE_FORM.into());
         }
-        let refusal = || String::from(
-            RETIREMENT_NEEDS_USER_CHOICE
-        );
         let selectors: BTreeSet<_> = superseded.iter().map(|entry| entry.step_id.clone()).collect();
         let targets = lineage.reduction_targets(&selectors)?;
-        let Some(receipt) = inputs.and_then(|inputs| inputs.reduction.as_ref()) else {
-            return Err(refusal());
+        let receipt = inputs.and_then(|inputs| inputs.reduction.as_ref())
+            .ok_or(RETIREMENT_NEEDS_USER_CHOICE)?;
+        let cites_receipt = match (approval, references.is_empty()) {
+            (Some(reference), true) => reference == &receipt.source,
+            (Some(_), false) => false,
+            (None, _) => references.len() == selectors.len()
+                && selectors.iter().all(|id| references.get(id) == Some(&receipt.source)),
         };
-        if receipt.question_id != scope_reduction_question_id(revision, &selectors, &targets)
-            || references.len() != selectors.len()
-            || !selectors.iter().all(|id| references.get(id) == Some(&receipt.source))
+        if !cites_receipt
+            || receipt.question_id != scope_reduction_question_id(revision, &selectors, &targets)
         {
-            return Err(refusal());
+            return Err(RETIREMENT_NEEDS_USER_CHOICE.into());
         }
         Ok(Some((receipt.clone(), targets)))
     }

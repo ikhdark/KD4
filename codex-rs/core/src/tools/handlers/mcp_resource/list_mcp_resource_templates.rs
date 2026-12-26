@@ -23,7 +23,7 @@ pub(super) async fn list_resource_templates(
             page_only,
             || async {
                 let collection = manager
-                    .list_all_resource_templates(|candidate| candidate == server_name)
+                    .list_resource_templates_for_server(&server_name)
                     .await;
                 take_server_result(
                     collection,

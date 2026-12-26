@@ -95,7 +95,9 @@ impl TurnTimingStateInner {
             schema_version: TIMING_SCHEMA_VERSION,
             started: started_sample.is_some(),
             profile_valid,
-            classification_complete: self.exclusive.unclassified_ns == 0,
+            classification_complete: started_sample.is_some()
+                && partition_valid
+                && self.exclusive.unclassified_ns == 0,
             inclusive_duration_ns,
             machine_duration_ns: inclusive_duration_ns
                 .saturating_sub(self.exclusive.interactive_only_wait_ns),

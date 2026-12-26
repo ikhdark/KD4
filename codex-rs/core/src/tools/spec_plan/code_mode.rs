@@ -22,6 +22,7 @@ use eager_contract::EagerBuiltin;
 use eager_contract::shorten_eager_contract;
 
 const PATCH_TOOL_UNAVAILABLE: &str = "Native apply_patch is unavailable in this session.";
+const LIST_FILES_BRIEF: &str = r#"- List a folder: `await tools.inspect_files({operation:"list", arguments:{path:"src", max_entries:20}})`."#;
 const LIST_FILES: &str =
     r#"- `await tools.inspect_files({operation:"list", arguments:{path, include?, exclude?, exclude_directories?, include_hidden?, include_ignored?, include_metadata?, summary_only?, max_depth?, max_entries?}})`: include/exclude/exclude_directories are arrays of case-sensitive basename patterns, never booleans. Default depth 8 and 2000 entries; respects .gitignore inside Git repositories and skips hidden directories unless include_ignored/include_hidden. Returns `{entries:[{path,kind}], truncated, complete}`; check completeness and per-path errors. summary_only:true aggregates counts and bytes. For root-relative patterns and other options, resolve_tool("inspect_files") gives the full contract."#;
 const LAZY_TOOLS_HEADING: &str =
@@ -31,19 +32,21 @@ const WORKER_CAPABILITIES: &str =
 
 const LAZY_MANAGE_PROCESS: &str =
     "manage_process (interact with one owned process or wait for a group)";
+const LAZY_TOOL_SEARCH: &str = "tool_search (ranked discovery of deferred capabilities)";
+const WORKER_PLAN: &str = r#"update_plan (assignment checklist; read resolve_tool("update_plan").description and its arguments before use)"#;
 // The base instructions ask for self_review here; this line is all a request says about where.
-const LAZY_UPDATE_PLAN: &str = r#"update_plan (optional checklist, pinned requirements, and the self_review of planned edits; read resolve_tool("update_plan").description and its sections arguments and closing_steps_in_code_mode before the first call)"#;
+const LAZY_UPDATE_PLAN: &str = r#"update_plan (checklist, pinned requirements, and required self_review for planned edits; read resolve_tool("update_plan").description and its sections arguments and closing_steps_in_code_mode before the first call)"#;
 
 const SEARCH_FILES: &str = concat!(
-    r#"- `await search_files(pattern, {path?, glob?, fixed?, ignore_case?, lines?, match_context?, max_per_file?, count_only?, hydrate?, context_lines?, hidden?, no_ignore?})`: ripgrep over files below path. "#,
+    r#"- `await search_files(pattern, {path?, glob?, fixed?, ignore_case?, result?, hidden?, no_ignore?})`: ripgrep over files below path. "#,
     r#"Returns `{files:[{path,count,lines?,source?,hydration?}],match_count,complete,errors?,hint?}`; match_count counts matching lines. "#,
     "A string is a regex unless fixed:true; an array of 1–64 literals shares one scan. ",
-    "lines:true adds {line,text} previews, up to max_per_file (default 10); hydrate:true adds the exact source with context_lines (default 3) around the hits. ",
-    "For minified bundles and other long lines use `match_context: N` (1–1000 characters): every match on a returned line gets an excerpt with that much text on each side; check `match_excerpts.omitted`. ",
+    r#"Set one result: "files" (default), "count" (totals, no files), "lines" ({line,text} previews), "context" (source around hits), "enclosing" (also enclosing items), or "excerpts" for long lines. "#,
+    "Previews use max_per_file (default 10), source uses context_lines (default 3). ",
+    "Excerpts use match_context (1–1000 characters per side, default 80); check match_excerpts.omitted. ",
     "Never script this with a pattern like `/.{0,N}(?:a|b)/`, which retries every width at every character and can take a minute on a bundle; in a script match the terms alone and slice around `match.index`. ",
-    "count_only:true returns match_count and file_count instead of files and takes neither lines nor hydration. ",
     "Check complete before treating a miss as absence. ",
-    "Paging, enclosing items and preferred paths: `search_files` and `search_files_paging` under /workflows/source_evidence in ",
+    "Paging and legacy options (do not mix result with flags): `search_files` and `search_files_paging` under /workflows/source_evidence in ",
 );
 const SEARCH_FILES_UNAVAILABLE: &str =
     "Native file search is unavailable. Use read_file search selectors for known files.";
@@ -156,10 +159,12 @@ fn build_code_mode_executors(
     if !has_native_apply_patch {
         eager_nested_tool_descriptions.push(PATCH_TOOL_UNAVAILABLE.to_string());
     }
-    if has_nested_list_files && !read_task_eager_only {
-        eager_nested_tool_descriptions.push(
-            LIST_FILES.to_string(),
-        );
+    if has_nested_list_files {
+        eager_nested_tool_descriptions.push(if read_task_eager_only {
+            LIST_FILES_BRIEF.to_owned()
+        } else {
+            LIST_FILES.to_owned()
+        });
     }
     // Derive availability from the same admitted group used by resolve_tool,
     // not installation layout, PATH or a sibling inspect_files operation.
@@ -178,6 +183,8 @@ fn build_code_mode_executors(
                 .iter()
                 .map(|name| match name.as_str() {
                     "manage_process" => LAZY_MANAGE_PROCESS,
+                    "tool_search" => LAZY_TOOL_SEARCH,
+                    "update_plan" if turn_context.session_source.is_non_root_agent() => WORKER_PLAN,
                     "update_plan" => LAZY_UPDATE_PLAN,
                     name => name,
                 })
@@ -186,7 +193,10 @@ fn build_code_mode_executors(
         ));
     }
     let mut code_mode_tool = create_code_mode_tool(
-        has_native_exec_command,
+        codex_code_mode::ExecCapabilities {
+            commands: has_native_exec_command,
+            patch: has_native_apply_patch,
+        },
         &eager_nested_tool_descriptions,
     );
     if matches!(turn_context.session_source, SessionSource::SubAgent(_))

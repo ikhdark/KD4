@@ -66,8 +66,9 @@ pub(crate) fn eager_exec_command_description(windows_environment: bool) -> Strin
     format!(
         "{COMMAND_LAUNCH}, and returns when it finishes. \
          One that outlives its wait, or an ordinary command that is silent for {stall} ms, returns a live session_id instead; {DO_NOT_RESTART} \
-         Collect it with `await await_command(r)`, or interact through `await tools.manage_process({{operation:\"interact\", arguments:{{session_id:r.session_id, incarnation:r.session_capabilities.incarnation, ...}}}})`: \
-         chars sends input, empty chars polls, terminate:true requests cancellation.\n\
+         In Code Mode, collect it with `await await_command(r)`. \
+         To poll directly when continuation is present, call manage_process with continuation.arguments unchanged. \
+         To send input or cancel on that handle, set chars or terminate:true in the interaction's arguments object.\n\
          Search: prefer search_files when available, and read a known path directly. \
          Find unknown filenames with `rg --files <literal-root> --glob '<pattern>'`. \
          rg skips hidden and ignored files unless told otherwise; it exits 1 for no matches and 2 for errors.\n\

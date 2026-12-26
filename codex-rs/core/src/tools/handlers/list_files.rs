@@ -31,6 +31,7 @@ use crate::tools::handlers::missing_path::nearest_existing_paths;
 use crate::tools::handlers::missing_path::suggestion_note;
 use crate::tools::handlers::function_arguments_required;
 use crate::tools::handlers::selected_environment_required;
+use response_bound::WalkRecovery;
 use response_bound::bounded_listing_json;
 use response_bound::walk_recovery;
 
@@ -231,17 +232,17 @@ impl ToolExecutor<ToolInvocation> for ListFilesHandler {
             let root_native = path.inferred_native_path_string();
             let root_convention = path.infer_path_convention();
             let display_path = |uri: &PathUri, native: String| {
-                if args.path_style == PathStyle::RootRelative {
-                    let relative = render_listing_path(&root_native, native.clone(), root_convention);
-                    // A stripped prefix must still name the original entry under
-                    // the listing root (e.g. a Windows drive or UNC share).
-                    if path.join(&relative).as_ref().is_ok_and(|joined| joined == uri) {
-                        relative
-                    } else {
-                        native
-                    }
+                let (base, base_native, convention) = match args.path_style {
+                    PathStyle::CwdRelative => (&cwd_uri, &cwd, convention),
+                    PathStyle::RootRelative => (&path, &root_native, root_convention),
+                };
+                let relative = render_listing_path(base_native, native.clone(), convention);
+                // In either display mode, shortening must still address the
+                // original entry (including Windows drive and UNC roots).
+                if base.join(&relative).as_ref().is_ok_and(|joined| joined == uri) {
+                    relative
                 } else {
-                    render_listing_path(&cwd, native, convention)
+                    native
                 }
             };
             let mut errors = outcome.errors.iter().map(|error| json!({
@@ -319,11 +320,28 @@ impl ToolExecutor<ToolInvocation> for ListFilesHandler {
                 "entries": entries,
                 "errors": errors,
                 "truncated": outcome.truncated,
-                "unexplored": outcome.unexplored.iter().map(|stop| json!({
-                    "path": display_path(&stop.path, stop.path.inferred_native_path_string()), "reason": stop.reason,
-                    "effectiveLimit": stop.effective_limit, "partiallyExamined": stop.partially_examined,
-                    "recovery": walk_recovery(stop.known_reason(), stop.effective_limit, stop.partially_examined),
-                })).collect::<Vec<_>>(),
+                "unexplored": outcome.unexplored.iter().map(|stop| {
+                    let stop_path = display_path(&stop.path, stop.path.inferred_native_path_string());
+                    let base = match args.path_style {
+                        PathStyle::CwdRelative => &cwd_uri,
+                        PathStyle::RootRelative => &path,
+                    };
+                    let addressable_subtree = !stop.partially_examined
+                        && base.join(&stop_path).is_ok_and(|joined| joined == stop.path)
+                        && stop.path.ancestors().skip(1).any(|ancestor| ancestor == path);
+                    let recovery = walk_recovery(stop.known_reason(), stop.effective_limit, addressable_subtree, &options);
+                    let mut row = json!({
+                        "path": stop_path,
+                        "reason": stop.reason,
+                        "effectiveLimit": stop.effective_limit,
+                        "partiallyExamined": stop.partially_examined,
+                        "recovery": recovery,
+                    });
+                    if matches!(recovery, WalkRecovery::RetryWithHigherMaxEntries) {
+                        row["recovery_arguments"] = json!({"path": args.path, "max_entries": MAX_ENTRIES});
+                    }
+                    row
+                }).collect::<Vec<_>>(),
                 "complete": complete,
             });
             if outcome.unexplored_omitted.is_some_and(|n| n > 0)
@@ -350,7 +368,11 @@ impl ToolExecutor<ToolInvocation> for ListFilesHandler {
                 // Summaries already report this as summary.skipped.gitignored.
                 value["gitignored_omitted"] = json!(outcome.gitignored_entries);
             }
-            let serialized = bounded_listing_json(&mut value)?;
+            // Compact display paths won't repair a cutoff in the underlying walk.
+            let compact_paths_available = !outcome.truncated
+                && args.path_style == PathStyle::CwdRelative
+                && path != cwd_uri;
+            let serialized = bounded_listing_json(&mut value, &options, compact_paths_available)?;
             let evidence = crate::tools::context::semantic_evidence_sampling_signal(json!({
                 "source": "list_files",
                 "scope": {"path": value["path"], "environment_id": value["environment_id"],

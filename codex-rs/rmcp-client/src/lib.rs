@@ -16,5 +16,6 @@ pub use rmcp_client::SendElicitation;
 pub use rmcp_client::SendProgress;
 pub use rmcp_client::SendToolListChanged;
 pub use rmcp_client::ToolCallObservation;
+pub use rmcp_client::is_terminal_tool_error;
 pub use rmcp_client::is_timeout_error;
 pub use rmcp_client::is_transport_failure;

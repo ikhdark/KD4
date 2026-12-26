@@ -27,8 +27,6 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::AbortOnDropHandle;
 use tracing::debug;
-use tracing::error;
-use tracing::warn;
 
 // Bound allocation before JSON parsing and request-queue admission can run.
 const MAX_STDIN_LINE_BYTES: usize = 32 * 1024 * 1024;
@@ -124,6 +122,7 @@ pub(super) fn spawn_stdio_reader(
         let connection_id = state.connection_id;
         let mut faulted = false;
         let mut normal_eof = false;
+        let mut error = None;
         loop {
             let line = tokio::select! {
                 _ = cancellation_for_reader.cancelled() => break,
@@ -173,13 +172,16 @@ pub(super) fn spawn_stdio_reader(
                             ) {
                                 Ok(()) => continue,
                                 Err(failure) => {
-                                    state.end_ingress(failure);
+                                    error = state.end_ingress(failure);
                                     break;
                                 }
                             }
                         }
                         Err(err) => {
-                            warn!(target: LOG_TARGET, ?connection_id, %err, "stdio JSON preparation failed");
+                            error = Some(std::io::Error::new(
+                                err.kind(),
+                                format!("stdio JSON preparation failed: {err}"),
+                            ));
                             state.transport_ended.store(true, Ordering::Release);
                             break;
                         }
@@ -203,13 +205,16 @@ pub(super) fn spawn_stdio_reader(
                         }
                         Ok(false) => {}
                         Err(failure) => {
-                            state.end_ingress(failure);
+                            error = state.end_ingress(failure);
                             break;
                         }
                     }
                 }
                 Some(Err(err)) => {
-                    error!(target: LOG_TARGET, "Failed reading stdin: {err}");
+                    error = Some(std::io::Error::new(
+                        err.kind(),
+                        format!("failed reading stdin: {err}"),
+                    ));
                     // Invalid UTF-8 cannot supply a safely correlatable RPC ID.
                     state.transport_ended.store(true, Ordering::Release);
                     break;
@@ -231,13 +236,17 @@ pub(super) fn spawn_stdio_reader(
                 stdin_lines: Some(stdin_lines),
                 initialize_client_name_tx,
                 normal_eof: false,
+                error,
             };
         }
-        debug!(target: LOG_TARGET, "stdin reader finished (EOF)");
+        if normal_eof {
+            debug!(target: LOG_TARGET, "stdin reader finished (EOF)");
+        }
         StdioReaderEnd {
             stdin_lines: None,
             initialize_client_name_tx,
             normal_eof,
+            error,
         }
     })
 }

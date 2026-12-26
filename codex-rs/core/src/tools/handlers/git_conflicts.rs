@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 
 use codex_git_utils::ConflictMarkerKind;
 use codex_git_utils::ConflictMarkerScanStatus;
+use codex_git_utils::MAX_INSPECTION_ENTRIES;
 use codex_tools::JsonSchema;
 use codex_tools::ResponsesApiTool;
 use codex_tools::ToolName;
@@ -31,13 +32,12 @@ const GIT_CONFLICTS_MAX_FILES_DESCRIPTION: &str =
 const GIT_CONFLICTS_MAX_MARKERS_DESCRIPTION: &str =
     "Maximum marker locations per returned file; default 20. At most 1000 locations are returned across the response.";
 
-fn conflicted_paths_capped(retry: impl std::fmt::Display) -> String {
-    format!("Conflicted paths cap at 1000.{retry} If the native limit is insufficient, partition by nonoverlapping literal paths, or discover the complete index inventory with an authorized read-only Git ls-files --unmerged -z -- operation. A fresh observation can differ from this one.")
-}
-
-fn marker_locations_capped(retry: impl std::fmt::Display) -> String {
-    format!("Marker locations are bounded per file and to 1000 across the response.{retry} If the native limit is insufficient, narrow the literal path selection or use read_file line ranges on the worktree file; marker lines are advisory, and index stages remain authoritative.")
-}
+const CONFLICTED_PATHS_CAPPED: &str =
+    "The full conflict inventory exceeds the native record cap. For index stages only, stream git --literal-pathspecs ls-files --unmerged -z -- from the same repository with the same hardened read settings in an authorized read-only workflow. Cover every original literal path; if a path occurs in multiple batches, require its complete stage lists to agree. This is fresh evidence, not recovery of the earlier inventory or its marker scans.";
+const CONFLICT_MARKER_LOCATION_RETRY_SCOPE: &str =
+    "Increasing max_markers does not expand the marker byte or file limits.";
+const CONFLICT_MARKER_LOCATIONS_CAPPED: &str =
+    "The detected marker locations exceed the native aggregate cap. Returned marker locations are incomplete; index stages remain authoritative. Worktree reads provide source context, not the missing marker inventory.";
 
 pub(crate) struct GitConflictsHandler;
 
@@ -106,17 +106,28 @@ impl ToolExecutor<ToolInvocation> for GitConflictsHandler {
             };
             let mut guidance = Vec::new();
             if result.truncated {
-                let retry = native_limit_retry("max_files", max_files, 1000);
-                guidance.push(conflicted_paths_capped(&retry));
+                let retry = native_limit_retry(
+                    "max_files", max_files, MAX_INSPECTION_ENTRIES, Some(result.total_files as u64),
+                );
+                guidance.push(retry.unwrap_or_else(|| CONFLICTED_PATHS_CAPPED.into()));
             }
             if result.files.iter().any(|file| file.marker_scan.markers_truncated) {
-                let returned = result.files.iter().map(|file| file.marker_scan.markers.len()).sum::<usize>();
-                let retry = if returned < 1000 {
-                    native_limit_retry("max_markers", max_markers, 1000)
+                let detected_counts = result.files.iter().map(|file| {
+                    file.marker_scan.markers.len() + file.marker_scan.markers_omitted
+                });
+                let total = detected_counts.clone().sum::<usize>();
+                let per_file = detected_counts.max().unwrap_or(0);
+                let retry = if total <= MAX_INSPECTION_ENTRIES {
+                    native_limit_retry(
+                        "max_markers", max_markers, MAX_INSPECTION_ENTRIES, Some(per_file as u64),
+                    )
                 } else {
-                    String::new()
+                    None
                 };
-                guidance.push(marker_locations_capped(&retry));
+                guidance.push(match retry {
+                    Some(retry) => format!("{retry} {CONFLICT_MARKER_LOCATION_RETRY_SCOPE}"),
+                    None => CONFLICT_MARKER_LOCATIONS_CAPPED.into(),
+                });
             }
             let mut output = serde_json::to_value(result)
                 .map_err(|error| FunctionCallError::RespondToModel(error.to_string()))?;

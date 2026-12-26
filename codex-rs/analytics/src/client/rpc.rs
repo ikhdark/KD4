@@ -3,7 +3,6 @@
 use super::AnalyticsEventsClient;
 use super::AnalyticsEventsQueue;
 use super::AnalyticsPermit;
-use crate::accepted_lines::accepted_line_counts_from_unified_diff;
 use crate::events::AppServerRpcTransport;
 use crate::events::current_runtime_metadata;
 use crate::facts::AnalyticsFact;
@@ -224,7 +223,6 @@ impl AnalyticsEventsClient {
             }
             ServerNotification::TurnStarted(_)
             | ServerNotification::TurnCompleted(_)
-            | ServerNotification::TurnDiffUpdated(_)
             | ServerNotification::ThreadClosed(_)
             | ServerNotification::ThreadArchived(_)
             | ServerNotification::ThreadUnarchived(_) => true,
@@ -280,11 +278,6 @@ impl AnalyticsEventsClient {
                 timing_completed_at_ms: [&completed.timing, &completed.turn.timing]
                     .into_iter().filter_map(Option::as_ref)
                     .find_map(|timing| timing.completed_at_unix_ms.filter(|ms| *ms >= 0)),
-            },
-            ServerNotification::TurnDiffUpdated(updated) => AnalyticsNotification::TurnDiffUpdated {
-                thread_id: updated.thread_id.clone(),
-                turn_id: updated.turn_id.clone(),
-                counts: accepted_line_counts_from_unified_diff(&updated.diff),
             },
             notification => AnalyticsNotification::Protocol(Box::new(notification.clone())),
         };

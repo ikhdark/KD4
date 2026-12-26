@@ -7,6 +7,7 @@ use codex_extension_api::ExtensionFuture;
 use codex_extension_api::McpServerContribution;
 use codex_extension_api::McpServerContributionContext;
 use codex_extension_api::McpServerContributor;
+use codex_plugin::app_connector_ids_from_declarations;
 use codex_protocol::capabilities::SelectedCapabilityRoot;
 use codex_runtime_config::Config;
 use futures::StreamExt;
@@ -247,9 +248,9 @@ impl SelectedExecutorPluginMcpContributor {
                 pending.push(Either::Right(async {
                     *connectors = match load_executor_plugin_connectors(&plugin).await {
                         Ok(declarations) => {
-                            *connector_ids = declarations
+                            *connector_ids = app_connector_ids_from_declarations(&declarations)
                                 .into_iter()
-                                .map(|declaration| declaration.connector_id.0)
+                                .map(|id| id.0)
                                 .collect();
                             ComponentLoad::Loaded
                         }

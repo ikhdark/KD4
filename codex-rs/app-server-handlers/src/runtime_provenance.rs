@@ -25,6 +25,7 @@ const LOCAL_PUBLISH_DIR_ENV: &str = "CODEX_LOCAL_PUBLISH_DIR";
 const LOCAL_CLI_PATH_ENV: &str = "CODEX_CLI_PATH";
 const ACTION_PUBLISH_LOCAL_CODEX: &str = "publishLocalCodex";
 const ACTION_RESTART_CODEX_DESKTOP: &str = "restartCodexDesktop";
+const INSTALL_DISCOVERY_WARNING_CODE: &str = "installDiscoveryIncomplete";
 
 pub(crate) fn current() -> ServerRuntimeInfo {
     let build_info = BuildInfo::current();
@@ -47,6 +48,13 @@ pub(crate) fn current() -> ServerRuntimeInfo {
         build_info,
         expected_local_binary_path.is_some(),
     ));
+    warnings.extend(InstallContext::current_discovery_issues().iter().map(|issue| {
+        ServerRuntimeWarning {
+            code: INSTALL_DISCOVERY_WARNING_CODE.to_string(),
+            message: issue.to_string(),
+            action: None,
+        }
+    }));
 
     ServerRuntimeInfo {
         executable_path,

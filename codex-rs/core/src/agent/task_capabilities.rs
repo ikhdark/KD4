@@ -16,16 +16,16 @@ const FOLLOWED_TARGETS_OMITTED: &str =
 const CAPABILITY_REFUSAL_DISPOSITION: &str =
     "host_capability_refusal; not independent task acceptance";
 const UNBOUND_WRITE_REFUSAL: &str =
-    "unbound subagents are read-only; admit an explicit typed writable assignment";
+    "unbound subagents are read-only; delegated source edits require a root-admitted typed writable assignment";
 const READ_ONLY_WRITE_REFUSAL: &str = "read-only assignments cannot write source";
 const DELEGATION_REFUSAL: &str =
-    "workers cannot delegate execution authority; ask the root to admit the assignment";
+    "workers cannot delegate execution authority; only the root can admit a new assignment";
 const GATE_REFUSAL: &str =
     "workers cannot seal acceptance gates; the root must independently review their receipts";
 const CONTRACT_REFUSAL: &str =
-    "subagents cannot create or broaden execution contracts; ask the root to admit work explicitly";
+    "subagents cannot create or broaden execution contracts; work outside this contract requires root admission";
 const EXTERNAL_TOOL_REFUSAL: &str =
-    "this external/IO tool cannot enforce the worker's write contract; use native read/search or scoped apply_patch, with root-owned integration";
+    "this external/IO tool cannot enforce the worker's write contract; integration remains root-owned";
 
 /// Coarse capability class used before dispatching a typed-agent tool call.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
@@ -231,7 +231,10 @@ pub(crate) struct CapabilityDenied {
     reason: String,
 }
 
-const CONTINUE_WITHIN_CAPABILITIES: &str = "Continue with native read/search or already-authorized scoped apply_patch; return the available evidence or a precise blocker.";
+const CONTINUE_WITHIN_CAPABILITIES: &str = concat!(
+    "Continue ready work through permitted routes, such as native read/search or already-authorized scoped apply_patch. ",
+    "For required work still blocked, report the exact gap, blocker and available evidence in your receipt if bound to an assignment, otherwise in your final report.",
+);
 
 impl CapabilityDenied {
     /// A refusal found by a runtime owner that re-checks the assignment after the

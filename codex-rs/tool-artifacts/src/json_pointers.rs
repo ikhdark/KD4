@@ -260,7 +260,7 @@ impl ValidatedJsonPointers {
                 "Persisted JSON pointer index does not match the retained bytes"
             ))
         } else {
-            Some(selective_json::pointer_failure!(narrow, "JSON semantic-address index is unavailable"))
+            Some(selective_json::pointer_failure!(target, "JSON semantic-address index is unavailable"))
         };
         let mut verified = metadata.clone();
         verified.json_pointers = CanonicalJsonIndex::from_wire_map(index

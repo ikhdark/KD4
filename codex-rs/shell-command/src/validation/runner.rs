@@ -142,16 +142,16 @@ impl RepositoryRunner {
         })
     }
 
-    /// Only a declared Rust lane has a known boundary between Just's
-    /// arguments and the arguments forwarded to Cargo/the child executable.
+    /// A declared positional transport or fixed Rust lane has a known
+    /// boundary between Just's arguments and the child arguments.
     fn just_owned_args<'a>(&self, args: &'a [String]) -> &'a [String] {
+        if let Some(skip) = self.passthrough_args {
+            return args.get(..skip).unwrap_or(args);
+        }
         if !self.is_rust_build_status() {
             return args;
         }
         match args.first().map(String::as_str) {
-            Some("cargo-lane") if self.passthrough_args == Some(2) => {
-                args.get(..2).unwrap_or(args)
-            }
             Some("check-lane") if self.operations.contains(&ValidationOperation::Check) => {
                 args.get(..2).unwrap_or(args)
             }

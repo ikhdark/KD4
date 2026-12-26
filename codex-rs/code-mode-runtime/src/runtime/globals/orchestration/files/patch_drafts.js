@@ -2,7 +2,7 @@ const draftKeyExpected = "expected a new draft key";
 const draftKeyTaken = "draft key already taken";
 const pendingAddGuidance = "If absence must be checked, await verify_paths_absent(paths) for 1–32 local draft.add paths at a time; do not infer absence from a failed read. This does not refresh guards or authorize a retry.";
 
-function installPatchDrafts({fileOptions, patchHash, apply, originals}, planBuilder) {
+function installPatchDrafts({fileOptions, patchHash, apply, originals}, planBuilder, prepareReview) {
   Object.defineProperty(globalThis, "stage_patch_plan", {
     value: async function stage_patch_plan(key, options, priorKey) {
       if (typeof key !== "string" || !key || load(key) !== undefined)
@@ -88,25 +88,32 @@ function installPatchDrafts({fileOptions, patchHash, apply, originals}, planBuil
       ...(draft.add.length && {add_guidance: pendingAddGuidance})};
   };
 
+  const retainRefusal = (patch, draft, updateOrdinals) => {
+    // Publish a recoverable draft only on a confirmed no-effect refusal.
+    // Never reacquire a fresh guard or replay an operation on the caller's behalf.
+    if (patch.success !== false || patch.outcome !== PatchOutcome.Failed || patch.historical_receipt === true ||
+        patch.changes_exact !== true || !Array.isArray(patch.changes) || patch.changes.length ||
+        patch.tool_failure?.effects !== ToolEffectsState.None) return patch;
+    try {
+      const key = "patch_plan:" + patch.operation_id;
+      if (!patch.operation_id || load(key) !== undefined)
+        return {...patch, draft_error: "missing or reused operation key; no draft stored"};
+      const reconciliation = draftConflicts(patch, draft, updateOrdinals);
+      store(key, draft);
+      return {...patch, draft_key: key, reconciliation};
+    } catch (error) {
+      return {...patch, draft_error: error?.message ?? String(error)};
+    }
+  };
+
   Object.defineProperty(globalThis, "apply_patch_plan", {
-    value: async function apply_patch_plan(options) {
-      const {body, draft, updateOrdinals} = await planBuilder.prepare(options);
-      const patch = await apply(body);
-      // Publish a recoverable draft only on a confirmed no-effect refusal.
-      // Never reacquire a fresh guard or replay an operation on the caller's behalf.
-      if (patch.success !== false || patch.outcome !== PatchOutcome.Failed || patch.historical_receipt === true ||
-          patch.changes_exact !== true || !Array.isArray(patch.changes) || patch.changes.length ||
-          patch.tool_failure?.effects !== ToolEffectsState.None) return patch;
-      try {
-        const key = "patch_plan:" + patch.operation_id;
-        if (!patch.operation_id || load(key) !== undefined)
-          return {...patch, draft_error: "missing or reused operation key; no draft stored"};
-        const reconciliation = draftConflicts(patch, draft, updateOrdinals);
-        store(key, draft);
-        return {...patch, draft_key: key, reconciliation};
-      } catch (error) {
-        return {...patch, draft_error: error?.message ?? String(error)};
-      }
+    value: async function apply_patch_plan(options, before = undefined) {
+      const reviewed = arguments.length === 1 ? undefined : await prepareReview(options, before);
+      const {body, draft, updateOrdinals} = reviewed?.publication ?? await planBuilder.prepare(options);
+      const patch = retainRefusal(await apply(body), draft, updateOrdinals);
+      if (!reviewed) return patch;
+      if (patch.success !== true) return {patch};
+      return {patch, ...await reviewed.verify(patch)};
     },
   });
 }

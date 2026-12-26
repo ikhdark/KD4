@@ -62,6 +62,11 @@ function snapshotRelativePath(row) {
       alias.split("/").every(part => part && part !== "." && part !== "..")) return alias;
 }
 
+const SOURCE_LINE_INDEX_OVER_BUDGET =
+  "source exceeds the 250000-line index limit; changing a window cannot shrink this index. Use exact line reads for windows or full_read_text for the original snapshot: ";
+const SOURCE_FIND_OVER_BUDGET =
+  "more than 50000 matching lines; partition the original paths or line ranges and keep the same literals";
+
 function installSourceBatch({fail, integer, bytes, isLineWindow}, exactLineSpan) {
   const SourceState = Object.freeze({
     Rejected: BatchStatus.Rejected, Unchanged: "unchanged", Clipped: "clipped", Full: "full", Partial: "partial",
@@ -155,7 +160,7 @@ function installSourceBatch({fail, integer, bytes, isLineWindow}, exactLineSpan)
         if (!entry.offsets) {
           const { text } = entry;
           const end = entry.row.value.initial.total_lines;
-          check(end <= 250000, "narrow the selection for a large line index: " + path);
+          check(end <= 250000, SOURCE_LINE_INDEX_OVER_BUDGET + path);
           const span = exactLineSpan({ text, selector: { kind: "lines", start: 1, end } });
           check(span || (end === 0 && text === ""), "inconsistent line count: " + path);
           entry.offsets = span?.offsets ?? [0];
@@ -290,7 +295,7 @@ function installSourceBatch({fail, integer, bytes, isLineWindow}, exactLineSpan)
             for (let n = 1; n < offsets.length; ++n) {
               const line = text.slice(offsets[n - 1], offsets[n]);
               if (needles.length === 1 ? !line.includes(needles[0]) : !needles.some(s => line.includes(s))) continue;
-              check(--remaining >= 0, "more than 50000 matching lines; narrow the query");
+              check(--remaining >= 0, SOURCE_FIND_OVER_BUDGET);
               const start = Math.max(1, n - context);
               const end = Math.min(offsets.length - 1, n + context);
               const last = ranges.at(-1);

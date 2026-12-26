@@ -6,7 +6,7 @@ use crate::tools::sandboxing::ToolCtx;
 use super::reservation_owner;
 
 const VALIDATION_MAY_HAVE_STARTED: &str =
-    "Validation already crossed the possible-start boundary for this call; retain its result or resume its live process instead of relaunching.";
+    "Validation already crossed the possible-start boundary for this call. The checkpoint does not prove a process was launched. Use the attached read_file lookup for the recorded owner and receipt. Resume only an owner-issued live handle. If there is no handle or terminal receipt, leave the check unresolved. Do not relaunch.";
 
 // A preliminary lookup only. Recheck the state under the checkpoint guard before launch.
 fn policy_attempt_owner(ctx: &ToolCtx) -> Option<String> {
@@ -50,7 +50,12 @@ pub(crate) async fn begin_policy_attempt(ctx: &ToolCtx) -> Result<(), Validation
     let budget = &ctx.turn.full_suite_budget;
     let checkpoint = budget.owned_checkpoint_guard().await;
     if budget.started_for(&owner) {
-        return Err(ValidationAdmissionError::Other(VALIDATION_MAY_HAVE_STARTED.into()));
+        let lookup = crate::session::resume_inventory::inspection(serde_json::json!({
+            "call_id": ctx.call_id,
+        }));
+        return Err(ValidationAdmissionError::Other(
+            format!("{VALIDATION_MAY_HAVE_STARTED}\n{lookup}"),
+        ));
     }
     if !budget.reserved_for(&owner) {
         return Ok(());

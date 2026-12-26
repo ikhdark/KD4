@@ -155,20 +155,22 @@ impl ResponsesWebsocketClient {
                 break None;
             }
             let message = match tokio::time::timeout_at(deadline, stream.next()).await {
-                Ok(Some(Ok(message))) => message.message,
+                Ok(Some(Ok(message))) => Ok(message.message),
                 Ok(Some(Err(WsReceiveFailure::Socket(err) | WsReceiveFailure::Local(err)))) => {
-                    return Err(ResponsesWebsocketProbeError {
-                        error: Box::new(ApiError::Stream(format!(
-                            "failed to read websocket probe event: {err}"
-                        ))),
-                        stage: ResponsesWebsocketProbeFailureStage::Unknown,
-                        status: Some(status),
-                        rejection_observed,
-                        headers: Some(headers.clone()),
-                    });
+                    Err(format!("failed to read websocket probe event: {err}"))
                 }
-                Ok(Some(Err(WsReceiveFailure::Eof)) | None) | Err(_) => break None,
+                Ok(Some(Err(WsReceiveFailure::Eof)) | None) => {
+                    Err("websocket probe ended without a close frame".into())
+                }
+                Err(_) => break None,
             };
+            let message = message.map_err(|message| ResponsesWebsocketProbeError {
+                error: Box::new(ApiError::Stream(message)),
+                stage: ResponsesWebsocketProbeFailureStage::Unknown,
+                status: Some(status),
+                rejection_observed,
+                headers: Some(headers.clone()),
+            })?;
             rejection_observed |= is_probe_rejection(&message);
             if let Some(close) = immediate_close_from_message(message) {
                 break Some(close);

@@ -15,6 +15,13 @@ pub(super) const RECEIPT_TEMPLATE_STATUSES: [AgentStatusClaim; 4] = [
     AgentStatusClaim::Failed,
 ];
 
+// Omission permits binding inference. An explicit null is not an omitted identifier.
+pub(super) fn present_string<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error> {
+    <String as serde::Deserialize>::deserialize(deserializer).map(Some)
+}
+
 pub(super) fn function_spec(name: &str, description: &str, parameters: JsonSchema) -> ToolSpec {
     ToolSpec::Function(ResponsesApiTool {
         name: name.to_string(),

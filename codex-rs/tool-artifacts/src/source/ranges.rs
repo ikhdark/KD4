@@ -113,7 +113,7 @@ pub fn text_preview(
 const ENCODING_NEEDS_BYTES: &str = "encoding requires bytes selectors";
 const BYTE_RANGE_FORM: &str = "byte ranges require end > start";
 const BYTE_RANGE_OVER_BUDGET: &str =
-    "Exact byte range and its recovery metadata cannot fit the delivery budget. Request fewer or narrower selectors; no complete-range claim was delivered.";
+    "Exact byte range and its recovery metadata cannot fit the delivery budget. No complete-range claim was delivered. Partition the original ranges and verify a common file revision and full coverage.";
 
 const LARGE_FILE_NEEDS_BYTES: &str =
     "Files over 8 MiB require bounded bytes selectors; no whole-file snapshot is acquired.";

@@ -254,6 +254,11 @@ pub(crate) fn argument_error(selector: &ToolOutputSelector) -> Option<String> {
         .then(structured_selector_form)
 }
 
+pub(crate) const PAGE_OVER_REMAINING_BYTES: &str = concat!(
+    "Structured page exceeds remaining max_bytes. Request this original selector alone. ",
+    "If it still exceeds max_bytes, increase that limit within the tool's bounds without changing the selection.",
+);
+
 pub(crate) fn mark_page_too_large(result: &mut ToolOutputSelectorResult, message: impl Into<String>) {
     result.status = ToolOutputSelectorStatus::SelectorTooLarge;
     result.complete = false;
@@ -263,7 +268,12 @@ pub(crate) fn mark_page_too_large(result: &mut ToolOutputSelectorResult, message
 }
 
 fn projected_row_too_large(number: impl std::fmt::Display) -> String {
-    format!("projected row {number} cannot fit the remaining response budget; select fewer fields, request this selector without siblings, or use exact bytes/lines")
+    format!(concat!(
+        "projected row {} cannot fit the remaining response budget. ",
+        "If other selectors shared the budget, request this original selector alone. ",
+        "If the row still cannot fit, recover it from the same source with exact byte or line selections and apply the original projection. ",
+        "A split projection must cover every originally requested field for the same row.",
+    ), number)
 }
 
 fn select_from<'a, R: BufRead>(

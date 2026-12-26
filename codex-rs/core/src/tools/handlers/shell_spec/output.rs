@@ -90,7 +90,7 @@ const EXEC_OUTPUT_POLLED_SESSION_ID_DESCRIPTION: &str =
 const EXEC_OUTPUT_INCARNATION_DESCRIPTION: &str =
     "Creation identity bound to the retained process receipt.";
 const EXEC_OUTPUT_COMPLETION_PROVENANCE_DESCRIPTION: &str =
-    "Original completion owner and call/execution or durable rollout coordinates. Historical evidence, not control authority.";
+    "Original completion owner and call/execution or durable rollout coordinates. end_publication distinguishes ordered append acceptance from End read back in history, pending, failure or unknown; append acceptance does not attest a flush or client delivery. Historical evidence, not control authority.";
 const EXEC_OUTPUT_DRAINED_DESCRIPTION: &str =
     "Observed reader closure, separate from process exit, complete capture, and output delivery; null when not retained.";
 const EXEC_OUTPUT_VALIDATION_RECEIPT_ID_DESCRIPTION: &str =
@@ -126,7 +126,7 @@ const EAGER_SESSION_CAPABILITIES_DESCRIPTION: &str =
 const EAGER_OUTPUT_DESCRIPTION: &str = "Combined display text; may be truncated.";
 const EAGER_EXIT_CODE_DESCRIPTION: &str = "Exit status; null while running or when unavailable.";
 const EAGER_SESSION_ID_DESCRIPTION: &str =
-    "Present while the process runs, or after exit while output remains unread: pass the whole result to await_command, or use it with manage_process/interact.";
+    "Present while the process runs, or after exit while output remains unread. In Code Mode pass the whole result to await_command. For direct polling use the returned continuation.arguments with manage_process.";
 
 fn stream_description(
     name: impl std::fmt::Display,

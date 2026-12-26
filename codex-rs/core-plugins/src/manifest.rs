@@ -4,6 +4,7 @@ pub(crate) mod starter_prompts;
 
 use codex_config::HooksFile;
 use codex_plugin::find_plugin_manifest_path;
+use codex_plugin::manifest::PluginManifestDiscoveryWarnings;
 use codex_utils_absolute_path::AbsolutePathBuf;
 use codex_utils_path_uri::PathConvention;
 use codex_utils_path_uri::PathUri;
@@ -308,15 +309,17 @@ fn resolve_plugin_manifest_uri(
 
         has_fields.then_some(interface)
     });
+    let mut warnings = PluginManifestDiscoveryWarnings::default();
     codex_plugin::manifest::PluginManifest {
         name,
         version,
         description,
         keywords,
         paths: codex_plugin::manifest::PluginManifestPaths {
-            mcp_servers: resolve_manifest_mcp_servers(plugin_root, mcp_servers),
-            apps: resolve_manifest_path(plugin_root, "apps", apps.as_deref()),
-            hooks: resolve_manifest_hooks(plugin_root, hooks),
+            mcp_servers: resolve_manifest_mcp_servers(plugin_root, mcp_servers, &mut warnings.mcp_servers),
+            apps: resolve_manifest_path(plugin_root, "apps", apps.as_deref(), Some(&mut warnings.apps)),
+            hooks: resolve_manifest_hooks(plugin_root, hooks, &mut warnings.hooks),
+            warnings,
         },
         interface,
     }
@@ -325,10 +328,11 @@ fn resolve_plugin_manifest_uri(
 fn resolve_manifest_hooks(
     plugin_root: &PathUri,
     hooks: Option<RawPluginManifestHooks>,
+    warnings: &mut Vec<String>,
 ) -> Option<codex_plugin::manifest::PluginManifestHooks<PathUri>> {
     match hooks? {
         RawPluginManifestHooks::Path(path) => {
-            resolve_manifest_path(plugin_root, "hooks", Some(&path))
+            resolve_manifest_path(plugin_root, "hooks", Some(&path), Some(warnings))
                 .map(|path| codex_plugin::manifest::PluginManifestHooks::Paths(vec![path]))
         }
         RawPluginManifestHooks::Paths(paths) => {
@@ -339,7 +343,7 @@ fn resolve_manifest_hooks(
             }
             let hooks = paths
                 .iter()
-                .filter_map(|path| resolve_manifest_path(plugin_root, "hooks", Some(path)))
+                .filter_map(|path| resolve_manifest_path(plugin_root, "hooks", Some(path), Some(warnings)))
                 .collect::<Vec<_>>();
             (!hooks.is_empty()).then_some(codex_plugin::manifest::PluginManifestHooks::Paths(hooks))
         }
@@ -351,9 +355,13 @@ fn resolve_manifest_hooks(
         RawPluginManifestHooks::InlineList(hooks) => (!hooks.is_empty())
             .then_some(codex_plugin::manifest::PluginManifestHooks::Inline(hooks)),
         RawPluginManifestHooks::Invalid(value) => {
-            tracing::warn!(
-                "ignoring hooks: expected a string, string array, object, or object array; found {}",
-                json_value_type(&value)
+            record_manifest_warning(
+                Some(warnings),
+                "hooks",
+                format!(
+                    "expected a string, string array, object, or object array; found {}",
+                    json_value_type(&value)
+                ),
             );
             None
         }
@@ -363,10 +371,11 @@ fn resolve_manifest_hooks(
 fn resolve_manifest_mcp_servers(
     plugin_root: &PathUri,
     mcp_servers: Option<RawPluginManifestMcpServers>,
+    warnings: &mut Vec<String>,
 ) -> Option<codex_plugin::manifest::PluginManifestMcpServers<PathUri>> {
     match mcp_servers? {
         RawPluginManifestMcpServers::Path(path) => {
-            resolve_manifest_path(plugin_root, "mcpServers", Some(&path))
+            resolve_manifest_path(plugin_root, "mcpServers", Some(&path), Some(warnings))
                 .map(codex_plugin::manifest::PluginManifestMcpServers::Path)
         }
         RawPluginManifestMcpServers::Object(servers) => match serde_json::to_string(&servers) {
@@ -374,14 +383,19 @@ fn resolve_manifest_mcp_servers(
                 servers,
             )),
             Err(err) => {
-                tracing::warn!("ignoring mcpServers: failed to serialize object: {err}");
+                record_manifest_warning(
+                    Some(warnings),
+                    "mcpServers",
+                    format!("failed to serialize object: {err}"),
+                );
                 None
             }
         },
         RawPluginManifestMcpServers::Invalid(value) => {
-            tracing::warn!(
-                "ignoring mcpServers: expected a string or object; found {}",
-                json_value_type(&value)
+            record_manifest_warning(
+                Some(warnings),
+                "mcpServers",
+                format!("expected a string or object; found {}", json_value_type(&value)),
             );
             None
         }
@@ -393,7 +407,7 @@ fn resolve_interface_asset_path(
     field: &'static str,
     path: Option<&str>,
 ) -> Option<PathUri> {
-    resolve_manifest_path(plugin_root, field, path)
+    resolve_manifest_path(plugin_root, field, path, None)
 }
 
 fn json_value_type(value: &JsonValue) -> &'static str {
@@ -411,17 +425,18 @@ fn resolve_manifest_path(
     plugin_root: &PathUri,
     field: &'static str,
     path: Option<&str>,
+    warnings: Option<&mut Vec<String>>,
 ) -> Option<PathUri> {
     let path = path?;
     if path.is_empty() {
         return None;
     }
     let Some(relative_path) = path.strip_prefix("./") else {
-        tracing::warn!("ignoring {field}: path must start with `./` relative to plugin root");
+        record_manifest_warning(warnings, field, "path must start with `./` relative to plugin root");
         return None;
     };
     if relative_path.is_empty() {
-        tracing::warn!("ignoring {field}: path must not be `./`");
+        record_manifest_warning(warnings, field, "path must not be `./`");
         return None;
     }
 
@@ -435,7 +450,7 @@ fn resolve_manifest_path(
         }
     };
     if has_parent_component {
-        tracing::warn!("ignoring {field}: path must not contain '..'");
+        record_manifest_warning(warnings, field, "path must not contain '..'");
         return None;
     }
 
@@ -443,20 +458,32 @@ fn resolve_manifest_path(
         && (relative_path.starts_with('\\')
             || matches!(relative_path.as_bytes(), [drive, b':', ..] if drive.is_ascii_alphabetic()));
     if relative_path.starts_with('/') || has_windows_root {
-        tracing::warn!("ignoring {field}: {OUTSIDE_PLUGIN_ROOT}");
+        record_manifest_warning(warnings, field, OUTSIDE_PLUGIN_ROOT);
         return None;
     }
 
     let resolved = match plugin_root.join(relative_path) {
         Ok(resolved) => resolved,
         Err(err) => {
-            tracing::warn!("ignoring {field}: path must resolve under plugin root: {err}");
+            record_manifest_warning(warnings, field, format!("path must resolve under plugin root: {err}"));
             return None;
         }
     };
     if !resolved.starts_with(plugin_root) {
-        tracing::warn!("ignoring {field}: {OUTSIDE_PLUGIN_ROOT}");
+        record_manifest_warning(warnings, field, OUTSIDE_PLUGIN_ROOT);
         return None;
     }
     Some(resolved)
+}
+
+fn record_manifest_warning(
+    warnings: Option<&mut Vec<String>>,
+    field: &'static str,
+    reason: impl std::fmt::Display,
+) {
+    const IGNORED_MANIFEST_FIELD: &str = "ignoring plugin manifest field";
+    tracing::warn!("ignoring {field}: {reason}");
+    if let Some(warnings) = warnings {
+        warnings.push(format!("{IGNORED_MANIFEST_FIELD} {field}: {reason}"));
+    }
 }

@@ -13,7 +13,11 @@ const POSITIONAL_SPAWN_REFUSAL: &str =
 const SPAWN_ENVELOPE_REFUSAL: &str =
     "Supply only a nonempty assignments array or one single-spawn argument object.";
 const HOOKED_BATCH_REFUSAL: &str =
-    "Spawn hooks require one direct call per assignment. No worker was launched.";
+    "Matching spawn hooks require one direct call per assignment. This call admitted no assignment and started no worker.";
+const HOOKED_BATCH_NEXT_ACTION: &str = concat!(
+    "For each required assignment that still needs admission, call agent_control/spawn separately with its original task_name, assignment and optional cwd; omit assignments. ",
+    "Keep each successful assignment_id and attempt_id, and follow the individual refusal for any failure. Do not duplicate existing work or drop any required assignment.",
+);
 const REPEATED_TASK_NAME: &str =
     "Repeated task_name in this batch; only the first occurrence is eligible.";
 const BATCH_FAILURE: &str =
@@ -47,6 +51,16 @@ fn decode_spawn(input: &JsonValue) -> Result<SpawnAgentArgs, FunctionCallError> 
     deserialize_argument_value(input)
 }
 
+impl Handler {
+    pub(crate) fn batch_available(hooks: &codex_hooks::Hooks) -> bool {
+        // The registry matches hooks once per invocation, not per child. Use
+        // the same identity and alias as the single-spawn hook path.
+        let name = HookToolName::spawn_agent();
+        !hooks.has_pre_tool_use_handler_for(name.name(), name.matcher_aliases())
+            && hooks.plan_post_tool_use(name.name(), name.matcher_aliases()).is_empty()
+    }
+}
+
 pub(super) fn single_hook_name(payload: &ToolPayload) -> Option<HookToolName> {
     let parsed = ParsedFunctionArguments::from_payload(payload)?;
     if parsed.value().is_ok_and(|input| input.get("assignments").is_some()) {
@@ -73,18 +87,16 @@ pub(super) async fn dispatch(
         ));
     };
 
-    // The registry matches hooks once per tool invocation, not per array item.
-    // Never substitute a list for a hooked worker's input or skip its post hook
-    // on partial success. Single calls still run through the normal hook path.
-    let hooks = invocation.session.hooks();
-    let name = HookToolName::spawn_agent();
-    if hooks.has_pre_tool_use_handler_for(name.name(), name.matcher_aliases())
-        || !hooks.plan_post_tool_use(name.name(), name.matcher_aliases()).is_empty()
-    {
-        return Err(argument_refusal(
+    // Recheck the live registry: the advertised tool plan may predate a hook
+    // refresh. Refuse before any item is decoded, admitted or started.
+    if !Handler::batch_available(&invocation.session.hooks()) {
+        let mut failure = ToolFailure::handler_refusal(
+            ToolFailureCode::InvalidInput,
             HOOKED_BATCH_REFUSAL,
             "spawn_agent_batch_hooks",
-        ));
+        );
+        failure.safe_next_actions.push(HOOKED_BATCH_NEXT_ACTION.into());
+        return Err(FunctionCallError::structured(failure));
     }
 
     let mut names = HashSet::new();
@@ -102,7 +114,7 @@ pub(super) async fn dispatch(
     // The live reservation is still authoritative. No detached work or retries.
     let limit = invocation.step_context.turn.config.multi_agent_v2.child_capacity();
     let invocation = &invocation;
-    let results = futures::stream::iter(requests.into_iter().enumerate())
+    let mut results = futures::stream::iter(requests.into_iter().enumerate())
         .map(|(index, request)| async move {
             let result = match request {
                 Err(error) => Err(error),
@@ -114,15 +126,18 @@ pub(super) async fn dispatch(
                 }
                 Ok(args) => handle_spawn_agent(invocation, args, Some(index)).await,
             };
-            match result {
+            let outcome = match result {
                 Ok(result) => Outcome::Spawned { result: Box::new(result) },
                 Err(error) => Outcome::Failed { tool_failure: Box::new(error.failure()) },
-            }
+            };
+            (index, outcome)
         })
-        .buffered(limit.max(1))
+        .buffer_unordered(limit.max(1))
         .collect::<Vec<_>>()
         .await;
-    Ok(batch_output(results))
+    // Refill on settlement; input order belongs to the response, not admission.
+    results.sort_unstable_by_key(|(index, _)| *index);
+    Ok(batch_output(results.into_iter().map(|(_, outcome)| outcome).collect()))
 }
 
 #[derive(Serialize)]

@@ -1,9 +1,11 @@
 //! Owns the terminal status a finished command capture recorded beside its log.
 
 use std::fs::File;
-use std::fs::OpenOptions;
 use std::io::Read;
 use std::path::Path;
+use std::time::SystemTime;
+
+use crate::ReadToolOutputError;
 
 /// A log that stopped at its ceiling ends mid-stream; every read says so.
 pub(super) struct CaptureCeiling {
@@ -21,6 +23,25 @@ pub(super) struct CaptureStatus {
     pub(super) origin: Option<String>,
     pub(super) complete: bool,
     pub(super) ceiling: Option<CaptureCeiling>,
+    shared_read_modified: Option<SystemTime>,
+}
+
+impl CaptureStatus {
+    pub(super) fn write_excluded(&self) -> bool {
+        self.shared_read_modified.is_none()
+    }
+
+    pub(super) fn recheck_shared_read(&self, file: &File) -> Result<(), ReadToolOutputError> {
+        if let Some(modified) = self.shared_read_modified {
+            let metadata = file.metadata().map_err(ReadToolOutputError::inspect_failed)?;
+            if metadata.len() != self.retained_bytes
+                || metadata.modified().map_err(ReadToolOutputError::inspect_failed)? != modified
+            {
+                return Err(ReadToolOutputError::Io("command log changed during recovery".into()));
+            }
+        }
+        Ok(())
+    }
 }
 
 #[cfg(windows)]
@@ -28,14 +49,16 @@ fn pin_finished_command_log(path: &Path) -> Result<File, crate::ReadToolOutputEr
     use std::os::windows::fs::OpenOptionsExt;
     use windows_sys::Win32::Foundation::ERROR_SHARING_VIOLATION;
     use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_DELETE, FILE_SHARE_READ};
-    OpenOptions::new().read(true).share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE).open(path)
-        .map_err(|error| {
-            if error.raw_os_error() == Some(ERROR_SHARING_VIOLATION as i32) {
-                crate::ReadToolOutputError::StillWriting
-            } else {
-                crate::ReadToolOutputError::Io(error.to_string())
-            }
-        })
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true).share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE);
+    crate::configure_no_follow_open(&mut options);
+    options.open(path).map_err(|error| {
+        if error.raw_os_error() == Some(ERROR_SHARING_VIOLATION as i32) {
+            ReadToolOutputError::StillWriting
+        } else {
+            ReadToolOutputError::Io(error.to_string())
+        }
+    })
 }
 
 #[cfg(not(windows))]
@@ -51,33 +74,46 @@ fn pin_finished_command_log(path: &Path) -> Result<File, crate::ReadToolOutputEr
 /// Return None when there is no command log at `path`.
 pub(super) fn read_capture_status(
     path: &Path, thread_id: &str, artifact_id: &str,
-) -> Result<Option<CaptureStatus>, crate::ReadToolOutputError> {
+) -> Result<Option<(File, CaptureStatus)>, crate::ReadToolOutputError> {
+    use crate::ReadToolOutputError as Error;
+
     let metadata = match std::fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(crate::ReadToolOutputError::Io(error.to_string())),
+        Err(error) => return Err(Error::inspect_failed(error)),
     };
-    if !metadata.is_file() || metadata.file_type().is_symlink() {
-        return Err(crate::ReadToolOutputError::Io("command log is not a regular file".into()));
-    }
-    let status_path = path.with_extension("status");
-    let (status_file, _) = match crate::open_regular_artifact(&status_path) {
-        Ok(status) => status,
-        Err(crate::ReadToolOutputError::Expired) => {
-            let _pin = pin_finished_command_log(path)?;
-            // The writer may have completed between the first read and
-            // the pin. Do not pronounce status missing without a reread.
-            crate::open_regular_artifact(&status_path).map_err(|error| {
-                if matches!(error, crate::ReadToolOutputError::Expired) {
-                    crate::ReadToolOutputError::Io(
-                        "command log is present but terminal capture status is unavailable"
-                            .into(),
-                    )
-                } else { error }
-            })?
+    let require_regular = |metadata: &std::fs::Metadata| {
+        if !metadata.is_file() || crate::metadata_is_reparse_point(metadata) {
+            return Err(Error::Io("command log is not a regular file".into()));
         }
-        Err(error) => return Err(error),
+        Ok(())
     };
+    require_regular(&metadata)?;
+    let unavailable = |error| match error {
+        Error::Expired => Error::Io("command log became unavailable before capture status was read".into()),
+        error => error,
+    };
+    let (file, write_excluded) = match pin_finished_command_log(path) {
+        Ok(file) => (file, true),
+        Err(Error::StillWriting) => {
+            // A producer can retain a writer-capable clone on filesystems
+            // without ReOpenFile support. Require its terminal status before
+            // reading, and never cache a line index for this fallback.
+            let (file, _) = crate::open_regular_artifact(path).map_err(unavailable)?;
+            (file, false)
+        }
+        Err(error) => return Err(unavailable(error)),
+    };
+    // Derive the length from the very handle that will serve every selection.
+    // A sharing conflict without terminal status means capture is still live.
+    let metadata = file.metadata().map_err(Error::inspect_failed)?;
+    require_regular(&metadata)?;
+    let status_path = path.with_extension("status");
+    let (status_file, _) = crate::open_regular_artifact(&status_path).map_err(|error| match error {
+        Error::Expired if !write_excluded => Error::StillWriting,
+        Error::Expired => Error::Io("command log is present but terminal capture status is unavailable".into()),
+        error => error,
+    })?;
     let mut status = Vec::new();
     let limit = crate::capture::COMMAND_STATUS_LIMIT;
     status_file.take(limit as u64 + 1).read_to_end(&mut status)
@@ -87,6 +123,16 @@ pub(super) fn read_capture_status(
     }
     let status: serde_json::Value = serde_json::from_slice(&status)
         .map_err(|error| crate::ReadToolOutputError::Io(error.to_string()))?;
+    let shared_read_modified = if write_excluded {
+        None
+    } else {
+        // The terminal marker is written after all producer writes. Refuse a
+        // conflicting sidecar rather than reading a live or unrelated length.
+        if status["bytes"].as_u64() != Some(metadata.len()) {
+            return Err(Error::Io("command log length disagrees with its terminal capture status".into()));
+        }
+        Some(metadata.modified().map_err(Error::inspect_failed)?)
+    };
     // This checksum is a producer claim, not verification of selected bytes.
     // Without a well-formed identity or with a recorded gap, completeness
     // cannot be established even when the requested bytes are available.
@@ -116,11 +162,12 @@ pub(super) fn read_capture_status(
             limit: gap.get("limit_bytes").and_then(serde_json::Value::as_u64),
         }
     });
-    Ok(Some(CaptureStatus {
+    Ok(Some((file, CaptureStatus {
         retained_bytes: metadata.len(),
         claimed_sha256: claimed_sha256.map(str::to_owned),
         origin,
         complete: capture_complete,
         ceiling,
-    }))
+        shared_read_modified,
+    })))
 }

@@ -1,5 +1,6 @@
 //! Recursive launch analysis. Wrappers share the depth budget and the selected leaf list.
 
+mod cargo_watch;
 mod cmd_script;
 mod just;
 mod python;
@@ -40,7 +41,8 @@ use crate::validation::is_python_launcher;
 use crate::validation::normalized_program_name;
 use crate::validation::python_module;
 use crate::validation::python_script_index;
-use crate::validation::shell::executing_posix_shell_script;
+use crate::validation::shell::PosixShellInvocation;
+use crate::validation::shell::posix_shell_invocation;
 use crate::validation::shell::grouped_command_body;
 use crate::validation::shell::split_deterministic_script;
 pub(super) use cmd_script::cmd_script_body;
@@ -155,9 +157,11 @@ fn policy_argv_inner(
         };
     }
     if matches!(binary.as_str(), "bash" | "sh" | "zsh") {
-        return executing_posix_shell_script(args).map_or(Policy::Opaque, |script| {
-            policy_script(script, runners, false, depth + 1, leaves)
-        });
+        return match posix_shell_invocation(args) {
+            Some(PosixShellInvocation::Command(script)) => policy_script(script, runners, false, depth + 1, leaves),
+            Some(PosixShellInvocation::SyntaxCheck) => Policy::Checks,
+            Some(PosixShellInvocation::Other) | None => Policy::Opaque,
+        };
     }
     if matches!(binary.as_str(), "pwsh" | "powershell") {
         let command = std::iter::once(program.to_owned()).chain(args.iter().cloned()).collect::<Vec<_>>();
@@ -243,9 +247,14 @@ fn policy_argv_inner(
             None => Policy::Opaque,
         };
     }
-    if binary == "uv" && args.first().is_some_and(|arg| arg == "run") {
-        return args.get(1).filter(|arg| !arg.starts_with('-')).map_or(Policy::Opaque, |program| {
-            policy_argv(program, &args[2..], runners, depth + 1, leaves)
+    if binary == "uv" && let [subcommand, tail @ ..] = args && subcommand == "run" {
+        if let Some((program, args)) = tail.split_first().filter(|(program, _)| !program.starts_with('-')) {
+            return policy_argv(program, args, runners, depth + 1, leaves);
+        }
+        // Explicit uv options can select a different project/cwd. Recover
+        // refusals from the visible child without inheriting runner authority.
+        return uv_run_child(tail).and_then(|child| child.split_first()).map_or(Policy::Opaque, |(program, args)| {
+            policy_argv(program, args, &[], depth + 1, leaves).refusal_only()
         });
     }
     if is_python_launcher(&binary) {
@@ -279,7 +288,14 @@ fn policy_argv_inner(
     leaves.push(std::iter::once(binary.clone()).chain(canonical_args).collect(),
     );
     if matches!(binary.as_str(), "cargo" | "cargo-real") {
+        if let Ok(Some(index)) = cargo_subcommand_index(args) && args[index] == "watch" {
+            return cargo_watch::policy_cargo_watch(&args[index + 1..], depth, leaves);
+        }
         return policy_cargo(args);
+    }
+    if binary == "cargo-watch" {
+        let args = if args.first().is_some_and(|arg| arg == "watch") { &args[1..] } else { args };
+        return cargo_watch::policy_cargo_watch(args, depth, leaves);
     }
     if let Some(subcommand) = binary.strip_prefix("cargo-")
         .filter(|subcommand| matches!(*subcommand, "nextest" | "llvm-cov" | "miri"))
@@ -343,6 +359,23 @@ fn policy_argv_inner(
         return Policy::ReadOnly;
     }
     if is_python_launcher(&binary) { Policy::Opaque } else { Policy::Unrelated }
+}
+
+fn uv_run_child(mut args: &[String]) -> Option<&[String]> {
+    while let Some(arg) = args.first() {
+        if arg == "--" { return Some(&args[1..]); }
+        if !arg.starts_with('-') { return Some(args); }
+        let (flag, inline) = arg.split_once('=').map_or((arg.as_str(), false), |(flag, _)| (flag, true));
+        let width = match flag {
+            "--directory" | "--project" | "--python" | "-p" | "--with" | "--with-editable"
+            | "--with-requirements" | "--env-file" | "--group" | "--extra" => if inline { 1 } else { 2 },
+            "--no-sync" | "--locked" | "--frozen" | "--offline" | "--isolated"
+            | "--no-project" | "--no-env-file" | "--quiet" | "-q" | "--verbose" | "-v" if !inline => 1,
+            _ => return None,
+        };
+        args = args.get(width..)?;
+    }
+    None
 }
 
 fn policy_start_process(
@@ -425,11 +458,18 @@ fn policy_repository_script(script: &str, args: &[String], runners: &[Repository
     }
     let command = args.get(index)?.as_str();
     if kind == Script::BuildStatus && command == "run-lane" {
-        let policy = args.iter().position(|arg| arg == "--")
-            .and_then(|index| args[index + 1..].split_first())
-            .map_or(Policy::Opaque, |(program, args)| {
-                policy_argv(program, args, runners, depth + 1, leaves)
-            });
+        let tail = &args[index + 1..];
+        let child = match rust_build_status_run_lane_command(tail) {
+            Ok(child) => child,
+            Err(policy) => return Some(policy),
+        };
+        let Some((program, child_args)) = child.split_first() else { return Some(Policy::Opaque); };
+        let policy = policy_argv(program, child_args, runners, depth + 1, leaves);
+        if tail[..tail.len() - child.len()].last().is_none_or(|arg| arg != "--") {
+            // argparse also accepts a positional child without the declared
+            // `--` transport. Recover refusals without granting lane authority.
+            return Some(policy.refusal_only());
+        }
         let invocation = std::iter::once(script).chain(args.iter().cloned()).collect::<Vec<_>>();
         let owned_lane = runners.iter().any(|runner| runner.matches_rust_run_lane("python", &invocation));
         return Some(policy.through_lane(owned_lane));
@@ -449,4 +489,51 @@ fn policy_repository_script(script: &str, args: &[String], runners: &[Repository
         (Script::TestRunner, "check-manifest") | (Script::Maintenance, "lint-python" | "audit-scripts") => Policy::Checks,
         _ => Policy::Opaque,
     })
+}
+
+// Match the run-lane argparse options only up to its REMAINDER boundary;
+// neither help nor separators forwarded to the child belong to the wrapper.
+pub(super) fn rust_build_status_run_lane_command(
+    args: &[String],
+) -> Result<&[String], ValidationPolicyClassification> {
+    use ValidationPolicyClassification as Policy;
+    let value_options = [
+        "--lane", "--repo-root", "--lanes-root", "--warm-wait-seconds", "--max-active-lanes",
+        "--timing-json", "--lock-timeout-seconds", "--source-mirror", "--freeze-bundle",
+        "--record-link-crate",
+    ];
+    let switch_options = [
+        "-h", "--help", "--materialize-internal-file-links", "--allow-cold-overflow",
+        "--no-cold-overflow", "--observe-units", "--rebuild",
+    ];
+    let options = value_options.iter().map(|&name| (name, true))
+        .chain(switch_options.iter().map(|&name| (name, false)));
+    let mut index = 0;
+    while let Some(arg) = args.get(index) {
+        if arg == "--" { return Ok(&args[index + 1..]); }
+        if !arg.starts_with('-') || arg == "-" { return Ok(&args[index..]); }
+        let (flag, inline) = arg.split_once('=').map_or((arg.as_str(), None), |(flag, value)| {
+            (flag, Some(value))
+        });
+        // argparse accepts an exact long option or an unambiguous abbreviation.
+        let exact = options.clone().find(|(name, _)| *name == flag);
+        let mut prefixes = options.clone().filter(|(name, _)| flag.starts_with("--") && name.starts_with(flag));
+        let Some((name, takes_value)) = exact.or_else(|| {
+            let found = prefixes.next()?;
+            prefixes.next().is_none().then_some(found)
+        }) else { return Err(Policy::Opaque); };
+        if !takes_value {
+            if inline.is_some() { return Err(Policy::Opaque); }
+            if matches!(name, "-h" | "--help") { return Err(Policy::ReadOnly); }
+        } else if inline.is_none() {
+            index += 1;
+            if args.get(index).is_none_or(|value| {
+                value.starts_with('-') && value != "-" && value.parse::<f64>().is_err()
+            }) {
+                return Err(Policy::Opaque);
+            }
+        }
+        index += 1;
+    }
+    Ok(&[])
 }

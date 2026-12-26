@@ -278,6 +278,8 @@ impl Claude {
                 None
             };
             let terminal = result["live"] == false && result["error"].is_boolean();
+            let program_exit_observed = terminal && result["exit_code"].is_i64()
+                && Failure::is_program_exit(failure.as_ref());
             let outcome = match &failure {
                 Some(Failure::Interrupted) => Some("interrupted"),
                 Some(_) => Some("failed"),
@@ -287,6 +289,7 @@ impl Claude {
             report.command(end, json!({"thread":thread,"turn":turn,"id":call,"cell":emitted["cell"],
                 "program":name,"args":command.into_iter().collect::<Vec<_>>(),"cwd":cwd,"start_line":start_line,
                 "emitted_line":at.line,"start_ms":start_ms,"end_ms":result["time"],"exit_code":result["exit_code"],
+                "program_exit_observed":program_exit_observed,
                 "failure":failure,"outcome":outcome,"sampling_request_id":emitted["request"]}), matched, terminal);
         }
     }

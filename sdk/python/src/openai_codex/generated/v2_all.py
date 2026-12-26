@@ -12774,6 +12774,13 @@ class PluginReadResponse(BaseModel):
     model_config = ConfigDict(
         populate_by_name=True,
     )
+    capability_warnings: Annotated[
+        list[str] | None,
+        Field(
+            alias="capabilityWarnings",
+            description="Problems loading local hooks, apps or MCP declarations. Available capabilities are still returned.",
+        ),
+    ] = None
     plugin: PluginDetail
 
 

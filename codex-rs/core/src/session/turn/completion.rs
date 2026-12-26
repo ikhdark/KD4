@@ -83,9 +83,7 @@ fn completion_verification_warning(
         assessment.failed_checks.is_empty()
             && assessment.validation_uncertainty.is_none()
             && assessment.verification_gaps.len() == plan.obligations.unresolved.len()
-            && plan.obligations.unresolved.iter().all(|id| {
-                id.starts_with("pin-") && plan.original_input_sources.contains_key(id)
-            })
+            && plan.obligations.unresolved.iter().all(|id| plan.is_input_pin(id))
     });
     let previous = sess.services.session_extension_data.get_or_init(InputPinWarning::default);
     let mut revision = previous.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -118,7 +116,7 @@ async fn assess_completion_state(
     delivery: Option<&crate::session::candidate_review::DeliveryScope>,
     native_delivery_environment: Option<&crate::session::turn_context::TurnEnvironment>,
     cancellation: &CancellationToken,
-) -> codex_protocol::protocol::TurnCompletionAssessment {
+) -> (codex_protocol::protocol::TurnCompletionAssessment, Option<crate::session::candidate_review::RuntimeGap>) {
     let (changed_existing, uncertain_contents) = {
         let tracker = tracker.lock().await;
         (
@@ -151,7 +149,9 @@ async fn assess_completion_state(
     let mut assessment = execution.completion_assessment(mutation_revision, hook_gap);
     assessment.advisories.extend(hook.failure.clone());
     if let Some(ledger) = turn_context.extension_data.get::<codex_verification::ledger::Ledger>() {
-        if let Some(gap) = ledger.completion_gap() {
+        if let Some(gap) = ledger.completion_gap(|call_id| {
+            crate::session::resume_inventory::inspection(serde_json::json!({"call_id": call_id}))
+        }) {
             crate::task_disposition::TaskSettlement::HandoffWithGaps.record(
                 &mut assessment.task_disposition, "unsettled behavioral evidence",
             );
@@ -167,9 +167,11 @@ async fn assess_completion_state(
         );
     }
     assessment.advisories.extend(crate::tools::reruns::completion_notes(sess, turn_context, tracker).await);
+    let mut runtime_gap = None;
     let mut stale_delivery = false;
     if !turn_context.session_source.is_non_root_agent()
-        && (execution.plan_snapshot().is_some() || delivery.is_some())
+        && (execution.plan_snapshot().is_some() || delivery.is_some()
+            || crate::session::candidate_review::requires_runtime(turn_context))
     {
         let (current, coverage) = crate::session::candidate_review::current(sess, turn_context, tracker).await;
         if let Some(scope) = delivery {
@@ -180,6 +182,13 @@ async fn assess_completion_state(
             };
         }
         if let Some(coverage) = coverage {
+            runtime_gap = coverage.runtime_gap;
+            if let Some(gap) = &runtime_gap {
+                crate::task_disposition::TaskSettlement::HandoffWithGaps.record(
+                    &mut assessment.task_disposition, "required runtime evidence",
+                );
+                assessment.verification_gaps.push(gap.message());
+            }
             if let Some(gap) = coverage.gap {
                 crate::task_disposition::TaskSettlement::HandoffWithGaps.record(
                     &mut assessment.task_disposition, "candidate review coverage",
@@ -192,7 +201,7 @@ async fn assess_completion_state(
             }
         }
     }
-    // The answer is still delivered. A hook's own effects are already named above.
+    // A hook's own effects are already named above. Runtime gaps still block delivery.
     let moved = if stale_delivery {
         Some(REVIEWED_WORK_CHANGED)
     } else if work_moved && !hook_may_have_changed_state {
@@ -251,7 +260,7 @@ async fn assess_completion_state(
         .await;
         sess.note_steering(turn_context, "warning", "completion_advisory").await;
     }
-    assessment
+    (assessment, runtime_gap)
 }
 
 pub(super) struct CompletionChecks {
@@ -340,7 +349,7 @@ pub(super) async fn run_completion_checks(
     } else {
         delivery_scope.as_ref()
     };
-    let assessment = Box::pin(assess_completion_state(
+    let (assessment, runtime_gap) = Box::pin(assess_completion_state(
         sess,
         turn_context,
         turn_execution,
@@ -355,6 +364,7 @@ pub(super) async fn run_completion_checks(
         cancellation_token,
     )).or_cancel(cancellation_token).await.map_err(|_| CodexErr::TurnAborted)?;
     state.completion_assessment = Some(assessment);
+    state.runtime_gap = runtime_gap;
     Ok(CompletionChecks {
         completion_message,
         reused_final,

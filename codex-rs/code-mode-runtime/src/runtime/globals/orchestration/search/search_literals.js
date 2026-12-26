@@ -30,7 +30,7 @@ function createLiteralClassifier(patterns, literal, ignore_case, overlapping) {
       }
     }
   }
-  const classify = text => {
+  const classify = (text, recordMatch) => {
     const counts = patterns.map(() => 0), next = patterns.map(() => 0);
     let state = 0, end = 0;
     for (const char of fold(text)) {
@@ -42,6 +42,7 @@ function createLiteralClassifier(patterns, literal, ignore_case, overlapping) {
         if (overlapping || start >= next[index]) {
           ++counts[index];
           next[index] = end;
+          recordMatch?.(start, end);
         }
       }
     }

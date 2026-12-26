@@ -114,7 +114,15 @@ pub(super) fn search_deadline_error() -> FunctionCallError {
     )
 }
 
-const SEARCH_CONTEXT_ERROR: &str = "Web search exceeded its context limit. Shorten the explicit commands or reduce recent conversation history, which is attached automatically and is not a command field.";
+const SEARCH_CONTEXT_ERROR: &str = "Web search exceeded its context limit; no evidence was retrieved.";
+const SEARCH_LIMIT_RECOVERY: &str = concat!(
+    "Split independent command entries into smaller calls without dropping entries or changing their filters. ",
+    "If the smallest call that preserves the requested operation still fails, report web evidence unavailable. The attached conversation is not a tool argument.",
+);
+
+fn limit_rejection(reason: &str) -> String {
+    format!("{reason} {SEARCH_LIMIT_RECOVERY}")
+}
 const SEARCH_POLICY_ERROR: &str = "Web search was blocked by policy. Do not retry the same operation.";
 
 fn replay_stopped_message(reason: &str) -> String {
@@ -133,7 +141,7 @@ const SEARCH_ACCESS_DENIED: &str =
 const SEARCH_BACKEND_UNAVAILABLE: &str =
     "The Codex live web backend (alpha/search) is unavailable at the ChatGPT Codex endpoint. No evidence was retrieved.";
 const SEARCH_PAYLOAD_TOO_LARGE: &str =
-    "Web search rejected the request because its payload was too large. Shorten the commands or reduce recent conversation history, which is attached automatically.";
+    "Web search rejected the payload as too large; no evidence was retrieved.";
 const SEARCH_QUOTA_EXHAUSTED: &str =
     "Web search is unavailable for this account's current quota or plan. User action is required before retrying.";
 const SEARCH_RESPONSE_INVALID: &str =
@@ -171,7 +179,7 @@ pub(super) fn search_error(error: &ApiError) -> FunctionCallError {
         ApiError::Api { status, .. } | ApiError::Transport(TransportError::Http { status, .. })
             if *status == StatusCode::PAYLOAD_TOO_LARGE =>
         {
-            SEARCH_PAYLOAD_TOO_LARGE
+            return FunctionCallError::RespondToModel(limit_rejection(SEARCH_PAYLOAD_TOO_LARGE));
         }
         ApiError::Api { status, message } if is_request_rejection(*status) => {
             return FunctionCallError::RespondToModel(request_rejection(Some(message)));
@@ -189,7 +197,9 @@ pub(super) fn search_error(error: &ApiError) -> FunctionCallError {
         ApiError::InvalidRequest { message } => {
             return FunctionCallError::RespondToModel(request_rejection(Some(message)));
         }
-        ApiError::ContextWindowExceeded => SEARCH_CONTEXT_ERROR,
+        ApiError::ContextWindowExceeded => {
+            return FunctionCallError::RespondToModel(limit_rejection(SEARCH_CONTEXT_ERROR));
+        }
         ApiError::QuotaExceeded | ApiError::UsageNotIncluded => {
             SEARCH_QUOTA_EXHAUSTED
         }
@@ -279,15 +289,18 @@ fn request_rejection(diagnostic: Option<&str>) -> String {
     }) {
         return SEARCH_POLICY_ERROR.to_string();
     }
+    let field = error.and_then(|error| error.get("param")?.as_str());
     if codes
         .clone()
         .any(|code| matches!(code, "context_length_exceeded" | "context_window_exceeded"))
         || message.starts_with("This model's maximum context length is ")
     {
-        return SEARCH_CONTEXT_ERROR.to_string();
+        return match field.and_then(search_field) {
+            Some("input") => rejection_message(Some("input"), Some("context limit exceeded")),
+            _ => limit_rejection(SEARCH_CONTEXT_ERROR),
+        };
     }
 
-    let field = error.and_then(|error| error.get("param")?.as_str());
     let from_message = PARAMETER_ERRORS.iter().find_map(|&(_, prefix, reason)| {
         let (field, _) = message.strip_prefix(prefix)?.split_once('\'')?;
         Some((field, reason))
@@ -311,11 +324,14 @@ fn request_rejection(diagnostic: Option<&str>) -> String {
     rejection_message(field, reason)
 }
 
-const REDUCE_HISTORY: &str =
-    "Recent conversation history is attached automatically, separately from the explicit commands; reduce that history before retrying.";
+const ATTACHED_HISTORY_REJECTED: &str =
+    "The provider rejected the automatically attached conversation input. This tool has no argument to change it. Do not retry the same request or drop search commands to try to change that input; report this web evidence unavailable.";
 const FIELD_SUPPLIED_BY_RUNTIME: &str =
-    "That field is supplied by the web-search runtime, not by the explicit commands.";
-const CORRECT_THE_COMMANDS: &str = "Correct the commands or reduce the request before retrying.";
+    "The web-search runtime supplies this field. Do not add it to the command arguments or retry unchanged; report the named runtime setting as the blocker.";
+const CORRECT_COMMAND_FIELD: &str =
+    "Check the named command field against web.run's schema. Correct the rejected value without dropping other commands or changing their scope.";
+const NO_REJECTION_LOCATOR: &str =
+    "The provider did not identify a supported command field. Do not retry unchanged or guess which command to drop; report the rejection if there is no exact correction.";
 
 fn rejection_message(field: Option<&str>, reason: Option<&str>) -> String {
     let reason = match (field, reason) {
@@ -325,11 +341,12 @@ fn rejection_message(field: Option<&str>, reason: Option<&str>) -> String {
         (None, None) => String::new(),
     };
     let next_step = match field {
-        Some("input") => REDUCE_HISTORY,
+        Some("input") => ATTACHED_HISTORY_REJECTED,
         Some("settings" | "model" | "max_output_tokens") => {
             FIELD_SUPPLIED_BY_RUNTIME
         }
-        _ => CORRECT_THE_COMMANDS,
+        Some(_) => CORRECT_COMMAND_FIELD,
+        None => NO_REJECTION_LOCATOR,
     };
     format!("Web search rejected the request{reason}. {next_step}")
 }

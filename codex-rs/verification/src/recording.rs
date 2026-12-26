@@ -91,6 +91,33 @@ enum Failure {
     Shutdown,
 }
 
+impl Failure {
+    // A terminal UI/tool result does not necessarily report a program's exit.
+    fn is_program_exit(failure: Option<&Self>) -> bool {
+        matches!(failure, None | Some(Self::NonzeroExit))
+    }
+}
+
+/// Only a unique input may supply joined evidence; duplicate diagnostics carry raw locators.
+enum EvidenceSlot<T> {
+    Unique(T),
+    Ambiguous,
+}
+
+fn register_evidence<K: Ord, T>(map: &mut BTreeMap<K, EvidenceSlot<T>>, key: K, value: T) -> bool {
+    use std::collections::btree_map::Entry;
+    match map.entry(key) {
+        Entry::Vacant(entry) => {
+            entry.insert(EvidenceSlot::Unique(value));
+            true
+        }
+        Entry::Occupied(mut entry) => {
+            entry.insert(EvidenceSlot::Ambiguous);
+            false
+        }
+    }
+}
+
 #[derive(Default)]
 struct Report {
     commands: Vec<Value>,

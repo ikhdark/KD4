@@ -172,7 +172,13 @@ pub(super) fn load_hooks_json(
     let source_path = config_folder?.join("hooks.json");
     match fs::metadata(&source_path) {
         Ok(metadata) if metadata.is_file() => {}
-        Ok(_) => return None,
+        Ok(_) => {
+            warnings.push(format!(
+                "hooks config {} is not a regular file",
+                source_path.display()
+            ));
+            return None;
+        }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
         Err(error) => {
             warnings.push(format!("failed to inspect hooks config {}: {error}", source_path.display()));

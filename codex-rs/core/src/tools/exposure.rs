@@ -14,6 +14,7 @@ pub(crate) enum AgentSurfaceStage {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub(crate) struct ToolExposureIdentity {
     pub(crate) agent_surface_stage: AgentSurfaceStage,
+    pub(crate) spawn_batch_available: bool,
     pub(crate) extension_tool_surface_revision: u64,
     pub(crate) mcp_tool_catalog_revision: u64,
     pub(crate) mcp_resources_available: bool,
@@ -33,6 +34,7 @@ pub(crate) struct ToolExposureIdentity {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct DynamicToolExposureIdentity {
     pub(crate) agent_surface_stage: AgentSurfaceStage,
+    pub(crate) spawn_batch_available: bool,
     pub(crate) extension_tool_surface_revision: u64,
     pub(crate) mcp_tool_catalog_revision: u64,
     pub(crate) mcp_resources_available: bool,
@@ -48,6 +50,7 @@ impl ToolExposureIdentity {
     pub(crate) fn dynamic_identity(&self) -> DynamicToolExposureIdentity {
         DynamicToolExposureIdentity {
             agent_surface_stage: self.agent_surface_stage,
+            spawn_batch_available: self.spawn_batch_available,
             extension_tool_surface_revision: self.extension_tool_surface_revision,
             mcp_tool_catalog_revision: self.mcp_tool_catalog_revision,
             mcp_resources_available: self.mcp_resources_available,
@@ -66,6 +69,7 @@ impl Default for ToolExposureIdentity {
         // Callers without session state retain the historical surface.
         Self {
             agent_surface_stage: AgentSurfaceStage::TypedAdministration,
+            spawn_batch_available: true,
             extension_tool_surface_revision: 0,
             mcp_tool_catalog_revision: 0,
             mcp_resources_available: true,

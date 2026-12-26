@@ -1,5 +1,7 @@
 //! Durable recovery of exact compaction sources, tool outputs and checklist state.
 
+mod unsettled_tools;
+
 use super::history::COMPACT_TEXT_RECEIPT_MAX_TOKENS;
 use super::history::TaskInputCheckpoint;
 use super::history::bind_omission_receipts_to_recovery;
@@ -18,10 +20,10 @@ use codex_protocol::error::Result as CodexResult;
 use codex_protocol::models::ResponseItem;
 use codex_tools::CanonicalToolResult;
 use codex_utils_output_truncation::approx_token_count;
-use crate::stable_context::UNSETTLED_TOOLS_ITEM_ID_BASE;
 
-const UNSETTLED_TOOLS_INSTRUCTION: &str =
-    "Missing or ambiguous results do not establish execution, success or rollback. Check retained evidence and actual state before considering retry.";
+use self::unsettled_tools::UNSETTLED_TOOLS_ARCHIVE_FIELD;
+use self::unsettled_tools::UnsettledTools;
+
 pub(crate) const UNREAD_TOOL_OUTPUT_KIND: &str = "compaction_unread_tool_output";
 
 pub(crate) async fn prepare_remote_task_input_checkpoint(
@@ -40,94 +42,69 @@ pub(crate) async fn prepare_remote_task_input_checkpoint(
         ))
         .map_or(0, |index| index + 1);
     let observations = source_observations(untrimmed_items, window_start, source_items);
+    let unsettled_tools = UnsettledTools::collect(&untrimmed_items[window_start..]);
+    let unsettled_archive = unsettled_tools.archive();
+    let has_unsettled_archive = unsettled_archive.is_some();
+    let source_sidecar_required = !observations.is_empty() || has_unsettled_archive;
     let task_items = task_compaction_items(source_items);
     let mut retained =
-        build_task_input_checkpoint_with_details(&task_items, !observations.is_empty());
-    retain_unknown_tool_outcomes(&untrimmed_items[window_start..], &mut retained.items);
+        build_task_input_checkpoint_with_details(&task_items, source_sidecar_required);
     bound_compaction_tool_outputs(sess, &mut retained.items).await?;
-    let omission_receipt_ids = new_omission_receipt_ids(&retained.items, source_items);
     let needs_source_recovery = retained.needs_source_recovery();
-    if !needs_source_recovery && observations.is_empty() {
-        return Ok(retained);
-    }
-    let task_items = if needs_source_recovery {
-        task_items
-    } else {
-        Vec::new()
-    };
-    let overflow_omissions = std::mem::take(&mut retained.overflow_omissions);
-    let canonical = tokio::task::spawn_blocking(move || {
-        compaction_text_recovery_with_source(task_items, &observations, overflow_omissions)
-    })
-    .await
-    .map_err(|error| CodexErr::Fatal(format!(
-        "Compaction source retention failed; original history was retained: {error}"
-    )))?;
-    let sidecar = persist_compaction_recovery(sess, canonical).await?;
-    install_text_recovery_sidecar(&mut retained.items, sidecar, &omission_receipt_ids)?;
-    Ok(retained)
-}
-
-// Keep this warning separate from tool pairs: projection normalizes away
-// orphan outputs, and an opaque checkpoint need not mention missing results.
-// Limit the display just like the replay inventory; never quote arguments.
-fn retain_unknown_tool_outcomes(source: &[ResponseItem], retained: &mut Vec<ResponseItem>) {
-    use codex_protocol::models::ContentItem;
-    let pairs = crate::tool_occurrence::pairs(source);
-    let mut operations = Vec::new();
-    let mut count = 0usize;
-    for (index, item) in source.iter().enumerate() {
-        let Some((_, call, id)) = crate::tool_occurrence::history_identity(item) else {
-            continue;
+    let recovery = if needs_source_recovery || source_sidecar_required {
+        let task_items = if needs_source_recovery {
+            task_items
+        } else {
+            Vec::new()
         };
-        if matches!(item, ResponseItem::ToolSearchCall { execution, .. }
-            | ResponseItem::ToolSearchOutput { execution, .. } if execution == "server")
-        {
-            continue;
-        }
-        let unknown = pairs[index].is_none()
-            || crate::tool_history::is_unavailable_tool_result(item, source.get(index + 1));
-        if !unknown {
-            continue;
-        }
-        count += 1;
-        if operations.len() < 8 {
-            operations.push(serde_json::json!({
-                "call_id": id.chars().take(240).collect::<String>(),
-                "source": if call { "unpaired_call" } else if pairs[index].is_none() {
-                    "unpaired_output"
-                } else { "missing_response" },
-            }));
-        }
+        let overflow_omissions = std::mem::take(&mut retained.overflow_omissions);
+        let canonical = tokio::task::spawn_blocking(move || {
+            compaction_text_recovery_with_source(
+                task_items,
+                &observations,
+                overflow_omissions,
+                unsettled_archive,
+            )
+        })
+        .await
+        .map_err(|error| CodexErr::Fatal(format!(
+            "Compaction source retention failed; original history was retained: {error}"
+        )))?;
+        Some(persist_compaction_recovery(sess, canonical).await?)
+    } else {
+        None
+    };
+    // Keep the locator on the verbatim notice: rollover may move the ordinary
+    // recovery sidecar out of the inline receipt budget.
+    let unsettled_artifact = recovery
+        .as_ref()
+        .filter(|_| has_unsettled_archive)
+        .map(|sidecar| sidecar.artifact_id.as_str());
+    retained.items.extend(unsettled_tools.notice(unsettled_artifact));
+    if let Some(sidecar) = recovery {
+        let omission_receipt_ids = new_omission_receipt_ids(&retained.items, source_items);
+        install_text_recovery_sidecar(&mut retained.items, sidecar.text, &omission_receipt_ids)?;
     }
-    if count == 0 {
-        return;
-    }
-    let text = serde_json::json!({
-        "kind": "compaction_unsettled_tools",
-        "outcome_unknown": true,
-        "retry_safe": false,
-        "unresolved_count": count,
-        "omitted_count": count - operations.len(),
-        "operations": operations,
-        "instruction": UNSETTLED_TOOLS_INSTRUCTION,
-    }).to_string();
-    retained.push(ResponseItem::Message {
-        id: Some(codex_protocol::ResponseItemId::new(UNSETTLED_TOOLS_ITEM_ID_BASE)),
-        role: "developer".into(),
-        content: vec![ContentItem::InputText { text }],
-        phase: None,
-        internal_chat_message_metadata_passthrough: None,
-    });
+    Ok(retained)
 }
 
 const STORED_CHECKLIST: &str = "Your stored checklist, current until the next update_plan; pins stay open until resolved there.\n";
 const CHECKLIST_ELSEWHERE: &str = "\nToo long to show: the whole checklist, its pins and inventory are at /items/0.\n";
 const UNREAD_RESULT: &str = "You have not seen this tool result. The full item is at /items/0; read what you need before relying on its outcome.";
-const ARCHIVED_INPUT: &str = "Exact original input: json_pointer under /items.";
-const ARCHIVED_SOURCE: &str = "Exact originals, not open work: input under /items, assistant and tool results under /summarized_items.";
-const OMITTED_INPUT: &str = "User input omitted above: read_tool_output with this artifact_id, json_pointer under /items. Do not ask the user to repeat it.";
-const SUMMARIZED_ORIGINALS: &str = "The summary may omit things. Exact originals by read_tool_output with this artifact_id: user input under /items, assistant and tool results under /summarized_items. Do not redo work to recover them.";
+const ARCHIVED_INPUT: &str = "Exact archived messages: json_pointer under /items.";
+const ARCHIVE_SCOPE: &str = concat!(
+    "This is a source archive, not a current work ledger. ",
+    "Omission from the summary does not resolve a requirement. ",
+    "Recover only missing details needed for current work; do not rerun producers or redo settled work.",
+);
+const ARCHIVED_SOURCE: &str =
+    "Exact messages are under /items; assistant and tool observations and interruption notices are under /summarized_items.";
+const OMITTED_MATERIAL: &str = concat!(
+    "Use read_tool_output with this artifact_id and a json_pointer under /items for needed omitted material. ",
+    "Do not rerun producers or ask the user to repeat input available here.",
+);
+const SUMMARIZED_ORIGINALS: &str =
+    "Use read_tool_output with this artifact_id and targeted json_pointer selectors.";
 const OMISSION_RECORDS: &str = "For receipts that did not fit: read the matching record's recovery_selector with its artifact_id, or this artifact if null.";
 
 pub(crate) async fn retained_plan_context(sess: &Session) -> CodexResult<Option<ResponseItem>> {
@@ -138,15 +115,19 @@ pub(crate) async fn retained_plan_context(sess: &Session) -> CodexResult<Option<
     let Some((plan, lineage)) = sess.services.plan_store.snapshot_with_lineage().await else {
         return Ok(None);
     };
+    let remaining = lineage.remaining_requirement_view(&plan);
     let mut retained = serde_json::json!({
         "revision": crate::plan_store::plan_revision_with_lineage(Some(&plan), &lineage),
         "current_plan": plan,
         "step_ids": plan.plan.iter().map(|step| lineage.step_id(&step.step)).collect::<Vec<_>>(),
         "lineage": lineage.checklist_metadata(),
-        "remaining_requirements": lineage.remaining_requirements(&plan),
+        "remaining_requirements": remaining.text,
         "pinned_requirements": lineage.pinned_requirements(),
         "obligations": lineage.obligation_summary(&plan),
     });
+    if !remaining.operations.is_empty() {
+        retained["obligations"]["remaining_operations"] = serde_json::json!(remaining.operations);
+    }
     let inventory = lineage.inventory();
     if !inventory.is_empty() {
         retained["inventory"] = serde_json::json!(inventory);
@@ -172,7 +153,7 @@ pub(crate) async fn retained_plan_context(sess: &Session) -> CodexResult<Option<
         body.push_str(
             CHECKLIST_ELSEWHERE,
         );
-        body.push_str(&recovery);
+        body.push_str(&recovery.text);
     }
     Ok(Some(compaction_context_message(
         InternalModelContextFragment::new(
@@ -234,7 +215,7 @@ pub(crate) async fn bound_compaction_tool_outputs(
             "outcome_unknown": true,
             "retry_safe": false,
             "instruction": UNREAD_RESULT,
-            "recovery": serde_json::from_str::<serde_json::Value>(&recovery)
+            "recovery": serde_json::from_str::<serde_json::Value>(&recovery.text)
                 .map_err(|error| CodexErr::Fatal(format!("invalid compaction recovery reference: {error}")))?,
         }).to_string();
         pinned += 1;
@@ -254,10 +235,15 @@ pub(crate) async fn bound_compaction_tool_outputs(
     Ok(())
 }
 
-pub(super) async fn persist_compaction_recovery(
+struct CompactionRecoverySidecar {
+    artifact_id: String,
+    text: String,
+}
+
+async fn persist_compaction_recovery(
     sess: &Session,
     canonical: CanonicalToolResult,
-) -> CodexResult<String> {
+) -> CodexResult<CompactionRecoverySidecar> {
     // Content-specific origins avoid both duplicate retry archives and keeping
     // unrelated archives alive through a shared synthetic call identity.
     let origin = format!("compaction-recovery:{}", canonical.sha256);
@@ -274,13 +260,15 @@ pub(super) async fn persist_compaction_recovery(
     // The sidecar may become the only surviving reference. Persist its owner
     // before replacement history can retire the exact source text.
     sess.flush_tool_history_persistence().await?;
-    Ok(compaction_text_recovery_sidecar(&canonical, &artifact_id))
+    let text = compaction_text_recovery_sidecar(&canonical, &artifact_id);
+    Ok(CompactionRecoverySidecar { artifact_id, text })
 }
 
 fn compaction_text_recovery_with_source(
     items: Vec<ResponseItem>,
     summarized_items: &[ResponseItem],
     overflow_omissions: Vec<serde_json::Value>,
+    unsettled_tools: Option<serde_json::Value>,
 ) -> CanonicalToolResult {
     let exact_items = items
         .into_iter()
@@ -303,10 +291,13 @@ fn compaction_text_recovery_with_source(
                 .collect::<Vec<_>>()
         );
         value["summary_is_lossless"] = false.into();
-        value["instruction"] = ARCHIVED_SOURCE.into();
+        value["instruction"] = format!("{ARCHIVE_SCOPE} {ARCHIVED_SOURCE}").into();
     }
     if !overflow_omissions.is_empty() {
         value["omissions"] = overflow_omissions.into();
+    }
+    if let Some(unsettled_tools) = unsettled_tools {
+        value[UNSETTLED_TOOLS_ARCHIVE_FIELD] = unsettled_tools;
     }
     CanonicalToolResult::json(value)
 }
@@ -384,13 +375,14 @@ fn compaction_text_recovery_sidecar_text(
         "canonical_bytes": canonical_bytes,
         "complete": true,
         "unavailable_ranges": [],
-        "instruction": OMITTED_INPUT
+        "instruction": OMITTED_MATERIAL
     });
     if has_summarized_items {
         value["summary_is_lossless"] = false.into();
         value["source_selector"] =
             serde_json::json!({"kind":"json_pointer", "pointer":"/summarized_items"});
-        value["instruction"] = SUMMARIZED_ORIGINALS.into();
+        value["instruction"] =
+            format!("{ARCHIVE_SCOPE} {SUMMARIZED_ORIGINALS} {ARCHIVED_SOURCE}").into();
     }
     if has_omissions {
         value["omission_selector"] =

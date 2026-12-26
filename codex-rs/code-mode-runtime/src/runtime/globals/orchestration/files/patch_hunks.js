@@ -1,3 +1,4 @@
+// Build independently bounded context and change views of verified native hunks.
 function createHunkViews() {
   const reviewBudget = () => ({sections:128, remaining:32768});
   const hunkHeader = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@$/;
@@ -5,13 +6,14 @@ function createHunkViews() {
     const sections = [];
     let omitted = 0;
     const append = (before, after) => {
-      if (!budget.sections) { omitted++; return; }
+      if (!budget.sections) { omitted++; return false; }
       budget.sections--;
       const size = before.text.length + after.text.length;
       const include = size <= budget.remaining;
       if (include) budget.remaining -= size;
       const side = ({start, count, text}) => ({start, count, ...(include && {text})});
       sections.push({before:side(before), after:side(after), text_included:include});
+      return include;
     };
     return {
       append,
@@ -100,9 +102,8 @@ function installPatchHunks({hunkHeader, sectionList}) {
     const append = (before, after) => {
       if (before.gap !== after.gap || before.text === after.text)
         throw new Error("native patch coordinates do not cover the observed changes");
-      if (edits) captured.push({before, after,
-        visible:budget.sections > 0 && before.text.length + after.text.length <= budget.remaining});
-      result.append(before, after);
+      const visible = result.append(before, after);
+      if (edits) captured.push({before, after, visible});
     };
     if (change.kind === PatchChangeKind.Delete) {
       if (original) {
@@ -149,13 +150,13 @@ function installPatchHunks({hunkHeader, sectionList}) {
   };
 
   registerCommandEvidence.installReviewDisplay((file, changed) => {
-    // A complete changed view covers every edit even when context was
-    // clipped. Keep both original views and their independent limits.
-    if (!changed.complete) return;
+    // A paged review and a complete change preview both replace context
+    // for display only. Never interleave partial bodies with ordered pages.
     const {sections, ...summary} = file;
     const missing = sections.filter(s => !s.text_included)
       .map(({before, after}) => [before.start, before.count, after.start, after.count]);
-    return {...summary, changed_complete:true, changed_sections:changed.sections,
+    return {...summary, changed_complete:changed.complete,
+      ...(changed.complete ? {changed_sections:changed.sections} : {edit_count:changed.sections.length + changed.omitted}),
       ...(missing.length && {missing_ranges:"[before start,count,after start,count]", missing_context:missing})};
   });
   return reviewSections;

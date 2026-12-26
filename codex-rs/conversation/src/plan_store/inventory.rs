@@ -2,6 +2,8 @@
 
 mod views;
 
+pub(in crate::plan_store) use views::agent_task_get;
+
 use super::DELEGATION_ID_PREFIX;
 use super::InventoryStatus;
 use super::PlanLineage;
@@ -11,6 +13,7 @@ use super::PlanValidationReceipt;
 use codex_agent_task_store::PlanWorkerProofTarget;
 use codex_agent_task_store::VerifiedPlanWorkerProof;
 use codex_protocol::plan_tool::StepStatus;
+use codex_protocol::validation::NativeValidation;
 use codex_protocol::validation::ValidationTerminalStatus;
 use std::collections::BTreeMap;
 use std::collections::HashSet;
@@ -19,6 +22,9 @@ use serde::Deserialize;
 use serde::Serialize;
 use super::coverage::PlanSpawnBinding;
 use super::inventory;
+
+const INVENTORY_NATIVE_ARGV_REPLAY: &str =
+    "validation_argv is only for replaying an existing supported native check binding, not for behavioral verification";
 
 // The plan ledger predates the distinct check result. Keep its durable
 // spelling (and therefore previous checkpoint digests), but expose the
@@ -89,7 +95,11 @@ impl WorkerEvidenceRequirement {
 impl PlanRequirement {
     /// Apply an admitted disposition without changing its evidence or owner.
     /// The caller has already excluded authorized retirements.
-    pub(super) fn record_inventory_disposition(&mut self, disposition: InventoryDisposition) {
+    pub(super) fn record_inventory_disposition(
+        &mut self,
+        disposition: InventoryDisposition,
+        parent_delegation_report: bool,
+    ) {
         if let Some(item) = &mut self.inventory {
             self.superseded_reason = None;
             self.status = if disposition.status.closes() {
@@ -98,6 +108,7 @@ impl PlanRequirement {
                 StepStatus::Pending
             };
             item.disposition = Some(disposition);
+            item.parent_delegation_report = parent_delegation_report;
         }
     }
 }
@@ -238,9 +249,12 @@ impl PlanLineage {
             if !valid_text(&requirement) || !seen.insert(key.clone()) {
                 return Err(format!("duplicate inventory ID or invalid requirement for {id:?}; no changes were made"));
             }
-            if validation_argv.as_ref().is_some_and(|argv| codex_protocol::validation::NativeValidation::parse(argv).is_none()) {
-                return Err(format!("inventory ID {id:?} requires a supported native syntax or compilation check, not behavioral verification. {} No changes were made.", codex_protocol::validation::NATIVE_VALIDATION_HELP));
-            }
+            let native_validation = match validation_argv.as_deref() {
+                Some(argv) => Some(NativeValidation::parse(argv).ok_or_else(|| {
+                    format!("inventory ID {id:?}: {INVENTORY_NATIVE_ARGV_REPLAY}. {} No changes were made.", codex_protocol::validation::NATIVE_VALIDATION_HELP)
+                })?),
+                None => None,
+            };
             if let Some(worker) = &worker_evidence
                 && (validation_argv.is_some() || !valid_text(&worker.criterion_id)
                     || !valid_text(&worker.requirement)
@@ -255,6 +269,11 @@ impl PlanLineage {
                     return Err(format!("inventory ID {id:?} already has a different requirement; no changes were made"));
                 }
                 continue;
+            }
+            if let Some(command) = native_validation {
+                command.require_fresh_evidence().map_err(|reason| {
+                    format!("inventory ID {id:?}: {reason} No changes were made.")
+                })?;
             }
             declared_here.insert(key.clone());
             self.requirements.insert(key, PlanRequirement {
@@ -303,7 +322,7 @@ impl PlanLineage {
                 (Some(expected), InventoryStatus::Verified, Some(call_id)) => {
                     let actual = validated_receipts.get(call_id)
                         .ok_or_else(|| format!("inventory ID {id:?} needs a successful native validation receipt owned by this thread; no changes were made"))?
-                        .as_ref().map_err(|reason| format!("inventory ID {id:?}: {reason}; no changes were made"))?;
+                        .as_ref().map_err(|reason| format!("inventory ID {id:?}, validation_receipt_id {call_id:?}: {reason}; no changes were made"))?;
                     if actual != expected {
                         return Err(format!("inventory ID {id:?}: retained receipt workload does not match the criterion; no changes were made"));
                     }
@@ -314,9 +333,11 @@ impl PlanLineage {
                     return Err(format!("inventory ID {id:?} cannot cite a validation receipt for this criterion or disposition; no changes were made")),
                 _ => {}
             }
+            let parent_delegation_report = !item.native_followup
+                && key.strip_prefix(INVENTORY_ID_PREFIX).is_some_and(|id| id.starts_with(DELEGATION_ID_PREFIX));
             requirement.record_inventory_disposition(InventoryDisposition {
                 status, evidence, validation_receipt_id, worker_proof,
-            });
+            }, parent_delegation_report);
         }
         Ok(())
     }
@@ -341,6 +362,10 @@ pub(super) struct InventoryItem {
     /// Set only by the dispatch owner, never by an inventory disposition.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(super) unlaunched: bool,
+    /// Distinguish a parent's reconciliation from native delivery without
+    /// reclassifying legacy records that did not retain this distinction.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(super) parent_delegation_report: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) spawn: Option<PlanSpawnBinding>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

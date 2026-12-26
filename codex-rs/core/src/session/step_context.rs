@@ -3,13 +3,13 @@ use std::sync::OnceLock;
 
 use crate::agents_md::AgentsMdFreshness;
 use crate::agents_md::LoadedAgentsMd;
+use crate::agents_md::NestedObservation;
 use crate::agents_md::RepositoryStableContextBundle;
 use crate::environment_selection::TurnEnvironmentSnapshot;
 use crate::session::McpRuntimeSnapshot;
 use crate::session::Session;
 use crate::session::turn_context::TurnContext;
 use crate::tools::router::ToolRouter;
-use codex_conversation::context::world_state::NestedAgentsMdState;
 use codex_exec_server::ResolvedSelectedCapabilityRoot;
 use codex_mcp::ToolInfo;
 use codex_protocol::error::CodexErr;
@@ -75,8 +75,9 @@ pub(crate) struct StepContext {
     pub(crate) agents_md_stable_context: Option<RepositoryStableContextBundle>,
     /// Whether project instructions were completely reread for this step or use unverified fallback state.
     pub(crate) agents_md_freshness: AgentsMdFreshness,
+    pub(crate) agents_md_unread_sources_notice: Option<Arc<str>>,
     /// Instructions below the covered directories, observed with the same refresh.
-    pub(crate) nested_agents_md: Arc<NestedAgentsMdState>,
+    pub(crate) nested_agents_md: NestedObservation,
 }
 
 impl StepContext {
@@ -112,7 +113,8 @@ impl StepContext {
             loaded_agents_md,
             agents_md_stable_context,
             agents_md_freshness,
-            nested_agents_md: Arc::default(),
+            agents_md_unread_sources_notice: None,
+            nested_agents_md: NestedObservation::default(),
         }
     }
 
@@ -152,20 +154,15 @@ impl StepContext {
                     // Required startup is validated by construction. Optional
                     // discovery must not hide another server's ready tools.
                     loop {
-                        let revision = self.mcp.manager().tool_catalog_revision().await;
-                        let (tools, resources_available, (pending_servers, failed_servers)) = tokio::join!(
-                            self.mcp.manager().list_all_tools_snapshot(),
-                            self.mcp.manager().has_ready_server_with_resources(),
-                            self.mcp.manager().catalog_availability(),
-                        );
-                        if revision == self.mcp.manager().tool_catalog_revision().await {
+                        let observed = self.mcp.manager().tool_catalog_snapshot().await;
+                        if let Some(revision) = observed.revision {
                             return McpToolSnapshot {
                                 temporarily_unavailable: false,
                                 revision,
-                                tools,
-                                resources_available,
-                                pending_servers,
-                                failed_servers,
+                                tools: Arc::clone(&observed.tools),
+                                resources_available: observed.resources_available,
+                                pending_servers: observed.pending_servers.clone(),
+                                failed_servers: observed.failed_servers.clone(),
                             };
                         }
                         tokio::task::yield_now().await;
@@ -271,7 +268,8 @@ impl Session {
             agents_md_observation.freshness,
         );
         step_context.user_intent_epoch = user_intent_epoch;
-        step_context.nested_agents_md = self.services.agents_md_manager.nested();
+        step_context.agents_md_unread_sources_notice = agents_md_observation.unread_sources_notice;
+        step_context.nested_agents_md = agents_md_observation.nested;
         step_context.plan_sampling_revision =
             Some(self.services.plan_store.sampling_revision().await);
         Ok(Arc::new(step_context))

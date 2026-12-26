@@ -21,6 +21,7 @@ pub struct FollowupCoverage<'a> {
 pub struct FollowupStatus {
     assignment_id: AssignmentId,
     attempt_id: AttemptId,
+    call_id: String,
     message_id: String,
     consumed_turn_id: Option<String>,
     attempt_state: Option<AttemptState>,
@@ -32,6 +33,10 @@ pub struct FollowupStatus {
 }
 
 impl FollowupStatus {
+    pub fn original_call_id(&self) -> &str {
+        &self.call_id
+    }
+
     pub fn observed(&self) -> bool {
         self.attempt_state.is_some()
     }
@@ -113,8 +118,16 @@ async fn followup_seal_tx(
         .map_or(FollowupSeal::Deferred, |scope| FollowupSeal::Eligible(assignment.assignment_kind, scope)))
 }
 
-const FOLLOWUP_COVERAGE_DISAGREES: &str =
-    "follow-up registration and sender coverage disagree; recover the original dispatch";
+const FOLLOWUP_COVERAGE_DISAGREES: &str = "follow-up registration and sender coverage disagree";
+const FOLLOWUP_COVERAGE_CHANGED: &str = "follow-up coverage no longer belongs to this active attempt";
+
+fn followup_ownership_conflict(reason: &str, record: &FollowupCoverage<'_>) -> StoreError {
+    StoreError::InvalidAssignment(format!(
+        "{reason}: sender turn {}, call {}, coverage_id {}, message_id {}, assignment_id {}, attempt_id {}. Keep any unresolved original dispatch open; do not send a new followup_task to reconcile this mismatch.",
+        record.turn_id, record.call_id, record.coverage_id, record.message_id,
+        record.assignment_id, record.attempt_id,
+    ))
+}
 
 fn followup_consumed_evidence(
     assignment_kind: impl std::fmt::Debug,
@@ -162,9 +175,7 @@ impl LocalAgentTaskStore {
         .await?;
         let fresh = inserted.rows_affected() != 0;
         if new_coverage != fresh {
-            return Err(StoreError::InvalidAssignment(
-                FOLLOWUP_COVERAGE_DISAGREES.into(),
-            ));
+            return Err(followup_ownership_conflict(FOLLOWUP_COVERAGE_DISAGREES, &record));
         }
         if !fresh {
             let same: bool = sqlx::query_scalar(
@@ -185,9 +196,7 @@ impl LocalAgentTaskStore {
             .fetch_one(&mut *tx)
             .await?;
             if !same {
-                return Err(StoreError::InvalidAssignment(
-                    "follow-up coverage no longer belongs to this active attempt".into(),
-                ));
+                return Err(followup_ownership_conflict(FOLLOWUP_COVERAGE_CHANGED, &record));
             }
         }
         // Validate the current record in the same transaction as the admission.
@@ -299,8 +308,20 @@ impl LocalAgentTaskStore {
             let full_page = rows.len() == PAGE_SIZE;
             after = rows.last().map(|row| row.try_get("message_id")).transpose()?;
             for row in rows {
-                let assignment_id = AssignmentId::parse(row.try_get::<&str, _>("assignment_id")?)?;
-                let attempt_id = AttemptId::parse(row.try_get::<&str, _>("attempt_id")?)?;
+                let ids = || {
+                    Ok::<_, StoreError>((
+                        parse_persisted_id(row.try_get::<&str, _>("assignment_id")?, "followup_coverage.assignment_id")?,
+                        parse_persisted_id(row.try_get::<&str, _>("attempt_id")?, "followup_coverage.attempt_id")?,
+                    ))
+                };
+                let (assignment_id, attempt_id) = match ids() {
+                    Ok(ids) => ids,
+                    Err(error) if error.is_assignment_local_read_failure() => {
+                        tracing::warn!(target: LOCAL_TRACE_TARGET, %error, "follow-up coverage identity unavailable; row left open");
+                        continue;
+                    }
+                    Err(error) => return Err(error),
+                };
                 let seal = match seals.entry((assignment_id, attempt_id)) {
                     hash_map::Entry::Occupied(entry) => *entry.get(),
                     hash_map::Entry::Vacant(entry) => {
@@ -308,6 +329,10 @@ impl LocalAgentTaskStore {
                             // This contract cannot be re-admitted. Leave its obligation
                             // open for handoff without blocking unrelated settlements.
                             Err(StoreError::RetiredReview) => FollowupSeal::Ineligible,
+                            Err(error) if error.is_assignment_local_read_failure() => {
+                                tracing::warn!(target: LOCAL_TRACE_TARGET, %assignment_id, %attempt_id, %error, "follow-up seal unavailable; row left open");
+                                FollowupSeal::Deferred
+                            }
                             result => result?,
                         })
                     }
@@ -348,7 +373,7 @@ impl LocalAgentTaskStore {
         let [review, verification] = GateKind::ATTEMPT_SCOPED;
         let [failed, changes_requested, violated] = GateStatus::REJECTED;
         let rows = sqlx::query(concat!(
-            "SELECT f.coverage_id, f.assignment_id, f.attempt_id, f.message_id,
+            "SELECT f.coverage_id, f.assignment_id, f.attempt_id, f.call_id, f.message_id,
                     f.consumed_turn_id, f.reviewed, a.state,
                     CASE WHEN json_valid(s.body_json) THEN json_extract(s.body_json, '$.assignment_record_version') = ? ELSE 0 END AS retired,
                     EXISTS (SELECT 1 FROM gates g WHERE g.assignment_id = a.assignment_id
@@ -388,6 +413,7 @@ impl LocalAgentTaskStore {
             Ok((row.try_get("coverage_id")?, FollowupStatus {
                 assignment_id: AssignmentId::parse(row.try_get::<&str, _>("assignment_id")?)?,
                 attempt_id: AttemptId::parse(row.try_get::<&str, _>("attempt_id")?)?,
+                call_id: row.try_get("call_id")?,
                 message_id: row.try_get("message_id")?,
                 consumed_turn_id: row.try_get("consumed_turn_id")?,
                 // Missing legacy registrations remain owner-managed; retired

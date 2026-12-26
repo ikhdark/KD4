@@ -213,9 +213,8 @@ fn resolve_read_config(
     layers: &ConfigLayerStack,
 ) -> Result<(ConfigToml, Features), ConfigManagerError> {
     let config: ConfigToml = layers
-        .effective_config()
-        .try_into()
-        .map_err(|err| ConfigManagerError::toml("invalid configuration", err))?;
+        .deserialize_effective_config()
+        .map_err(|err| ConfigManagerError::io("invalid configuration", err))?;
     let features =
         resolve_configured_features(&config, layers.requirements().feature_requirements.as_ref())
             .map_err(|err| ConfigManagerError::io("failed to resolve configuration features", err))?;

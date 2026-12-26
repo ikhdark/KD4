@@ -184,6 +184,32 @@ impl LocalAgentTaskStore {
         Ok(ids.into_iter().collect())
     }
 
+    /// Pin the current durable thread bindings for a new selected wait in one snapshot.
+    pub async fn select_agent_task_bindings(
+        &self,
+        root: &str,
+        thread_ids: &[String],
+    ) -> StoreResult<Vec<AgentTaskBinding>> {
+        let rows = sqlx::query(
+            "SELECT b.assignment_id, b.attempt_id, b.root_session_id, b.agent_path,
+                    b.task_name, b.thread_id, b.bound_at, b.updated_at
+             FROM agent_task_bindings b
+             JOIN assignments a USING (assignment_id, root_session_id)
+             JOIN attempts t USING (assignment_id, attempt_id)
+             WHERE b.root_session_id = ?
+               AND b.thread_id IN (SELECT value FROM json_each(?))
+               AND CASE WHEN json_valid(a.body_json)
+                        THEN json_extract(a.body_json, '$.assignment_record_version') = ? ELSE 0 END
+               AND t.ordinal = (SELECT MAX(current.ordinal) FROM attempts current WHERE current.assignment_id = b.assignment_id)",
+        )
+        .bind(root)
+        .bind(encode(&thread_ids)?)
+        .bind(ASSIGNMENT_RECORD_VERSION)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.into_iter().map(|row| binding_from_row(&row)).collect()
+    }
+
     async fn list_agent_task_bindings_impl(
         &self,
         root_session_id: String,

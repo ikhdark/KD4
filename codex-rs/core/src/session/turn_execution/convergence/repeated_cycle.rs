@@ -11,21 +11,32 @@ use super::super::SamplingRequestAnalysis;
 use super::super::SamplingRequestBaselines;
 use super::super::SamplingRequestSettledState;
 use super::super::TurnExecutionControl;
+use super::super::WaitOwnerAdapter;
 use super::SamplingConvergenceDecision;
 
 const OWNER_IS_TERMINAL: &str =
     "The authoritative owner is terminal and its state is unchanged. Complete now from the existing owner result; do not call another tool.";
 const OWNER_IS_BLOCKED: &str =
-    "The authoritative owner is blocked and requires main-agent action. Do not repeat the unchanged wait. Act on the blocker now, or truthfully report it if no in-scope action can resolve it.";
+    "The authoritative owner is blocked and requires main-agent action. Do not repeat the unchanged wait. Act on the blocker and finish independent work. If no in-scope action can resolve it, report only the affected work as blocked.";
+const BLOCKED_AGENT_RECEIPTS: &str = concat!(
+    "In the preceding wait result, inspect typed_deltas rows with state=needs_main. ",
+    "For each receipt with available:true, call agent_task with receipt.result_recovery.arguments unchanged; only for an older row without it, pass the row's assignment_id and attempt_id to agent_task/get. ",
+    "Use next_required_action and the receipt to resolve the blocker. If no receipt is available, leave that attempt unresolved; do not create a replacement by repeating the wait.",
+);
 const WAIT_STAYS_SUPPRESSED: &str =
-    "The unchanged authoritative wait remains suppressed because its blocker was already surfaced. Use another action to resolve the blocker or finish the remaining work; report it if no in-scope recovery exists.";
+    "The unchanged authoritative wait remains suppressed. Do not issue the same wait again. If the prior result supplied a blocked-owner receipt and next action, use them; otherwise resolve the recorded blocker. If no authorized action remains, report the affected blocker and finish independent work.";
 
 const RECENT_CYCLE_LIMIT: usize = 32;
 
 // The first words name the notice in recorded sessions.
 const LOOP_RECOVERY: &str = "Repeated-loop recovery:";
-const REPEATED_FAILURE: &str = "The same call failed the same way and nothing changed since. Change the input or resolve the cause within your permissions; if neither is possible, report it.";
-const REPEATED_RESULT: &str = "The same call returned the same result and nothing changed since. Use the retained result or change the input.";
+const REPEATED_FAILURE: &str = concat!(
+    "The same call failed the same way and nothing changed since. Do not repeat it unchanged. ",
+    "For each affected call, use owner_receipt.live_operations for a pending operation: pass the listed arguments unchanged to the listed tool. ",
+    "Without a live operation, follow the applicable owner_receipt.safe_next_actions after checking current authorization. ",
+    "If neither is supplied, resolve the recorded blocker before retrying. Finish unaffected work; report the affected requirement as blocked only if no permitted route remains.",
+);
+const REPEATED_RESULT: &str = "The same call returned the same result and nothing changed since. Reuse the retained result for what it proves. Use a different authorized action for missing evidence instead of repeating the call.";
 
 impl TurnExecutionControl {
     pub(super) fn evaluate_repeated_cycle_with_analysis(
@@ -181,12 +192,18 @@ impl TurnExecutionControl {
                             assignment_ids: observation.assignment_ids,
                         },
                     });
+                    let directive = if observation.result.adapter == WaitOwnerAdapter::MultiAgentV2
+                        && observation.result.value["typed_deltas"].as_array().is_some_and(|rows| {
+                            rows.iter().any(|row| row["state"] == codex_agent_task_store::AttemptState::NeedsMain.as_str())
+                        })
+                    {
+                        format!("{OWNER_IS_BLOCKED} {BLOCKED_AGENT_RECEIPTS}")
+                    } else {
+                        OWNER_IS_BLOCKED.to_string()
+                    };
                     SamplingConvergenceDecision {
                         continuation: ContinuationDisposition::ModelRequired,
-                        directive: Some(
-                            OWNER_IS_BLOCKED
-                                .to_string(),
-                        ),
+                        directive: Some(directive),
                         proven_loop_activated: false,
                         authoritative_wait: Some(AuthoritativeWaitResolution::Blocked(
                             observation.result,

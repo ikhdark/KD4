@@ -15,6 +15,9 @@ use tracing::instrument;
 use tracing::warn;
 use codex_config::ConfigLayerStack;
 
+const REMOTE_DISCOVERY_INCOMPLETE: &str =
+    "Remote plugin discovery is incomplete; some remotely installed plugins may be missing.";
+
 fn plugin_publication(
     entry: &LoadedPluginsCacheEntry,
     plugin: &LoadedPlugin,
@@ -60,15 +63,20 @@ fn retain_first_active_plugin_mcp_server_by_name(plugins: &mut [LoadedPlugin]) -
 fn resolve_loaded_plugins_for_auth_mode(
     mut plugins: Vec<LoadedPlugin>,
     auth_mode: Option<AuthMode>,
+    remote_discovery_incomplete: bool,
 ) -> PluginLoadOutcome {
     if !apps_route_available(auth_mode) {
         for plugin in &mut plugins {
             plugin.apps.clear();
         }
     }
-    let mut warnings = plugin_load_warnings(&plugins);
-    warnings.extend(retain_first_active_plugin_mcp_server_by_name(&mut plugins));
-    PluginLoadOutcome::from_plugins(plugins).with_load_warnings(warnings)
+    let (mut capability_warnings, mut discovery_warnings) = plugin_load_warnings(&plugins);
+    capability_warnings.extend(retain_first_active_plugin_mcp_server_by_name(&mut plugins));
+    if remote_discovery_incomplete {
+        discovery_warnings.push(REMOTE_DISCOVERY_INCOMPLETE.to_string());
+    }
+    PluginLoadOutcome::from_plugins(plugins)
+        .with_load_diagnostics(capability_warnings, discovery_warnings)
 }
 
 impl PluginsManager {
@@ -143,10 +151,16 @@ impl PluginsManager {
         .await;
         let loaded = match plugins {
             Ok(loaded) => loaded,
-            Err(warning) => return PluginLoadOutcome::default().with_load_warnings(vec![warning]),
+            Err(warning) => {
+                return PluginLoadOutcome::default().with_load_diagnostics(Vec::new(), vec![warning]);
+            }
         };
         let resolved_auth_mode = self.auth_mode();
-        let outcome = resolve_loaded_plugins_for_auth_mode(loaded.plugins.clone(), resolved_auth_mode);
+        let outcome = resolve_loaded_plugins_for_auth_mode(
+            loaded.plugins.clone(),
+            resolved_auth_mode,
+            loaded.remote_discovery_incomplete,
+        );
         self.cache_loaded_plugins_if_current(
             cache_generation,
             cache_key,
@@ -230,8 +244,11 @@ impl PluginsManager {
         let cached = cache.entries.iter_mut().find(|cached| cached.key == *key
             && cached.retry_after.is_none_or(|deadline| std::time::Instant::now() < deadline))?;
         if cached.resolved_auth_mode != auth_mode {
-            cached.resolved_outcome =
-                resolve_loaded_plugins_for_auth_mode(cached.plugins.clone(), auth_mode);
+            cached.resolved_outcome = resolve_loaded_plugins_for_auth_mode(
+                cached.plugins.clone(),
+                auth_mode,
+                cached.remote_discovery_incomplete,
+            );
             cached.resolved_auth_mode = auth_mode;
         }
         Some(cached.resolved_outcome.clone())
@@ -265,7 +282,12 @@ impl PluginsManager {
         loaded: crate::loader::LoadedPlugins,
         (resolved_auth_mode, resolved_outcome): (Option<AuthMode>, PluginLoadOutcome),
     ) {
-        let crate::loader::LoadedPlugins { plugins, remote_ids, retryable_failure } = loaded;
+        let crate::loader::LoadedPlugins {
+            plugins,
+            remote_ids,
+            remote_discovery_incomplete,
+            retryable_failure,
+        } = loaded;
         let mut cache = match self.loaded_plugins_cache.write() {
             Ok(cache) => cache,
             Err(err) => err.into_inner(),
@@ -282,6 +304,7 @@ impl PluginsManager {
                 key,
                 plugins,
                 remote_ids,
+                remote_discovery_incomplete,
                 resolved_auth_mode,
                 resolved_outcome,
                 retry_after,
@@ -294,6 +317,7 @@ pub(super) struct LoadedPluginsCacheEntry {
     key: PluginLoadCacheKey,
     plugins: Vec<LoadedPlugin>,
     remote_ids: HashMap<String, String>,
+    remote_discovery_incomplete: bool,
     resolved_auth_mode: Option<AuthMode>,
     resolved_outcome: PluginLoadOutcome,
     retry_after: Option<std::time::Instant>,

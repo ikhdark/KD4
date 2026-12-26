@@ -12,15 +12,15 @@ const SCOPE_RECURSIVE: &str = "Include descendants. Default false.";
 const INSPECTION_EVIDENCE: &str = "Exact owned-source obligation: inspect:<normalized repository-relative file>, \
     for example inspect:src/lib.rs; not prose, an absolute path, a directory, or a glob.";
 const CORRECTION_EVIDENCE: &str = "Exact evidence string that an original criterion already requires; \
-    required for inspection/execution, omitted or null for report_only.";
+    required for source_inspection or retained validation_execution, omitted or null for report_only.";
 const CORRECTION_FRESHNESS: &str = "Defaults to current, which validation_execution requires. \
     Historical evidence cannot establish current correctness.";
 const EVIDENCE_POLICY_KIND: &str =
-    "Explicit assurance policy for this criterion, not inferred coverage.";
+    "Explicit assurance policy for this criterion, not inferred coverage. Use validation_execution only when repeating an unchanged original criterion.";
 const INSPECTION_FRESHNESS: &str = "Defaults to current; current source acquisition is rehashed.";
 const REPORT_ONLY_EVIDENCE: &str = "Report-only criteria do not bind native evidence.";
 const CRITERION_EVIDENCE_POLICY: &str =
-    "Writable assignments must retain owned source_inspection. A current validation_execution criterion can additionally bind a native input-bound check, never consumer verification. Report observed behavior separately with evidence; acceptance is root-owned.";
+    "Writable assignments must retain owned source_inspection. Full .5 does not allow new validation_execution criteria. Report observed behavior separately with evidence; acceptance is root-owned.";
 const ASSIGNMENT_READ_SCOPE: &str =
     "Primary inputs and overlap identity for this assignment. Not a read restriction: the worker may read and search any other relevant, permitted file; only write_scope and prohibitions limit changes.";
 const ASSIGNMENT_WRITE_SCOPE: &str =
@@ -29,16 +29,6 @@ const PROHIBITED_CHANGES: &str =
     "Typed prohibitions only, e.g. [{\"kind\":\"delete\"},{\"kind\":\"move\"}]; omit or use [] when no extra prohibition is needed. Free-text strings are not valid write contracts.";
 const RELEVANT_HANDLES: &str =
     "Optional repository-relative file or symbol hints within the declared task scopes. The child receives the locators and whether their paths existed at admission. Does not grant read or write authority.";
-
-fn validation_evidence() -> String {
-    format!(
-        "Exact argv as a JSON array string. {} \
-         Use report_only for other checks. \
-         Resolve relative sources from the assignment repository root; use an absolute operand for launches from another directory. \
-         A successful native exec of this argv attaches the proof to the active attempt.",
-        codex_protocol::validation::NATIVE_VALIDATION_HELP,
-    )
-}
 
 pub fn criterion_evidence_policy_schema() -> JsonSchema {
     JsonSchema::object(BTreeMap::from([
@@ -90,21 +80,12 @@ pub(super) fn typed_assignment_schema() -> JsonSchema {
         ("freshness".into(), JsonSchema::string_enum(vec![json!("current"), json!("historical")],
             Some(INSPECTION_FRESHNESS.into()))),
     ]), Some(vec!["kind".into(), "required_evidence".into()]), Some(false.into()));
-    let validation_command = JsonSchema {
-        pattern: Some(r"^\[".into()),
-        ..JsonSchema::string(Some(validation_evidence()))
-    };
-    let validation_policy = JsonSchema::object(BTreeMap::from([
-        ("kind".into(), JsonSchema::string_enum(vec![json!("validation_execution")], None)),
-        ("required_evidence".into(), validation_command),
-        ("freshness".into(), JsonSchema::string_enum(vec![json!("current")], None)),
-    ]), Some(vec!["kind".into(), "required_evidence".into()]), Some(false.into()));
     let report_policy = JsonSchema::object(BTreeMap::from([
         ("kind".into(), JsonSchema::string_enum(vec![json!("report_only")], None)),
         ("required_evidence".into(), JsonSchema::null(Some(REPORT_ONLY_EVIDENCE.into()))),
         ("freshness".into(), JsonSchema::string_enum(vec![json!("current"), json!("historical")], None)),
     ]), Some(vec!["kind".into()]), Some(false.into()));
-    let policy = JsonSchema::one_of(vec![source_policy, validation_policy, report_policy], Some(CRITERION_EVIDENCE_POLICY.into()));
+    let policy = JsonSchema::one_of(vec![source_policy, report_policy], Some(CRITERION_EVIDENCE_POLICY.into()));
     let criterion = JsonSchema::object(BTreeMap::from([
         ("id".into(), nonblank_text_schema()),
         ("text".into(), nonblank_text_schema()),

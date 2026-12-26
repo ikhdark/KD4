@@ -20,7 +20,10 @@ macro_rules! script_running {
 #[macro_export]
 macro_rules! empty_delivery_retry {
     () => {
-        "After exact recovery, use an empty delivery retry only for an eligible retained answer."
+        concat!(
+            "After recovering the listed evidence, use an exec containing only // @exec: {\"deliver\": true} ",
+            "only if delivery_refused.retained_answer says kept and the answer is still valid to deliver unchanged; otherwise give a new answer."
+        )
     };
 }
 
@@ -88,15 +91,30 @@ fn build_exec_helper_index() -> String {
     format!("{index:#}\n")
 }
 
-pub fn build_exec_tool_description(has_nested_exec_command: bool) -> String {
-    let (example, lifecycle) = processes::guidance(has_nested_exec_command);
+/// Native capabilities admitted for the lifetime of this tool surface.
+#[derive(Clone, Copy)]
+pub struct ExecCapabilities {
+    pub commands: bool,
+    pub patch: bool,
+}
+
+// The original command-only argument predates patch-aware descriptions.
+impl From<bool> for ExecCapabilities {
+    fn from(commands: bool) -> Self {
+        Self { commands, patch: true }
+    }
+}
+
+pub fn build_exec_tool_description(capabilities: impl Into<ExecCapabilities>) -> String {
+    let ExecCapabilities { commands, patch } = capabilities.into();
+    let (example, lifecycle) = processes::guidance(commands);
     // Preserve the prompt prefix and separators across source-only section moves.
     let mut description = [
         cell::LANGUAGE,
         &format!("- {example} {}", cell::FIRST_STEPS),
         cell::DELIVERY,
         sources::PATHS,
-        edits::PUBLICATION,
+        if patch { edits::PUBLICATION } else { "" },
         &format!("{lifecycle}{}", cell::SETTLEMENT),
         cell::FAILURES,
         &output::limits(),
@@ -104,10 +122,10 @@ pub fn build_exec_tool_description(has_nested_exec_command: bool) -> String {
         tools::DISCOVERY,
         "",
         &tools::helpers(&WORKFLOWS.map(|(name, _)| name).join(", ")),
-        edits::RECIPES,
+        if patch { edits::RECIPES } else { "" },
         output::RECOVERY,
         sources::READS,
-        if has_nested_exec_command { processes::COLLECTION } else { "" },
+        if commands { processes::COLLECTION } else { "" },
         sources::GUIDANCE,
         prototypes::GUIDANCE,
     ]

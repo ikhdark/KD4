@@ -7,6 +7,7 @@ use codex_protocol::models::ContentItem;
 use codex_protocol::models::ResponseItem;
 use serde_json::Value as JsonValue;
 
+use crate::agents_md::NestedObservation;
 use crate::tools::code_mode::ExecContext;
 use crate::tools::code_mode::PUBLIC_TOOL_NAME;
 use crate::tools::code_mode::call_nested_tool;
@@ -27,13 +28,15 @@ impl CoreTurnHost {
         cancellation: NestedCancellation,
         authoring_epoch: u64,
         authoring_plan: Option<crate::plan_store::PlanSamplingRevision>,
+        nested_guidance: NestedObservation,
         release_on_handoff: &mut bool,
     ) -> Result<JsonValue, String> {
         let tool_runtime = self
             .tool_runtime
             .clone()
             .with_code_mode_user_intent(invocation.cell_id.as_str(), authoring_epoch)
-            .with_code_mode_plan_sampling(authoring_plan.as_ref());
+            .with_code_mode_plan_sampling(authoring_plan.as_ref())
+            .with_code_mode_nested_guidance(nested_guidance);
         let mut paused = self.exec.session.subscribe_elicitation_pause_state();
         let timeout_cancellation = cancellation.clone();
         let cell = invocation.cell_id.clone();

@@ -445,7 +445,7 @@ pub(super) fn analyze(
     // Use a sorted interval census so occurrences inside a recognized path
     // (including its directory suffix) do not produce duplicate diagnostics.
     let mut count = 0;
-    for (kind, matcher, recognized, message) in [
+    'literal_diagnostics: for (kind, matcher, recognized, message) in [
         (
             Kind::Path,
             &patterns.paths,
@@ -471,7 +471,9 @@ pub(super) fn analyze(
             count += 1;
             if count > MATCH_LIMIT {
                 notes.gap(path, "literal match count exceeds analysis budget");
-                return Vec::new();
+                // This census only supplies diagnostics. Its bound cannot
+                // erase repairs proved by the complete structured pass above.
+                break 'literal_diagnostics;
             }
             let range = matched.range();
             if kind != Kind::Default && !token_boundary(source, &range, kind == Kind::Path) {
@@ -521,10 +523,7 @@ fn guarded_replacements(
         return Vec::new();
     }
     if changes.len() > super::super::REPLACEMENT_LIMIT {
-        notes.gap(
-            path,
-            "references exceed per-file automatic replacement budget",
-        );
+        notes.skip_repair(path, super::RepairBudgetLimit::ReferencesPerFile);
         return Vec::new();
     }
     // Group replacements by physical line. Match exactly one whole preimage

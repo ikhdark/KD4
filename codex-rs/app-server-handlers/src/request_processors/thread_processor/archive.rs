@@ -1,3 +1,5 @@
+use std::collections::VecDeque;
+
 use super::SUBTREE_PREFLIGHT_CONCURRENCY;
 use super::ThreadRequestProcessor;
 use super::projection::thread_from_stored_thread;
@@ -25,6 +27,7 @@ use crate::request_processors::invalid_request;
 use crate::request_processors::resolve_thread_status;
 use crate::request_processors::warn;
 use futures::StreamExt as _;
+use futures::stream::FuturesOrdered;
 use tracing::Instrument;
 
 fn archive_not_fenced(err: &impl std::fmt::Display) -> String {
@@ -203,27 +206,45 @@ impl ThreadRequestProcessor {
             archived_thread_ids.push(thread_id);
         }
 
-        // Read-only preflights can overlap. Keep the retirement, store writes
-        // and partial-success receipts in their original subtree order.
-        let mut preflights = futures::stream::iter(thread_ids.into_iter().skip(1).rev())
-            .map(|descendant_thread_id| async move {
-                let result = self
-                    .thread_store
-                    .read_thread(StoreReadThreadParams {
-                        thread_id: descendant_thread_id,
-                        include_archived: true,
-                        include_history: false,
-                    })
-                    .await;
-                (descendant_thread_id, result)
-            })
-            .buffered(SUBTREE_PREFLIGHT_CONCURRENCY);
+        // Only row-scoped reads can run alongside an earlier rollout move.
+        // Full-index coverage can depend on that move settling.
+        let preflight = |id| async move {
+            (id, self.thread_store.preflight_archived_status(id).await)
+        };
+        let mut descendants = thread_ids.into_iter().skip(1).rev();
+        let mut pending = FuturesOrdered::new();
+        for id in descendants.by_ref().take(SUBTREE_PREFLIGHT_CONCURRENCY) {
+            pending.push_back(preflight(id));
+        }
+        let mut ready = VecDeque::new();
         let mut failures = Vec::new();
-        while let Some((descendant_thread_id, preflight)) = preflights.next().await {
-            let result = async {
-                let descendant =
-                    preflight.map_err(|err| thread_store_archive_error("archive", err))?;
-                if descendant.archived_at.is_some() {
+        loop {
+            let next = match ready.pop_front() {
+                Some(row) => Some(row),
+                None => pending.next().await,
+            };
+            let Some((descendant_thread_id, archived)) = next else {
+                break;
+            };
+            // Replace exactly the consumed row; pending and ready together
+            // stay within the same bounded lookahead window.
+            if let Some(id) = descendants.next() {
+                pending.push_back(preflight(id));
+            }
+            let archive = async {
+                let archived = match archived {
+                    Some(archived) => archived,
+                    None => self.thread_store
+                        .read_thread(StoreReadThreadParams {
+                            thread_id: descendant_thread_id,
+                            include_archived: true,
+                            include_history: false,
+                        })
+                        .await
+                        .map_err(|err| thread_store_archive_error("archive", err))?
+                        .archived_at.is_some(),
+                };
+                if archived {
                     return Ok(false);
                 }
                 self.prepare_thread_for_archive(descendant_thread_id).await?;
@@ -234,8 +255,17 @@ impl ThreadRequestProcessor {
                     .await
                     .map_err(|err| thread_store_archive_error("archive", err))?;
                 Ok::<_, JSONRPCErrorError>(true)
-            }
-            .await;
+            };
+            tokio::pin!(archive);
+            // Keep polling already-issued reads: a suspended read can own a
+            // SQLite connection the archive needs for its move witness.
+            let result = loop {
+                tokio::select! {
+                    biased;
+                    result = &mut archive => break result,
+                    Some(row) = pending.next(), if !pending.is_empty() => ready.push_back(row),
+                }
+            };
             match result {
                 Ok(true) => archived_thread_ids.push(descendant_thread_id),
                 Ok(false) => {}

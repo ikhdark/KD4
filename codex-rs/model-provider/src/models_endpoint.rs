@@ -104,16 +104,11 @@ impl OpenAiModelsEndpoint {
                 .list_models_conditional_until(request_url, headers, deadline)
                 .await
                 .map_err(map_api_error)
-                .and_then(|result| match result {
+                .map(|result| match result {
                     ModelsListResult::Modified { models, etag } => {
-                        Ok(ModelsFetchResult::Modified { models, etag })
+                        ModelsFetchResult::Modified { models, etag }
                     }
-                    ModelsListResult::NotModified if etag.is_some() => {
-                        Ok(ModelsFetchResult::NotModified)
-                    }
-                    ModelsListResult::NotModified => Err(CodexErr::InvalidRequest(
-                        "models endpoint returned 304 without an ETag validator".to_string(),
-                    )),
+                    ModelsListResult::NotModified => ModelsFetchResult::NotModified,
                 })
         })
         .await

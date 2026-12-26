@@ -1,12 +1,14 @@
 //! Owns the lookup of AGENTS.md files below the directories that the session's instructions cover.
 //!
-//! Reads and edits only note the directory they touched. The instruction
-//! refresh before the next model request looks a noted directory up once, with
-//! the rules of the root lookup, and rereads what it found like the root files.
+//! Reads and deferred patches note directories for the next model request.
+//! The request refresh applies root lookup rules to those paths, and rereads
+//! instruction sources it found in preceding requests.
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
+use std::collections::HashMap;
 use std::collections::HashSet;
+use std::collections::VecDeque;
 use std::io;
 use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
@@ -19,6 +21,7 @@ use codex_utils_path_uri::PathUri;
 use futures::StreamExt;
 
 use crate::config::Config;
+use crate::session::turn_context::TurnEnvironment;
 use super::InstructionProvenance;
 use super::LoadedAgentsMd;
 use super::ProjectDocOmission;
@@ -35,26 +38,58 @@ use super::discovery::owned_candidate_filenames;
 use super::load_project_instructions_with_fallback;
 use super::project_instruction_source_header;
 
-const LOOKUP_FAILED: &str = "This directory's AGENTS.md instructions could not be read. Read its AGENTS.override.md or AGENTS.md before you edit files here.";
+const LOOKUP_FAILED: &str = concat!(
+    "Project instructions for this directory could not be established. ",
+    "Before affected work, recover this directory's applicable AGENTS.override.md, AGENTS.md, or configured fallback in that order. ",
+    "If recovery is blocked, pause only affected work and continue permitted independent work.",
+);
+const RETAINED_GUIDANCE: &str =
+    "Previously read instructions follow; current contents could not be verified.";
 
-/// Where nested lookups apply, taken from the root lookup of the same request.
+/// Scope identity for an instruction refresh and the native accesses it covers.
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub(super) struct NestedOwner {
+    environment_id: String,
+    owner_id: String,
+    native_cwd: AbsolutePathBuf,
+    environment_identity: usize,
+}
+
+impl NestedOwner {
+    pub(super) fn capture(environment: &TurnEnvironment) -> Self {
+        Self {
+            environment_id: environment.environment_id.clone(),
+            owner_id: environment.owner_id(),
+            native_cwd: environment.native_cwd().clone(),
+            environment_identity: Arc::as_ptr(&environment.environment).cast::<()>() as usize,
+        }
+    }
+}
+
+/// Where nested lookups apply, taken from root discovery in the same environment.
 pub(crate) struct NestedScope {
-    pub(super) environment_id: String,
+    pub(super) owner: NestedOwner,
     pub(super) cwd: PathUri,
-    pub(super) native_cwd: AbsolutePathBuf,
     /// The topmost directory of the root lookup. Nothing outside it is looked up.
     pub(super) root: AbsolutePathBuf,
     pub(super) filesystem: Arc<dyn ExecutorFileSystem>,
 }
 
 impl NestedScope {
+    fn same_scope(&self, other: &Self) -> bool {
+        self.owner == other.owner && self.root == other.root
+    }
+
     fn covers(&self, directory: &AbsolutePathBuf) -> bool {
-        self.native_cwd.as_path().starts_with(directory.as_path())
+        self.owner.native_cwd.as_path().starts_with(directory.as_path())
     }
 
     /// The directories between the covered ones and `directory`, topmost first.
     /// Empty outside the project root.
-    async fn uncovered_chain(&self, directory: &AbsolutePathBuf) -> Vec<AbsolutePathBuf> {
+    pub(super) async fn uncovered_chain(&self, directory: &AbsolutePathBuf) -> Vec<AbsolutePathBuf> {
+        if self.covers(directory) {
+            return Vec::new();
+        }
         let directory = if directory.as_path().starts_with(self.root.as_path()) {
             directory.clone()
         } else {
@@ -81,6 +116,44 @@ impl NestedScope {
     }
 }
 
+#[derive(Clone, Default)]
+pub(crate) struct NestedObservation {
+    pub(crate) model: Arc<NestedAgentsMdState>,
+    pub(super) scope: Option<Arc<NestedScope>>,
+    pub(super) known: Arc<HashSet<AbsolutePathBuf>>,
+}
+
+impl NestedObservation {
+    pub(crate) fn applies_to(&self, scope: &NestedScope) -> bool {
+        self.scope.as_ref().is_some_and(|previous| previous.same_scope(scope))
+    }
+
+    pub(crate) fn shares_coverage(&self, other: &Self) -> bool {
+        match (&self.scope, &other.scope) {
+            (None, None) => true,
+            (Some(left), Some(right)) => {
+                Arc::ptr_eq(left, right) && Arc::ptr_eq(&self.known, &other.known)
+            }
+            _ => false,
+        }
+    }
+
+    pub(crate) fn without_coverage(&self) -> Self {
+        Self {
+            model: Arc::clone(&self.model),
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn unobserved(scope: Arc<NestedScope>, previous: Option<&Self>) -> Self {
+        let retained = previous.filter(|previous| previous.applies_to(&scope));
+        Self {
+            scope: Some(scope),
+            ..retained.map_or_else(Self::default, Self::without_coverage)
+        }
+    }
+}
+
 /// Directories whose instructions were found by one lookup. They share the
 /// size limit of the root lookup, so one batch never changes another's text.
 struct Batch {
@@ -88,6 +161,7 @@ struct Batch {
     loaded: LoadedAgentsMd,
     sources: Vec<RetainedProjectDoc>,
     documents: Vec<NestedAgentsMdDocument>,
+    unverified: HashSet<AbsolutePathBuf>,
 }
 
 impl Batch {
@@ -99,19 +173,21 @@ impl Batch {
 #[derive(Default)]
 struct State {
     /// Directories already looked up, with or without a file.
-    known: HashSet<AbsolutePathBuf>,
+    known: Arc<HashSet<AbsolutePathBuf>>,
     /// Directories noted since the last lookup.
     noted: BTreeMap<AbsolutePathBuf, Noted>,
+    pending_patches: HashMap<NestedOwner, BTreeSet<AbsolutePathBuf>>,
     /// Oldest first. Reread before every model request.
     batches: Vec<Arc<Batch>>,
     /// Files beyond the size limit of what a new context repeats.
     let_go: Vec<LetGo>,
-    current: Arc<NestedAgentsMdState>,
+    scope: Option<Arc<NestedScope>>,
 }
 
 #[derive(Clone, Default)]
 struct Noted {
     edited: BTreeSet<AbsolutePathBuf>,
+    patch: bool,
     /// The context may hold instructions of this directory. If the file is
     /// gone, the model must be told so.
     given: bool,
@@ -125,7 +201,7 @@ struct LetGo {
 
 impl State {
     fn lookup_again(&mut self) {
-        self.known.clear();
+        self.known = Arc::default();
         self.let_go.clear();
         for batch in self.batches.drain(..) {
             for directory in &batch.directories {
@@ -153,21 +229,37 @@ impl NestedGuidance {
         self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    pub(crate) fn current(&self) -> Arc<NestedAgentsMdState> {
-        Arc::clone(&self.state().current)
+    pub(super) fn known_for_patch(&self, scope: &NestedScope) -> Arc<HashSet<AbsolutePathBuf>> {
+        let state = self.state();
+        if state.scope.as_ref().is_some_and(|current| current.same_scope(scope)) {
+            Arc::clone(&state.known)
+        } else {
+            Arc::default()
+        }
     }
 
-    pub(crate) fn note_read(&self, file: &AbsolutePathBuf) {
+    pub(super) fn note_patch_directories(
+        &self,
+        owner: NestedOwner,
+        directories: BTreeSet<AbsolutePathBuf>,
+    ) {
+        self.state().pending_patches.entry(owner).or_default().extend(directories);
+    }
+
+    pub(crate) fn note_read(&self, environment: &TurnEnvironment, file: &AbsolutePathBuf) {
         let Some(directory) = file.parent() else {
             return;
         };
         let mut state = self.state();
+        if state.scope.as_ref().is_some_and(|scope| scope.owner != NestedOwner::capture(environment)) {
+            return;
+        }
         if !state.known.contains(&directory) {
             state.noted.entry(directory).or_default();
         }
     }
 
-    pub(crate) fn note_edit(&self, config: &Config, file: &AbsolutePathBuf) {
+    pub(crate) fn note_edit(&self, config: &Config, environment: &TurnEnvironment, file: &AbsolutePathBuf) {
         let Some(directory) = file.parent() else {
             return;
         };
@@ -179,9 +271,12 @@ impl NestedGuidance {
             },
         );
         let mut state = self.state();
+        if state.scope.as_ref().is_some_and(|scope| scope.owner != NestedOwner::capture(environment)) {
+            return;
+        }
         if is_guidance {
             // The session itself changed what the lookup finds here.
-            state.known.remove(&directory);
+            Arc::make_mut(&mut state.known).remove(&directory);
             state.noted.entry(directory).or_default();
         } else if !state.known.contains(&directory) {
             state.noted.entry(directory).or_default().edited.insert(file.clone());
@@ -191,39 +286,58 @@ impl NestedGuidance {
     /// History was replaced. A directory without instructions may be looked up
     /// again; the instructions still tracked are given again with the new context.
     pub(crate) fn context_replaced(&self) {
-        self.state().known.clear();
+        self.state().known = Arc::default();
     }
 
     /// Take over the directories whose instructions a saved context contains.
     pub(crate) fn restore(&self, directories: impl IntoIterator<Item = AbsolutePathBuf>) {
         let mut state = self.state();
-        state.known.clear();
+        state.known = Arc::default();
         for directory in directories {
             state.noted.entry(directory).or_default().given = true;
         }
     }
 
     /// Runs under the refresh gate of the root instructions.
-    pub(crate) async fn refresh(&self, config: &Config, scope: &NestedScope, same_scope: bool) {
+    pub(crate) async fn refresh(
+        &self,
+        config: &Config,
+        scope: Arc<NestedScope>,
+        same_scope: bool,
+    ) -> NestedObservation {
         let (noted, mut known, batches, mut let_go) = {
             let mut state = self.state();
-            if !same_scope {
+            if !same_scope || !state.scope.as_ref().is_some_and(|previous| previous.same_scope(&scope)) {
                 state.lookup_again();
             }
-            if state.noted.is_empty() && state.batches.is_empty() {
-                state.current = Arc::default();
-                return;
+            if let Some(pending) = state.pending_patches.remove(&scope.owner) {
+                for directory in pending {
+                    state.noted.entry(directory).or_default().patch = true;
+                }
             }
-            (state.noted.clone(), state.known.clone(), state.batches.clone(), state.let_go.clone())
+            state.pending_patches.clear();
+            state.scope = Some(Arc::clone(&scope));
+            if state.noted.is_empty() && state.batches.is_empty() {
+                return NestedObservation {
+                    model: Arc::default(),
+                    scope: Some(scope),
+                    known: Arc::default(),
+                };
+            }
+            (state.noted.clone(), state.known.as_ref().clone(), state.batches.clone(), state.let_go.clone())
         };
         let names = owned_candidate_filenames(config);
         let filesystem = scope.filesystem.as_ref();
         let mut next = Vec::with_capacity(batches.len() + 1);
+        // The historical cache avoids repeat discovery on reads. Only this
+        // refresh's lookups can establish coverage for an authored patch.
+        let mut observed = HashSet::new();
         for batch in &batches {
+            observed.extend(batch.directories.iter().cloned());
             known.extend(batch.directories.iter().cloned());
             let found = find_candidates(filesystem, &names, &batch.directories).await;
             next.push(Arc::new(
-                self.load(config, scope, batch.directories.clone(), found, &HashSet::new(), Some(batch)).await,
+                self.load(config, &scope, batch.directories.clone(), found, &HashSet::new(), Some(batch)).await,
             ));
         }
         let mut settled = HashSet::new();
@@ -241,14 +355,16 @@ impl NestedGuidance {
                 }
             }
             for directory in chain {
-                if !known.contains(&directory) && settled.insert(directory.clone()) {
+                if (note.patch || !known.contains(&directory)) && observed.insert(directory.clone()) {
+                    settled.insert(directory.clone());
                     unknown.push(directory);
                 }
             }
             settled.insert(directory.clone());
         }
         let mut edited = Vec::new();
-        if let Some(batch) = self.look_up(config, scope, &names, unknown, &given, &next).await {
+        let (batch, aliases) = self.look_up(config, &scope, &names, unknown, &given, &next).await;
+        if let Some(batch) = batch {
             for (directory, files) in edits {
                 if batch.directories.iter().any(|found| {
                     directory.as_path().starts_with(found.as_path())
@@ -267,6 +383,8 @@ impl NestedGuidance {
         // its text stays in this context. A new context names the file instead
         // and gives it again at the next read or edit.
         let mut retained = next.iter().map(|batch| batch.retained_bytes()).sum::<usize>();
+        let unverified = next.iter().flat_map(|batch| batch.unverified.iter().cloned())
+            .collect::<HashSet<_>>();
         let exceeding = next
             .iter()
             .take(next.len().saturating_sub(1))
@@ -283,7 +401,7 @@ impl NestedGuidance {
                 Some(LetGo {
                     directory: path.parent()?,
                     omission: ProjectDocOmission::new(
-                        &scope.environment_id, &scope.cwd, path, source.read.original_bytes,
+                        &scope.owner.environment_id, &scope.cwd, path, source.read.original_bytes,
                     ),
                 })
             }));
@@ -305,10 +423,22 @@ impl NestedGuidance {
         };
         let mut state = self.state();
         state.noted.retain(|directory, _| !noted.contains_key(directory));
-        state.known.extend(settled);
+        let updated = Arc::make_mut(&mut state.known);
+        updated.extend(next.iter().flat_map(|batch| batch.directories.iter().cloned()));
+        updated.extend(settled);
         state.batches = next;
+        observed.retain(|directory| !unverified.contains(directory));
+        for (alias, source) in aliases {
+            if unverified.contains(&source) {
+                observed.remove(&alias);
+            }
+        }
         state.let_go = let_go;
-        state.current = Arc::new(current);
+        NestedObservation {
+            model: Arc::new(current),
+            scope: Some(scope),
+            known: Arc::new(observed),
+        }
     }
 
     async fn look_up(
@@ -319,7 +449,7 @@ impl NestedGuidance {
         directories: Vec<AbsolutePathBuf>,
         given: &HashSet<AbsolutePathBuf>,
         batches: &[Arc<Batch>],
-    ) -> Option<Batch> {
+    ) -> (Option<Batch>, Vec<(AbsolutePathBuf, AbsolutePathBuf)>) {
         let filesystem = scope.filesystem.as_ref();
         let searches = futures::stream::iter(directories)
             .map(|directory| async move {
@@ -330,7 +460,8 @@ impl NestedGuidance {
             .collect::<Vec<_>>()
             .await;
         // Two spellings of one directory must not give the same file twice.
-        let mut files: Option<HashSet<PathUri>> = None;
+        let mut files = None;
+        let mut aliases = Vec::new();
         let mut found_in = Vec::new();
         let mut candidates = Vec::new();
         let mut failed = HashSet::new();
@@ -339,17 +470,30 @@ impl NestedGuidance {
                 Ok(None) if given.contains(&directory) => found_in.push(directory),
                 Ok(None) => {}
                 Ok(Some(candidate)) => {
-                    if files.is_none() {
-                        let mut known = HashSet::new();
+                    let files = if let Some(files) = &mut files {
+                        files
+                    } else {
+                        let mut known = HashMap::new();
                         for source in batches.iter().flat_map(|batch| &batch.sources) {
-                            known.insert(file_identity(filesystem, &source.candidate.path).await);
+                            if let Some(directory) = &source.candidate.lookup_directory {
+                                known.entry(candidate_identity(filesystem, &source.candidate).await)
+                                    .or_insert_with(|| directory.clone());
+                            }
                         }
-                        files = Some(known);
-                    }
-                    let identity = file_identity(filesystem, &candidate.path).await;
-                    if files.as_mut().is_some_and(|files| files.insert(identity)) {
-                        found_in.push(directory);
-                        candidates.push(candidate);
+                        files.insert(known)
+                    };
+                    let identity = candidate_identity(filesystem, &candidate).await;
+                    match files.entry(identity) {
+                        std::collections::hash_map::Entry::Vacant(entry) => {
+                            entry.insert(directory.clone());
+                            found_in.push(directory);
+                            candidates.push(candidate);
+                        }
+                        std::collections::hash_map::Entry::Occupied(entry) => {
+                            // A deduplicated spelling shares the source's read
+                            // result, not just the fact that lookup found a file.
+                            aliases.push((directory, entry.get().clone()));
+                        }
                     }
                 }
                 Err(error) => {
@@ -361,9 +505,9 @@ impl NestedGuidance {
             }
         }
         if found_in.is_empty() {
-            return None;
+            return (None, aliases);
         }
-        Some(self.load(config, scope, found_in, Ok(candidates), &failed, None).await)
+        (Some(self.load(config, scope, found_in, Ok(candidates), &failed, None).await), aliases)
     }
 
     async fn load(
@@ -375,15 +519,16 @@ impl NestedGuidance {
         failed: &HashSet<AbsolutePathBuf>,
         previous: Option<&Arc<Batch>>,
     ) -> Batch {
-        let with_file = found.as_ref().ok().map(|candidates| {
-            candidates.iter().filter_map(|candidate| candidate.path.parent()).collect::<Vec<_>>()
-        });
+        let discovered = found.is_ok();
+        let mut candidates = found.as_ref().ok().into_iter().flatten()
+            .filter_map(|candidate| Some((candidate.lookup_directory.clone()?, candidate.path.clone())))
+            .collect::<BTreeMap<_, _>>();
         let load = Box::pin(load_project_instructions_with_fallback(
             config,
             None,
             ProjectInstructionsDiscovery {
                 workspace: Some(EnvironmentProjectInstructionsDiscovery {
-                    environment_id: scope.environment_id.clone(),
+                    environment_id: scope.owner.environment_id.clone(),
                     cwd: scope.cwd.clone(),
                     filesystem: Arc::clone(&scope.filesystem),
                     result: found,
@@ -396,45 +541,70 @@ impl NestedGuidance {
         ))
         .await;
         let loaded = load.loaded.unwrap_or_default();
-        let mut texts = BTreeMap::new();
+        if !discovered {
+            candidates.extend(load.retained_sources.iter().filter_map(|source| {
+                Some((source.candidate.lookup_directory.clone()?, source.candidate.path.clone()))
+            }));
+        }
+        let unread = load.unread_sources.iter().map(|source| source.path.as_str()).collect::<HashSet<_>>();
+        let unverified = directories.iter().filter(|directory| {
+            !discovered
+                || failed.contains(*directory)
+                || candidates
+                    .get(*directory)
+                    .is_some_and(|path| unread.contains(path.inferred_native_path_string().as_str()))
+        }).cloned().collect::<HashSet<_>>();
+        let mut texts: HashMap<_, VecDeque<_>> = HashMap::new();
         let mut omission_notice = None;
         for entry in &loaded.entries {
             match &entry.provenance {
                 InstructionProvenance::Project { source_path, .. } => {
-                    if let Some(directory) = source_path.parent() {
-                        let header = project_instruction_source_header(source_path);
-                        texts.insert(directory.to_string(), format!("{header}{}", entry.contents));
-                    }
+                    let header = project_instruction_source_header(source_path);
+                    texts.entry(source_path.clone()).or_default()
+                        .push_back(format!("{header}{}", entry.contents));
                 }
                 InstructionProvenance::Internal => omission_notice = Some(entry.contents.clone()),
             }
         }
+        // Different lookup directories can intentionally select the same fallback
+        // source. Associate each retained body with the directory that selected it.
+        let mut scoped_texts = load.retained_sources.iter().filter_map(|source| {
+            let directory = source.candidate.lookup_directory.clone()?;
+            let text = texts.get_mut(&source.candidate.path)?.pop_front()?;
+            Some((directory, text))
+        }).collect::<BTreeMap<_, _>>();
         let documents = directories
             .iter()
             .filter_map(|directory| {
-                let uri = PathUri::from_abs_path(directory);
-                let text = texts.remove(&uri.to_string()).or_else(|| {
-                    match &with_file {
-                        // Found, but empty or beyond the size limit.
-                        Some(with_file) if with_file.contains(&uri) && load.complete => {
-                            // One notice names every omitted file of the batch.
-                            omission_notice.take()
-                        }
-                        Some(with_file) if with_file.contains(&uri) => Some(LOOKUP_FAILED.into()),
-                        // The file is gone.
-                        Some(_) if !failed.contains(directory) => None,
-                        Some(_) | None => Some(LOOKUP_FAILED.into()),
-                    }
-                })?;
+                let candidate = candidates.get(directory);
+                let text = match (scoped_texts.remove(directory), unverified.contains(directory)) {
+                    (Some(text), true) => format!("{LOOKUP_FAILED}\n{RETAINED_GUIDANCE}\n\n{text}"),
+                    (Some(text), false) => text,
+                    (None, true) => LOOKUP_FAILED.to_owned(),
+                    // Found, but empty or beyond the size limit. One notice names
+                    // every omitted file of the batch.
+                    (None, false) if candidate.is_some() => omission_notice.take()?,
+                    (None, false) => return None,
+                };
                 Some(NestedAgentsMdDocument { directory: native_directory(directory), text })
             })
             .collect();
-        Batch { directories, loaded, sources: load.retained_sources, documents }
+        Batch { directories, loaded, sources: load.retained_sources, documents, unverified }
     }
 }
 
-async fn file_identity(filesystem: &dyn ExecutorFileSystem, path: &PathUri) -> PathUri {
-    filesystem.canonicalize(path).await.unwrap_or_else(|_| path.clone())
+async fn candidate_identity(
+    filesystem: &dyn ExecutorFileSystem,
+    candidate: &ProjectDocCandidate,
+) -> (PathUri, PathUri) {
+    let lookup_directory = candidate.lookup_directory.as_ref()
+        .map(PathUri::from_abs_path)
+        .or_else(|| candidate.path.parent())
+        .unwrap_or_else(|| candidate.path.clone());
+    let resolve = |path: PathUri| async move {
+        filesystem.canonicalize(&path).await.unwrap_or(path)
+    };
+    futures::join!(resolve(lookup_directory), resolve(candidate.path.clone()))
 }
 
 fn native_directory(directory: &AbsolutePathBuf) -> String {

@@ -1,6 +1,7 @@
 // Adapters over native readers. No context or history is removed.
 // No new authority is granted, and no producer or source is reopened on restore.
 (() => {
+  const deferredSnapshotUnavailable = " A live read is not a replacement for the requested snapshot. When the original requirement only needs fresh content, use full for a whole file or ranges for the original exact selectors.";
   const hash = value => typeof value === "string" && /^[a-f0-9]{64}$/.test(value);
   const fail = (message, evidence) => {
     const error = new Error(`read_context: ${message}`);
@@ -10,6 +11,13 @@
   const complete = initial => initial?.complete === true &&
     Array.isArray(initial.results) && initial.results.length > 0 &&
     initial.results.every(row => selectorComplete(row));
+  // Native line selectors clip to EOF even on a complete delivery. Exact
+  // context coverage is relative to the original coordinates, not the body.
+  const clippedLines = (initial, selectors) => Number.isSafeInteger(initial?.total_lines)
+    ? (selectors ?? []).filter(selector => selector?.kind === "lines" &&
+        selector.start <= initial.total_lines && selector.end > initial.total_lines)
+      .map(({start, end}) => ({start, end: initial.total_lines, requested_end: end}))
+    : [];
   const hasOwner = r => typeof r?.canonical_uri === "string" && typeof r.environment_id === "string";
   const sameOwner = (a, b) => hasOwner(a) && a.canonical_uri === b?.canonical_uri && a.environment_id === b.environment_id;
   // Native JSON selectors compare object fields by name, not insertion order.
@@ -33,7 +41,8 @@
   const previousOwner = (previous, queryKey, detail) => {
     const initial = previous?.initial;
     if (detail === "defer" || !previous?.query || key(previous.query) !== queryKey ||
-        !hash(initial?.source_sha256) || !hasOwner(initial)) return;
+        !hash(initial?.source_sha256) || !hasOwner(initial) ||
+        clippedLines(initial, previous.query.selectors).length) return;
     if (initial.unchanged === true) {
       if (previous.unchanged !== true || previous.selection_complete !== false ||
           initial.complete !== false || initial.retained_bytes !== 0 || initial.artifact_id ||
@@ -93,7 +102,8 @@
         return rememberUnchanged(receipt, queryKey, prior);
       }
 
-      const initial = await capability("read_file")({
+      const read = capability("read_file");
+      const initial = await read({
         path, intent: "exact", selectors: detail === "defer" ? [{ kind: "bytes", start: 0, end: 1 }] : selectors,
         ...(prior && { if_source_hash: prior.source_sha256 }),
       });
@@ -113,10 +123,31 @@
         if (!complete(initial) || initial.retained_artifact_complete !== true ||
             typeof initial.artifact_id !== "string" || !initial.artifact_id ||
             !hash(sha256) || !Number.isSafeInteger(bytes) || bytes < 1)
-          fail(fileReadFailure(initial, "no complete native snapshot", "; use full or ranges"), initial);
+          fail(fileReadFailure(initial, "no complete native snapshot", deferredSnapshotUnavailable), initial);
         return { artifact_id: initial.artifact_id, sha256, bytes };
       }
-      return { query, initial, pages: [], selection_complete: complete(initial) };
+      const clips = clippedLines(initial, selectors);
+      const evidence = { query, initial, pages: [],
+        selection_complete: complete(initial) && clips.length === 0,
+        ...(clips.length && { clipped_lines: clips }) };
+      // A live byte cursor is neither a retained artifact nor a source hash.
+      // Continue only a resolved line selection, not a mixed or hash-guarded read.
+      if (!evidence.selection_complete && !prior && liveFileRevision(initial) && initial.range_recovery &&
+          selectors.every(selector => selector?.kind === "lines" &&
+            Number.isSafeInteger(selector.start) && selector.start > 0 &&
+            Number.isSafeInteger(selector.end) && selector.end >= selector.start)) {
+        let remaining = maxLiveLineRecoveryPages;
+        evidence.line_windows = await completeLiveLines(evidence, selectors, {
+          path, fail, dispatch: read,
+          reserve: size => {
+            if (size > maxSourceBatchBytes)
+              fail(fileReadFailure(initial, "live line windows exceed the recovery budget"), evidence);
+          },
+          admitPage: () => remaining > 0 && --remaining >= 0,
+        });
+        evidence.selection_complete = evidence.line_windows.every(window => window.requested_end === undefined);
+      }
+      return evidence;
     },
   });
 
@@ -129,9 +160,10 @@
         throw new TypeError("search_context requires at most 32 distinct, nonempty result paths");
       if (preferred_paths.length && (options.hydrate === false || options.count_only === true))
         throw new TypeError("search_context preferences require hydration");
-      // On continuation the cursor owns the original hydration choice.
-      const hydrate = options.hydrate ?? (options.cursor === undefined ? options.count_only !== true : undefined);
-      return search_files(pattern, { ...options, hydrate,
+      // Explicit results own hydration. Otherwise a continuation keeps its original choice.
+      if (options.result === undefined && options.hydrate === undefined)
+        options.hydrate = options.cursor === undefined ? options.count_only !== true : undefined;
+      return search_files(pattern, { ...options,
         ...(preferred_paths.length && { preferred_paths }) });
     },
   });

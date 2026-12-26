@@ -231,7 +231,8 @@ impl Candidates {
         cancellation: Option<&CancellationToken>,
     ) -> Result<Option<(usize, usize)>, &'static str> {
         const LIMIT: &str = concat!(
-            "regex candidate budget exceeded; narrow the literal prefix or use ",
+            "regex candidate budget exceeded; retry only with a supported regex equivalent to the original query at the same start_byte. ",
+            "Otherwise evaluate the original query using ",
             crate::selector::search::exact_selection_hint!(),
         );
         let origin = cursor;

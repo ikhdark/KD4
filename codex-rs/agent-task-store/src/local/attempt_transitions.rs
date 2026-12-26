@@ -57,9 +57,7 @@ impl LocalAgentTaskStore {
         amendment.source_manifest = if !assignment.write_scope.is_empty() {
             let root: String = sqlx::query_scalar("SELECT canonical_root FROM assignment_repositories WHERE assignment_id = ?")
                 .bind(assignment_id.to_string()).fetch_one(&mut *transaction).await?;
-            let scopes = assignment.write_scope.clone();
-            Some(tokio::task::spawn_blocking(move || crate::capture_source_manifest(Path::new(&root), &scopes))
-                .await.map_err(|error| StoreError::CorruptData(error.to_string()))??)
+            Some(crate::write_contract::capture_assignment_write_manifest(root.into(), &assignment).await?)
         } else { None };
         if !eager {
             lock_assignment_tx(&mut transaction, assignment_id).await.map_err(source_promotion_error)?;

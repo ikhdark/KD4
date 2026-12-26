@@ -206,6 +206,8 @@ impl ToolOutput for ExecCommandToolOutput {
             session_capabilities: Option<ExecSessionCapabilities>,
             #[serde(skip_serializing_if = "Option::is_none")]
             continuation: Option<codex_protocol::tool_failure::ToolOperationHandle>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            completion_provenance: Option<JsonValue>,
             process_exited: bool,
             #[serde(skip_serializing_if = "Option::is_none")]
             output_drained: Option<bool>,
@@ -467,6 +469,7 @@ impl ToolOutput for ExecCommandToolOutput {
             // projection into the model's live-command receipt. An exited
             // process may still have a session while its output drains.
             continuation: self.collection_handle(),
+            completion_provenance: self.completion_provenance(),
             process_exited: self.process_exited,
             output_drained: facts.drained,
             search_no_match: (facts.exit == CommandExit::SearchMiss).then_some(true),

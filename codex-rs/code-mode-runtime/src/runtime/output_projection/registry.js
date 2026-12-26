@@ -173,7 +173,9 @@
       const compact = stringify(display);
       if (!target.complete || compact.length < raw.length) {
         const original = parse(raw);
-        defineProperty(original, name, {value:parse(stringify(value))});
+        // The clipped change projection already owns a private mutation
+        // baseline for the entire overflow. Share it, not another body copy.
+        defineProperty(original, name, {value:lookup(value)?.original ?? parse(stringify(value))});
         hasReviewDisplays = true;
         keepReview(target, {original, display:parse(compact)});
       }

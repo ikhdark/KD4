@@ -11,6 +11,7 @@ use crate::tools::registry::PostToolUsePayload;
 use crate::tools::registry::PreToolUsePayload;
 use crate::tools::registry::ToolExecutor;
 use crate::unified_exec::DEFAULT_MAX_BACKGROUND_TERMINAL_TIMEOUT_MS;
+use crate::unified_exec::process_manager::ProcessTerminationError;
 use crate::unified_exec::process_manager::interaction::WriteStdinRequest;
 use codex_async_utils::OrCancelExt;
 use codex_protocol::tool_failure::ToolFailureCode;
@@ -53,8 +54,11 @@ const TERMINATE_WITH_INPUT: &str = "terminate requires empty chars; send input s
 const WAIT_FOR_OUTPUT_WITH_INPUT: &str =
     "wait_for_output requires empty chars; send input separately";
 
+const SHUTDOWN_OWNER_UNAVAILABLE: &str =
+    "No shutdown was dispatched: this incarnation no longer has a live owner.";
+
 fn shutdown_uncertain(detail: impl std::fmt::Display) -> String {
-    format!("shutdown uncertain: {detail}; owner and recovery handles retained; inspect the session before retrying")
+    format!("shutdown uncertain: {detail}; inspect the existing session before retrying")
 }
 
 #[derive(Debug, Deserialize)]
@@ -230,28 +234,30 @@ impl WriteStdinHandler {
         if wait_for_output && !args.chars.is_empty() {
             return Err(argument_refusal(WAIT_FOR_OUTPUT_WITH_INPUT));
         }
-        if args.terminate
-            && !session
-                .services
-                .unified_exec_manager
-                .terminate_process_for_poll(args.session_id, incarnation)
-                .await
-        {
-            let status = super::bounded_failure_read(
-                failure_bound,
-                session.services.unified_exec_manager.process_status(args.session_id, incarnation),
-            )
-            .await
-            .ok()
-            .and_then(Result::ok);
-            let detail = status.as_ref().and_then(|(_, status)| status["shutdown_error"].as_str())
-                .unwrap_or("process owner did not provide confirmation");
-            return Err(stdin_failure(
-                &session,
-                ToolFailureCode::UncertainEffects,
-                shutdown_uncertain(detail),
-                args.session_id, incarnation, failure_bound,
-            ).await);
+        if args.terminate {
+            match session.services.unified_exec_manager
+                .terminate_process_for_poll(args.session_id, incarnation).await
+            {
+                Ok(()) => {}
+                Err(ProcessTerminationError::Unavailable) => {
+                    return Err(stdin_failure(
+                        &session,
+                        ToolFailureCode::StaleInput,
+                        SHUTDOWN_OWNER_UNAVAILABLE.into(),
+                        args.session_id,
+                        incarnation,
+                        failure_bound,
+                    ).await);
+                }
+                Err(ProcessTerminationError::Unconfirmed(error)) => {
+                    return Err(stdin_failure(
+                        &session,
+                        ToolFailureCode::UncertainEffects,
+                        shutdown_uncertain(error),
+                        args.session_id, incarnation, failure_bound,
+                    ).await);
+                }
+            }
         }
         let yield_time_ms = owner_wait_yield_time_ms(
             &args.chars,

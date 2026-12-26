@@ -319,7 +319,7 @@ const IMPORT_SCAN_BUDGET_EXCEEDED: &str =
     " Some imports exceeded the diagnostic scan budget; use fixed-string search for the name.";
 const OUTLINE_IS_A_SECTION: &str = " Request the outline as a section, not a symbol.";
 const UNINDEXED_ITEMS: &str =
-    " Assignments, fields, variants and generated items may not be indexed. Use fixed-string search or lines for exact source.";
+    " Assignments, fields, variants and generated items may not be indexed. Read the exact lines when known. Otherwise locate the original name with fixed-string search and verify the surrounding source before identifying the item.";
 const NEARBY_ITEMS_ARE_NOT_ENCLOSURES: &str = " Candidates are nearby code items, not verified enclosures.";
 const CANDIDATE_SEARCH_STOPPED: &str = " Candidate search stopped at the structural deadline.";
 

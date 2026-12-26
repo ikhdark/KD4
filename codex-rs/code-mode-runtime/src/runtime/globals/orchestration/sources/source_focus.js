@@ -11,6 +11,9 @@ function isFocusFilter(query) {
   return query instanceof RegExp || typeof query === "string" && query && !/[\r\n]/.test(query);
 }
 
+const SOURCE_FOCUS_OVER_BUDGET =
+  "more than 50000 focus hits; split the original queries or line ranges without changing filters, and preserve context at range boundaries";
+
 function focusSource({integer, group, lines, check, isLineWindow, window, bytes}, requests, context) {
   // Preserve individual answers (even misses), but emit shared lines
   // only once for literal searches and explicit ranges over a snapshot.
@@ -69,7 +72,7 @@ function focusSource({integer, group, lines, check, isLineWindow, window, bytes}
         if (pattern) {
           if (!pattern.test(line.replace(/\r?\n$/, ""))) continue;
         } else if (!line.includes(query)) continue;
-        check(--hitsLeft >= 0, "more than 50000 focus hits; narrow the query");
+        check(--hitsLeft >= 0, SOURCE_FOCUS_OVER_BUDGET);
         hits.push(n);
         left = Math.min(left, start);
         right = Math.max(right, end);

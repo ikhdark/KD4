@@ -1,6 +1,7 @@
 //! Single state machine for nested verification actions. The host resolves
 //! authorized paths, rechecks file identity and retains command-log custody.
 //! This owner can request the next literal launch but cannot execute it.
+use crate::ledger::Job;
 use crate::ledger::Ledger;
 use crate::recorded::Query;
 use crate::trace::Trace;
@@ -8,12 +9,19 @@ use crate::workload::Binding;
 use crate::workload::Observation;
 use crate::workload::Pin;
 use crate::workload::Session;
+use crate::workload::build::Build;
+use crate::workload::build::BuildBinding;
+use crate::workload::build::UnarmedReason;
 use serde::Deserialize;
 use serde_json::Value;
 use serde_json::json;
 use std::path::Path;
 use std::path::PathBuf;
 use tokio_util::sync::CancellationToken;
+
+const NOT_PREREQUISITE: &str = "not a prerequisite";
+const PREREQUISITE_FAILED: &str = "prerequisite failed";
+const NOT_CASE: &str = "not a workload case";
 
 #[derive(Deserialize)]
 #[serde(
@@ -25,7 +33,7 @@ use tokio_util::sync::CancellationToken;
 pub enum Action {
     Recorded(Query),
     Trace(Trace),
-    Preflight(Binding),
+    Preflight(Preflight),
     Begin(Begin),
     Advance(Empty),
     Abandon(Empty),
@@ -34,6 +42,13 @@ pub enum Action {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Empty {}
+
+#[derive(Deserialize)]
+pub struct Preflight {
+    #[serde(flatten)]
+    recipe: Binding,
+    build: Option<Build>,
+}
 
 #[derive(Deserialize)]
 pub struct Begin {
@@ -110,15 +125,72 @@ pub async fn observe<E: EvidenceSource>(
             }
             Ok(settle(result))
         }
-        Action::Preflight(binding) => {
-            binding.preflight()?;
-            let files = pins(inv, binding.files().into_iter().skip(1)).await?;
-            Ok(json!({"files":files}))
+        Action::Preflight(Preflight { recipe, build }) => {
+            recipe.preflight()?;
+            let files = pins(inv, recipe.files().into_iter().skip(1)).await?;
+            let build_binding = match build {
+                None => None,
+                Some(_) if !recipe.inputs.iter().any(|s| s.ends_with(".rs")) => {
+                    Some(BuildBinding::Ordinary)
+                }
+                Some(build) if !Path::new(&build.program).is_absolute() => {
+                    Some(BuildBinding::Unarmed {
+                        reason: UnarmedReason::CompilerPathNotAbsolute,
+                    })
+                }
+                Some(mut build) => Some(match inv.checksum(&build.program).await {
+                    Err(_) => BuildBinding::Unarmed {
+                        reason: UnarmedReason::CompilerUnreadable,
+                    },
+                    Ok(sha256) => {
+                        let cwd = build.workdir.as_ref().or(recipe.workdir.as_ref());
+                        build.workdir = Some(
+                            resolve(cwd.map_or(".", String::as_str))?
+                                .to_string_lossy()
+                                .into_owned(),
+                        );
+                        let compiler = Pin {
+                            path: build.program.clone(),
+                            sha256,
+                        };
+                        match build.prepare(&recipe, files.clone(), compiler) {
+                            Ok(job) => {
+                                ledger.arm_job(cell_id, Job::Build(job))?;
+                                BuildBinding::Armed
+                            }
+                            Err(reason) => BuildBinding::Unarmed { reason },
+                        }
+                    }
+                }),
+            };
+            let armed = build_binding.as_ref().is_some_and(BuildBinding::armed);
+            let mut result = json!({"files":files,"armed":armed});
+            if let Some(build_binding) = build_binding {
+                result["build_binding"] = json!(build_binding);
+            }
+            Ok(result)
         }
         Action::Begin(Begin {
             mut recipe,
             input_pins,
         }) => {
+            let build = if ledger.building(cell_id) {
+                let transfer = ledger.claim(cell_id)?;
+                let (Job::Build(job), receipt) = transfer.collect(&cancel).await? else {
+                    return Err(NOT_PREREQUISITE.into());
+                };
+                let mut observed = receipt?;
+                if observed.exit_code != 0 {
+                    return Err(PREREQUISITE_FAILED.into());
+                }
+                if observed.stdout.is_none() {
+                    observed.stdout = inv.retained_stdout(&observed).await;
+                }
+                Some((transfer, (job, observed)))
+            } else {
+                None
+            };
+            let (transfer, build) = build.unzip();
             let mut files = pins(inv, recipe.files()).await?;
             if input_pins.is_some_and(|before| before != files[1..]) {
                 return Err("input revision changed during prerequisite build".into());
@@ -159,27 +231,44 @@ pub async fn observe<E: EvidenceSource>(
                         }
                     }
                 }
-                recipe.begin(files, cwd, scan)
+                let mut session = recipe.begin(files, cwd, scan)?;
+                if let Some((build, observed)) = build {
+                    let binding = build.link(&mut session, observed, || cancel.is_cancelled());
+                    session.build_binding = Some(binding);
+                }
+                Ok::<_, String>(session)
             })
             .await
             .map_err(|e| e.to_string())??;
-            if session.current().is_none() {
-                return Ok(settle(session.finish(None)));
+            let error = if session.current().is_none() {
+                None
+            } else if !fresh(inv, &session).await {
+                Some("stale before launch".into())
+            } else {
+                let launch = match transfer {
+                    Some(transfer) => transfer.next(session)?,
+                    None => ledger.arm(cell_id, session)?,
+                };
+                return Ok(json!({"launch":launch}));
+            };
+            match transfer {
+                Some(transfer) => transfer.finish(key, session, error),
+                None => Ok(ledger.finish_unlaunched(key, session, error)),
             }
-            if !fresh(inv, &session).await {
-                return Ok(settle(session.finish(Some("stale before launch".into()))));
-            }
-            Ok(json!({"launch":ledger.arm(cell_id,session)?}))
         }
         Action::Abandon(_) => {
-            let session = ledger.abandon(cell_id)?;
+            let Some(session) = ledger.abandon(cell_id)? else {
+                return Ok(json!({}));
+            };
             Ok(settle(
                 session.finish(Some("command collection did not settle".into())),
             ))
         }
         Action::Advance(_) => {
             let transfer = ledger.claim(cell_id)?;
-            let (mut session, receipt) = transfer.collect(&cancel).await?;
+            let (Job::Case(mut session), receipt) = transfer.collect(&cancel).await? else {
+                return Err(NOT_CASE.into());
+            };
             let observed = match receipt {
                 Ok(mut o) => {
                     if o.stdout.is_none() {
@@ -197,10 +286,9 @@ pub async fn observe<E: EvidenceSource>(
                 None
             };
             if error.is_some() || session.current().is_none() {
-                transfer.settle(None)?;
-                return Ok(settle(session.finish(error)));
+                return transfer.finish(key, session, error);
             }
-            Ok(json!({"launch":transfer.settle(Some(session))?}))
+            Ok(json!({"launch":transfer.next(session)?}))
         }
     }
 }
@@ -215,5 +303,5 @@ async fn fresh(inv: &impl EvidenceSource, session: &Session) -> bool {
             .collect::<Vec<_>>(),
     )
     .await
-    .is_ok_and(|current| current == session.pins)
+    .is_ok_and(|current| current == session.pins && session.absences_hold())
 }

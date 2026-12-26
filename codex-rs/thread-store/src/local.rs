@@ -407,16 +407,19 @@ impl LocalThreadStore {
         let _order = self.lock_rollout_publication(thread_id).await;
         let recorder = live_writer::recorder_before_rollout_write(self, thread_id, Some(&expected)).await?;
         uncertain.store(true, Ordering::Release);
-        let accepted = recorder.record_owned_canonical_items_ordered(items, origins).await
-            .map_err(|error| {
-                // Only a split batch with an admitted prefix can own records
-                // on error. Pre-admission rejection must not poison the session.
-                if !error.get_ref().is_some_and(<dyn std::error::Error + Send + Sync>::is::<codex_rollout::RolloutBatchAdmissionError>) {
-                    uncertain.store(false, Ordering::Release);
-                }
-                crate::error::thread_store_io_error(error)
-            })?;
-        projection.append_pending(accepted).await;
+        use codex_rollout::RolloutBatchAdmission;
+        match recorder.record_owned_canonical_items_ordered(items, origins).await {
+            RolloutBatchAdmission::Accepted(items) => projection.append_pending(items).await,
+            RolloutBatchAdmission::Partial { accepted, error } => {
+                projection.append_pending(accepted).await;
+                return Err(crate::error::thread_store_io_error(error));
+            }
+            RolloutBatchAdmission::Rejected(error) => {
+                // Pre-admission rejection does not poison the live window.
+                uncertain.store(false, Ordering::Release);
+                return Err(crate::error::thread_store_io_error(error));
+            }
+        }
         recorder.flush_durable().await.map_err(crate::error::thread_store_io_error)?;
         if let Err(error) = live_writer::sync_materialized_rollout_path(self, thread_id, &recorder).await {
             tracing::warn!(%error, %thread_id, "checkpoint durable; rollout path sync pending");
@@ -429,18 +432,24 @@ impl LocalThreadStore {
         Ok(())
     }
 
-    async fn flush_thread_with_durability(
+    // The inner result is settlement after the recorder acknowledged its
+    // barrier. An auxiliary failure must not erase that acknowledgement.
+    pub(crate) async fn flush_thread_with_durability(
         &self,
         thread_id: ThreadId,
         durable: bool,
-    ) -> ThreadStoreResult<()> {
+    ) -> ThreadStoreResult<ThreadStoreResult<()>> {
         let (recorder, projection, operation) = projection::live_entry(self, thread_id).await?;
         let store = self.clone();
         // Retain settlement and operation order if the observer cancels.
         tokio::spawn(async move {
             let _operation = operation;
-            live_writer::flush_thread(&store, thread_id, &recorder, durable).await?;
-            projection.commit_pending().await
+            let indexed_path = live_writer::flush_thread(&store, thread_id, &recorder, durable).await?;
+            let settlement = match indexed_path {
+                Ok(()) => projection.commit_pending().await,
+                Err(error) => Err(error),
+            };
+            Ok::<_, ThreadStoreError>(settlement)
         })
         .await
         .map_err(|error| ThreadStoreError::Internal {

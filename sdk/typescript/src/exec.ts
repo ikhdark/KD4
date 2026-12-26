@@ -1,10 +1,10 @@
 import { spawn } from "node:child_process";
 import { statSync } from "node:fs";
 import path from "node:path";
-import readline from "node:readline";
 import { createRequire } from "node:module";
 
 import type { CodexConfigObject, CodexConfigValue } from "./codexOptions";
+import { readJsonLines } from "./jsonLines";
 import type { ModelReasoningEffort, ApprovalMode } from "./threadOptions";
 
 export type CodexExecArgs = {
@@ -73,7 +73,10 @@ export class CodexExec {
     env?: Record<string, string>,
     configOverrides?: CodexConfigObject,
   ) {
-    if (executablePath) {
+    if (executablePath !== null) {
+      if (executablePath.length === 0) {
+        throw new Error("codexPathOverride must not be empty");
+      }
       this.executablePath = executablePath;
       this.pathDirs = [];
     } else {
@@ -101,7 +104,7 @@ export class CodexExec {
       }
     }
 
-    if (args.model) {
+    if (args.model !== undefined) {
       appendCliValue(commandArgs, "--model", args.model);
     }
 
@@ -109,7 +112,7 @@ export class CodexExec {
       appendCliValue(commandArgs, "--permissions", args.permissions);
     }
 
-    if (args.workingDirectory) {
+    if (args.workingDirectory !== undefined) {
       appendCliValue(commandArgs, "--cd", args.workingDirectory);
     }
 
@@ -123,21 +126,21 @@ export class CodexExec {
       commandArgs.push("--skip-git-repo-check");
     }
 
-    if (args.outputSchemaFile) {
+    if (args.outputSchemaFile !== undefined) {
       appendCliValue(commandArgs, "--output-schema", args.outputSchemaFile);
     }
     if (args.allowNoProse === true) {
       commandArgs.push("--allow-no-prose");
     }
 
-    if (args.modelReasoningEffort) {
+    if (args.modelReasoningEffort !== undefined) {
       commandArgs.push(
         "--config",
         `model_reasoning_effort=${toTomlValue(args.modelReasoningEffort, "model_reasoning_effort")}`,
       );
     }
 
-    if (args.approvalPolicy) {
+    if (args.approvalPolicy !== undefined) {
       commandArgs.push(
         "--config",
         `approval_policy=${toTomlValue(args.approvalPolicy, "approval_policy")}`,
@@ -191,8 +194,6 @@ export class CodexExec {
       stderr.once("close", () => resolve(false));
     });
 
-    const rl = readline.createInterface({ input: stdout, crlfDelay: Infinity });
-    let stdoutClosed = false;
     let stdoutDrainStopped = false;
     let waitingForStdout = false;
     let stdoutDrainRemaining = STDOUT_DRAIN_GRACE_MS;
@@ -205,25 +206,23 @@ export class CodexExec {
       stdoutDrainRemaining -= performance.now() - stdoutDrainStarted;
     };
     const startStdoutDrain = () => {
-      // Readline may pause the pipe at its high-water mark while the consumer
-      // holds a yielded event. That pause is not an inherited/stalled pipe.
-      if (!processExited || !waitingForStdout || stdoutClosed || stdoutDrainTimer !== undefined) {
+      // Backpressure while the consumer holds a yielded event does not count
+      // as a stall from an inherited pipe.
+      if (
+        !processExited ||
+        !waitingForStdout ||
+        stdout.readableEnded ||
+        stdoutDrainTimer !== undefined
+      ) {
         return;
       }
       stdoutDrainStarted = performance.now();
       stdoutDrainTimer = setTimeout(() => {
         stdoutDrainStopped = true;
-        closeReader();
+        stdout.destroy();
       }, Math.max(stdoutDrainRemaining, 0));
     };
-    const closeReader = () => {
-      if (!stdoutClosed) rl.close();
-      stdout.destroy();
-    };
-    rl.once("close", () => {
-      stdoutClosed = true;
-      pauseStdoutDrain();
-    });
+    stdout.once("end", pauseStdoutDrain);
 
     const exitPromise = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>(
       (resolve) => {
@@ -241,7 +240,7 @@ export class CodexExec {
     const stop = () => {
       interruptWait();
       pauseStdoutDrain();
-      closeReader();
+      stdout.destroy();
       // Start independently of iteration, including when the consumer is paused
       // at yield. Defer the body so a synchronous kill error cannot reenter it.
       termination ??= Promise.resolve().then(async () => {
@@ -289,7 +288,7 @@ export class CodexExec {
     };
 
     child.on("error", onFailure);
-    rl.on("error", onFailure);
+    stdout.on("error", onFailure);
     stderr.on("error", onFailure);
     stdin.on("error", (error) => {
       stdinError = error;
@@ -300,28 +299,29 @@ export class CodexExec {
     try {
       throwIfStopped();
       stdin.end(args.input);
-      if (!stdoutClosed) {
-        const lines = rl[Symbol.asyncIterator]();
-        try {
-          while (true) {
-            waitingForStdout = true;
-            startStdoutDrain();
-            const line = await lines.next();
-            pauseStdoutDrain();
-            waitingForStdout = false;
-            throwIfStopped();
-            if (line.done) break;
-            yield line.value as string;
-            throwIfStopped();
-          }
-        } finally {
+      const lines = readJsonLines(stdout);
+      try {
+        while (true) {
+          waitingForStdout = true;
+          startStdoutDrain();
+          let line: IteratorResult<string>;
           try {
-            await lines.return?.();
+            line = await lines.next();
+          } catch (error) {
+            throwIfStopped();
+            if (stdoutDrainStopped) break;
+            throw error;
           } finally {
             pauseStdoutDrain();
             waitingForStdout = false;
           }
+          throwIfStopped();
+          if (line.done) break;
+          yield line.value;
+          throwIfStopped();
         }
+      } finally {
+        await lines.return(undefined);
       }
 
       throwIfStopped();
@@ -340,7 +340,7 @@ export class CodexExec {
         const detail = signal ? `signal ${signal}` : `code ${code ?? 1}`;
         throw new Error(`Codex Exec exited with ${detail}: ${stderrTail.render()}`);
       }
-      if (stdoutDrainStopped || !stderrComplete) {
+      if (stdoutDrainStopped || !stdout.readableEnded || !stderrComplete) {
         throw new Error(
           `Codex Exec exited with code 0, but output capture did not reach EOF: ${stderrTail.render()}`,
         );
@@ -361,8 +361,8 @@ export function assertResumeThreadId(id: string): void {
 }
 
 function appendCliValue(args: string[], flag: string, value: string): void {
-  // A separate dash-leading value would be parsed as another option.
-  if (value.startsWith("-")) args.push(`${flag}=${value}`);
+  // Keep explicit empty and dash-leading values attached to their option.
+  if (value.length === 0 || value.startsWith("-")) args.push(`${flag}=${value}`);
   else args.push(flag, value);
 }
 

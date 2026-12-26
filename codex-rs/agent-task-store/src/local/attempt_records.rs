@@ -171,7 +171,25 @@ pub(super) async fn insert_attempt(
     Ok(())
 }
 
+const ATTEMPT_SEAL_STATE_MISMATCH: &str = "stored attempt state and seal timestamp disagree";
+
+pub(super) fn attempt_state_from_row(
+    attempt_id: AttemptId,
+    row: &sqlx::sqlite::SqliteRow,
+) -> StoreResult<(AttemptState, Option<chrono::DateTime<chrono::Utc>>)> {
+    let state: AttemptState = decode(row.get::<String, _>("state").as_str())?;
+    let sealed_at = row
+        .get::<Option<String>, _>("sealed_at")
+        .map(|value| decode(&value))
+        .transpose()?;
+    if state.is_terminal() != sealed_at.is_some() {
+        return Err(StoreError::CorruptData(format!("attempt {attempt_id}: {ATTEMPT_SEAL_STATE_MISMATCH}")));
+    }
+    Ok((state, sealed_at))
+}
+
 pub(super) fn attempt_from_row(attempt_id: AttemptId, row: &sqlx::sqlite::SqliteRow) -> StoreResult<Attempt> {
+    let (state, sealed_at) = attempt_state_from_row(attempt_id, row)?;
     Ok(Attempt {
         attempt_id,
         assignment_id: parse_persisted_id(
@@ -184,11 +202,8 @@ pub(super) fn attempt_from_row(attempt_id: AttemptId, row: &sqlx::sqlite::Sqlite
             .get::<Option<String>, _>("amendment_json")
             .map(|value| decode(&value))
             .transpose()?,
-        state: decode(row.get::<String, _>("state").as_str())?,
+        state,
         created_at: decode(row.get::<String, _>("created_at").as_str())?,
-        sealed_at: row
-            .get::<Option<String>, _>("sealed_at")
-            .map(|value| decode(&value))
-            .transpose()?,
+        sealed_at,
     })
 }

@@ -44,6 +44,17 @@ impl ToolCallRuntime {
         self
     }
 
+    /// A replacement worker cannot upgrade the cell's authoring coverage.
+    pub(crate) fn with_code_mode_nested_guidance(
+        mut self,
+        authoring: crate::agents_md::NestedObservation,
+    ) -> Self {
+        if !self.step_context.nested_agents_md.shares_coverage(&authoring) {
+            Arc::make_mut(&mut self.step_context).nested_agents_md = authoring;
+        }
+        self
+    }
+
     pub(in crate::tools) fn native_name(&self, name: &codex_tools::ToolName) -> Option<&str> {
         self.step_context.tool_router()?.native_name(name)
     }

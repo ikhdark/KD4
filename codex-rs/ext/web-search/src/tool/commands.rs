@@ -17,8 +17,10 @@ pub(super) fn parse_commands(call: &ToolCall) -> Result<SearchCommands, Function
 
 const OPERATION_REQUIRED: &str =
     "web.run requires at least one operation; response_length alone is not an operation";
-const TOO_MANY_SEARCH_QUERIES: &str = "search_query accepts at most four queries";
-const FOUR_QUERIES_NEED_LONGER_RESPONSE: &str = "four search queries require response_length medium or long";
+const TOO_MANY_SEARCH_QUERIES: &str =
+    "No search ran. Split the original search_query list into calls of at most four entries without dropping any query. In each four-entry call set response_length to \"medium\" unless it is already \"long\".";
+const FOUR_QUERIES_NEED_LONGER_RESPONSE: &str =
+    "No search ran. Retry the same four queries with response_length set to \"medium\".";
 const PAGE_REFERENCE_REQUIRED: &str =
     "page operations require a nonblank ref_id (a returned reference or URL)";
 

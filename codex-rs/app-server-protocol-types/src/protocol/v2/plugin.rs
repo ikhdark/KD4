@@ -175,6 +175,10 @@ impl JsonSchema for PluginReadParams {
 #[ts(export_to = "v2/")]
 pub struct PluginReadResponse {
     pub plugin: PluginDetail,
+    /// Problems loading local hooks, apps or MCP declarations. Available capabilities are still returned.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub capability_warnings: Option<Vec<String>>,
 }
 
 fn plugin_target_params_schema(

@@ -3,7 +3,6 @@
 use std::sync::Arc;
 
 use codex_agent_task_store::AgentTask;
-use codex_agent_task_store::AssignmentId;
 use codex_agent_task_store::AttemptId;
 use codex_agent_task_store::DEFAULT_OBSERVATION_LIMIT;
 use codex_agent_task_store::MAX_OBSERVATION_LIMIT;
@@ -21,18 +20,12 @@ use super::super::*;
 use super::task_store_error;
 use super::task_store_unavailable;
 
-pub(super) async fn load_authorized_task(
-    coordinator: &crate::agent::task_coordinator::AgentTaskCoordinator,
-    _turn: &crate::session::turn_context::TurnContext,
-    assignment_id: AssignmentId,
-    observation_limit: usize,
-    tool_name: &'static str,
-) -> Result<AgentTask, FunctionCallError> {
-    coordinator
-        .get_agent_task(assignment_id, Some(observation_limit))
-        .await
-        .map_err(|error| task_store_error(tool_name, error))
-}
+const ASSIGNMENT_REQUIRED: &str = concat!(
+    "Pass the assignment_id returned for this task by agent_control/spawn or agent_team/list typed_tasks. ",
+    "Only a bound worker reading its own active task may omit both assignment_id and attempt_id.",
+);
+const STALE_SELF_LOOKUP: &str =
+    "agent_task/get: this turn's bound attempt is no longer current and active.";
 
 pub(super) async fn handle_get_agent_task(
     invocation: ToolInvocation,
@@ -47,7 +40,6 @@ pub(super) async fn handle_get_agent_task(
     let turn = Arc::clone(&step_context.turn);
     let arguments = function_arguments(payload)?;
     let args: GetAgentTaskArgs = parse_arguments(&arguments)?;
-    let assignment_id = parse_assignment_id(GET_AGENT_TASK_TOOL, &args.assignment_id)?;
     let observation_limit = args
         .observation_limit
         .unwrap_or(DEFAULT_OBSERVATION_LIMIT)
@@ -55,19 +47,41 @@ pub(super) async fn handle_get_agent_task(
 
     let coordinator = session.services.agent_control.task_coordinator();
     let caller_binding = coordinator.binding_for_turn(&turn);
+    let assignment_id = match &args.assignment_id {
+        Some(id) => parse_assignment_id(GET_AGENT_TASK_TOOL, id)?,
+        None => caller_binding
+            .as_ref()
+            .filter(|binding| {
+                args.attempt_id.is_none()
+                    && turn.session_source.is_non_root_agent()
+                    && binding.thread_id.as_deref() == Some(session.thread_id.to_string().as_str())
+            })
+            .map(|binding| binding.assignment_id)
+            .ok_or_else(|| argument_refusal(ASSIGNMENT_REQUIRED, "get_agent_task_lookup"))?,
+    };
     if let Some(attempt_id) = args.attempt_id {
         let attempt_id = AttemptId::parse(&attempt_id)
             .map_err(|error| task_store_error(GET_AGENT_TASK_TOOL, error))?;
-        coordinator.get_agent_task_authorization(assignment_id).await
-            .map_err(|error| task_store_error(GET_AGENT_TASK_TOOL, error))?;
-        let store = coordinator.store().ok_or_else(|| task_store_unavailable(GET_AGENT_TASK_TOOL))?;
-        let (attempt, receipt) = store.get_agent_attempt(assignment_id, attempt_id).await
+        let (Some(store), Some(root)) = (coordinator.store(), coordinator.root_session_id()) else {
+            return Err(task_store_unavailable(GET_AGENT_TASK_TOOL));
+        };
+        let (attempt, receipt) = store.get_agent_attempt_in_root(&root, assignment_id, attempt_id).await
             .map_err(|error| assignment_refusal(GET_AGENT_TASK_TOOL, "get_agent_task_lookup", error))?;
         return Ok(boxed_tool_output(AgentAttemptResult::new(attempt, receipt)));
     }
-    let task = load_authorized_task(
-        coordinator, &turn, assignment_id, observation_limit, GET_AGENT_TASK_TOOL,
-    ).await?;
+    let task = coordinator.get_agent_task(assignment_id, Some(observation_limit)).await
+        .map_err(|error| task_store_error(GET_AGENT_TASK_TOOL, error))?;
+    // Authorization precedes this snapshot. An intervening amendment must not
+    // silently substitute another attempt for a bound self lookup.
+    if let (None, Some(binding)) = (&args.assignment_id, &caller_binding)
+        && (binding.attempt_id != task.current_attempt.attempt_id
+            || task.current_attempt.state != codex_agent_task_store::AttemptState::Active)
+    {
+        return Err(FunctionCallError::RequiredOperationBlocked(format!(
+            "{STALE_SELF_LOOKUP} Read the original attempt and any receipt with agent_task/get, assignment_id={assignment_id}, attempt_id={}.",
+            binding.attempt_id,
+        )));
+    }
     let reads_own_task = caller_binding
         .as_ref()
         .is_some_and(|binding| binding.assignment_id == assignment_id);
@@ -114,10 +128,36 @@ pub(super) async fn handle_get_agent_task(
     Ok(boxed_tool_output(result))
 }
 
+/// The current task carries live gates and assessments; a pinned lookup reads
+/// only the exact attempt and its receipt. Neither route changes the task.
+pub(in crate::tools::handlers::multi_agents_v2) fn task_recovery(
+    assignment_id: codex_agent_task_store::AssignmentId,
+    attempt_id: Option<AttemptId>,
+) -> JsonValue {
+    let mut arguments = json!({"assignment_id": assignment_id});
+    if let Some(attempt_id) = attempt_id {
+        arguments["attempt_id"] = json!(attempt_id);
+    }
+    json!({
+        "tool": "agent_task",
+        "arguments": {"operation": "get", "arguments": arguments},
+    })
+}
+
+pub(in crate::tools::handlers::multi_agents_v2) fn current_action_recovery(
+    task: &AgentTask,
+) -> Option<JsonValue> {
+    task.workspace_status
+        .next_required_action
+        .as_ref()
+        .map(|_| task_recovery(task.assignment.assignment_id, None))
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct GetAgentTaskArgs {
-    assignment_id: String,
+    #[serde(default, deserialize_with = "schema::present_string")]
+    assignment_id: Option<String>,
     attempt_id: Option<String>,
     observation_limit: Option<usize>,
 }

@@ -56,10 +56,18 @@ function fileReadFailure(read, message, fallbackHint = "") {
 function readRowIssue(row) {
   if (row == null) return "no row; check the batch index or stored key before selecting text";
   if (row.missing || row.value?.read_mode === ReadMode.NotFound) {
+    const initial = row.reason?.evidence?.initial ?? row.value?.initial ?? row.value;
+    const tried = initial?.path;
+    const boundary = typeof tried === "string" ? Math.max(tried.lastIndexOf("/"), tried.lastIndexOf("\\")) : -1;
+    const parent = boundary < 0 ? undefined : tried.slice(0, boundary + 1);
     const candidate = row.candidates?.[0];
-    if (typeof candidate !== "string") return "file not found; verify the path with inspect_files list";
-    return candidate.length > 240 ? "file not found; see row.candidates (unverified)"
-      : "file not found; unverified candidate: " + candidate.replace(/[\r\n]+/g, " ");
+    const suggestion = typeof candidate !== "string" ? "" :
+      candidate.length > 240 ? "; see row.candidates (unverified)" :
+        "; unverified candidate: " + candidate.replace(/[\r\n]+/g, " ");
+    const listing = parent && parent.length <= 240 && typeof initial.environment_id === "string"
+      ? ` If required and this parent exists in ${JSON.stringify(initial.environment_id)}, call tools.inspect_files({operation:"list",arguments:{path:${JSON.stringify(parent)},max_depth:0,include_ignored:true}}) in that environment.`
+      : " If required, resolve the path from a known reference in the same environment.";
+    return "file not found" + suggestion + "." + listing + " Read only a newly confirmed path; do not repeat the unchanged miss.";
   }
   if (row.status === BatchStatus.Rejected) return "read rejected" + (typeof row.reason?.message === "string"
     ? ": " + row.reason.message.replace(/[\r\n]+/g, " ").slice(0, 400) : "");
@@ -67,8 +75,13 @@ function readRowIssue(row) {
     ? "native receipt; inspect its results and coverage instead of wrapping it as a read_files row"
     : "expected one read_files row with value.initial";
   if (row.value.unchanged) return "unchanged is freshness only; use the retained original row";
-  return "incomplete read; use the retained selection or complete the read";
+  if (row.value.initial.range_recovery?.tool === "read_file")
+    return "incomplete live read; row.value.initial.range_recovery.arguments names the revision-bound byte gaps. Keep the same revision and do not treat this row as complete";
+  return "incomplete read; compare row.value.initial.results and row.value.pages with the original selection. Keep delivered results and report uncovered ranges without a verified recovery route";
 }
+
+const oversizedFullRead = "For required source content, read bounded exact selectors covering the original scope under the same source identity. Use a structured query only for required record results, not as whole-file evidence.";
+const smallerFullReadBatch = "Keep completed rows and request only the rejected paths in smaller batches.";
 
 function installFileReads({
   fail, integer, bytes, capability, ownDescriptor, nativeIsArray, arrayPush, isLineWindow,
@@ -218,9 +231,9 @@ function installFileReads({
       const read = capability("read_file");
       // Bound aggregate full-recovery data to 8 MiB, in addition to the normal
       // per-call payload cap. Oversize results retain their initial receipt.
-      const fullReadBudget = 8 * 1024 * 1024;
+      const fullReadBudget = maxSourceBatchBytes;
       let remainingBytes = fullReadBudget;
-      let remainingLivePages = 64;
+      let remainingLivePages = maxLiveLineRecoveryPages;
       // Reserve a worst-case script first page before dispatch. When native
       // custody reports a smaller source, return its unused content credit
       // before admitting the next call. Wide batches of small files need not
@@ -370,21 +383,22 @@ function installFileReads({
           const defaultFullyDelivered =
             full && selectors === undefined && evidence.file_complete &&
             initial.delivered_selection_complete === true;
-          let parts = initial.results;
+          const parts = initial.results;
           if (initial.complete !== true || (!defaultFullyDelivered &&
               (!Array.isArray(parts) || parts.some(r => !selectorComplete(r))))) {
             if (line_ranges === undefined || intent === "confined" || revision !== undefined ||
                 prior !== undefined || expected.size || !liveFileRevision(initial) || !initial.range_recovery)
               fail(fileReadFailure(initial, "incomplete file read"), evidence);
-            parts = await completeLiveLines(evidence, selectors, selector => {
-              if (!remainingLivePages) fail("live line recovery call limit reached", evidence);
-              --remainingLivePages;
-              return schedule(() => read({path, if_file_revision:initial.file_revision, selectors:[selector]}), branch);
-            }, size => {
-              if (size > remainingBytes)
-                fail(fileReadFailure(initial, "live line windows exceed the batch recovery budget"), evidence);
-              remainingBytes -= size;
-            }, fail);
+            evidence.line_windows = await completeLiveLines(evidence, selectors, {
+              path, fail, locator: "row.reason.evidence",
+              dispatch: args => schedule(() => read(args), branch),
+              reserve: size => {
+                if (size > remainingBytes)
+                  fail(fileReadFailure(initial, "live line windows exceed the batch recovery budget"), evidence);
+                remainingBytes -= size;
+              },
+              admitPage: () => remainingLivePages > 0 && --remainingLivePages >= 0,
+            });
           }
           if (line_ranges !== undefined) {
             const reject = message => fail("incomplete file selection: " + message, evidence);
@@ -393,7 +407,7 @@ function installFileReads({
               reject("missing source identity");
             // Match the native EOF contract but never label an overhanging
             // window as complete at the originally requested coordinates.
-            evidence.line_windows = restoreLineWindows(selectors, parts, reject, totalLines);
+            evidence.line_windows ??= restoreLineWindows(selectors, parts, reject, totalLines);
             evidence.selection_complete = evidence.line_windows.every(window => window.requested_end === undefined);
             return evidence;
           }
@@ -402,8 +416,7 @@ function installFileReads({
           if (!Number.isSafeInteger(size) || size < 0)
             fail(fileReadFailure(initial, "full read lacks a valid snapshot byte count"), evidence);
           if (size > remainingBytes) {
-            const remedy = size > fullReadBudget ? "use bounded selectors or a structured query"
-              : "keep completed rows and request only the rejected paths in smaller batches";
+            const remedy = size > fullReadBudget ? oversizedFullRead : smallerFullReadBatch;
             fail(`full read needs ${size} bytes for ${path}; ${remainingBytes} of ${fullReadBudget} batch bytes remain; ${remedy}`, evidence);
           }
           // Reserve the whole snapshot synchronously before any recovery await.
@@ -457,19 +470,17 @@ function installFileReads({
             selectors: [{ kind: "bytes", start: offset, end: size }],
             max_bytes: 1024 * 1024,
           });
-          const recovery = () => ({ tool: "read_tool_output", arguments: recoveryArgs() });
+          const locator = "row.reason.evidence";
+          const reject = message => fail(message, evidence);
           let recover;
           for (let call = 0; offset < size && call < 64; call++) {
+            const args = recoveryArgs();
             let page;
             try {
               recover ??= capability("read_tool_output");
-              page = await schedule(() => recover(recoveryArgs()), branch);
+              page = await schedule(() => recover(args), branch);
             } catch (cause) {
-              evidence.cause = cause;
-              // Only transport failure exposes the last verified cursor. A
-              // returned page with drift/gaps must not advertise a safe retry.
-              evidence.recovery = recovery();
-              fail("snapshot recovery failed", evidence);
+              rejectRetainedReadFailure(evidence, reject, "snapshot recovery failed", args, cause, locator);
             }
             evidence.pages.push(page);
             if (!sameSnapshotPage(page, initial.artifact_id, hash, size)) {
@@ -483,15 +494,13 @@ function installFileReads({
                 stop.selector.start !== offset ||
                 stop.selector.end !== size
               )
-                fail("recovery needs a decision", evidence);
+                fail(`recovery stopped before canonical bytes [${offset}, ${size}); consult row.reason.evidence.pages.at(-1).continuation_stop. No cursor for that exact suffix was accepted; keep delivered pages and do not reopen the file for this snapshot`, evidence);
             } else if (page.complete !== true) {
               fail("recovery did not certify completion", evidence);
             }
           }
-          if (offset !== size) {
-            evidence.recovery = recovery();
-            fail("recovery call limit reached", evidence);
-          }
+          if (offset !== size)
+            rejectAtRetainedReadLimit(evidence, reject, "recovery call limit reached", recoveryArgs(), locator);
           evidence.file_complete = true;
           return evidence;
         }),

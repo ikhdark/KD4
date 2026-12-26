@@ -53,7 +53,7 @@ const COMMAND_LOG_CHANGED: &str =
 const COMMAND_CAPTURE_SCOPE: &str =
     "finalized command capture only; not provider exposure or authentication";
 const COMMAND_RECOVERY_OVER_BUDGET: &str =
-    "Command recovery cannot fit this delivery budget; request fewer selectors or use bounded byte reads of the saved log.";
+    "Command recovery cannot fit this delivery budget. Call read_tool_output with the same artifact_id and any original source_thread_id, batching the original selectors. For a selector that does not fit alone, recover its required extent with bounded bytes selectors of the same log. A byte read alone does not establish a structured selection.";
 
 // A nested result is serialized into a code-mode cell and then into the outer
 // exec result. Reserve enough space for that outer envelope so a fitting exact
@@ -301,15 +301,13 @@ async fn select_and_deliver(
             command_limit = smaller;
             continue;
         }
-        // A bounded command page can account for literal bytes without
-        // discharging the separate semantic recovery obligation.
+        // Command capture status does not authenticate the whole log. Keep
+        // delivered spans as observations, not immutable-read inventory rows.
         let retained = output["retained_artifact_complete"] == true;
         let complete = success && retained && output["complete"] == true;
-        let receipt = retained
-            .then(|| super::read_file::native_read_measurement(
-                &output, &serde_json::json!({"artifact":args.artifact_id, "thread":source_thread_id}),
-            )).flatten();
-        let evidence = if let Some(receipt) = receipt.as_ref().filter(|_| complete) {
+        let observed_ranges = retained
+            .then(|| super::read_file::literal_read_ranges(&output, false)).flatten();
+        let evidence = if let Some(ranges) = observed_ranges.as_ref().filter(|_| complete) {
             // Search context lives under hydrated_ranges, not the top-level
             // selector. Only measured bodies cover bytes. A search page also
             // supplies a query observation, even when there were no matches.
@@ -330,7 +328,7 @@ async fn select_and_deliver(
             values.dedup();
             Some(serde_json::json!({
                 "source":"artifact", "scope":output["artifact_id"],
-                "identity":{"sha256":output["canonical_sha256"], "ranges":receipt["ranges"], "values":values},
+                "identity":{"sha256":output["canonical_sha256"], "ranges":ranges, "values":values},
             }))
         } else {
             // Mixed structured selections may lack a whole-packet measurement.
@@ -351,17 +349,16 @@ async fn select_and_deliver(
                 }))
         };
         attempt.selected_identity = evidence.as_ref().map(|evidence| evidence["identity"].clone())
-            .or_else(|| receipt.as_ref().map(|receipt|
-                serde_json::json!({"sha256":receipt["contentSha256"], "ranges":receipt["ranges"]})))
+            .or_else(|| observed_ranges.as_ref().map(|ranges|
+                serde_json::json!({"sha256":output["canonical_sha256"], "ranges":ranges})))
             .unwrap_or_default();
         attempt.phase = RecoveryPhase::CommandDelivery;
         let mut result = JsonToolOutput::with_success(output, Some(success))
             .with_code_mode_failure_as_data();
-        if evidence.is_some() || receipt.is_some() {
-            let mut signal = evidence.map(crate::tools::context::semantic_evidence_sampling_signal)
-                .unwrap_or_else(|| serde_json::json!({}));
-            if let Some(receipt) = receipt { signal["native_read"] = receipt; }
-            result = result.with_sampling_request_signal(signal);
+        if let Some(evidence) = evidence {
+            result = result.with_sampling_request_signal(
+                crate::tools::context::semantic_evidence_sampling_signal(evidence),
+            );
         }
         if let Some(model_value) = model_value {
             result = result.with_model_value(model_value);
@@ -446,7 +443,7 @@ async fn select_and_deliver(
     record_recovery_metrics(invocation);
 
     let exact_recovery_receipt = exact_code_mode_recovery_receipt(
-        code_mode_recovery,
+        code_mode_recovery && snapshot.authenticity() == HistoricalAuthenticity::Authenticated,
         output,
         action_bounds_hash,
         *drained_continuation_pages,

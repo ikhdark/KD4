@@ -20,7 +20,7 @@ use super::ranges;
 const CONFINED_CONTENT_WITHHELD: &str =
     "Content was withheld before display. No snapshot was retained. Confined reads do not support live byte recovery; do not reopen without confinement.";
 const UNSUPPORTED_CONTENT_WITHHELD: &str =
-    "Content was withheld before display. Classification covers only inspected_bytes in classification_scope, not definitive format detection. No snapshot was retained; recovery reads current original bytes through the same filesystem permissions and bounds.";
+    "Content was withheld before display. Classification covers only inspected_bytes (see classification_scope), not definitive format detection. No snapshot was retained. If an original-byte preview is needed, pass one binary_recovery entry's arguments to read_file; this reads current bytes under the same permissions and bounds.";
 const BINARY_BYTES_WITHHELD: &str =
     "Binary bytes withheld. Use read_tool_output with this artifact_id and a bytes selector to recover the immutable original.";
 

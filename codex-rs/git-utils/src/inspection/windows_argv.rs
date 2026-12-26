@@ -21,7 +21,7 @@ pub(crate) fn windows_argument_units(arg: &str) -> usize {
 }
 
 #[cfg(windows)]
-const COMMAND_LINE_TOO_LONG: &str = "Git paths exceed Windows' command-line limit; request a smaller literal path set (splitting can change rename or history selection)";
+const COMMAND_LINE_TOO_LONG: &str = "Git inspection exceeds Windows' command-line limit for the requested selection; splitting can change rename or history selection";
 
 #[cfg(windows)]
 pub(crate) fn check_inspection_argv(args: &[&str]) -> Result<(), String> {

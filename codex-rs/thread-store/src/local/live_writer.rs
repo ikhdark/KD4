@@ -9,6 +9,7 @@ use std::path::PathBuf;
 
 use codex_protocol::ThreadId;
 use codex_protocol::protocol::RolloutItem;
+use codex_rollout::RolloutBatchAdmission;
 use codex_rollout::RolloutRecorder;
 
 use super::LocalThreadStore;
@@ -59,16 +60,13 @@ pub(super) async fn append_persisted_items_ordered_with_origins(
     expected: &RolloutRecorder,
     items: Vec<RolloutItem>,
     origins: &codex_rollout::DiagnosticOriginSource,
-) -> ThreadStoreResult<Vec<RolloutItem>> {
+) -> ThreadStoreResult<RolloutBatchAdmission> {
     if items.is_empty() {
-        return Ok(items);
+        return Ok(RolloutBatchAdmission::Accepted(items));
     }
     let _order = store.lock_rollout_publication(thread_id).await;
     let recorder = recorder_before_rollout_write(store, thread_id, Some(expected)).await?;
-    recorder
-        .record_owned_canonical_items_ordered(items, origins)
-        .await
-        .map_err(thread_store_io_error)
+    Ok(recorder.record_owned_canonical_items_ordered(items, origins).await)
 }
 
 /// Called only while the local publication order is held. The flag avoids
@@ -148,7 +146,7 @@ pub(super) async fn flush_thread(
     thread_id: ThreadId,
     expected: &RolloutRecorder,
     durable: bool,
-) -> ThreadStoreResult<()> {
+) -> ThreadStoreResult<ThreadStoreResult<()>> {
     let _order = store.lock_rollout_publication(thread_id).await;
     let recorder = recorder_before_rollout_write(store, thread_id, Some(expected)).await?;
     if durable {
@@ -157,7 +155,7 @@ pub(super) async fn flush_thread(
         recorder.flush().await
     }
     .map_err(thread_store_io_error)?;
-    sync_materialized_rollout_path(store, thread_id, &recorder).await
+    Ok(sync_materialized_rollout_path(store, thread_id, &recorder).await)
 }
 
 pub(super) async fn shutdown_thread(

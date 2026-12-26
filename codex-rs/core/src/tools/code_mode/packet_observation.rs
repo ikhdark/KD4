@@ -85,8 +85,9 @@ impl CodeModeService {
                                 entry.insert(coverage);
                             }
                             std::collections::hash_map::Entry::Occupied(mut entry)
-                                if entry.get().sha256 == coverage.sha256
-                                    && entry.get().bytes == coverage.bytes =>
+                                if entry.get().matches_source(
+                                    coverage.source_thread_id, &coverage.sha256, coverage.bytes,
+                                ) =>
                             {
                                 entry.get_mut().merge_matching(coverage);
                                 if entry.get().recovered() {

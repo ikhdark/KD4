@@ -104,6 +104,12 @@ pub(crate) async fn has_changes(cwd: PathBuf) -> Result<bool, String> {
         if suppressed_filters && !certain_change {
             return Err("Git cleanliness is unknown with worktree filters suppressed".into());
         }
+        if !changed && !output.stderr.is_empty() {
+            return Err(format!(
+                "Git cleanliness is unknown after status diagnostics: {}",
+                crate::historical::git_diagnostic(&output.stderr)
+            ));
+        }
         Ok(changed)
     })
     .await

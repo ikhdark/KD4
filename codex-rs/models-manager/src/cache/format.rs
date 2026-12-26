@@ -1,10 +1,10 @@
 //! Scoped cache envelope, raw revision comparison and bounded serialization.
 
 use super::ModelsCache;
-use crate::catalog::validate_catalog_capabilities;
+use crate::catalog::NormalizedModelCatalog;
+use crate::catalog::prepare_catalog;
 use chrono::DateTime;
 use chrono::Utc;
-use codex_protocol::openai_models::ModelInfo;
 use serde::Deserialize;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -516,9 +516,7 @@ fn required_cache_field<T: DeserializeOwned>(fields: &RawFields<'_>, name: &str)
     serde_json::from_str(raw.get()).map_err(invalid_json)
 }
 
-pub(super) fn decode_models(fields: &RawFields<'_>) -> io::Result<Vec<ModelInfo>> {
-    let models: Vec<ModelInfo> = required_cache_field(fields, "models")?;
-    validate_catalog_capabilities(&models)
-        .map_err(|err| io::Error::new(ErrorKind::InvalidData, err))?;
-    Ok(models)
+pub(super) fn decode_catalog(fields: &RawFields<'_>) -> io::Result<NormalizedModelCatalog> {
+    prepare_catalog(required_cache_field(fields, "models")?)
+        .map_err(|err| io::Error::new(ErrorKind::InvalidData, err.to_string()))
 }

@@ -1,10 +1,10 @@
 //! Validation of a binding plus the verdict for one case.
 
 use super::*;
+use crate::workload::gap_discovery::discover;
+pub(crate) use crate::workload::gap_discovery::has_population_gap;
 use sha2::Digest;
 use sha2::Sha256;
-pub(crate) use crate::workload::gap_discovery::has_population_gap;
-use crate::workload::gap_discovery::discover;
 
 fn pointer(s: &str) -> bool {
     (s.is_empty() || s.starts_with('/'))
@@ -165,6 +165,14 @@ impl Binding {
             }
         }
         row["observed"] = json!(observed);
+        if !self.inputs.is_empty()
+            && matches
+            && (self.baseline.is_some() || c.expected.as_ref().is_some_and(Expected::states_output))
+            && self.has_consumer(c, report.as_ref(), text)
+            && o.complete_stdout().is_some()
+        {
+            row["consumer_observed"] = true.into();
+        }
         if !c.observe.is_empty() {
             row["observe"] = json!(c.observe);
         }

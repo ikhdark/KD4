@@ -135,7 +135,7 @@ pub(super) fn start_direct_completion(
     failure: Option<String>,
     wall_time: Duration,
     drain_relay: bool,
-) -> tokio::sync::oneshot::Receiver<Result<(), String>> {
+) -> tokio::sync::oneshot::Receiver<Result<crate::tools::command_execution::EndPublication, String>> {
     let process = registration
         .primary_process
         .as_ref()
@@ -184,6 +184,8 @@ pub(super) fn start_direct_completion(
                 });
             }
         }
+        let publication = crate::tools::command_execution::EndAppendObservation::default();
+        let record_append = |receipt| publication.record(&receipt);
         let emit = emit_exec_end_for_unified_exec(
             Arc::clone(&session),
             Arc::clone(&turn),
@@ -200,15 +202,15 @@ pub(super) fn start_direct_completion(
             source,
             tracker,
             None,
-            None,
+            Some(&record_append),
         );
         // Preserve the accepted Begin's dispatch execution identity. Passing it
         // as a registered watcher execution id would incorrectly touch the ledger.
-        let result = match timing {
+        let emitted = match timing {
             Some(timing) => scope_tool_dispatch_timing(timing, emit).await,
             None => emit.await,
-        }
-        .map_err(|error| error.to_string());
+        };
+        let result = publication.settle(emitted);
         if let Err(Err(message)) = completed.send(result) {
             // A caller that already yielded cannot report a late durability
             // failure. The session remains the owner of that failure.
@@ -232,9 +234,9 @@ pub(super) fn start_direct_completion(
 }
 
 pub(super) async fn wait_for_direct_completion(
-    completion: tokio::sync::oneshot::Receiver<Result<(), String>>,
+    completion: tokio::sync::oneshot::Receiver<Result<crate::tools::command_execution::EndPublication, String>>,
     bound: Instant,
-) -> Option<Result<(), String>> {
+) -> Option<Result<crate::tools::command_execution::EndPublication, String>> {
     tokio::time::timeout_at(bound, completion)
         .await
         .ok()

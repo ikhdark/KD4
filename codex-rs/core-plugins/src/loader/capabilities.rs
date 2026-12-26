@@ -15,10 +15,11 @@ use crate::loader::mcp_servers::load_plugin_mcp_servers_from_manifest;
 pub(super) fn default_config_path(plugin_root: &Path, name: &str) -> std::io::Result<Vec<AbsolutePathBuf>> {
     let path = plugin_root.join(name);
     match fs::metadata(&path) {
-        Ok(metadata) if metadata.is_file() => {
-            Ok(AbsolutePathBuf::try_from(path).ok().into_iter().collect())
-        }
-        Ok(_) => Ok(Vec::new()),
+        Ok(metadata) if metadata.is_file() => Ok(vec![AbsolutePathBuf::try_from(path)?]),
+        Ok(_) => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{} is not a regular file", path.display()),
+        )),
         Err(err) if matches!(err.kind(), io::ErrorKind::NotFound | io::ErrorKind::NotADirectory) => {
             Ok(Vec::new())
         }

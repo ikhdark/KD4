@@ -97,7 +97,7 @@ async fn observe(inv: &ToolInvocation, action: Action) -> Result<Value, String> 
             .to_path_buf())
     };
     let ledger = turn.extension_data.get_or_init(Ledger::default);
-    let begin = matches!(&action, Action::Begin(_));
+    let begin = matches!(&action, Action::Preflight(_) | Action::Begin(_));
     let result = codex_verification::adapter::observe(
         &Native(inv),
         action,

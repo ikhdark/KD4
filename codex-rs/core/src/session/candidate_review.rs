@@ -1,5 +1,10 @@
-//! Non-blocking root review evidence. A delivery is historical; only this
-//! turn's explicit assessment can cover a live, host-observed candidate.
+//! Bind root self-review and required runtime evidence to the current integrated candidate.
+
+mod behavior;
+mod harness;
+mod runtime_gap;
+
+pub(crate) use runtime_gap::RuntimeGap;
 use super::Session;
 use super::TurnContext;
 use crate::plan_store::{PlanExecutionSnapshot, PlanLineage};
@@ -11,16 +16,28 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
+fn harness(turn: &TurnContext) -> Arc<harness::Harness> {
+    turn.extension_data.get_or_init(|| harness::Harness::discover(turn.cwd().as_path()))
+}
+
+pub(crate) fn requires_runtime(turn: &TurnContext) -> bool {
+    harness(turn).active()
+}
+
 const COMMAND_MUTATION_INTENT: &str =
     "Command mutation intent was observed. Check its effects separately; the review manifest covers tracked paths only.";
 const WORKER_COVERAGE_PENDING: &str =
     "Worker coverage is pending or unavailable; reconcile the exact attempts.";
+const MISSING_BASELINE: &str =
+    "The resumed plan has no complete pre-restart root edit inventory.";
 const CANDIDATE_CHANGED_DURING_REVIEW: &str =
     "Input or workspace activity changed during root self-review. Recheck the final candidate.";
 const REQUIREMENTS_CHANGED: &str =
     "Requirements changed after root self-review. Check the revised scope.";
 const REPEATED_DEFECTS: &str =
-    "Two consecutive reviews found new defects on the same path. Reassess the cause and simplify the repair or raise a material decision.";
+    "Two consecutive reviews found new defects on the same path. Reassess the shared cause, fix every confirmed in-scope occurrence, and re-review. Ask only about a material decision the user owns.";
+
+const REVIEW_PACKET_LIMIT: &str = "Self-review requires 1–2048 evidence characters and at most 64 findings, each with a nonblank path and finding of at most 1024 characters. This bounds the receipt, not the findings: preserve the complete inventory and cite it while the outstanding work stays open.";
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -52,7 +69,7 @@ impl SelfReview {
         if invalid(&self.evidence, 2048) || self.findings.len() > 64
             || self.findings.iter().any(|f| invalid(&f.path, 1024) || invalid(&f.finding, 1024))
         {
-            return Err("self_review requires bounded nonblank evidence and findings".into());
+            return Err(REVIEW_PACKET_LIMIT.into());
         }
         match self.verdict {
             ReviewVerdict::Clean if !self.findings.is_empty() => Err("clean cannot have open findings".into()),
@@ -87,6 +104,8 @@ pub(super) fn remember_inherited(
     if turn.session_source.is_non_root_agent() {
         return;
     }
+    // Bind the project before any model-directed changes to checkout markers.
+    let _ = harness(turn);
     // Initialize even without a plan: late input may re-enter this same turn.
     let inherited = turn.extension_data.get_or_init(|| {
         let ids = plan.into_iter().flat_map(|p| p.completed_requirement_ids.iter()
@@ -128,6 +147,7 @@ struct Paths {
     // One entry per path; a recursive scope subsumes a single-file observation.
     workers: BTreeMap<PathBuf, BTreeMap<String, bool>>,
     unavailable: bool,
+    runtime: behavior::Required,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -138,7 +158,11 @@ pub(crate) enum Delivery {
 
 struct WorkerPaths {
     root: PathBuf,
+    repository_id: String,
+    workspace_id: String,
     scopes: Vec<RepoScope>,
+    // An incomplete or amended attempt retains the original dispatch baseline.
+    baseline: Option<Arc<SourceManifest>>,
 }
 
 // Cache only immutable endpoints for committed dispatches. Open bindings
@@ -177,13 +201,14 @@ pub(crate) fn commit_published(
     update
 }
 
-async fn worker_paths(session: &Session, delivery: Delivery) -> Option<WorkerPaths> {
+async fn worker_paths(session: &Session, turn: &TurnContext, delivery: Delivery) -> Option<WorkerPaths> {
     let coordinator = session.services.agent_control.task_coordinator();
     let assignment = match delivery {
         Delivery::Spawn(id) | Delivery::Exact(id, _) => id,
     };
+    let mut baseline = None;
     let owner = coordinator.get_agent_task_authorization(assignment).await.ok()?;
-    let mut scopes = owner.assignment.write_scope;
+    let mut scopes = owner.assignment.write_scope.clone();
     if !scopes.is_empty() {
         let attempt = match delivery {
             Delivery::Spawn(_) => owner.current_attempt.attempt_id,
@@ -194,14 +219,36 @@ async fn worker_paths(session: &Session, delivery: Delivery) -> Option<WorkerPat
         if receipt.assignment_id != assignment || receipt.attempt_id != attempt {
             return None;
         }
-        // Failed writers can leave edits behind. A correction's baseline already
-        // includes prior edits, so only a sealed first success can narrow scope.
-        if record.ordinal == 0 && receipt.status.is_success() && receipt.handoff_source_manifest.is_some() {
-            scopes = receipt.declared_changes.into_iter()
-                .map(|change| RepoScope { path: change.path, recursive: false }).collect();
+        let owns_runtime = harness(turn).owns(std::path::Path::new(&owner.repo_root));
+        let first_handoff = (record.ordinal == 0 && receipt.status.is_success())
+            .then_some(receipt.handoff_source_manifest.as_ref()).flatten();
+        let before = if first_handoff.is_some() || owns_runtime {
+            codex_agent_task_store::dispatch_manifest(&owner.assignment, None).ok()
+        } else {
+            None
+        };
+        // A receipt attributes changes to its writer, but review covers the
+        // candidate, including scoped changes attributed to another writer.
+        if let (Some(after), Some(before)) = (first_handoff, before.as_ref())
+            && receipt.dispatch_manifest_sha256.as_deref() == Some(before.sha256.as_str())
+            && after.matches_source_scope(&before.repository_id, &before.workspace_id, &before.scopes)
+            && after.verify().is_ok()
+        {
+            scopes = before.changes_to(after).into_iter()
+                .map(|(path, _)| RepoScope { path: path.to_owned(), recursive: false }).collect();
+        } else if owns_runtime {
+            // Failed or corrected attempts need a live comparison against
+            // the original baseline, not just the last attempt's own writes.
+            baseline = Some(Arc::new(before?));
         }
     }
-    Some(WorkerPaths { root: owner.repo_root.into(), scopes })
+    Some(WorkerPaths {
+        root: owner.repo_root.into(),
+        repository_id: owner.assignment.repository_id.clone(),
+        workspace_id: owner.assignment.workspace_id.clone(),
+        scopes,
+        baseline,
+    })
 }
 
 async fn delivered_paths(
@@ -256,12 +303,13 @@ async fn delivered_paths(
         let worker = if let Some(cached) = cache.get() {
             cached
         } else {
-            let Some(worker) = worker_paths(session, binding).await else {
+            let Some(worker) = worker_paths(session, turn, binding).await else {
                 paths.unavailable = true;
                 continue;
             };
             cache.get_or_init(|| worker)
         };
+        paths.runtime.include_worker(worker, turn).await;
         if !worker.scopes.is_empty() {
             let files = paths.workers.entry(worker.root.clone()).or_default();
             for scope in &worker.scopes {
@@ -411,11 +459,13 @@ pub(crate) struct Observation {
     record: Option<Arc<Record>>,
     submitted: bool,
     gap: Option<String>,
+    runtime_gap: Option<RuntimeGap>,
     notices: Vec<String>,
 }
 
 pub(crate) struct Coverage {
     pub(crate) gap: Option<String>,
+    pub(crate) runtime_gap: Option<RuntimeGap>,
     pub(crate) notices: Vec<String>,
     pub(crate) references: Vec<String>,
 }
@@ -440,19 +490,23 @@ pub(crate) async fn observe_update(
     lineage: &PlanLineage,
     closing: &[Delivery],
 ) -> Observation {
-    let (root_files, revision, mut notices) = {
+    let (root_files, revision, mut notices, mut tracker_required) = {
         let t = tracker.lock().await;
-        (t.review_endpoints(), Revision::new(epoch, &t), t.review_notices())
+        (t.review_endpoints(), Revision::new(epoch, &t), t.review_notices(), behavior::Required::observe(&t, turn))
     };
-    let (paths, published) = delivered_paths(session, turn, lineage, closing).await;
+    let (mut paths, published) = delivered_paths(session, turn, lineage, closing).await;
+    if requires_runtime(turn) {
+        tracker_required.include_workers(&mut paths);
+    }
     let prior = turn.extension_data.get::<Latest>().and_then(|last| {
         last.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
     });
     if revision.command_intent != 0 {
         notices.push(COMMAND_MUTATION_INTENT.into());
     }
-    let mut gap = if turn.extension_data.get::<Inherited>().is_some_and(|i| i.work.missing_baseline) {
-        Some("The resumed plan has no complete pre-restart root edit inventory.".to_owned())
+    let missing_baseline = turn.extension_data.get::<Inherited>().is_some_and(|i| i.work.missing_baseline);
+    let mut gap = if missing_baseline {
+        Some(MISSING_BASELINE.to_owned())
     } else if revision.command_intent != 0 {
         Some("A mutating command supplied no authoritative endpoint inventory.".to_owned())
     } else if paths.unavailable {
@@ -473,6 +527,11 @@ pub(crate) async fn observe_update(
     {
         tokio::task::spawn_blocking(move || capture(files, paths)).await.ok().flatten()
     } else { None };
+    let mut runtime_gap = if missing_baseline && requires_runtime(turn) {
+        Some(RuntimeGap::MissingBaseline)
+    } else {
+        tracker_required.gap(turn).await
+    };
     let current = {
         let t = tracker.lock().await;
         Revision::new(session.input_queue.incorporated_user_intent_epoch(), &t)
@@ -486,6 +545,9 @@ pub(crate) async fn observe_update(
     if current != revision || changed {
         candidate = None;
         gap = Some(CANDIDATE_CHANGED_DURING_REVIEW.into());
+        if requires_runtime(turn) {
+            runtime_gap.get_or_insert(RuntimeGap::CandidateChanged);
+        }
     }
     let publish = submitted.is_some();
     let record = if let Some(review) = submitted {
@@ -550,7 +612,7 @@ pub(crate) async fn observe_update(
                 entry.review.findings.len(), gap.unwrap_or_default()));
         }
     }
-    Observation { revision, record, submitted: publish, gap, notices }
+    Observation { revision, record, submitted: publish, gap, runtime_gap, notices }
 }
 
 /// Use the same active plan and published verdict for admission, retries,
@@ -561,12 +623,26 @@ pub(crate) async fn current(
     let _publication = session.services.plan_store.publication_guard().await;
     let epoch = session.input_queue.incorporated_user_intent_epoch();
     let Some(lineage) = active_lineage(session, turn).await else {
-        let revision = Revision::new(epoch, &*tracker.lock().await);
-        return (Ok(DeliveryScope { revision, lineage: None, record: None }), None);
+        let (revision, required) = {
+            let t = tracker.lock().await;
+            (Revision::new(epoch, &t), behavior::Required::observe(&t, turn))
+        };
+        let scope = DeliveryScope { revision, lineage: None, record: None };
+        if !requires_runtime(turn) {
+            return (Ok(scope), None);
+        }
+        let gap = required.gap(turn).await;
+        let current = Revision::new(session.input_queue.incorporated_user_intent_epoch(), &*tracker.lock().await);
+        let Some(gap) = gap.or_else(|| (current != revision).then_some(RuntimeGap::CandidateChanged)) else {
+            return (Ok(scope), None);
+        };
+        return (Err(gap.message()), Some(Coverage {
+            gap: None, runtime_gap: Some(gap), notices: Vec::new(), references: Vec::new(),
+        }));
     };
     let observation = observe(session, turn, tracker, epoch, None, &lineage).await;
-    let scope = match &observation.gap {
-        Some(gap) => Err(gap.clone()),
+    let scope = match observation.runtime_gap.as_ref().map(RuntimeGap::message).or_else(|| observation.gap.clone()) {
+        Some(gap) => Err(gap),
         None => Ok(DeliveryScope {
             revision: observation.revision, lineage: Some(lineage), record: observation.record.clone(),
         }),
@@ -576,7 +652,16 @@ pub(crate) async fn current(
 
 impl Observation {
     pub(crate) fn permits_checked_delivery(&self) -> bool {
-        self.gap.is_none()
+        self.gap.is_none() && self.runtime_gap.is_none()
+    }
+
+    pub(crate) fn check_closure(&self, resolves_input: bool) -> Result<(), crate::FunctionCallError> {
+        if (resolves_input || self.submitted && self.record.as_ref().is_some_and(|r| r.review.is_clean()))
+            && let Some(gap) = &self.runtime_gap
+        {
+            return Err(crate::FunctionCallError::RespondToModel(gap.message()));
+        }
+        Ok(())
     }
 
     pub(crate) async fn publish(
@@ -602,19 +687,19 @@ impl Observation {
             "report":self.record.as_ref().map(|r| &r.review),
             "manifest_sha256":self.record.iter().flat_map(|r| r.candidate.iter())
                 .flat_map(|m| m.values().map(|s| &s.sha256)).collect::<Vec<_>>(),
-            "gap":self.gap, "notices":self.notices,
+            "gap":self.runtime_gap.as_ref().map(RuntimeGap::message).or(self.gap), "notices":self.notices,
         }))
     }
 
     pub(crate) fn assessment(self) -> Coverage {
         let mut references = Vec::new();
         // A historical clean report and its hashes are not evidence for a stale candidate.
-        if let Some(entry) = self.record && (self.gap.is_none() || !entry.review.is_clean()) {
+        if let Some(entry) = self.record && (self.gap.is_none() && self.runtime_gap.is_none() || !entry.review.is_clean()) {
             references.push(format!("root_self_review:{}", serde_json::json!(entry.review.verdict).as_str().unwrap_or_default()));
             if let Some(manifests) = &entry.candidate {
                 references.extend(manifests.values().map(|m| format!("native:review_manifest:{}", m.sha256)));
             }
         }
-        Coverage { gap: self.gap, notices: self.notices, references }
+        Coverage { gap: self.gap, runtime_gap: self.runtime_gap, notices: self.notices, references }
     }
 }

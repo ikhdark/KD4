@@ -1,4 +1,5 @@
 //! Shape selected and ordinary wait outcomes, including the no-delivery cursor contract.
+use super::arguments::SelectedWait;
 use super::arguments::WaitArgs;
 use super::activity::WaitOutcome;
 use crate::agent::control::completion::ChildCompletionWait;
@@ -10,6 +11,7 @@ use crate::tools::handlers::multi_agents_v2::json_output::{
 };
 use codex_agent_task_store::AssignmentId;
 use codex_agent_task_store::AttemptId;
+use codex_agent_task_store::AttemptState;
 use codex_agent_task_store::WakeEventId;
 use codex_protocol::models::ResponseInputItem;
 use codex_protocol::protocol::TurnTimingDeterministicContinuationReceipt;
@@ -94,11 +96,13 @@ pub(super) fn unopened_wait_result(
     started: Instant,
     reason: CompletionReason,
 ) -> Result<WaitAgentResult, FunctionCallError> {
-    if let Some(targets) = &args.targets {
-        return Ok(WaitAgentResult::selected(
-            ChildCompletionWait::unopened(reason, args.completion_mode.unwrap_or_default(), targets),
-            None,
-        ));
+    let selected = match args.selected() {
+        Some(SelectedWait::New { targets, mode }) => Some(ChildCompletionWait::unopened(reason, mode, targets)),
+        Some(SelectedWait::Resume(continuation)) => Some(ChildCompletionWait::unopened_resume(reason, continuation)),
+        None => None,
+    };
+    if let Some(completion) = selected {
+        return Ok(WaitAgentResult::selected(completion, None));
     }
     if reason == CompletionReason::Cancelled {
         return Err(wait_cancelled());
@@ -134,13 +138,41 @@ pub(super) fn record_delivered_wait(
     );
 }
 
-pub(super) fn durable_receipt_pointer(assignment_id: String, available: bool, attempt_id: Option<AttemptId>) -> JsonValue {
-    json!({
-        "available": available,
-        "source": "agent_task/get",
-        "assignment_id": assignment_id,
-        "attempt_id": attempt_id,
-    })
+pub(super) enum DurableReceiptObservation {
+    Current {
+        attempt_id: AttemptId,
+        state: AttemptState,
+        available: bool,
+    },
+    Historical(AttemptId),
+    Unavailable,
+}
+
+pub(super) fn durable_receipt_pointer(
+    assignment_id: AssignmentId,
+    observation: DurableReceiptObservation,
+) -> JsonValue {
+    use DurableReceiptObservation::*;
+    let mut pointer = json!({"source": "agent_task/get", "assignment_id": assignment_id});
+    let (attempt_id, recover) = match observation {
+        Current { attempt_id, state, available } => {
+            pointer["available"] = json!(available);
+            (Some(attempt_id), available || state.is_terminal())
+        }
+        Historical(attempt_id) => {
+            pointer["availability"] = json!("not_observed");
+            (Some(attempt_id), true)
+        }
+        Unavailable => {
+            pointer["available"] = json!(false);
+            (None, false)
+        }
+    };
+    pointer["attempt_id"] = json!(attempt_id);
+    if let Some(attempt_id) = attempt_id.filter(|_| recover) {
+        pointer["result_recovery"] = super::super::task::task_recovery(assignment_id, Some(attempt_id));
+    }
+    pointer
 }
 
 pub(super) fn input_only_result(

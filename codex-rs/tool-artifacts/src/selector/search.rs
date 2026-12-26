@@ -99,23 +99,31 @@ fn find_literal_search_match(
     None
 }
 
-const ZERO_WIDTH_REGEX: &str = "zero-width regex matches are unsupported; use a pattern that consumes bytes";
+const ZERO_WIDTH_REGEX: &str = concat!(
+    "zero-width regex matches are unsupported; a consuming pattern does not recover zero-width matches. Evaluate the original query using ",
+    exact_selection_hint!(),
+);
 const MATCH_RECORD_OVER_BUDGET: &str =
     "Match record exceeds this budget; no matches delivered and the search cursor has not advanced.";
 
 fn invalid_regex_message(error: &str) -> String {
-    format!(
-        "invalid or oversized regex: {error}. No matches evaluated for this selector. \
-        Retry on the same source with a simpler consuming Rust byte regex (no lookaround or backreferences), \
-        or search for a literal anchor with regex:false and filter the returned lines."
-    )
+    format!(concat!(
+        "invalid or oversized regex: {}. No matches evaluated for this selector. ",
+        "Retry on the same source and start_byte only with an equivalent consuming Rust byte regex (no lookaround or backreferences). ",
+        "When no equivalent supported regex is available, evaluate the original query using ",
+        exact_selection_hint!(),
+        ". Use a literal anchor to locate candidates only if it covers every possible match; check the original query against exact source bytes, not line previews.",
+    ), error)
 }
 
 fn regex_needs_prefilter() -> String {
-    format!(
-        "regex search above {ARTIFACT_REGEX_MAX_SEARCH_BYTES} retained bytes requires a bounded literal prefilter on at most {MAX_RAW_OUTPUT_ARTIFACT_BYTES} bytes; \
-        use literal search or {}", exact_selection_hint!()
-    )
+    format!(concat!(
+        "regex search above {} retained bytes requires a bounded literal prefilter on at most {} bytes. ",
+        "Use a literal selector on the same source and start_byte only when it is equivalent to the original query. ",
+        "Otherwise evaluate the original query using ",
+        exact_selection_hint!(),
+        ".",
+    ), ARTIFACT_REGEX_MAX_SEARCH_BYTES, MAX_RAW_OUTPUT_ARTIFACT_BYTES)
 }
 
 pub(crate) fn search_logical_artifact(

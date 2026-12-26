@@ -33,12 +33,16 @@ use super::super::*;
 
 const UNLISTED_CHANGES_RISK: &str =
     "Files changed by this attempt may be missing: neither the worker nor a complete host record lists them.";
-const RECONCILE_CRITERION: &str =
-    "Reconcile the failed criterion with the current assignment. For a passed evidence-bound criterion, cite applicable owned evidence by its recorded call ID before resubmitting.";
+const RECONCILE_CRITERION: &str = concat!(
+    "Use agent_task/get with both IDs omitted to read your active task. ",
+    "Submit one criterion_results entry per effective criterion in the assignment and current attempt amendment. ",
+    "For a passed criterion that requires native proof, cite the applicable owned call's criterion_evidence.call_id as evidence_ref.call_id when automatic citation cannot resolve it. ",
+    "If blocked, report the affected criteria and actual evidence; do not claim a pass.",
+);
 const RECONCILE_DRAFT: &str =
-    "Reconcile the draft with the current assignment and its exact observed scoped delta. Correct the draft or report a real blocker before resubmitting.";
+    "Use agent_task/get with both IDs omitted to read your active contract. Correct the reported draft defect using the repository-relative net-delta paths named in the error. Do not claim changes attributed to another writer. If scope or attribution remains blocked, report it instead of retrying unchanged.";
 const INSPECT_RECEIPT_SCOPE: &str =
-    "Inspect the reported scope or manifest limit. If the assigned scope cannot be sealed within that limit, report the blocker instead of retrying unchanged or omitting changes.";
+    "Use agent_task/get with both IDs omitted to confirm your write_scope. If the assigned scope cannot be sealed within the reported limit, submit status=blocked with the blocker and available evidence instead of retrying unchanged or omitting changes.";
 const CITE_RECORDED_CALL: &str =
     "Cite evidence_ref.call_id exactly as returned in the call's criterion_evidence.";
 const CITE_EXACT_CALL: &str =
@@ -73,8 +77,9 @@ pub(super) async fn handle_submit_agent_receipt(
         .map_err(|error| task_store_error(SUBMIT_AGENT_RECEIPT_TOOL, error))?;
     if binding.attempt_id != task.current_attempt.attempt_id {
         return Err(FunctionCallError::RespondToModel(format!(
-            "{SUBMIT_AGENT_RECEIPT_TOOL}: the caller is bound to attempt {} but the current attempt is {}",
-            binding.attempt_id, task.current_attempt.attempt_id
+            "{SUBMIT_AGENT_RECEIPT_TOOL}: bound attempt {}, current attempt {}. {}",
+            binding.attempt_id, task.current_attempt.attempt_id,
+            receipt_attempt_recovery(binding.assignment_id, binding.attempt_id),
         )));
     }
     let store = require_typed_store(coordinator, SUBMIT_AGENT_RECEIPT_TOOL)?;
@@ -95,7 +100,8 @@ pub(super) async fn handle_submit_agent_receipt(
         let plan = plan_store.execution_snapshot().await;
         if let Some(plan) = &plan {
             // Persisted debt can refuse before waiting for workspace admission.
-            require_resolved_receipt_plan(plan)?;
+            cancellation_token.run_until_cancelled(require_resolved_receipt_plan(&session, plan))
+                .await.ok_or_else(admission_cancelled)??;
         }
         (Some(publication), plan)
     } else {
@@ -129,7 +135,8 @@ pub(super) async fn handle_submit_agent_receipt(
             _ = cancellation_token.cancelled() => return Err(admission_cancelled()),
             () = crate::session::turn_execution::observe_plan_validation(&session, &turn, plan) => {}
         }
-        require_resolved_receipt_plan(plan)?;
+        cancellation_token.run_until_cancelled(require_resolved_receipt_plan(&session, plan))
+            .await.ok_or_else(admission_cancelled)??;
     }
     // A patch can finish while we wait for the workspace. Read its ledger
     // under the same lease that protects the dispatch-to-handoff comparison.
@@ -144,7 +151,7 @@ pub(super) async fn handle_submit_agent_receipt(
     let receipt = store
         .submit_agent_receipt(binding.attempt_id, draft)
         .await
-        .map_err(receipt_store_error)?;
+        .map_err(|error| receipt_store_error(error, binding.assignment_id, binding.attempt_id))?;
     coordinator.forget_attempt_writes(binding.attempt_id);
     turn.extension_data
         .insert(crate::agent::task_coordinator::AuthoredReceiptSealed {
@@ -158,10 +165,13 @@ pub(super) async fn handle_submit_agent_receipt(
     Ok(boxed_tool_output(SubmitAgentReceiptResult { receipt }))
 }
 
-const RESOLVE_BEFORE_SEALING: &str = "Finish unmet work. Close a fulfilled requirement or pin with update_plan resolve (its exact ID, the current expected_revision, its steps completed), inventory with inventory.dispositions; then submit again. If blocked, leave it open and submit a blocked receipt.";
-const STALE_VALIDATION: &str = "For the stale inventory IDs, record a current receipt in inventory.dispositions; run the exact validation again only if authorized and no current receipt exists.";
+const RESOLVE_BEFORE_SEALING: &str = concat!(
+    "Follow the exact owner, evidence and operation on each open row. After the plan is resolved, submit again. ",
+    "If blocked, leave the affected IDs open and submit status=blocked with blockers and criterion_results.",
+);
 
-fn require_resolved_receipt_plan(
+async fn require_resolved_receipt_plan(
+    session: &crate::session::Session,
     plan: &crate::plan_store::PlanExecutionSnapshot,
 ) -> Result<(), FunctionCallError> {
     if plan.obligations.unresolved.is_empty() {
@@ -169,21 +179,10 @@ fn require_resolved_receipt_plan(
     }
     let mut failure = codex_protocol::tool_failure::ToolFailure::no_effects(
         codex_protocol::tool_failure::ToolFailureCode::InvalidInput,
-        format!(
-            "{SUBMIT_AGENT_RECEIPT_TOOL}: no receipt was sealed. The worker's current plan (revision {}) still has unresolved requirement IDs: {}.",
-            plan.revision,
-            plan.obligations.unresolved.join(", "),
-        ),
+        format!("{SUBMIT_AGENT_RECEIPT_TOOL}: no receipt was sealed. The worker's current plan still has unresolved obligations."),
     );
-    failure.safe_next_actions = vec![
-        RESOLVE_BEFORE_SEALING.into(),
-    ];
-    if !plan.stale_validation_ids.is_empty() {
-        failure.safe_next_actions.insert(
-            0,
-            STALE_VALIDATION.into(),
-        );
-    }
+    let obligations = session.open_work_repair(plan).await;
+    failure.safe_next_actions = vec![format!("{RESOLVE_BEFORE_SEALING}\n{obligations}")];
     Err(FunctionCallError::structured(failure))
 }
 
@@ -201,7 +200,20 @@ fn receipt_validation_refusal(
     FunctionCallError::structured(failure)
 }
 
-fn receipt_store_error(error: StoreError) -> FunctionCallError {
+fn receipt_attempt_recovery(
+    assignment_id: codex_agent_task_store::AssignmentId,
+    attempt_id: codex_agent_task_store::AttemptId,
+) -> String {
+    format!(
+        "Use agent_task/get with assignment_id={assignment_id}, attempt_id={attempt_id} to read the original attempt and any sealed receipt. Do not resubmit from this turn; only the root can authorize a correction."
+    )
+}
+
+fn receipt_store_error(
+    error: StoreError,
+    assignment_id: codex_agent_task_store::AssignmentId,
+    attempt_id: codex_agent_task_store::AttemptId,
+) -> FunctionCallError {
     // These contract rejections cannot reach the receipt transaction's COMMIT.
     // A storage error, including from COMMIT itself, retains unknown effects.
     let (reason, correction) = match &error {
@@ -217,6 +229,12 @@ fn receipt_store_error(error: StoreError) -> FunctionCallError {
             "receipt_scope",
             INSPECT_RECEIPT_SCOPE,
         ),
+        StoreError::AttemptSealed(_) | StoreError::AttemptNotActive(_) | StoreError::ReceiptAlreadySealed(_) => {
+            return FunctionCallError::RespondToModel(format!(
+                "{SUBMIT_AGENT_RECEIPT_TOOL}: {error}. {}",
+                receipt_attempt_recovery(assignment_id, attempt_id),
+            ));
+        }
         _ => return task_store_error(SUBMIT_AGENT_RECEIPT_TOOL, error),
     };
     receipt_validation_refusal(reason, error.to_string(), correction)

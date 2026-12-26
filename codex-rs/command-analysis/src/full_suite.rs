@@ -19,7 +19,7 @@ use compilation_retry::revision_with_retry_checkpoint;
 use compilation_retry::same_compilation_retry_inputs;
 
 const VALIDATION_ALREADY_ADMITTED: &str =
-    "validation already admitted and no relevant input change or available owner-confirmed retry was established; retain its result or resume its live process. Unsupported or unavailable input evidence is not proof of unchanged source.";
+    "validation already admitted and no relevant input change or available owner-confirmed retry was established. Use the prior receipt or its owner-issued continuation if available. Unsupported or unavailable input evidence is not proof of unchanged source.";
 
 /// Shared launch ownership and duplicate suppression for one root turn.
 #[derive(Debug, Default)]
@@ -104,7 +104,22 @@ impl FullSuitePermit {
     }
 }
 
-const DUPLICATE_CALL: &str = "Full-suite launch blocked: this tool call already reserved or crossed the possible-start boundary; resume its live run instead of launching it twice.";
+const CALL_RESERVED: &str =
+    "Full-suite launch blocked: this tool call already has a reservation and is short of the possible-start boundary. Wait for the original call; do not launch another.";
+const CALL_MAY_HAVE_STARTED: &str =
+    "Full-suite launch blocked: this tool call crossed the possible-start boundary. Use its recorded result or owner-issued continuation if available; do not relaunch.";
+const CALL_NOT_RESERVED: &str =
+    "Full-suite launch blocked: there is no reservation for this tool call. This start request was not admitted.";
+
+impl SuiteReservation {
+    fn duplicate_refusal(&self) -> &'static str {
+        if self.started {
+            CALL_MAY_HAVE_STARTED
+        } else {
+            CALL_RESERVED
+        }
+    }
+}
 
 impl FullSuiteBudget {
     pub fn compilation_edit_clock(&self) -> u64 {
@@ -314,8 +329,8 @@ impl FullSuiteBudget {
             .0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if state.contains_key(&owner) {
-            return Err(DUPLICATE_CALL.into());
+        if let Some(existing) = state.get(&owner) {
+            return Err(existing.duplicate_refusal().into());
         }
         let generation = Arc::new(());
         state.insert(
@@ -354,8 +369,8 @@ impl FullSuiteBudget {
             None
         };
         let mut state = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if state.contains_key(&owner) {
-            return Err(DUPLICATE_CALL.into());
+        if let Some(existing) = state.get(&owner) {
+            return Err(existing.duplicate_refusal().into());
         }
         let mut unchanged = state.values()
             .filter(|entry| entry.compilation_only == compilation_only)
@@ -561,11 +576,14 @@ impl FullSuiteBudget {
             .0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Some(state) = state.get_mut(owner).filter(|state| !state.started) else {
-            return Err(DUPLICATE_CALL.into());
-        };
-        state.started = true;
-        Ok(())
+        match state.get_mut(owner) {
+            Some(entry) if !entry.started => {
+                entry.started = true;
+                Ok(())
+            }
+            Some(_) => Err(CALL_MAY_HAVE_STARTED.into()),
+            None => Err(CALL_NOT_RESERVED.into()),
+        }
     }
 }
 
