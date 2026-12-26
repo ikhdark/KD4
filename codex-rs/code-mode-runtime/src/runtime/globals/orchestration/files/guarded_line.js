@@ -64,7 +64,7 @@ function installGuardedLine({fail, capability}) {
         fail("edit committed; readback unavailable; do not retry", { patch: p, cause: cause.evidence ?? cause.message });
       }
       const [result, content] = readback;
-      if (content !== signature + lines.join("") || result.path !== source.path || result.environment_id !== source.environment_id)
+      if (content !== signature + lines.join("") || result.path !== source.path || !matchesUpdatedSource(p, source, result))
         fail("edit committed; exact readback differs; do not retry", { patch: p, readback: result });
       return { status: LineStatus.Verified, content, path: result.path, environment_id: result.environment_id,
         before_sha256: hash, source_sha256: result.source_sha256 };

@@ -14,6 +14,25 @@ function installVerifiedFiles({
   });
   const verified = row => row.status === ReadbackStatus.Verified;
 
+  // Both verified creates and caller-declared publications read the native
+  // endpoint once and bind its bytes to the committed write, not just the input.
+  const verifyWrite = async (patch, change, bytes, helper, branch) => {
+    const key = publishedPathKey(change.path);
+    const {environment_id} = patch;
+    const {bytes: size, sha256} = change.write_receipt ?? {};
+    if (key === undefined || !environment_id || change.outcome !== PatchOutcome.Committed ||
+        change.move_path !== null || !patchHash(sha256) || !Number.isSafeInteger(size) || size < 0)
+      throw Object.assign(new Error("missing or mismatched committed write receipt"), { evidence: change });
+    const readback = await verifyBytes(change.path, bytes, helper, branch);
+    if (readback.environment_id !== environment_id || publishedPathKey(readback.path) !== key)
+      throw Object.assign(new Error("readback endpoint differs from the committed endpoint"), { evidence: readback });
+    if (readback.bytes !== size || readback.readback_sha256 !== sha256)
+      throw Object.assign(new Error("readback bytes differ from the committed write receipt"), { evidence: readback });
+    return readback;
+  };
+  const exactCreates = (patch, count) => exactCommit(patch) && Array.isArray(patch.changes) && patch.changes.length === count &&
+    patch.changes.every(change => change.kind === PatchChangeKind.Add);
+
   Object.defineProperty(globalThis, "verify_published_bytes", {
     value: owned(async (helper, patch, expected) => {
       const noReads = () => Array.isArray(expected) && expected.length <= 32
@@ -78,15 +97,8 @@ function installVerifiedFiles({
 
       // The caller awaited the patch. Each branch reads the matched native
       // resolved local endpoint, never a guessed lookup path.
-      const settled = await Promise.allSettled(files.map(async (file, branch) => {
-        const change = changes.get(file.key);
-        const readback = await verifyBytes(change.path, file.bytes, helper, branch);
-        if (readback.environment_id !== patch.environment_id || publishedPathKey(readback.path) !== file.key)
-          throw Object.assign(new Error("readback endpoint differs from the committed endpoint"), { evidence: readback });
-        if (readback.bytes !== change.write_receipt.bytes || readback.readback_sha256 !== change.write_receipt.sha256)
-          throw Object.assign(new Error("readback bytes differ from the committed write receipt"), { evidence: readback });
-        return readback;
-      }));
+      const settled = await Promise.allSettled(files.map((file, branch) =>
+        verifyWrite(patch, changes.get(file.key), file.bytes, helper, branch)));
       const readbacks = summarizeReadbacks(files, settled, reason =>
         reason?.tool_failure?.message ?? reason?.message ?? String(reason));
       if (!readbacks.every(verified))
@@ -100,10 +112,10 @@ function installVerifiedFiles({
         throw new TypeError("expected a patch-safe path and well-formed UTF-8 text");
       const bytes = smallBytes(content);
       const patch = await nativeCall(helper, 0, () => apply(exactTextAdd(path, content)));
-      if (!exactCommit(patch))
+      if (!exactCreates(patch, 1))
         throw Object.assign(new Error("create was not confirmed; do not retry"), { evidence: patch });
       try {
-        return { patch, readback: await verifyBytes(path, bytes, helper, 0) };
+        return { patch, readback: await verifyWrite(patch, patch.changes[0], bytes, helper, 0) };
       } catch (cause) {
         throw Object.assign(new Error("create committed; readback did not verify it", { cause }),
           { evidence: { patch, readback: cause.evidence ?? cause } });
@@ -208,11 +220,11 @@ function installVerifiedFiles({
         return { path, bytes, hunk: exactTextAdd(path, content) };
       });
       const patch = await nativeCall(helper, 0, () => apply(files.map(file => file.hunk).join("")));
-      if (!exactCommit(patch))
+      if (!exactCreates(patch, files.length))
         throw Object.assign(new Error("batch create was not confirmed; do not retry"), { evidence: patch });
       if (helper !== undefined) observeHelper("helper_fork_after_patch", helper);
       const settled = await Promise.allSettled(
-        files.map((file, branch) => verifyBytes(file.path, file.bytes, helper, branch)),
+        files.map((file, branch) => verifyWrite(patch, patch.changes[branch], file.bytes, helper, branch)),
       );
       const readbacks = summarizeReadbacks(files, settled, reason => reason?.message ?? String(reason));
       if (!readbacks.every(verified))

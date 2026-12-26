@@ -9,6 +9,18 @@ const exactPublication = patch =>
   Object.hasOwn(patch, "patch_input_unchanged") && patch.patch_input_unchanged === true;
 const exactCommit = patch => exactPublication(patch) && patch.outcome === PatchOutcome.Committed;
 
+// A value match alone does not prove that the observed file is still the
+// single guarded update. Compare the full native source identity as well.
+function matchesUpdatedSource(patch, before, after) {
+  const change = patch.changes?.[0];
+  return patch.changes?.length === 1 && change?.kind === PatchChangeKind.Update &&
+    !!patch.environment_id && !!change.canonical_uri &&
+    change.outcome === PatchOutcome.Committed && change.move_path === null &&
+    before.environment_id === patch.environment_id && after.environment_id === patch.environment_id &&
+    before.canonical_uri === change.canonical_uri && after.canonical_uri === change.canonical_uri &&
+    typeof change.write_receipt?.sha256 === "string" && after.source_sha256 === change.write_receipt.sha256;
+}
+
 const endpointExpected = "expected a workspace endpoint URI";
 
 function installPatchPlans({

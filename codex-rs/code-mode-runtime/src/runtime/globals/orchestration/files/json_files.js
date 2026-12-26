@@ -17,10 +17,12 @@ function installJsonFiles({patchHash, apply}) {
   };
 
   Object.defineProperty(globalThis, "ensure_json_value", {
-    value: async function ensure_json_value({ path, pointer, value }) {
+    value: async function ensure_json_value({ path, pointer, value, expected_source_sha256 }) {
       if (!jsonScalar(value) || typeof path !== "string" || path.trim() !== path ||
           /[\r\n\0]/.test(path))
         throw new TypeError("expected a patch-safe path and a JSON scalar (numbers must be safe integers)");
+      if (expected_source_sha256 !== undefined && !patchHash(expected_source_sha256))
+        throw new TypeError("expected a full source SHA-256");
       const before = await readJsonValue(path, pointer);
       const type = (scalar) => scalar === null ? "null" : typeof scalar;
       if (!jsonScalar(before.value) || type(before.value) !== type(value))
@@ -28,6 +30,8 @@ function installJsonFiles({patchHash, apply}) {
       const source_sha256 = before.result.source_sha256;
       if (!patchHash(source_sha256))
         throw Object.assign(new Error("no current source identity"), { evidence: before.result });
+      if (expected_source_sha256 !== undefined && source_sha256 !== expected_source_sha256)
+        throw Object.assign(new Error("JSON source differs from expected identity; no edit attempted"), { evidence: before.result });
       if (before.value === value) return { status: EditStatus.Unchanged, value, source_sha256 };
 
       const operation = JSON.stringify([{ op: "replace", path: pointer, value }]);
@@ -38,7 +42,8 @@ function installJsonFiles({patchHash, apply}) {
       // Never retry the completed write, even when readback fails or disagrees.
       try {
         const after = await readJsonValue(path, pointer);
-        if (after.value !== value) throw Object.assign(new Error("JSON value changed after update"), { evidence: after.result });
+        if (after.value !== value || !matchesUpdatedSource(patch, before.result, after.result))
+          throw Object.assign(new Error("JSON readback differs from the committed update"), { evidence: after.result });
         return { status: EditStatus.Verified, value: after.value, source_sha256: after.result.source_sha256 };
       } catch (cause) {
         throw Object.assign(new Error("guarded JSON update committed; readback did not verify it", { cause }),
