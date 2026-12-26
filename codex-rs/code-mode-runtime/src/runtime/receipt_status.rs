@@ -24,6 +24,9 @@ use codex_protocol::tool_failure::ToolEffectsState;
 use codex_protocol::tool_failure::ToolExecutionState;
 use codex_protocol::tool_failure::ToolFailureCode;
 
+// Every admitted read_files branch must participate in graph acceptance and causal joins.
+pub(super) const READ_FILE_PATH_LIMIT: u32 = 64;
+
 // Graphs extend Promise.allSettled's vocabulary with dependency skips.
 #[derive(serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -78,6 +81,7 @@ static VALUES: LazyLock<String> = LazyLock::new(|| {
         ToolFailureCode { Failed, UncertainEffects, TimedOut, StaleInput, InvalidSyntax },
         ValidationReceiptStatus { Reused },
     );
+    values["ReadFilePathLimit"] = serde_json::json!(READ_FILE_PATH_LIMIT);
     values["GroupWaitStatuses"] = serde_json::json!(GroupWaitStatus::ALL);
     values["StructuralExtensions"] = serde_json::json!(StructuralExtension::ALL);
     values["EnvironmentCrashPrefix"] = serde_json::json!(ENVIRONMENT_CRASH_PREFIX);

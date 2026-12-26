@@ -223,10 +223,10 @@ function installSourceBatch({fail, integer, bytes, isLineWindow}, exactLineSpan)
             file(path);
             hashes.push([path, info.source_sha256]);
           }
-          const fresh = await read_files([...entries.keys()], {
+          const fresh = await read_sources([...entries.keys()], {
             full: true, refresh_hashes: Object.fromEntries(hashes),
           });
-          return { rows: fresh, delta: source_batch(fresh).delta(manifest()) };
+          return { rows: fresh.rows, delta: fresh.delta(manifest()) };
         },
         windows(requests) {
           let remaining = 8 * 1024 * 1024;
@@ -273,10 +273,7 @@ function installSourceBatch({fail, integer, bytes, isLineWindow}, exactLineSpan)
               check(remaining >= 0, "numbered output exceeds 50000 lines");
               const span = exactLineSpan({ text, selector: { kind: "lines", ...range } });
               check(span, "inconsistent window: " + path);
-              const numbered = [];
-              for (let i = 0; i < span.offsets.length - 1; ++i)
-                numbered.push([range.start + i, text.slice(span.offsets[i], span.offsets[i + 1])]);
-              return { ...range, lines: numbered };
+              return { ...range, lines: numberedSourceLines(span) };
             }) };
           });
         },

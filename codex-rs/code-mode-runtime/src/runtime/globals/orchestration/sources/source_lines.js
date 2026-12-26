@@ -1,5 +1,7 @@
+// Share exact line boundaries and numbered projections across native and batch reads.
 const nextLf = Function.prototype.call.bind(String.prototype.indexOf);
-const pushLineOffset = Function.prototype.call.bind(Array.prototype.push);
+const pushSourceEntry = Function.prototype.call.bind(Array.prototype.push);
+const sliceSourceText = Function.prototype.call.bind(String.prototype.slice);
 
 // Keep LF boundaries in UTF-16 slice units. A final unterminated line adds
 // an endpoint but does not count against the caller's LF limit.
@@ -7,10 +9,17 @@ function sourceLineOffsets(text, maxLf = Infinity) {
   const offsets = [0];
   for (let lf = nextLf(text, "\n", 0); lf !== -1; lf = nextLf(text, "\n", lf + 1)) {
     if (offsets.length > maxLf) return null;
-    pushLineOffset(offsets, lf + 1);
+    pushSourceEntry(offsets, lf + 1);
   }
-  if (offsets[offsets.length - 1] !== text.length) pushLineOffset(offsets, text.length);
+  if (offsets[offsets.length - 1] !== text.length) pushSourceEntry(offsets, text.length);
   return offsets;
+}
+
+function numberedSourceLines({ start, text, offsets }) {
+  const rows = [];
+  for (let i = 0; i < offsets.length - 1; ++i)
+    pushSourceEntry(rows, [start + i, sliceSourceText(text, offsets[i], offsets[i + 1])]);
+  return rows;
 }
 
 // The live line scan has already located the exact byte extents. Use its
@@ -121,8 +130,7 @@ async function completeLiveLines(evidence, requested, dispatch, reserve, fail) {
   return spans;
 }
 
-function installSourceLines({fail, isLineWindow, arrayPush, arrayMap}) {
-  const sliceText = Function.prototype.call.bind(String.prototype.slice);
+function installSourceLines({fail, isLineWindow, arrayMap}) {
   // Index the exact delivered text without normalizing CRLF, Unicode, empty
   // lines or a final line without LF. A clipped or missing line is not a span.
   function exactLineSpan(row, totalLines) {
@@ -146,7 +154,6 @@ function installSourceLines({fail, isLineWindow, arrayPush, arrayMap}) {
         return null;
       const span = exactLineSpan(row);
       if (!span) return null;
-      const { start, end, text, offsets } = span;
       const source = { path: read.path, environment_id: read.environment_id,
         ...(revision ? { file_revision: revision } : { sha256: read.source_sha256 }) };
       if (read.retained_artifact_complete === true && typeof read.artifact_id === "string" &&
@@ -156,10 +163,7 @@ function installSourceLines({fail, isLineWindow, arrayPush, arrayMap}) {
         Object.assign(source, { artifact_id: read.artifact_id,
           canonical_sha256: read.canonical_sha256, canonical_bytes: read.canonical_bytes });
       }
-      const rows = [];
-      for (let i = 0; i < end - start + 1; i++)
-        arrayPush(rows, [start + i, sliceText(text, offsets[i], offsets[i + 1])]);
-      return { source, rows };
+      return { source, rows: numberedSourceLines(span) };
     },
   });
 
@@ -193,7 +197,7 @@ function installSourceLines({fail, isLineWindow, arrayPush, arrayMap}) {
       if (text === undefined) {
         const span = spans.find((row) => row.start <= start && row.end >= end);
         if (!span) reject("native selection omitted a requested line window");
-        text = sliceText(span.text, span.offsets[start - span.start], span.offsets[end - span.start + 1]);
+        text = sliceSourceText(span.text, span.offsets[start - span.start], span.offsets[end - span.start + 1]);
         cached.set(key, text);
       }
       return { start, end, text, ...(end !== requestedEnd && { requested_end: requestedEnd }) };
@@ -237,7 +241,7 @@ function installEditEvidence({fail, capability, isLineWindow}, restoreLineWindow
           receipt.results?.length !== 1 || row == null || !selectorComplete(row) ||
           row.selector?.kind !== "lines" || row.selector.start !== start || row.selector.end !== end)
         reject(fileReadFailure(receipt, "complete selection and retained source snapshot required"));
-      return { artifact_id, sha256, bytes, ...restoreLineWindows(selectors, [row], reject)[0] };
+      return { artifact_id, sha256, bytes, ...restoreLineWindows(selectors, [row], reject, receipt.total_lines)[0] };
     },
   });
 }

@@ -179,7 +179,9 @@ pub(super) fn graph_observation_callback(
         "helper_enter" => {
             let branch = args.get(2).uint32_value(scope).unwrap_or(u32::MAX);
             let previous = scope.get_continuation_preserved_embedder_data();
-            if branch < 32 && let Some(value) = v8::String::new(scope, &format!("{key}/{branch}")) {
+            if branch < super::receipt_status::READ_FILE_PATH_LIMIT
+                && let Some(value) = v8::String::new(scope, &format!("{key}/{branch}"))
+            {
                 scope.set_continuation_preserved_embedder_data(value.into());
             }
             retval.set(previous);
