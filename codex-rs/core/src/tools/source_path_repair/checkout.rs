@@ -39,7 +39,7 @@ pub(super) fn move_destination(hunk: &Hunk, cwd: &PathUri) -> Result<Option<Path
 #[derive(Clone)]
 pub(in crate::tools) struct Checkout {
     pub(super) root: AbsolutePathBuf,
-    git: bool,
+    pub(super) git: bool,
     override_workspace: bool,
 }
 

@@ -323,6 +323,12 @@ pub(super) async fn prepare(
         biased;
         _ = cancellation.cancelled() => Err("turn cancelled before reference inventory completed"),
         scan = tokio::time::timeout(NATIVE_DEADLINE, async {
+            // Without Git's answer the search is only wider, never narrower.
+            if checkout.git && !transitions.is_empty()
+                && let Ok(ignored) = codex_git_utils::ignored_directories(scan_root.clone()).await
+            {
+                impact.scope.exclude_ignored(&scan_root, ignored, &impact.projected);
+            }
             let permit = RECONCILIATION_SLOTS.acquire().await
                 .map_err(|_| "reconciliation worker unavailable")?;
             tokio::task::spawn_blocking(move || {

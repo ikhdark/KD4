@@ -268,6 +268,17 @@ pub(super) fn inventory(
             }
             continue;
         }
+        // Another checkout owns the files below its own marker, as it does for
+        // patch endpoints. Neither its references nor its size belong here.
+        if scope.checkout_census && dir != prefix && names.keys().any(|name| name.eq_ignore_ascii_case(".git")) {
+            let normalized = case.path(&dir);
+            census.directories.remove(&normalized);
+            census.ignored.insert(normalized);
+            if exhausted {
+                break;
+            }
+            continue;
+        }
         let mut nested = Vec::new();
         for (name, (attributes, length)) in names {
             let path = if dir.is_empty() {
@@ -294,6 +305,10 @@ pub(super) fn inventory(
                     "reparse point not followed; reference coverage unknown",
                 );
             } else if attributes & FILE_ATTRIBUTE_DIRECTORY != 0 {
+                if scope.ignored_trees.contains(&path) {
+                    census.ignored.insert(normalized);
+                    continue;
+                }
                 census.directories.insert(normalized.clone());
                 if path.bytes().filter(|byte| *byte == b'/').count() >= DEPTH_LIMIT {
                     notes.gap(

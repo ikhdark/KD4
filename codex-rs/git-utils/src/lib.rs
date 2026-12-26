@@ -42,6 +42,7 @@ pub use classification::PathClassification;
 pub use classification::PathClassifications;
 pub use classification::PathLabel;
 pub use classification::classify_paths;
+pub use classification::ignored_directories;
 pub use codex_protocol::protocol::GitSha;
 pub use conflicts::ConflictMarkerKind;
 pub use conflicts::ConflictMarkerScanStatus;

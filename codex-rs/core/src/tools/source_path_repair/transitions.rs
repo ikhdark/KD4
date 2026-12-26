@@ -92,6 +92,7 @@ pub(super) fn derive(root: &Path, action: &ApplyPatchAction, managed: bool) -> R
     if managed {
         impact.scope.large_js = large_js_sources(root, action).unwrap_or_default();
     }
+    impact.scope.checkout_census = true;
     let generated = super::inventory::GENERATED_RESULTS;
     let requested = |path: &str| case.strip_prefix(path, generated).is_some();
     impact.scope.prune_results = !endpoints.iter().any(|path| requested(path))
@@ -261,6 +262,24 @@ pub(super) fn no_net_declaration_change(
     impact.diagnostics.is_empty() && impact.transitions.is_empty()
 }
 
+/// Split off the leading and trailing lines both texts share. Returns those
+/// two spans, then each text's remaining whole lines.
+fn changed_lines<'a>(old: &'a str, new: &'a str) -> ([&'a str; 2], &'a str, &'a str) {
+    let same = old.bytes().zip(new.bytes()).take_while(|(a, b)| a == b).count();
+    let head = old.as_bytes()[..same].iter().rposition(|byte| *byte == b'\n').map_or(0, |at| at + 1);
+    let (old_rest, new_rest) = (&old[head..], &new[head..]);
+    let same = old_rest.bytes().rev().zip(new_rest.bytes().rev()).take_while(|(a, b)| a == b).count();
+    // The tail starts after a line break inside the shared suffix. That break
+    // stays with the changed lines, which therefore end on a whole line.
+    let tail = old_rest.as_bytes()[old_rest.len() - same..].iter()
+        .position(|byte| *byte == b'\n').map_or(0, |at| same - at - 1);
+    (
+        [&old[..head], &old_rest[old_rest.len() - tail..]],
+        &old_rest[..old_rest.len() - tail],
+        &new_rest[..new_rest.len() - tail],
+    )
+}
+
 fn declaration_changes(
     path: &str,
     old: &str,
@@ -311,10 +330,21 @@ fn declaration_changes(
     ).unwrap_or_else(|error| panic!("valid default pattern: {error:?}"))
     });
 
+    let javascript = super::inventory::is_js_source(path)
+        || Path::new(path).extension().is_some_and(|extension| {
+            ["jsx", "ts", "tsx", "mts", "cts"].iter().any(|kind| extension.eq_ignore_ascii_case(kind))
+        });
     let declarations = |source: &str| -> BTreeMap<String, Vec<String>> {
         let mut map = BTreeMap::<String, Vec<String>>::new();
         for capture in DECLARATION.captures_iter(source) {
             let line = capture[0].trim();
+            // An indented, unexported JavaScript `const` is scoped to its
+            // block. No other file can name it, so it is not an interface.
+            if javascript && capture[0].starts_with(['\t', ' '])
+                && line.strip_prefix("const").is_some_and(|rest| rest.starts_with(['\t', ' ']))
+            {
+                continue;
+            }
             // An '=' on the same line can be a changed initializer, not a
             // changed interface. Avoid treating its value as a signature.
             let signature = if line.contains("const ") {
@@ -331,8 +361,18 @@ fn declaration_changes(
         }
         map
     };
-    let before = declarations(old);
-    let after = declarations(new);
+    // Both patterns match within one line, so the shared leading and trailing
+    // lines contribute equally to each side. Most edits are settled by the
+    // changed lines alone; a bundle need not be searched twice for them.
+    let (shared, old_changed, new_changed) = changed_lines(old, new);
+    let mut before = declarations(old_changed);
+    let mut after = declarations(new_changed);
+    // An added name can also be declared in the shared text, where the edit
+    // changes its set of declarations. Only then compare the whole files.
+    if after.keys().any(|key| !before.contains_key(key) && shared.iter().any(|text| text.contains(key.as_str()))) {
+        before = declarations(old);
+        after = declarations(new);
+    }
     for (key, values) in &before {
         if after.get(key) != Some(values) && affected_names.insert(key.clone()) {
             impact.diagnostics.push(format!("{path}: declaration/interface {key} changed or disappeared; lexical matches do not prove semantic compatibility"));
@@ -352,6 +392,11 @@ fn declaration_changes(
         }
         map
     };
+    // Equal defaults in the changed lines are equal in the files. Otherwise the
+    // shared text can hold the same value, so whole files decide what is gone.
+    if defaults(old_changed) == defaults(new_changed) {
+        return;
+    }
     let before = defaults(old);
     let after = defaults(new);
     for (key, values) in before {

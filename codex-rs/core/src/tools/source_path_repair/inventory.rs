@@ -2,8 +2,9 @@
 //!
 //! The scope is ordinary checkout text files with the extensions/names in
 //! `filesystem::eligible`, including untracked files, minus the explicitly pruned
-//! dependency/build/cache/history trees. Rust name-only diagnostics can be
-//! scoped to the common Cargo owner. This is not a language resolver:
+//! dependency/build/cache/history trees, checkouts nested inside this one, and
+//! git-ignored directories that hold no operation endpoint. Rust name-only
+//! diagnostics can be scoped to the common Cargo owner. This is not a language resolver:
 //! an unproven spelling is reported, not rewritten. Exact readback describes
 //! the observed scope, not a filesystem snapshot or future concurrency guarantee.
 
@@ -54,6 +55,8 @@ use notes::detail;
 const ENTRY_LIMIT: usize = 24_000;
 const DEPTH_LIMIT: usize = 48;
 const INVENTORY_LIMIT: usize = 8_192;
+/// Bounds the durable scope record. Further ignored trees are searched.
+const IGNORED_TREE_LIMIT: usize = 256;
 pub(super) const PER_FILE_LIMIT: usize = 2 * 1024 * 1024;
 const BYTE_LIMIT: usize = 128 * 1024 * 1024;
 pub(super) const TRANSITION_LIMIT: usize = 64;
@@ -97,15 +100,36 @@ pub(super) struct SourceScope {
     /// Recompute the same bounded name census on current manifest metadata.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     rust_inputs: BTreeSet<String>,
+    /// Census only what this checkout owns: skip nested checkouts, and use the
+    /// budget that frees for whole JS bundles. Older records keep their rules.
+    #[serde(default)]
+    pub(super) checkout_census: bool,
+    /// Git-ignored directories left out of every census of this operation, so
+    /// a later ignore-file edit cannot look like a changed source inventory.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    ignored_trees: BTreeSet<String>,
 }
 
 impl SourceScope {
+    /// Leave out ignored directories unless they hold an operation endpoint.
+    pub(super) fn exclude_ignored(
+        &mut self, root: &Path, directories: Vec<String>, projected: &BTreeMap<String, Option<String>>,
+    ) {
+        let case = CaseKeys::new(root);
+        self.ignored_trees = directories.into_iter()
+            .filter(|tree| valid_path(tree) && !pruned(&key(tree))
+                && !projected.keys().any(|endpoint| case.strip_prefix(endpoint, tree).is_some()))
+            .take(IGNORED_TREE_LIMIT)
+            .collect();
+    }
+
     pub(super) fn legacy(&self) -> bool {
         !self.prune_results && self.large_js.is_empty() && self.rust_inputs.is_empty()
+            && !self.checkout_census && self.ignored_trees.is_empty()
     }
 
     pub(super) fn image_limit(&self, path: &str) -> usize {
-        if self.large_js.contains(path) && is_js_source(path) {
+        if (self.checkout_census || self.large_js.contains(path)) && is_js_source(path) {
             LARGE_JS_IMAGE_LIMIT
         } else {
             PER_FILE_LIMIT
@@ -288,6 +312,12 @@ pub(super) fn scan(
         notes.notice(&prefix, "Rust name search limited to this manifest owner; other packages not certified");
     } else {
         rust_inputs.clear();
+    }
+    let left_out: Vec<_> = scope.ignored_trees.iter().map(String::as_str)
+        .filter(|tree| Path::new(tree).starts_with(&prefix)).collect();
+    // Say so once, with the patch. Settlement rescans without projections.
+    if !left_out.is_empty() && !projected.is_empty() {
+        notes.notice(".", &format!("git-ignored directories not searched: {}", left_out.join(", ")));
     }
     let census = inventory(root, &prefix, &case, scope, &mut notes);
     let census_complete = notes.gap.is_none();

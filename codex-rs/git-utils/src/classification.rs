@@ -111,6 +111,26 @@ pub async fn classify_paths(
     spawn_git_read(move |control| capture(&cwd, paths, control)).await
 }
 
+/// Directories whose files are all untracked and ignored, relative to `root`.
+/// A directory that matches an ignore rule but holds a tracked file is not one.
+pub async fn ignored_directories(root: PathBuf) -> Result<Vec<String>, String> {
+    spawn_git_read(move |control| {
+        let text = command(
+            &root,
+            &["ls-files", "--others", "--ignored", "--exclude-standard", "--directory", "-z"],
+            None,
+            false,
+            control,
+        )?;
+        Ok(nul_fields(&text)?
+            .into_iter()
+            .filter_map(|path| path.strip_suffix('/'))
+            .map(str::to_owned)
+            .collect())
+    })
+    .await
+}
+
 fn capture(
     cwd: &Path,
     paths: Vec<String>,
