@@ -195,12 +195,9 @@ const __codex_paginate_search = (search) => {
     }
     return matches;
   };
-  const present = (result, pattern, contextLines) => {
-    if (Array.isArray(pattern) || result.pagination ||
-        (result.complete && (result.files?.length >= 4 ||
-          result.files?.some(file => file.lines?.length >= 4 || file.hydration?.complete)))) {
-      registerSearchProjection(result, contextLines);
-    }
+  // The display owner decides what is routine; even a miss prints its receipt.
+  const present = (result, contextLines) => {
+    registerSearchProjection(result, contextLines);
     return result;
   };
   return async function search_files(pattern, options = {}) {
@@ -218,7 +215,7 @@ const __codex_paginate_search = (search) => {
     if (options.page_size === undefined && options.cursor === undefined) {
       const effective = options.hydrate === undefined && defaultHydration
         ? { ...options, hydrate: true } : options;
-      return present(await search(pattern, effective), pattern);
+      return present(await search(pattern, effective));
     }
     const invalidScope = "invalid paged search paths or globs";
     if (options.path === null || options.glob === null)
@@ -310,7 +307,7 @@ const __codex_paginate_search = (search) => {
         const result = await search(request.pattern, opts, true);
         if (!result.search_complete) return present({ ...result, success: false, continuation: null,
           coverage: { ...result.coverage, scope: currentScope },
-          pagination: { consistent: false, reason: "search_incomplete", count_scope: "search" } }, request.pattern);
+          pagination: { consistent: false, reason: "search_incomplete", count_scope: "search" } });
         const after = await inventory(opts);
         if (!same(scope, after)) return incomplete(pattern, "search_scope_changed");
         if (!await identitiesMatch(after, sources)) return incomplete(pattern, "source_changed");
@@ -386,7 +383,7 @@ const __codex_paginate_search = (search) => {
             pattern_counts: state.result.pattern_counts.map(({ id, occurrences, matching_lines, matching_files }) =>
               ({ id, occurrences, matching_lines, matching_files })) },
           expires_at: state.expires_at, source_count: state.sources.length,
-          consistency: "guarded_observations_not_atomic_snapshot" } }, request.pattern, opts.context_lines);
+          consistency: "guarded_observations_not_atomic_snapshot" } }, opts.context_lines);
     } catch (cause) {
       // Preserve owner-issued live handles and exact-capture recovery on failure.
       if (cause?.evidence?.scope) currentScope = { ...cause.evidence.scope,

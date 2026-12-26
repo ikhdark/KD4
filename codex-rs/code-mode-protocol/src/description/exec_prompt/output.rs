@@ -6,7 +6,7 @@ use crate::MAX_OUTPUT_TOKENS_PER_EXEC_CALL;
 pub(super) fn limits() -> String {
     format!(
         "- A cell prints up to {DEFAULT_MAX_OUTPUT_TOKENS_PER_EXEC_CALL} tokens; first-line // @exec: {{\"max_output_tokens\": {MAX_OUTPUT_TOKENS_PER_EXEC_CALL}}} raises it to at most {MAX_OUTPUT_TOKENS_PER_EXEC_CALL}. \
-         Print the fields and lines the next decision needs, never a whole corpus or JSON document. \
+         Never print a whole corpus or JSON document. \
          Omitted output is retained: use the receipt's recovery.arguments or `select_output` for the parts you need, and never rerun the producer."
     )
 }

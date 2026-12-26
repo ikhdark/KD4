@@ -3,13 +3,14 @@
 pub(super) const LANGUAGE: &str = r#"Run raw JavaScript as an ES module, not JSON/Markdown. Top-level await works; a top-level return ends the cell and prints a returned value. No browser/Node globals or filesystem/network."#;
 
 pub(super) const FIRST_STEPS: &str = r#"Read named paths directly instead of listing them. When discovery is needed, start searches alongside independent named-input reads and metadata in the first cell.
-- Do everything already decided in one cell: batch independent reads, searches and metadata; once an edit is clear, build, preview, apply and review it there. Return to the model only when a result changes the next action. Print only the lines and fields the next decision needs."#;
+- Before each exec cell, list every lookup you already know you will need for the whole task, including its later parts, and run them all in that one cell. Choose searches, file sections and history checks for the whole question, not only for the next step. Print generously within the output limit: some extra context costs far less than another model call. Start another cell only when you need a result you have not seen yet to decide what to look up.
+- Do everything already decided in one cell: once an edit is clear, build, preview, apply and review it there. Return to the model only when a result changes the next action. In the cell that acquires them, print together all the excerpts and fields you expect to need, within the output limit, not the read receipts or whole corpus. Storing a value does not show it to you, and a later cell that only prints saved values costs another model call."#;
 
 pub(super) const DELIVERY: &str = r#"- When the final answer can be computed from the results of the last step, make // @exec: {"deliver": true} the first line of that cell, await the work and its checks, and print only the answer. It becomes the final answer without another model call. If delivery is refused you get the output and continue, so write no failure branch.
 - `require_checks({name: actual === expected, ...})` before the answer proves each required fact by name; derive the expected value from the contract, and never weaken a check that fails.
 - Use a normal final for long reports or answers needing judgment."#;
 
-pub(super) const SETTLEMENT: &str = r#"- Await every call. Effects made before a failure remain: recover receipts, never replay. Use `Promise.allSettled` for independent calls that can fail."#;
+pub(super) const SETTLEMENT: &str = r#"- Await every call. Effects made before a failure remain: recover receipts, never replay. Use `Promise.allSettled` for independent calls that can fail. Command and search results and failures already print compactly, so use `text(result)` or `text(results)` instead of unpacking `.output`, `.files` or `.reason` yourself; select fields only to show less, and show full file reads with `show_source`."#;
 
 pub(super) const FAILURES: &str = r#"- A native failure carries `tool_failure` (also on caught exceptions): follow its safe_next_actions, and retry only if retry_safe. Resume live_operations through their handle instead of starting a duplicate. {timeout_ms} overrides a nested call's deadline; expiry does not stop the process."#;
 
@@ -49,7 +50,7 @@ pub(super) fn cell_state() -> serde_json::Value {
         "return": "A top-level return runs the cell as the body of an async function: it ends the cell, and a returned value other than undefined is printed. Static export does not compile in such a cell.",
         "storage": concat!(
             "store(key,value) and load(key) keep JSON-serializable values, native results included. A session holds up to 256 keys and 8 MiB, saved drafts included. ",
-            "Retain parsed inputs that fit and project later with load; for large inputs store compact source-bound indexes and recovery handles, not full output objects or only the loader script. ",
+            "Retain parsed inputs that fit so later edits, checks and new questions can reuse them with load; for large inputs store compact source-bound indexes and recovery handles, not full output objects or only the loader script. ",
             "Keep related fields in one value, overwrite a key when its value is superseded and retire stale copies with deleteStored(key). ",
             "listKeys({after?,limit?}) returns .keys, aligned .entry_bytes, .next_after (pass it as after; null ends) and .usage. ",
             "An uncaught quota error rolls back staged keys, not completed tools. ",
@@ -60,7 +61,7 @@ pub(super) fn cell_state() -> serde_json::Value {
         "settlement": concat!(
             "Outstanding unawaited calls cause a cell error and cancellation, not rollback, and an uncaught rejection ends the cell. ",
             "Earlier effects survive failure; recover receipts, never replay them. ",
-            "Prefer read_files for independent file reads and Promise.allSettled, not Promise.all, for other independent fallible calls; print the selected values or failure fields, not the whole results array. ",
+            "Prefer read_files for independent file reads and Promise.allSettled, not Promise.all, for other independent fallible calls. ",
             "Run builds and other commands that may write outside such batches; admission may serialize them on a resource or the workspace."
         ),
         "failures": concat!(

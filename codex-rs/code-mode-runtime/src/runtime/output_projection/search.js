@@ -16,13 +16,14 @@
   // frames. Leave unchanged children at their original identities so the
   // normal display traversal can still attribute and frame their bodies.
   function registerSearchDisplay(value, original, context) {
-    if (!isArray(original?.files) || !inert(value, new Set()) || !same(value, original)) return;
+    const routine = routineSearch(original);
+    if ((!routine && !isArray(original?.files)) || !inert(value, new Set()) || !same(value, original)) return;
     const paged = hasOwn(original, 'pagination');
     const multipattern = isArray(original.pattern);
-    const files = value.files.map(file => {
+    const files = value.files?.map(file => {
       if (file === null || typeof file !== 'object' || isArray(file)) return file;
       const display = {...file};
-      let changed = false;
+      let changed = routine && !multipattern && dropSinglePatternCounts(display);
       if (paged && isSafeInteger(context) && context >= 0 &&
           file.hydration?.complete === true && file.source?.complete === true &&
           file.source.delivered_selection_complete === true) {
@@ -51,14 +52,59 @@
           }
         }
       }
+      if (routine && foldPlainLines(display)) changed = true;
       return changed ? display : file;
     });
-    const paths = original.complete === true && !paged && !hasOwn(value, 'file_paths')
+    const paths = files && original.complete === true && !paged && !hasOwn(value, 'file_paths')
       ? projectSearchPaths(files) : undefined;
-    if (paths || files.some((file, index) => file !== value.files[index])) {
-      const projected = paths ? {file_paths: paths.file_paths, ...value, files: paths.files} : {...value, files};
+    if (routine || paths || files.some((file, index) => file !== value.files[index])) {
+      const projected = paths ? {file_paths: paths.file_paths, ...value, files: paths.files}
+        : files ? {...value, files} : {...value};
+      if (routine) compactRoutineSearch(projected, original, multipattern);
       set(value, {original, projected, searchContext: context});
     }
+  }
+  // A search that ran cleanly repeats its scope, policies and limits on every
+  // print. Reaching the per-file line limit is routine too. Any read error,
+  // other gap or paged result prints in full, and scripts keep every field.
+  function routineSearch(original) {
+    const coverage = original?.coverage;
+    return coverage?.read_errors?.present === false && isArray(coverage.reasons) &&
+      coverage.reasons.length === (coverage.result_limit_hit === true ? 1 : 0) &&
+      coverage.observed?.files_searched > 0 &&
+      !['pagination', 'errors', 'regex_rejected'].some(key => hasOwn(original, key));
+  }
+  function compactRoutineSearch(projected, original, multipattern) {
+    for (const key of ['pattern', 'search_complete', 'coverage', 'semantics', 'delivery'])
+      delete projected[key];
+    if (!multipattern) delete projected.pattern_counts;
+    else if (isArray(projected.pattern_counts))
+      projected.pattern_counts = projected.pattern_counts.map(({complete, lower_bound, ...row}) => row);
+    // Only a count_only search is about these totals.
+    if (isArray(original.files)) delete projected.counts;
+    const {observed, result_limit_hit, scope} = original.coverage;
+    if (original.match_count === 0) projected.files_searched = observed.files_searched;
+    if (result_limit_hit === true) projected.line_limit_per_file = scope?.limits?.max_matches_per_file;
+  }
+  // With one pattern every row and file can only name that pattern.
+  function dropSinglePatternCounts(file) {
+    const counted = hasOwn(file, 'pattern_counts');
+    delete file.pattern_counts;
+    if (!isArray(file.lines) || !file.lines.some(row => row && hasOwn(row, 'pattern_counts'))) return counted;
+    file.lines = file.lines.map(({pattern_counts, ...row}) => row);
+    return true;
+  }
+  // "12: text" rows. A clipped or annotated row keeps its named fields.
+  function foldPlainLines(file) {
+    const ranges = hasOwn(file, 'line_ranges');
+    if (!isArray(file.lines) || !file.lines.length || hasOwn(file, 'line_texts') ||
+        !file.lines.every(row => row && typeof row.text === 'string' &&
+          keys(row).length === (ranges ? 1 : 2) && (ranges || isSafeInteger(row.line)))) return false;
+    if (ranges) {
+      file.line_texts = file.lines.map(row => row.text);
+      delete file.lines;
+    } else file.lines = file.lines.map(({line, text}) => line + ': ' + text);
+    return true;
   }
   function projectSearchPaths(files) {
     // Factor only literal directory prefixes; keep mixed Windows separators
