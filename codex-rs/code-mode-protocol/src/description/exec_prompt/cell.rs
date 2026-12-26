@@ -19,7 +19,7 @@ pub(super) const STATE: &str = r#"- JS bindings reset per exec. store(key,value)
 pub(super) fn declared_workflows() -> serde_json::Value {
     serde_json::json!({
         "plan": concat!(
-            "Use advance_plan_step(prior,completed,next) or set_plan_status(prior,[[index,status],...],resolveIds?,{compact:true,self_review?}). ",
+            "For a step handoff use await advance_plan_step(prior,completedIndex,nextIndex); otherwise await set_plan_status(prior,[[index,status],...],resolveIds?,{compact:true,self_review?}). ",
             "For resolve-only, use set_plan_status(prior, [], verifiedIds) with nonempty IDs and the current plan receipt. ",
             "In a deliver cell after require_checks passes, omit resolveIds or pass undefined with a clean self_review to certify the simple checklist and its sole original current input together. ",
             "Supply explicit IDs (or [] to leave pins pending) for other cases; inspect unresolved. Inventory and independent evidence gates still apply."

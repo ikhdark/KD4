@@ -1,5 +1,6 @@
 const draftKeyExpected = "expected a new draft key";
 const draftKeyTaken = "draft key already taken";
+const pendingAddGuidance = "If absence must be checked, await verify_paths_absent(paths) for 1–32 local draft.add paths at a time; do not infer absence from a failed read. This does not refresh guards or authorize a retry.";
 
 function installPatchDrafts({fileOptions, patchHash, apply, originals}, planBuilder) {
   Object.defineProperty(globalThis, "stage_patch_plan", {
@@ -83,7 +84,8 @@ function installPatchDrafts({fileOptions, patchHash, apply, originals}, planBuil
       if (changed.length) conflicts.push({path, rows:changed.map(r => [r.kind, r.index]), observed});
       else unknown.push(path);
     }
-    return {conflicts, unknown, adds_unverified:draft.add.length};
+    return {conflicts, unknown, adds_unverified:draft.add.length,
+      ...(draft.add.length && {add_guidance: pendingAddGuidance})};
   };
 
   Object.defineProperty(globalThis, "apply_patch_plan", {

@@ -31,13 +31,37 @@ pub(super) const WAIT: &str = concat!(
     " ...`, and repeat until it returns the terminal result. New input or an agent message ends a wait without stopping the cell.",
 );
 
+pub(crate) const COMMAND_SCOPE: &str = concat!(
+    "For repeated local commands outside the session cwd: `const launch=command_scope({workdir}); const r=await launch(request)`. ",
+    "Defaults may include env. Each request overrides fields (env replaces, not merges); a second argument passes options to exec_command. ",
+    "Inspect r and collect a noninteractive live handle with await_command(r).",
+);
+pub(crate) const EXEC_GLOB: &str = concat!(
+    r#"When a local program needs explicit file arguments, use `const r=await exec_glob({program,args},{path,include_paths:["**/*.js"]})`. "#,
+    "Patterns are case-sensitive and relative to path; inspect_files/list must return 1–128 files or file links with complete coverage of the requested walk. ",
+    "Appends sorted paths to argv in the session cwd (no shell or workdir override). ",
+    "Returns the launch receipt; collect a noninteractive live handle with await_command(r).",
+);
+pub(crate) const FINISH_STDIN: &str = concat!(
+    "For one text input and EOF: `const launch=await tools.exec_command({program,args,pipe_stdin:true,yield_time_ms:250})` (non-TTY). ",
+    "Only on an owned running pipe with stdin and close_stdin, use `const {collection}=await finish_stdin(launch,chars)`. ",
+    "Sends once (empty means EOF only), closes the same pipe and returns {sent,eof,collection,terminal} with prior observations in collection. ",
+    "Keep error.evidence (failure.terminal on unexpected exit); never resend, reclose or relaunch on uncertainty. ",
+    "Use manage_process/interact for multiple inputs.",
+);
+pub(crate) const SAVE_COMMAND_STREAMS: &str = concat!(
+    "With write authority for two new paths, `await save_command_streams(collection,stdoutPath,stderrPath)` creates and byte-verifies both files (64 KiB total). ",
+    "Pass the collection or a native receipt with a drained zero exit and both complete original UTF-8 byte ranges, never combined output, decoded pipes or a final suffix. ",
+    "Use readbacks[i].readback_sha256; do not replay a committed or uncertain write.",
+);
+
 pub(super) fn processes() -> serde_json::Value {
     serde_json::json!({
         "helpers": ["command_scope", "exec_glob", "run_command", "await_command", "finish_stdin",
             "save_command_streams"],
-        "command_scope": "const launch=command_scope({workdir,env?}); await launch(request,options?) invokes local exec_command with shallow defaults (an explicit env replaces the default). Inspect and collect the original receipt.",
-        "exec_glob": "await exec_glob({program,args?,...},{path,include_paths,...}) appends sorted matching paths to local argv in the session cwd, not a shell. Requires a complete nonempty inspect_files/list of at most 128 files or symlinks. Returns the launch receipt, not terminal collection.",
-        "finish_stdin": "await finish_stdin(launch,chars) for a running owned pipe with stdin and close_stdin sends nonempty text once, closes that same pipe, then collects including earlier observations. Returns {sent,eof,collection,terminal}. On failure inspect error.evidence including failure; do not resend, reclose or relaunch on uncertainty.",
+        "command_scope": COMMAND_SCOPE,
+        "exec_glob": EXEC_GLOB,
+        "finish_stdin": FINISH_STDIN,
         "launch": "exec_command returns nonzero exits as receipts, which the host reports even when unprinted; dispatch or deadline errors can reject. success is optional: do not require success === true, but an explicit false is not success. To accept parsed output as a successful result require exit_code === 0 and complete expected records; streams_complete authenticates neither. retained_output, when present, is the whole transcript, not another delta. session_id can remain after process exit while output is unread; readiness, status and grouped waits do not collect output. For one manual observation use tools.manage_process({operation:'interact', arguments:{session_id:r.session_id, incarnation:r.session_capabilities.incarnation, chars:''}}).",
         "run_command": concat!(
             "await run_command(execArgs) launches one noninteractive command (no pipe_stdin or tty) and collects it with the default limits; it takes no options. await await_command(r, {max_wait_ms?, max_bytes?, expected_exit_code?, recover_streams?, max_observations?, on_progress?}) collects a receipt from exec_command or manage_process. Pass r unchanged, not a reconstruction. A finished command returns at once. ",
@@ -51,7 +75,7 @@ pub(super) fn processes() -> serde_json::Value {
             "After closing stdin, use the final .terminal receipt from collecting that close result, not an earlier live receipt. A collection limit is not process failure."
         ),
         "collection": "await_command(receipt,options) also accepts max_observations (1–1024; default 256) and an optional on_progress(copy) before polling: return true to continue. Stopping observation does not stop the process. Inspect error.evidence for the current handle. Positive max_bytes is bounded to 65536–4194304.",
-        "save_command_streams": "await save_command_streams(receipt,stdoutPath,stderrPath) creates and verifies two new files from a drained zero-exit command with both original UTF-8 streams (64 KiB total) and exact full byte ranges. Never substitute combined output, decoded pipes or a final suffix. Requires write authority for both targets.",
+        "save_command_streams": SAVE_COMMAND_STREAMS,
         "native": {"exec_command": ["arguments", "piped_input", "separate_streams", "output_custody"],
             "manage_process": ["stdin_acknowledgement", "pipe_eof", "event_filter", "event_result",
                 "status_only", "status_result", "shutdown", "separate_streams"],

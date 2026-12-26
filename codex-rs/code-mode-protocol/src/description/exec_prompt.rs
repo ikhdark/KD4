@@ -33,6 +33,9 @@ mod prototypes;
 mod sources;
 mod tools;
 
+pub(super) use output::{RECOVER_OUTPUT, SAVE_SELECTED_TEXT};
+pub(super) use processes::FINISH_STDIN;
+
 /// The compatibility locator indexes executable helpers and native contracts.
 pub const EXEC_REFERENCE_LOCATOR: &str = exec_reference_locator!();
 
@@ -64,7 +67,16 @@ pub fn exec_helper_index() -> String {
 fn build_exec_helper_index() -> String {
     let workflows = WORKFLOWS
         .iter()
-        .map(|(name, contract)| (name.to_string(), contract()))
+        .map(|(name, contract)| {
+            // A first-hit search should return usage before a bare inventory name.
+            let mut workflow = contract();
+            if let Some(fields) = workflow.as_object_mut()
+                && let Some(helpers) = fields.shift_remove("helpers")
+            {
+                fields.insert("helpers".into(), helpers);
+            }
+            (name.to_string(), workflow)
+        })
         .collect::<serde_json::Map<_, _>>();
     let index = serde_json::json!({
         "kind": "exec_helper_index",

@@ -1,4 +1,5 @@
 function installPatchReview({patchHash, publishedPathKey, originals}, reviewBudget, reviewSections) {
+  const omittedChanges = "remaining_changes is a count. Use review_patch.sections(file) for all edits in order or review_patch.pages(file) for bounded pages. Only included sections have text; file.changed.remaining holds omitted bodies.";
   const revisionKey = (env, uri, sha) => JSON.stringify([env, uri, sha]);
   let originalBytes = 0;
   // Display hint only. Acquisition/cache admission is not neighborhood coverage.
@@ -168,7 +169,7 @@ function installPatchReview({patchHash, publishedPathKey, originals}, reviewBudg
           }, original, current, changedBudget, true);
           if (changed.remaining) {
             file.remaining_changes = changed.remaining.length;
-            file.recovery = "remaining_changes is a count. Use review_patch.sections(file) for all edits in order, or file.changed.remaining for omitted bodies only.";
+            file.recovery = omittedChanges;
           }
           if (initial?.cwd_relative_path) file.cwd_relative_path = initial.cwd_relative_path;
           file.preservation = changed.preservation ?? (changed.complete

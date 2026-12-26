@@ -2,7 +2,7 @@
 
 use super::EXEC_REFERENCE_LOCATOR;
 
-pub(super) const DISCOVERY: &str = r#"- The tools declared below need no lookup. For others: `const fn = resolve_tool(name)`, or `resolve_tool(group,{operation})` for one operation of a group; undefined means unavailable. `await fn(args)` calls it, a group with {operation, arguments}. fn.description is its contract and fn.section(name) a section it lists. Find names with resolve_tool("tool_search"). Never infer arguments from a name."#;
+pub(super) const DISCOVERY: &str = r#"- The tools declared below need no lookup. For others: `const fn = resolve_tool(name)`, or `resolve_tool(group,{operation})` for one operation of a group; undefined means unavailable. `await fn(args)` calls it, a group with {operation, arguments}. fn.description is its contract and fn.section(name) a section it lists. For several names, `resolve_tools(names)` returns functions or diagnostics in order; check each. Find names with resolve_tool("tool_search"). Never infer arguments from a name."#;
 
 pub(super) fn helpers(workflows: &str) -> String {
     format!(

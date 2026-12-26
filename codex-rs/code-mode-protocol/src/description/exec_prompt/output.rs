@@ -13,6 +13,20 @@ pub(super) fn limits() -> String {
 
 pub(super) const RECOVERY: &str = r#"- `await select_output(receipt)` for the omitted ranges of a finished command, or `await select_output({artifact_id, selectors})` for known lines or matches, reads retained output and follows its byte remainders. Read initial.results, then pages[].results. A search can have further matches: check search_exhausted. More: `/workflows/retained_output`."#;
 
+pub(crate) const RECOVER_OUTPUT: &str = concat!(
+    "Already have an authenticated read_tool_output snapshot with only byte selectors? ",
+    "Use `await recover_output(initial)` on that receipt instead of selecting again. ",
+    "Returns {initial,pages,selection_complete}; follows only exact resumable budget or page-limit remainders, not command logs, producers or arbitrary next actions. ",
+    "Optional second argument {max_calls,max_bytes} defaults to 64 follow-up reads and 8 MiB of serialized receipts including initial. ",
+    "Keep error.evidence on failure; no replay or permission grant.",
+);
+pub(crate) const SAVE_SELECTED_TEXT: &str = concat!(
+    "For an authorized new file, `await save_selected_text(selection,path,index)` takes one complete UTF-8 lines or bytes row (default index 0, up to 1 MiB) from a complete retained artifact. ",
+    "Pass the unmodified native read_tool_output receipt containing that row, e.g. result.initial or one of result.pages from select_output, not the wrapper or joined text. ",
+    "Returns {patch,source,readback} after revision-guarded raw byte verification without rereading the artifact. ",
+    "Keep error.evidence on failure; never replay an uncertain or committed write.",
+);
+
 pub(super) fn retained_output() -> serde_json::Value {
     serde_json::json!({
         "helpers": ["select_output", "recover_output", "recovery_directory", "save_selected_text"],
@@ -29,9 +43,9 @@ pub(super) fn retained_output() -> serde_json::Value {
             "r.recovery.arguments gives advertised ranges; a preview or fallback may overlap prior output or omit other gaps. ",
             "Request artifact_only_on_success:true only to receive a retained receipt instead of consuming inline streams. An oversized cell reports result_retained:true and outcome.recovery."
         ),
-        "recover_output": "await recover_output(initial, {max_calls?, max_bytes?}) finishes an already retained native snapshot byte-selection receipt and returns {initial,pages,selection_complete}. It keeps the earlier acquisition checkpoint and follows only exact budget or page-limit remainders, never producers or arbitrary next actions. Defaults: 64 follow-up reads and 8 MiB of serialized receipts, including the initial receipt. Failures retain .evidence; no replay or permission grant.",
+        "recover_output": RECOVER_OUTPUT,
         "native": {"read_tool_output": ["arguments", "structured", "selection_receipt"]},
-        "save_selected_text": "await save_selected_text(selection, path, index) (default index 0) saves one complete UTF-8 lines or bytes result (up to 1 MiB) from an unmodified native read_tool_output receipt with a complete retained artifact. Creates a new file and verifies exact bytes with revision-guarded raw readback. Returns {patch,source,readback} without rereading the artifact. On failure keep error.evidence; never replay an uncertain or committed write.",
+        "save_selected_text": SAVE_SELECTED_TEXT,
         "boundary": "Use the original retained artifact and intended selectors, not a producer replay. Recover exact resumable pages only; preserve source identity and failures."
     })
 }

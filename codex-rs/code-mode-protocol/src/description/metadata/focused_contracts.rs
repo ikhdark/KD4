@@ -2,6 +2,7 @@
 
 use serde_json::Value as JsonValue;
 
+use crate::description::exec_prompt::{RECOVER_OUTPUT, SAVE_SELECTED_TEXT};
 use crate::description::tool_definition::ToolDefinition;
 
 const SELECTION_RECEIPT_GUIDANCE: &str =
@@ -119,7 +120,7 @@ pub(super) fn add_focused_contracts<'a>(
                 *needs_output_root |= referenced;
                 let suffix = if receipt_hint.is_empty() { row_hint } else { receipt_hint };
                 sections.push(("selection_receipt", format!(
-                    "{SELECTION_RECEIPT_GUIDANCE}\nReceipt fields: {receipt}\nNon-search results[] fields: {row}{suffix}"
+                    "{SELECTION_RECEIPT_GUIDANCE}\n{RECOVER_OUTPUT}\n{SAVE_SELECTED_TEXT}\nReceipt fields: {receipt}\nNon-search results[] fields: {row}{suffix}"
                 )));
             }
         }
