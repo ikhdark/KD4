@@ -86,7 +86,8 @@ pub(crate) struct EffectiveSettings<'a> {
     pub(crate) model: &'a str,
     pub(crate) input_modalities: &'a [codex_protocol::openai_models::InputModality],
     pub(crate) reasoning_effort: Option<codex_protocol::openai_models::ReasoningEffort>,
-    /// Only a worker preflight reports the tier it would send now.
+    /// Only a worker preflight reports the tier it would send now. A worker has
+    /// no configured tier, so this replaces that key.
     pub(crate) service_tier_at_preflight: Option<Option<String>>,
     pub(crate) developer_instructions: &'a Option<String>,
     pub(crate) approval_policy: codex_protocol::protocol::AskForApproval,
@@ -107,10 +108,10 @@ pub(crate) fn effective_configuration(
         "model": model,
         "input_modalities": input_modalities,
         "reasoning_effort": reasoning_effort,
-        "service_tier": config.service_tier,
     });
-    if let Some(tier) = service_tier_at_preflight {
-        configuration["service_tier_at_preflight"] = json!(tier);
+    match service_tier_at_preflight {
+        Some(tier) => configuration["service_tier_at_preflight"] = json!(tier),
+        None => configuration["service_tier"] = json!(config.service_tier),
     }
     configuration["developer_instructions_revision"] = configuration_identity(developer_instructions)?.into();
     configuration["base_override_revision"] = configuration_identity(&config.base_instructions)?.into();

@@ -78,19 +78,18 @@ pub(super) fn unsupported_service_tier_warning(
 
 impl Session {
     /// The current preference, including accepted updates after turn creation.
-    /// Unpinned workers read the tree's root preference at each request boundary.
+    /// Workers always read the tree's root preference at each request boundary.
+    /// A tier saved on a worker, including a pin from an older build, is ignored.
     pub(crate) async fn configured_service_tier(&self) -> Option<String> {
-        let service_tier = self.state
+        if self.session_id() != SessionId::from(self.thread_id) {
+            return self.services.agent_control.root_service_tier();
+        }
+        self.state
             .lock()
             .await
             .session_configuration
             .service_tier
-            .clone();
-        if service_tier.is_none() && self.session_id() != SessionId::from(self.thread_id) {
-            self.services.agent_control.root_service_tier()
-        } else {
-            service_tier
-        }
+            .clone()
     }
 }
 

@@ -10,14 +10,11 @@ use crate::ToolSpec;
 use super::assignment::typed_assignment_schema;
 use serde_json::Value;
 
-const SPAWN_AGENT_SERVICE_TIER_OVERRIDE_DESCRIPTION: &str =
-    "Optional worker service tier: omit for Standard on read-only workers or to inherit the root's live tier on writable workers when supported. `default` selects Standard; `priority` selects Fast. Set only when requested; an explicit override remains local to this worker.";
-
 const SPAWN_AGENT: &str = concat!(
     r#"Root only. Starts a worker in the shared checkout; follow the delegation policy. task_name "task_3" creates `/root/task_3`, and either name addresses it. "#,
     "A registered task name wins over a compact UUID; use a hyphenated UUID for a concrete thread. ",
     "The typed assignment is the worker's only input: no conversation is inherited, so put every fact and user restriction it needs in the assignment. ",
-    "Model and reasoning effort are inherited; name no role, model or effort.\n",
+    "Model and reasoning effort are inherited, and the root's current service tier always applies; name no role, model, effort or tier.\n",
     "An assignment that edits files needs a nonempty write_scope and a source_inspection criterion for a file in it. ",
     "Never infer write authority from natural-language instructions. ",
     "Read-only work has write_scope [] and a nonempty read_scope, and must stay free of writes, including indirect ones. ",
@@ -106,12 +103,6 @@ fn spawn_agent_common_properties_v2() -> BTreeMap<String, JsonSchema> {
         (
             "cwd".into(),
             JsonSchema::string(Some(SPAWN_CWD.into())),
-        ),
-        (
-            "service_tier".to_string(),
-            JsonSchema::string(Some(
-                SPAWN_AGENT_SERVICE_TIER_OVERRIDE_DESCRIPTION.to_string(),
-            )),
         ),
     ])
 }

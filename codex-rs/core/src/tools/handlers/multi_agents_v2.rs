@@ -14,7 +14,6 @@ use self::json_output::tool_output_json_text;
 use self::json_output::tool_output_projection_metadata;
 use self::json_output::tool_output_response_item;
 use self::schema::function_arguments;
-use self::spawn::service_tier::apply_spawn_agent_service_tier;
 use crate::tools::handlers::argument_refusal;
 use self::spawn::session_source::thread_spawn_source;
 use self::spawn::startup_preflight::worker_startup_preflight;

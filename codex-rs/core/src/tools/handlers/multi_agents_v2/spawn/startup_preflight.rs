@@ -44,12 +44,9 @@ pub(crate) async fn worker_startup_preflight(
             .map(codex_utils_path_uri::PathUri::from_abs_path).collect(),
         ..Default::default()
     };
-    // Report the tier the worker would send now, without pinning inherited workers.
+    // Report the root tier the worker would send now. It follows later root changes.
     let selected_tier = crate::session::get_service_tier(
-        config
-            .service_tier
-            .clone()
-            .or_else(|| session.services.agent_control.root_service_tier()),
+        session.services.agent_control.root_service_tier(),
         config.features.enabled(codex_features::Feature::FastMode),
         &info,
     );

@@ -27,7 +27,6 @@ mod refusals;
 mod reservation;
 mod result;
 mod rollback;
-pub(in crate::tools::handlers) mod service_tier;
 pub(in crate::tools::handlers) mod session_source;
 mod started;
 pub(in crate::tools::handlers) mod startup_preflight;
@@ -154,14 +153,6 @@ async fn spawn_agent_with_coverage(
     refuse_correctable_assignment(
         &session, &turn, &args.assignment, assignment_kind, &admission_cwd, &cancellation_token,
     ).await?;
-    apply_spawn_agent_service_tier(
-        &session,
-        &mut config,
-        args.assignment.write_scope.is_empty(),
-        args.service_tier.as_deref(),
-    )
-    .await
-    .map_err(pre_effect_settings_refusal)?;
     config.cwd = admission_cwd.clone();
     worker_startup_preflight(&session, &turn, &config, &primary, &cancellation_token)
         .await

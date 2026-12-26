@@ -21,7 +21,6 @@ pub(super) struct SpawnAgentArgs {
     pub(super) assignment: TypedAssignmentArgs,
     pub(super) task_name: String,
     pub(super) cwd: Option<String>,
-    pub(super) service_tier: Option<String>,
 }
 
 impl SpawnAgentArgs {

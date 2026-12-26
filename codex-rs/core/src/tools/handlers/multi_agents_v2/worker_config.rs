@@ -14,9 +14,6 @@ pub(crate) fn build_agent_spawn_config(turn: &TurnContext) -> Result<Config, Fun
     let mut config = build_agent_shared_config(turn)?;
     config.base_instructions = (!turn.model_info.uses_default_base_instructions)
         .then(|| turn.base_instructions.text.clone());
-    // Read-only work defaults to Standard. Otherwise leave the tier unset to
-    // follow the live root tier unless an explicit tier was requested.
-    config.service_tier = None;
     Ok(config)
 }
 
@@ -52,6 +49,8 @@ fn build_agent_shared_config(turn: &TurnContext) -> Result<Config, FunctionCallE
         .or_else(|| turn.model_info.default_reasoning_level.clone());
     config.model_reasoning_summary = Some(turn.reasoning_summary);
     config.developer_instructions = turn.developer_instructions.clone();
+    // Workers have no tier of their own: Session::configured_service_tier reads the root's.
+    config.service_tier = None;
     apply_spawn_agent_runtime_overrides(&mut config, turn)?;
 
     Ok(config)

@@ -82,7 +82,7 @@ impl Session {
         let task = tokio::spawn(async move {
             let _preconnect = startup_timing.begin_phase(StartupPhase::TransportPreconnect);
             // Resolve routing without building a turn context or waiting for tool discovery.
-            // Unpinned workers use the same root preference as actual sampling.
+            // Workers use the same root preference as actual sampling.
             let models_config = config.to_models_manager_config();
             let model_info = tokio::select! {
                 biased;
