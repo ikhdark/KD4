@@ -12502,6 +12502,260 @@
         "title": "ListMcpServerStatusResponse",
         "type": "object"
       },
+      "LiveModelRequest": {
+        "properties": {
+          "attemptKind": {
+            "$ref": "#/definitions/v2/TurnTimingAttemptKind"
+          },
+          "completedMs": {
+            "format": "uint64",
+            "maximum": 18446744073709551615,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "decisionLatencyNs": {
+            "format": "uint64",
+            "maximum": 18446744073709551615,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "dispatchMs": {
+            "format": "uint64",
+            "maximum": 18446744073709551615,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "firstActionableOutputMs": {
+            "format": "uint64",
+            "maximum": 18446744073709551615,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "firstModelOutputMs": {
+            "format": "uint64",
+            "maximum": 18446744073709551615,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "generationIndex": {
+            "format": "uint32",
+            "maximum": 4294967295,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "generationPurpose": {
+            "anyOf": [
+              {
+                "$ref": "#/definitions/v2/TurnTimingGenerationPurpose"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "generationReason": {
+            "$ref": "#/definitions/v2/TurnTimingGenerationReason"
+          },
+          "inFlight": {
+            "description": "Still dispatched at this observation. Not a synthetic completion.",
+            "type": "boolean"
+          },
+          "modelEmittedToolCallCount": {
+            "format": "uint32",
+            "maximum": 4294967295,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "modelStreamWaitNs": {
+            "format": "uint64",
+            "maximum": 18446744073709551615,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "physicalAttemptIds": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "samplingRequestId": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "attemptKind",
+          "generationIndex",
+          "generationReason",
+          "inFlight",
+          "modelEmittedToolCallCount",
+          "modelStreamWaitNs",
+          "physicalAttemptIds"
+        ],
+        "type": "object"
+      },
+      "LiveToolCall": {
+        "properties": {
+          "acceptedAtMs": {
+            "format": "uint64",
+            "maximum": 18446744073709551615,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "callId": {
+            "type": "string"
+          },
+          "deliveredAtMs": {
+            "format": "uint64",
+            "maximum": 18446744073709551615,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "generationIndex": {
+            "format": "uint32",
+            "maximum": 4294967295,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "handlerDurationMs": {
+            "format": "uint64",
+            "maximum": 18446744073709551615,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "outcome": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "outputCollectedAtMs": {
+            "format": "uint64",
+            "maximum": 18446744073709551615,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "parallelGateWaitMs": {
+            "format": "uint64",
+            "maximum": 18446744073709551615,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "parentCallId": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "parentCellId": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "processExitedAtMs": {
+            "format": "uint64",
+            "maximum": 18446744073709551615,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "processSpawnedAtMs": {
+            "format": "uint64",
+            "maximum": 18446744073709551615,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "toolName": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "callId",
+          "toolName"
+        ],
+        "type": "object"
+      },
+      "LiveTurnOperations": {
+        "properties": {
+          "generationsByPurpose": {
+            "$ref": "#/definitions/v2/TurnTimingGenerationPurposeCounts"
+          },
+          "modelRequestHistoryTruncated": {
+            "type": "boolean"
+          },
+          "modelRequests": {
+            "items": {
+              "$ref": "#/definitions/v2/LiveModelRequest"
+            },
+            "type": "array"
+          },
+          "performanceObservations": {
+            "description": "Only retained transport phases, connector intervals and their coverage."
+          },
+          "toolCallTimingOverflow": {
+            "format": "uint32",
+            "maximum": 4294967295,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "toolCalls": {
+            "items": {
+              "$ref": "#/definitions/v2/LiveToolCall"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "generationsByPurpose",
+          "modelRequestHistoryTruncated",
+          "modelRequests",
+          "performanceObservations",
+          "toolCallTimingOverflow",
+          "toolCalls"
+        ],
+        "type": "object"
+      },
       "LoginAccountParams": {
         "$schema": "http://json-schema.org/draft-07/schema#",
         "oneOf": [
@@ -23399,6 +23653,17 @@
               }
             ],
             "description": "Measured phases through the observation, or null if this turn is no longer active."
+          },
+          "operations": {
+            "anyOf": [
+              {
+                "$ref": "#/definitions/v2/LiveTurnOperations"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Bounded request and tool timings from the same observation, when supported."
           }
         },
         "title": "TurnActivityReadResponse",

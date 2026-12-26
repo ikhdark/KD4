@@ -185,6 +185,9 @@ export type { LegacyCollaborationSettings } from "./LegacyCollaborationSettings"
 export type { LegacySandboxPolicy } from "./LegacySandboxPolicy";
 export type { ListMcpServerStatusParams } from "./ListMcpServerStatusParams";
 export type { ListMcpServerStatusResponse } from "./ListMcpServerStatusResponse";
+export type { LiveModelRequest } from "./LiveModelRequest";
+export type { LiveToolCall } from "./LiveToolCall";
+export type { LiveTurnOperations } from "./LiveTurnOperations";
 export type { LoginAccountParams } from "./LoginAccountParams";
 export type { LoginAccountResponse } from "./LoginAccountResponse";
 export type { LoginAppBrand } from "./LoginAppBrand";

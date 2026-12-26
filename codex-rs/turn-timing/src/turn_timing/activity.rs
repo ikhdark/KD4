@@ -3,6 +3,9 @@ use super::TurnTimingState;
 use super::TurnTimingStateInner;
 use super::add_saturating;
 use codex_protocol::timing::TurnTimingTimeline;
+use codex_protocol::timing::live::LiveTurnOperations;
+
+mod operations;
 
 impl ExclusiveTiming {
     pub(super) fn total_ns(&self) -> u128 {
@@ -184,8 +187,8 @@ impl ExclusivePhase {
 
 impl TurnTimingState {
     /// Freeze the activity partition through now without moving the event clock
-    /// or consuming the rollout checkpoint cursor. Omit blocking and tool detail.
-    pub fn live_activity(&self) -> Option<TurnTimingTimeline> {
+    /// or consuming the rollout checkpoint cursor. Exclude blocking and tool payloads.
+    pub fn live_activity(&self) -> Option<(TurnTimingTimeline, LiveTurnOperations)> {
         let state = self.state();
         if state.completed_snapshot.is_some() {
             return None;
@@ -213,12 +216,13 @@ impl TurnTimingState {
             open_process_count: activity.observed_processes,
             ..Default::default()
         };
+        let operations = state.live_operations(duration_ns - start_ns);
         drop(state);
         if duration_ns > start_ns {
             activity.record_interval(&mut timeline, 0, start_ns, duration_ns);
         }
         timeline.coverage_complete = valid && timeline.dropped_intervals == 0;
-        Some(timeline)
+        Some((timeline, operations))
     }
 }
 

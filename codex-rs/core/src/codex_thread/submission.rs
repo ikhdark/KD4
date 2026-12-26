@@ -21,7 +21,10 @@ impl CodexThread {
     pub async fn live_turn_activity(
         &self,
         turn_id: &str,
-    ) -> Option<codex_protocol::timing::TurnTimingTimeline> {
+    ) -> Option<(
+        codex_protocol::timing::TurnTimingTimeline,
+        codex_protocol::timing::live::LiveTurnOperations,
+    )> {
         let timing = {
             let active = self.codex.session.active_turn.lock().await;
             let task = active.as_ref()?.task.as_ref()?;

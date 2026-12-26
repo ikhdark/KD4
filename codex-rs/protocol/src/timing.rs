@@ -9,6 +9,7 @@
 
 mod activity_timeline;
 mod dependency_graph;
+pub mod live;
 pub mod observations;
 mod process_clock;
 pub(crate) mod profile;

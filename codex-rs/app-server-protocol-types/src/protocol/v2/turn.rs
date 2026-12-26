@@ -237,6 +237,10 @@ pub struct TurnActivityReadParams {
 pub struct TurnActivityReadResponse {
     /// Measured phases through the observation, or null if this turn is no longer active.
     pub activity_timeline: Option<codex_protocol::timing::TurnTimingTimeline>,
+    /// Bounded request and tool timings from the same observation, when supported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub operations: Option<codex_protocol::timing::live::LiveTurnOperations>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]

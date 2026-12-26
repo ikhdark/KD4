@@ -83,6 +83,21 @@ impl Capture {
         );
     }
 
+    /// The live view needs the retained transport observations, not process
+    /// samples, observer windows or the final wall-clock profile.
+    pub(super) fn live_transport(&self) -> Value {
+        json!({
+            "schemaVersion": 1,
+            "transportPhases": self.transport_phases,
+            "transportIntervals": self.transport_intervals,
+            "transportIntervalCapture": {"retentionComplete": self.intervals_retained()},
+            "capture": {"droppedTransportPhases": self.dropped_transport_phases}
+        })
+    }
+
+    fn intervals_retained(&self) -> bool {
+        self.dropped_transport_intervals == 0 && self.actual_transport_intervals != u64::MAX
+    }
     pub(super) fn snapshot(&self, timeline: &codex_protocol::timing::TurnTimingTimeline) -> Value {
         let origin = u128::from(timeline.started_at_ns);
         let mut resources = Vec::new();
@@ -121,7 +136,7 @@ impl Capture {
                 "scope":"registered_native_connector_windows_only"},
             "transportIntervalCapture":{"available":self.transport_intervals.iter().any(|row| row["available"].as_bool() == Some(true)),
                 "actualCount":self.actual_transport_intervals,
-                "retentionComplete":self.dropped_transport_intervals == 0 && self.actual_transport_intervals != u64::MAX,
+                "retentionComplete":self.intervals_retained(),
                 "scope":"explicit_connector_callbacks_only; no opaque-driver or provider inference"},
             "startupDial":self.startup_dial,
             "resources":resources, "execution":self.execution,

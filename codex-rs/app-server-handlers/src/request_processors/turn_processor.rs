@@ -131,11 +131,12 @@ impl TurnRequestProcessor {
         params: TurnActivityReadParams,
     ) -> Result<TurnActivityReadResponse, JSONRPCErrorError> {
         let thread_id = parse_thread_id_for_request(&params.thread_id)?;
-        let activity_timeline = match self.thread_manager.get_thread(thread_id).await {
+        let snapshot = match self.thread_manager.get_thread(thread_id).await {
             Ok(thread) => thread.live_turn_activity(&params.turn_id).await,
             Err(_) => None,
         };
-        Ok(TurnActivityReadResponse { activity_timeline })
+        let (activity_timeline, operations) = snapshot.unzip();
+        Ok(TurnActivityReadResponse { activity_timeline, operations })
     }
 
     pub(crate) async fn turn_compact(
