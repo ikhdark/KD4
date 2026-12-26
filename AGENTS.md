@@ -3,9 +3,9 @@
 ## Projects
 
 - KD4 (`C:\Users\kuh\Desktop\kd4`) is the harness. Its frontend is `C:\Users\kuh\Desktop\Codex-Fork`.
-- KDR (`C:\Users\kuh\Desktop\KDR`) is a separate offline rollout reader. KDB (`C:\Users\kuh\Desktop\KDB`) is an independent benchmark project. Neither runs inside KD4 or serves as a general prerequisite for work.
-- Run the single Rust crate in each tool's root with `.\kdr.cmd` or `.\kdb.cmd` respectively. Use `catalog` for commands. Do not add Python.
-- KDB owns `ab/` and `KD4binarybench/`. KDR only reads rollouts. Desktop app source, its tooling and mobile capture belong to Codex-Fork.
+- KDR (`C:\Users\kuh\Desktop\KDR`) is a separate offline rollout reader. KDB (`C:\Users\kuh\Desktop\KDB`) is only the KD4 benchmark: it runs pinned tasks and leaves their rollouts for KDR to read. Neither runs inside KD4 or serves as a general prerequisite for work.
+- Run KDR's single Rust crate from its root with `.\kdr.cmd`. Use `catalog` for commands. KDB is PowerShell only; its one entry point is the benchmark script below. Do not add Python.
+- KDB owns `KD4binarybench/`. Analysis, metrics and pricing belong to KDR, never KDB. KDR only reads rollouts. Desktop app source, its tooling and mobile capture belong to Codex-Fork.
 
 ## Repository constraints
 
@@ -51,8 +51,8 @@ Analyze the execution itself, not just messages, findings or benchmark totals.
 
 ## KD4 benchmarks
 
-- For authorized KD4 binary benchmarks, run `pwsh -NoProfile -File .\KD4binarybench\run-binary-benchmark.ps1` from the KDB root, not the A/B workflow. Default: current KD4 only, 5 pinned Astra High tasks adapted from the five largest LOCAL-KD rollout files by bytes at selection, once each (5 invocations). Use `-CurrentCli` and `-CurrentHost` to benchmark an older pair alone. For a requested comparison only, add `-ComparePrevious` or specify `-PreviousCli` and `-PreviousHost` (5 per build, 10 total). Both modes have a 30-minute live collection limit across all builds; retain partial results on timeout. Frozen upstream stays separate.
-- Keep the complete private run directory (reports, rollout ZIP, snapshots and replay evidence) under KDB's `KD4binarybench/astra-high/results/kd4/`, not scratch, unless the user specifies another destination. Report the saved path.
+- For authorized KD4 binary benchmarks, run `pwsh -NoProfile -File .\KD4binarybench\run-binary-benchmark.ps1` from the KDB root. Default: current KD4 only, 5 pinned Astra High tasks adapted from the five largest LOCAL-KD rollout files by bytes at selection, once each (5 invocations). Use `-CurrentCli` and `-CurrentHost` to benchmark an older pair alone. For a requested comparison only, add `-ComparePrevious` or specify `-PreviousCli` and `-PreviousHost` (5 per build, 10 total). Both modes have a 30-minute live collection limit across all builds; rollouts collected before a timeout or failure are kept.
+- Keep the complete private run directory under KDB's `KD4binarybench/astra-high/results/kd4/`, not scratch, unless the user specifies another destination. It holds `new\` (and `old\` for a comparison), each a normal KD4 home with `sessions\` and `rollout-payloads\`, plus `run.json`. Report the saved path. Read it from the KDR root, e.g. `.\kdr.cmd sessions --home <run>\new`, and compare builds with `.\kdr.cmd compare --a <old rollouts> --b <new rollouts>`.
 - Benchmark requirements apply regardless of tool.
 - A/B benchmark harness implementations and performance claims against a matched baseline on representative real workloads. Use enough comparable runs to distinguish the effect from noise; two runs are not sufficient.
 - Measure the affected operation directly. Benchmark wallclock means model time only. Report tool, I/O and other non-model time separately, and total elapsed time when needed.
