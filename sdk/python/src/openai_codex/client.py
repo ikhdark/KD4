@@ -77,11 +77,6 @@ _STDERR_DRAIN_JOIN_TIMEOUT_S = 1.0
 _STDERR_TRUNCATION_MARKER = f"[stderr truncated; showing last {_STDERR_TAIL_MAX_BYTES} bytes]\n"
 _CONTROL_METHODS = frozenset({"turn/interrupt", "turn/steer"})
 
-
-def _is_control_request(method: str, params: JsonObject | None) -> bool:
-    return method in _CONTROL_METHODS
-
-
 _LOGGER = logging.getLogger(__name__)
 # Mirrors MAX_DEVICE_CODE_LIFETIME in codex-login. The native token exchange
 # can take another 30 seconds; allow 30 more for publication and delivery.
@@ -797,7 +792,7 @@ class CodexClient:
         unobserved_compaction: bool = False,
     ) -> JsonValue:
         """Send one bounded JSON-RPC operation through this transport generation."""
-        control = _is_control_request(method, params)
+        control = method in _CONTROL_METHODS
         with self._operation(rpc_control=control) as operation:
             with self._lifecycle_lock:
                 proc, router = self._proc, self._router
@@ -817,7 +812,7 @@ class CodexClient:
                 message: JsonObject = {"id": request_id, "method": method}
                 if params is not None:
                     message["params"] = params
-                self._write_message(message, proc=proc, control=control)
+                self._write_message(message, proc=proc)
                 sent = True
                 while True:
                     if method == "turn/start" and operation.cancelled.is_set():
@@ -1260,7 +1255,7 @@ class CodexClient:
         Use turn_start() for lifecycle starts that need notification ownership
         and late acknowledgment handling; this helper does not provide either.
         """
-        with self._operation(rpc_control=_is_control_request(method, params)) as operation:
+        with self._operation(rpc_control=method in _CONTROL_METHODS) as operation:
             return retry_on_overload(
                 lambda: self.request(method, params, response_model=response_model),
                 max_attempts=max_attempts,
@@ -1535,7 +1530,7 @@ class CodexClient:
     def _dispatch_server_request(
         self,
         msg: dict[str, JsonValue],
-        proc: subprocess.Popen[bytes] | None,
+        proc: subprocess.Popen[bytes],
         router: MessageRouter,
     ) -> None:
         with self._lifecycle_lock:
@@ -1614,8 +1609,7 @@ class CodexClient:
                         payload, line = error_reply(description)
                     reply(payload, serialized_line=line)
             except BaseException as error:
-                if proc is not None:
-                    self._abort_transport(proc, router, error)
+                self._abort_transport(proc, router, error)
             finally:
                 self._server_request_slots.release()
 
@@ -1756,7 +1750,7 @@ class CodexClient:
 
     def _write_message(
         self, payload: JsonObject, *, proc: subprocess.Popen[bytes] | None = None,
-        wait_for_write: bool = True, control: bool = False,
+        wait_for_write: bool = True,
         serialized_line: bytes | None = None,
     ) -> None:
         with self._operation() as operation:
@@ -1784,7 +1778,6 @@ class CodexClient:
                 self._check_operation_before_write(operation)
                 if (
                     "method" in payload
-                    and not control
                     and payload["method"] not in _CONTROL_METHODS
                     and self._writes.qsize() >= self.config.max_in_flight_requests
                 ):

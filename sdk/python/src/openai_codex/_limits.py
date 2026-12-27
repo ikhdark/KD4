@@ -10,7 +10,6 @@ import time
 from collections import deque
 from copy import copy
 
-from ._presence import UNSET, Unset
 from .errors import CodexError, JsonRpcError
 from .models import Notification, UnknownNotification
 
@@ -99,7 +98,7 @@ class _NotificationSize:
 
 
 class _BufferBudget:
-    def __init__(self, max_items: int = 4096, max_bytes: int = 64 * 1024 * 1024) -> None:
+    def __init__(self, max_items: int, max_bytes: int) -> None:
         self.max_items = max_items
         self.max_bytes = max_bytes
         self.items = 0
@@ -123,48 +122,33 @@ class _BufferBudget:
 
 
 class _NotificationQueue:
-    def __init__(
-        self,
-        budget: _BufferBudget | None = None,
-        timeout_s: float = 300.0,
-        *,
-        operation_deadline: bool = False,
-    ) -> None:
-        self._budget = budget if budget is not None else _BufferBudget()
+    def __init__(self, budget: _BufferBudget, timeout_s: float) -> None:
+        self._budget = budget
         self._items: deque[tuple[Notification, int]] = deque()
         self._buffered_bytes = 0
         self._condition = threading.Condition()
         self._failure: _StickyFailure | None = None
         self._async_waiters: set[tuple[asyncio.AbstractEventLoop, asyncio.Future[None]]] = set()
         self.timeout_s = timeout_s
-        self.deadline = time.monotonic() + timeout_s if operation_deadline else None
+        self.deadline: float | None = None
 
     def put(
         self,
-        item: Notification | BaseException,
+        item: Notification,
         *,
         terminal: bool = False,
-        size: _NotificationSize | None = None,
-        start_timeout_s: float | None | Unset = UNSET,
+        size: _NotificationSize,
     ) -> bool:
-        if isinstance(item, BaseException):
-            self.fail(item)
-            return False
         with self._condition:
             if self._failure is not None:
                 return False  # A route may be unregistered concurrently with delivery.
-            now = time.monotonic() if terminal or start_timeout_s is not UNSET else None
-            if now is not None and self.deadline is not None and now >= self.deadline:
+            if terminal and self.deadline is not None and time.monotonic() >= self.deadline:
                 return False
-            if size is None:
-                size = _NotificationSize(item)
             charged = self._budget.reserve(size.get())
             self._items.append((item, charged))
             self._buffered_bytes += charged
-            if terminal or start_timeout_s is None:
+            if terminal:
                 self.deadline = None
-            elif now is not None and not isinstance(start_timeout_s, Unset):
-                self.deadline = now + start_timeout_s
             self._condition.notify()
             self._notify_async_locked()
             return True

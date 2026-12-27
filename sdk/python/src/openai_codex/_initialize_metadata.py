@@ -3,10 +3,7 @@ from __future__ import annotations
 from .models import InitializeResponse, ServerInfo
 
 
-def _split_user_agent(user_agent: str) -> tuple[str | None, str | None]:
-    raw = user_agent.strip()
-    if not raw:
-        return None, None
+def _split_user_agent(raw: str) -> tuple[str | None, str | None]:
     if "/" in raw:
         name, rest = raw.split("/", 1)
         # "name/1.2.3 (platform) terminal": the version ends at the first space.

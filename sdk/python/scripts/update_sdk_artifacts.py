@@ -190,11 +190,6 @@ def _require_owned_stage(destination: Path, distribution: str) -> None:
 
 def _copy_package_tree(src: Path, dst: Path) -> None:
     _validate_staging_destination(src, dst)
-    if dst.exists():
-        if dst.is_dir():
-            shutil.rmtree(dst)
-        else:
-            dst.unlink()
     shutil.copytree(
         src,
         dst,
@@ -618,8 +613,7 @@ def _annotate_variant_list(variants: list[Any], base: str | None) -> None:
             continue
 
         variant_name = variant.get("title")
-        generated_name = _variant_definition_name(base, variant) if base else None
-        if generated_name is not None and (
+        if base and (generated_name := _variant_definition_name(base, variant)) is not None and (
             not isinstance(variant_name, str)
             or "/" in variant_name
             or variant_name != generated_name
@@ -631,7 +625,7 @@ def _annotate_variant_list(variants: list[Any], base: str | None) -> None:
             if generated_name in seen and variant_name != generated_name:
                 raise RuntimeError(
                     "Variant title naming collision detected: "
-                    f"{_variant_collision_key(base or '<root>', variant, generated_name)}"
+                    f"{_variant_collision_key(base, variant, generated_name)}"
                 )
             variant["title"] = generated_name
             seen.add(generated_name)
@@ -729,10 +723,8 @@ def _make_chatgpt_account_email_nullable(schema: dict[str, Any]) -> None:
     raise RuntimeError("Schema bundle is missing the ChatGPT account variant")
 
 
-def _normalize_nullable_typed_maps(schema: Any) -> None:
+def _normalize_nullable_typed_maps(schema: dict[str, Any]) -> None:
     """Keep nullable map values typed with the pinned generator's union parser."""
-    if not isinstance(schema, dict):
-        return
     for child in _schema_children(schema):
         _normalize_nullable_typed_maps(child)
     types_ = schema.get("type")
@@ -831,15 +823,8 @@ def _retain_experimental_notifications(
     return retained_methods
 
 
-def _preserve_inline_scalar_titles(schema: Any) -> None:
+def _preserve_inline_scalar_titles(schema: dict[str, Any]) -> None:
     """Keep titled scalar fields inline while retaining their Pydantic field titles."""
-    if isinstance(schema, list):
-        for item in schema:
-            _preserve_inline_scalar_titles(item)
-        return
-    if not isinstance(schema, dict):
-        return
-
     scalar_types = ("string", "number", "integer", "boolean", "null")
     properties = schema.get("properties")
     if isinstance(properties, dict):
@@ -1158,7 +1143,6 @@ def _validate_generated_defaults(out_path: Path) -> None:
         return (offsets[node.lineno - 1] + node.col_offset,
                 offsets[node.end_lineno - 1] + node.end_col_offset)
 
-    needs_wire_defaults = False
     for node in classes.values():
         if node.name not in models:
             continue
@@ -1207,16 +1191,14 @@ def _validate_generated_defaults(out_path: Path) -> None:
                     edits.append((start, start, b"validate_default=True," + separator))
             wire_defaults = True
         if wire_defaults:
-            needs_wire_defaults = True
             base = next(base for base in node.bases if isinstance(base, ast.Name) and base.id == "BaseModel")
             start, end = span(base)
             edits.append((start, end, b"_WireDefaultModel"))
     if not edits:
         return
-    if needs_wire_defaults:
-        first_class = min(node.lineno for node in classes.values())
-        start = offsets[first_class - 1]
-        edits.append((start, start, b"from .._wire_defaults import WireDefaultModel as _WireDefaultModel\n\n\n"))
+    first_class = min(node.lineno for node in classes.values())
+    start = offsets[first_class - 1]
+    edits.append((start, start, b"from .._wire_defaults import WireDefaultModel as _WireDefaultModel\n\n\n"))
     for start, end, value in sorted(edits, reverse=True):
         raw = raw[:start] + value + raw[end:]
     out_path.write_bytes(raw)
@@ -1686,14 +1668,12 @@ def generate_notification_registry(schema_dir: Path) -> None:
     out.write_text("\n".join(lines), encoding="utf-8")
 
 
-def _normalize_generated_timestamps(root: Path) -> None:
+def _normalize_generated_timestamps(py_file: Path) -> None:
     timestamp_re = re.compile(r"^#\s+timestamp:\s+.+$", flags=re.MULTILINE)
-    py_files = [root] if root.is_file() else sorted(root.rglob("*.py"))
-    for py_file in py_files:
-        content = py_file.read_text(encoding="utf-8")
-        normalized = timestamp_re.sub("#   timestamp: <normalized>", content)
-        if normalized != content:
-            py_file.write_text(normalized, encoding="utf-8")
+    content = py_file.read_text(encoding="utf-8")
+    normalized = timestamp_re.sub("#   timestamp: <normalized>", content)
+    if normalized != content:
+        py_file.write_text(normalized, encoding="utf-8")
 
 
 FIELD_ANNOTATION_OVERRIDES: dict[str, str] = {
@@ -1731,7 +1711,7 @@ def _annotation_to_source(annotation: Any) -> str:
         key = _annotation_to_source(args[0]) if args else "str"
         val = _annotation_to_source(args[1]) if len(args) > 1 else "Any"
         return f"dict[{key}, {val}]"
-    if annotation is Any or annotation is typing.Any:
+    if annotation is Any:
         return "Any"
     if annotation is None or annotation is type(None):
         return "None"

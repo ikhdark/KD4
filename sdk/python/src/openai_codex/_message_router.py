@@ -21,7 +21,6 @@ from .generated.v2_all import AccountLoginCompletedNotification
 from .models import JsonValue, Notification, UnknownNotification
 
 ResponseQueueItem = JsonValue | BaseException
-NotificationQueueItem = Notification | BaseException
 
 
 class MessageRouter:

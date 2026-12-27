@@ -1133,8 +1133,7 @@ class TurnHandle:
             finally:
                 self.close(cancel=cancel_on_close and completion is None)
         # Release the route even if the caller stops iterating at completion.
-        if completion is not None:
-            yield completion
+        yield completion
 
     def run(self, *, cancel_on_close: bool = True) -> TurnResult:
         """Collect this started turn; request interruption on premature exit by default."""
@@ -1257,8 +1256,7 @@ class AsyncTurnHandle:
             finally:
                 await self.close(cancel=cancel_on_close and completion is None)
         # Release the route even if the caller stops iterating at completion.
-        if completion is not None:
-            yield completion
+        yield completion
 
     async def run(self, *, cancel_on_close: bool = True) -> TurnResult:
         """Collect this started turn; request interruption on premature exit by default."""

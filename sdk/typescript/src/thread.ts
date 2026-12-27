@@ -161,16 +161,16 @@ export class Thread {
           input: prompt,
           threadId: this._id,
           images,
-          model: options?.model,
-          permissions: options?.permissions,
-          workingDirectory: options?.workingDirectory,
-          skipGitRepoCheck: options?.skipGitRepoCheck,
+          model: options.model,
+          permissions: options.permissions,
+          workingDirectory: options.workingDirectory,
+          skipGitRepoCheck: options.skipGitRepoCheck,
           outputSchemaFile: schemaPath,
           allowNoProse: turnOptions.allowNoProse,
-          modelReasoningEffort: options?.modelReasoningEffort,
+          modelReasoningEffort: options.modelReasoningEffort,
           signal: turnOptions.signal,
-          approvalPolicy: options?.approvalPolicy,
-          additionalDirectories: options?.additionalDirectories,
+          approvalPolicy: options.approvalPolicy,
+          additionalDirectories: options.additionalDirectories,
         });
         let terminalSeen = false;
         let threadStarted = false;

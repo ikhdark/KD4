@@ -305,17 +305,17 @@ export function validateThreadEvent(value: unknown): ThreadEvent {
         }
         switch (value.kind) {
           case "command_output":
-            valid &&=
+            valid =
               text(value.delta) &&
               (value.stream === null || oneOf(value.stream, commandStreams)) &&
               (value.decoding_lossy === null || typeof value.decoding_lossy === "boolean") &&
               typeof value.truncated === "boolean";
             break;
           case "agent_message":
-            valid &&= text(value.delta) && typeof value.truncated === "boolean";
+            valid = text(value.delta) && typeof value.truncated === "boolean";
             break;
           case "mcp":
-            valid &&=
+            valid =
               text(value.message) &&
               nullableNumber(value.progress) &&
               nullableNumber(value.total) &&

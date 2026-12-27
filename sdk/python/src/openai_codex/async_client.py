@@ -13,7 +13,7 @@ from typing import AsyncIterator, Callable, ParamSpec, TypeVar
 from pydantic import BaseModel
 
 from ._run import _raise_for_failed_turn
-from .client import ApprovalHandler, CodexClient, CodexConfig, _is_control_request, _Operation
+from .client import ApprovalHandler, CodexClient, CodexConfig, _CONTROL_METHODS, _Operation
 from .errors import CodexError, InvalidRequestError, TransportClosedError
 from .generated.v2_all import (
     AccountLoginCompletedNotification,
@@ -302,7 +302,7 @@ class AsyncCodexClient:
         """Send a typed JSON-RPC request through the wrapped sync client."""
         return await self._run_sync(
             lambda: self._sync.request(method, params, response_model=response_model),
-            control=_is_control_request(method, params),
+            control=method in _CONTROL_METHODS,
         )
 
     async def account_login_start(
@@ -485,7 +485,7 @@ class AsyncCodexClient:
                 method, params, response_model=response_model, max_attempts=max_attempts,
                 initial_delay_s=initial_delay_s, max_delay_s=max_delay_s,
             ),
-            control=_is_control_request(method, params),
+            control=method in _CONTROL_METHODS,
         )
 
     async def next_notification(self) -> Notification:
