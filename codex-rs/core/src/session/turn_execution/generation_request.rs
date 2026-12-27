@@ -14,7 +14,6 @@ use crate::turn_timing::ContinuationCause;
 pub(crate) enum ContinuationDisposition {
     #[default]
     ModelRequired,
-    TerminalCompletionRequired,
     SurfaceExistingResult,
 }
 
@@ -107,7 +106,6 @@ impl SamplingRequestSignalCollector {
         baselines: &SamplingRequestBaselines,
         settled: &SamplingRequestSettledState,
         has_pending_input: bool,
-        deterministic_protocol_fallback: bool,
     ) -> Option<TurnTimingGenerationPurpose> {
         let state = self
             .state
@@ -162,8 +160,6 @@ impl SamplingRequestSignalCollector {
             // Every successful tool result is new model-visible evidence even
             // when it does not fall into a more specific workflow class.
             Some(TurnTimingGenerationPurpose::ArtifactContinuation)
-        } else if deterministic_protocol_fallback {
-            Some(TurnTimingGenerationPurpose::TerminalCompletionReasoning)
         } else {
             None
         }

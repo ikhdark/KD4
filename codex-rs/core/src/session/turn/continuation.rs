@@ -19,7 +19,7 @@ use crate::session::turn_execution::TurnExecutionControl;
 use crate::session::turn_execution::SamplingRequestSignalCollector;
 use crate::turn_timing::ContinuationCause;
 
-use super::generation_budget::ForcedTerminalReason;
+use super::generation_budget::LogicalGenerationAdmission;
 use super::generation_budget::LogicalGenerationBudget;
 use super::generation_budget::generation_budget_blocks_follow_up;
 use super::generation_budget::report_logical_generation_budget_exhausted;
@@ -39,18 +39,6 @@ pub(super) fn ordinary_continuation_cause(
         Some(ContinuationCause::PendingInput)
     } else {
         None
-    }
-}
-
-fn generation_needs_follow_up(
-    generation_request: &GenerationRequestDisposition,
-    model_needs_follow_up: bool,
-    has_pending_input: bool,
-) -> bool {
-    if generation_request.terminal_completion_only {
-        has_pending_input
-    } else {
-        model_needs_follow_up || has_pending_input
     }
 }
 
@@ -106,15 +94,10 @@ fn settle_continuation(
         // contract. Continue normally; do not record it as delivered.
         convergence_decision = None;
     }
-    let terminal_completion_required =
-        convergence_decision.as_ref().is_some_and(|decision| {
-            decision.continuation
-                == ContinuationDisposition::TerminalCompletionRequired
-        });
     if authoritative_wait_terminal_surface.is_some() {
         needs_follow_up = false;
     }
-    let mut next_generation_request = needs_follow_up.then(|| {
+    let next_generation_request = needs_follow_up.then(|| {
         turn_execution.continuation_generation_request_with_analysis(
             request_baselines,
             &request_analysis,
@@ -122,11 +105,6 @@ fn settle_continuation(
             has_pending_input,
         )
     });
-    drop(request_analysis);
-    if terminal_completion_required {
-        next_generation_request = next_generation_request
-            .map(GenerationRequestDisposition::require_terminal_completion);
-    }
     SettledContinuation {
         needs_follow_up,
         used_carried_delivery,
@@ -272,41 +250,22 @@ pub(super) fn choose_generation_request(
     (generation_request, repair_revision)
 }
 
-pub(super) async fn decide_follow_up(
+pub(super) fn decide_follow_up(
     state: &mut TurnLoopState,
-    sess: &Arc<Session>,
-    turn_context: &Arc<TurnContext>,
-    generation_request: &GenerationRequestDisposition,
+    admission: LogicalGenerationAdmission,
     model_needs_follow_up: bool,
     has_pending_input: bool,
-    budget_forced_terminal: Option<ForcedTerminalReason>,
 ) -> bool {
-    // Explicit owner completion and the emergency generation budget
-    // may request one final tool-free response. Repeated actions and
-    // passing validation do not establish completion of the task.
-    let mut needs_follow_up = generation_needs_follow_up(
-        generation_request,
-        model_needs_follow_up,
-        has_pending_input,
-    );
-    if let Some(reason) = budget_forced_terminal {
-        // The budget grants one final tool-free synthesis request.
-        // Queued input remains in the mailbox for the next turn;
-        // it must not reopen this exhausted sampling loop.
-        state.defer_pending_input = true;
-        needs_follow_up = false;
-        // A spawned agent's context budget ends with its report as
-        // the result; a turn error would replace it for the parent.
-        if reason == ForcedTerminalReason::GenerationBudget {
-            report_logical_generation_budget_exhausted(
-                sess.as_ref(),
-                turn_context.as_ref(),
-                &mut state.generation_budget_error_reported,
-            )
-            .await;
+    match admission {
+        LogicalGenerationAdmission::Regular => model_needs_follow_up || has_pending_input,
+        LogicalGenerationAdmission::Terminal => has_pending_input,
+        LogicalGenerationAdmission::WorkerHandoff | LogicalGenerationAdmission::Exhausted => {
+            // Leave queued input for the next turn. A turn error here would
+            // replace the worker's handback for its parent.
+            state.defer_pending_input = true;
+            false
         }
     }
-    needs_follow_up
 }
 
 pub(super) struct SettledFollowUp {

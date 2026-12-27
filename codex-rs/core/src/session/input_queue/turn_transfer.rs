@@ -217,23 +217,17 @@ impl InputQueue {
     )]
     async fn lock_drain_queues<'a>(
         &'a self,
-        state: Option<&'a Mutex<TurnState>>,
+        state: &'a Mutex<TurnState>,
     ) -> (
         tokio::sync::MutexGuard<'a, TurnInputQueue>,
-        Option<tokio::sync::MutexGuard<'a, TurnState>>,
+        tokio::sync::MutexGuard<'a, TurnState>,
         Option<MailboxLease<'a>>,
     ) {
         loop {
             {
                 let recovered = self.startup_recovery_items.lock().await;
-                let turn_state = match state {
-                    Some(state) => Some(state.lock().await),
-                    None => None,
-                };
-                if turn_state
-                    .as_ref()
-                    .is_some_and(|state| !state.accepts_mailbox_delivery_for_current_turn())
-                {
+                let turn_state = state.lock().await;
+                if !turn_state.accepts_mailbox_delivery_for_current_turn() {
                     break (recovered, turn_state, None);
                 }
                 if let Ok(mailbox) = self.mailbox.try_lock() {
@@ -246,9 +240,8 @@ impl InputQueue {
 
     pub(crate) async fn take_initial_mailbox_for_state(
         &self,
-        state: Option<&Mutex<TurnState>>,
+        state: &Mutex<TurnState>,
         initial_input: &[TurnInput],
-        retain_for_recording: bool,
     ) -> Vec<TurnInput> {
         let initial_bytes = turn_input_batch_bytes(initial_input);
         let mut output = TurnInputQueue { items: Vec::new(), bytes: initial_bytes };
@@ -284,15 +277,11 @@ impl InputQueue {
         // A full earlier prefix blocks each later source. Retain the admitted
         // prefix exactly once, whichever source reached the bound.
         if take_owned_mail(&mut recovered, &mut output)
-            && turn
-                .as_mut()
-                .is_none_or(|turn| take_owned_mail(&mut turn.pending_input, &mut output))
+            && take_owned_mail(&mut turn.pending_input, &mut output)
         {
             self.transfer_mailbox_prefix(&mut mailbox, &mut output, initial_input.len());
         }
-        if retain_for_recording && let Some(turn) = turn.as_mut() {
-            turn.input_in_flight.retain_batch(&output.items, output.bytes - initial_bytes);
-        }
+        turn.input_in_flight.retain_batch(&output.items, output.bytes - initial_bytes);
         output.items
     }
 }
@@ -329,42 +318,29 @@ impl InputQueue {
 
     pub(crate) async fn take_pending_for_state(
         &self,
-        state: Option<&Mutex<TurnState>>,
-        retain_for_recording: bool,
+        state: &Mutex<TurnState>,
     ) -> Vec<TurnInput> {
         let (mut recovered, mut turn_state, mut mailbox) = self.lock_drain_queues(state).await;
 
-        let accepts_mailbox_delivery = mailbox.is_some();
-        let mut input = if mailbox.is_some() {
-            std::mem::take(&mut *recovered)
-        } else {
-            recovered.take_non_mail()
-        };
-        if let Some(turn_state) = turn_state.as_mut() {
-            if accepts_mailbox_delivery {
-                input.append(&mut turn_state.pending_input);
-            } else {
-                input.append(&mut turn_state.pending_input.take_non_mail());
-            }
-        }
-        if let Some(mailbox) = mailbox.as_mut() {
+        let mut input = if let Some(mailbox) = mailbox.as_mut() {
+            let mut input = std::mem::take(&mut *recovered);
+            input.append(&mut turn_state.pending_input);
             self.transfer_mailbox_prefix(mailbox, &mut input, /*preceding_items*/ 0);
-        }
+            input
+        } else {
+            let mut input = recovered.take_non_mail();
+            input.append(&mut turn_state.pending_input.take_non_mail());
+            input
+        };
         input.retain_live_starts();
-        if retain_for_recording && let Some(turn_state) = turn_state.as_mut() {
-            turn_state
-                .input_in_flight
-                .retain_batch(&input.items, input.bytes);
-        }
+        turn_state.input_in_flight.retain_batch(&input.items, input.bytes);
         // All steering in these queues is now owned by the history recording
         // transaction. Later arrivals cannot acquire this request's authority.
-        if retain_for_recording {
-            let mut intent = self
-                .user_intent
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            intent.incorporated = intent.accepted;
-        }
+        let mut intent = self
+            .user_intent
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        intent.incorporated = intent.accepted;
         input.items
     }
 

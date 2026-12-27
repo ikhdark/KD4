@@ -443,7 +443,7 @@ impl Session {
         // Those cold decodes run on the bounded blocking stage, not on this task.
         let history = crate::image_preparation::prepare_response_items_async(history).await;
         // Rollback can reinstall an earlier unfinished plan in this same session.
-        super::candidate_review::forget_reconstructed_work(self);
+        super::candidate::forget_reconstructed_work(self);
         self.services
             .plan_store
             .restore_reconstructed(plan, plan_lineage)

@@ -8,30 +8,6 @@ pub mod pending;
 /// Starts the obligation ID of an inventory entry, before the entry's own key.
 pub const INVENTORY_ID_PREFIX: &str = "inventory:";
 
-#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq, strum_macros::VariantArray)]
-#[serde(rename_all = "snake_case")]
-pub enum ReviewVerdict {
-    Clean,
-    ChangesNeeded,
-    InsufficientEvidence,
-}
-
-impl ReviewVerdict {
-    pub const ALL: &'static [Self] = <Self as strum::VariantArray>::VARIANTS;
-}
-
-#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq, strum_macros::VariantArray)]
-#[serde(rename_all = "snake_case")]
-pub enum FindingOrigin {
-    New,
-    PreExisting,
-}
-
-impl FindingOrigin {
-    pub const ALL: &'static [Self] = <Self as strum::VariantArray>::VARIANTS;
-}
-
-
 // Types for the TODO tool arguments matching codex-vscode/todo-mcp/src/main.rs
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS, strum_macros::VariantArray)]
 #[serde(rename_all = "snake_case")]

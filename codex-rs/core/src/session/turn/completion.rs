@@ -13,7 +13,7 @@ use crate::session::session::Session;
 use crate::session::turn_context::TurnContext;
 use crate::session::turn_execution::TurnExecutionControl;
 use crate::tools::context::SharedTurnDiffTracker;
-use crate::session::candidate_review::DeliveryScope;
+use crate::session::candidate::DeliveryScope;
 use crate::session::step_context::StepContext;
 use crate::session::turn_execution::SamplingRequestSettledState;
 use crate::session::turn_execution::WaitOwnerAdapter;
@@ -40,8 +40,6 @@ const HOOK_MAY_HAVE_CHANGED_WORKSPACE: &str =
     "A Stop/SubagentStop hook may have changed workspace state. Earlier validation does not cover effects outside the re-observed inputs. The hook was not replayed to verify its effects.";
 const CHECK_WITHOUT_RESULT: &str =
     "A check started in this turn had no result when the answer was sent.";
-const REVIEWED_WORK_CHANGED: &str =
-    "The reviewed work changed before this answer was sent. The review does not cover its current state.";
 const WORK_CHANGED_AFTER_ANSWER: &str =
     "The work changed after this answer was written. The answer and earlier checks may not cover its current state.";
 const COMPILATION_INPUTS_CHANGED: &str =
@@ -113,10 +111,10 @@ async fn assess_completion_state(
     mutation_revision: u64,
     hook: &CompletionStopHookReport,
     work_moved: bool,
-    delivery: Option<&crate::session::candidate_review::DeliveryScope>,
+    delivery: Option<&DeliveryScope>,
     native_delivery_environment: Option<&crate::session::turn_context::TurnEnvironment>,
     cancellation: &CancellationToken,
-) -> (codex_protocol::protocol::TurnCompletionAssessment, Option<crate::session::candidate_review::RuntimeGap>) {
+) -> (codex_protocol::protocol::TurnCompletionAssessment, Option<crate::session::candidate::RuntimeGap>) {
     let (changed_existing, uncertain_contents) = {
         let tracker = tracker.lock().await;
         (
@@ -171,49 +169,37 @@ async fn assess_completion_state(
     let mut stale_delivery = false;
     if !turn_context.session_source.is_non_root_agent()
         && (execution.plan_snapshot().is_some() || delivery.is_some()
-            || crate::session::candidate_review::requires_runtime(turn_context))
+            || crate::session::candidate::requires_runtime(turn_context))
     {
-        let (current, coverage) = crate::session::candidate_review::current(sess, turn_context, tracker).await;
+        let (current, coverage) = crate::session::candidate::current(
+            sess, turn_context, tracker, delivery.is_some() && !hook_may_have_changed_state,
+        ).await;
         if let Some(scope) = delivery {
             stale_delivery = if hook_may_have_changed_state {
                 !scope.unchanged_after_hook(sess, turn_context).await
             } else {
-                !current.is_ok_and(|now| scope.matches(&now))
+                !coverage.is_complete() || !scope.matches(&current)
             };
         }
-        if let Some(coverage) = coverage {
-            runtime_gap = coverage.runtime_gap;
-            if let Some(gap) = &runtime_gap {
-                crate::task_disposition::TaskSettlement::HandoffWithGaps.record(
-                    &mut assessment.task_disposition, "required runtime evidence",
-                );
-                assessment.verification_gaps.push(gap.message());
-            }
-            if let Some(gap) = coverage.gap {
-                crate::task_disposition::TaskSettlement::HandoffWithGaps.record(
-                    &mut assessment.task_disposition, "candidate review coverage",
-                );
-                assessment.verification_gaps.push(gap);
-            }
-            assessment.advisories.extend(coverage.notices);
-            if let Some(disposition) = assessment.task_disposition.as_mut() {
-                disposition.evidence_refs.extend(coverage.references);
-            }
+        runtime_gap = coverage.runtime_gap;
+        if let Some(gap) = &runtime_gap {
+            crate::task_disposition::TaskSettlement::HandoffWithGaps.record(
+                &mut assessment.task_disposition, "required runtime evidence",
+            );
+            assessment.verification_gaps.push(gap.message());
+        } else if let Some(gap) = coverage.endpoint_gap {
+            crate::task_disposition::TaskSettlement::HandoffWithGaps.record(
+                &mut assessment.task_disposition, "incomplete endpoint coverage",
+            );
+            assessment.verification_gaps.push(gap.into());
         }
     }
     // A hook's own effects are already named above. Runtime gaps still block delivery.
-    let moved = if stale_delivery {
-        Some(REVIEWED_WORK_CHANGED)
-    } else if work_moved && !hook_may_have_changed_state {
-        Some(WORK_CHANGED_AFTER_ANSWER)
-    } else {
-        None
-    };
-    if let Some(gap) = moved {
+    if stale_delivery || (work_moved && !hook_may_have_changed_state) {
         crate::task_disposition::TaskSettlement::HandoffWithGaps.record(
             &mut assessment.task_disposition, "work changed before publication",
         );
-        assessment.verification_gaps.push(gap.into());
+        assessment.verification_gaps.push(WORK_CHANGED_AFTER_ANSWER.into());
     }
     // A native final can bypass the next sampling pass and its input notice.
     if let Some(environment) = native_delivery_environment {
@@ -345,7 +331,7 @@ pub(super) async fn run_completion_checks(
             .as_str(),
     );
     let admitted = if used_carried_delivery {
-        prior_delivery.as_ref().map(|proof| &proof.review)
+        prior_delivery.as_ref().map(|proof| &proof.delivery_scope)
     } else {
         delivery_scope.as_ref()
     };

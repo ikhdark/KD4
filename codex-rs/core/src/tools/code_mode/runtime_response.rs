@@ -106,8 +106,8 @@ pub(super) async fn handle_runtime_response(
     // Ready-only settlement stays outside the packet-admission lock. Eligibility
     // consumes the owner's refreshed proof, never a guessed process-exit flag.
     let service = &exec.session.services.code_mode_service;
-    let review = if terminal {
-        service.delivery_review(cell_id, exec).await
+    let scope = if terminal {
+        service.delivery_scope(cell_id, exec).await
     } else {
         None
     };
@@ -116,7 +116,7 @@ pub(super) async fn handle_runtime_response(
         &exec.turn,
         &response,
         &packet.command_states,
-        review,
+        scope,
     );
     tracing::info!(
         target: "codex.code_mode.packet",

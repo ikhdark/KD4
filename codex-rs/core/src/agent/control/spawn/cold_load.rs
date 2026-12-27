@@ -66,20 +66,10 @@ impl AgentControl {
         config: Config,
         thread_id: ThreadId,
     ) -> CodexResult<()> {
-        self.ensure_v2_agent_loaded_with_history(config, thread_id, None)
-            .await
-    }
-
-    async fn ensure_v2_agent_loaded_with_history(
-        &self,
-        config: Config,
-        thread_id: ThreadId,
-        history: Option<(InitialHistory, SessionSource, Option<ThreadId>)>,
-    ) -> CodexResult<()> {
         // A timeout ends observation, never an owner that may have published a runtime.
         tokio::time::timeout(
             V2_COLD_LOAD_TIMEOUT,
-            self.observe_v2_agent_load(config, thread_id, history),
+            self.observe_v2_agent_load(config, thread_id),
         ).await.map_err(|_| CodexErr::InvalidRequest(format!(
             "timed out observing V2 agent {thread_id} load after {V2_COLD_LOAD_TIMEOUT:?}; any in-flight load retains ownership"
         )))?
@@ -89,7 +79,6 @@ impl AgentControl {
         &self,
         config: Config,
         thread_id: ThreadId,
-        history: Option<(InitialHistory, SessionSource, Option<ThreadId>)>,
     ) -> CodexResult<()> {
         let state = self.upgrade()?;
         if self.use_loaded_or_require_registration(&state, thread_id).await? {
@@ -108,7 +97,7 @@ impl AgentControl {
                     let load_task = tokio::spawn(
                         async move {
                             let result = control
-                                .load_v2_agent_as_owner(&load_state, config, thread_id, history)
+                                .load_v2_agent_as_owner(&load_state, config, thread_id)
                                 .await;
                             load_owner.finish(&result);
                             result
@@ -303,36 +292,29 @@ impl AgentControl {
         state: &Arc<ThreadManagerState>,
         config: Config,
         thread_id: ThreadId,
-        loaded_history: Option<(InitialHistory, SessionSource, Option<ThreadId>)>,
     ) -> CodexResult<()> {
         if self.use_loaded_or_require_registration(state, thread_id).await? {
             return Ok(());
         }
 
-        let (initial_history, stored_source, stored_parent_thread_id) = match loaded_history {
-            Some(history) => history,
-            None => {
-                let stored_thread = tokio::time::timeout(
-                    V2_COLD_LOAD_TIMEOUT,
-                    state.read_stored_thread(ReadThreadParams {
-                        thread_id,
-                        include_archived: true,
-                        include_history: true,
-                    }),
-                ).await.map_err(|_| CodexErr::InvalidRequest(format!(
-                    "timed out reading stored history for V2 agent {thread_id}"
-                )))??;
-                let stored_source = stored_thread.source.clone();
-                let stored_parent_thread_id = stored_thread.parent_thread_id;
-                let history = stored_thread
-                    .history
-                    .ok_or(CodexErr::ThreadNotFound(thread_id))?;
-                let initial_history = crate::thread_manager::resumable_history(
-                    thread_id, history, stored_thread.rollout_path,
-                );
-                (initial_history, stored_source, stored_parent_thread_id)
-            }
-        };
+        let stored_thread = tokio::time::timeout(
+            V2_COLD_LOAD_TIMEOUT,
+            state.read_stored_thread(ReadThreadParams {
+                thread_id,
+                include_archived: true,
+                include_history: true,
+            }),
+        ).await.map_err(|_| CodexErr::InvalidRequest(format!(
+            "timed out reading stored history for V2 agent {thread_id}"
+        )))??;
+        let stored_source = stored_thread.source.clone();
+        let stored_parent_thread_id = stored_thread.parent_thread_id;
+        let history = stored_thread
+            .history
+            .ok_or(CodexErr::ThreadNotFound(thread_id))?;
+        let initial_history = crate::thread_manager::resumable_history(
+            thread_id, history, stored_thread.rollout_path,
+        );
         let (session_source, _) = initial_history
             .get_resumed_session_sources()
             .unwrap_or((stored_source, None));

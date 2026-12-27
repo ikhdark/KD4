@@ -153,7 +153,7 @@ impl TurnExecutionControl {
             // A server-requested continuation can finish reasoning or issue a
             // tool even when the preceding response changed no tracked state.
             // Only an explicit owner result may complete work without sampling.
-            purpose: collector.generation_purpose(baselines, settled, has_pending_input, false),
+            purpose: collector.generation_purpose(baselines, settled, has_pending_input),
             relevant_state_fingerprint,
             failure_fingerprint: analysis
                 .deterministic_cycle()

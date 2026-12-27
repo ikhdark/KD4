@@ -154,10 +154,7 @@ fn validate_absolute_path(path: &str) -> Result<(), String> {
         return Err(ABSOLUTE_PATH_START.to_string());
     };
     let mut segments = stripped.split('/');
-    let Some(root) = segments.next() else {
-        return Err("absolute agent path must not be empty".to_string());
-    };
-    if root != AgentPath::ROOT_SEGMENT {
+    if segments.next() != Some(AgentPath::ROOT_SEGMENT) {
         return Err(ABSOLUTE_PATH_START.to_string());
     }
     if stripped.ends_with('/') {

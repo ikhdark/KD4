@@ -97,30 +97,30 @@ const CRITERION_POLICY_NEEDS_ASSIGNMENT_ENTRY: &str =
 impl AcceptanceCriterion {
     fn validate_evidence_policy(&self) -> StoreResult<()> {
         let policy = &self.evidence_policy;
-        if policy.kind == CriterionEvidenceRequirement::ReportOnly {
-            if policy.required_evidence.is_some() {
-                return Err(StoreError::InvalidAssignment(
-                    REPORT_ONLY_BINDS_NOTHING.into(),
-                ));
-            }
-            return Ok(());
-        }
-        let requirement = policy
-            .required_evidence
-            .as_deref()
-            .filter(|value| !value.trim().is_empty())
-            .ok_or_else(|| StoreError::InvalidAssignment(
-                EVIDENCE_POLICY_NEEDS_BINDING.into(),
-            ))?;
+        let requirement = || {
+            policy.required_evidence.as_deref()
+                .filter(|value| !value.trim().is_empty())
+                .ok_or_else(|| StoreError::InvalidAssignment(
+                    EVIDENCE_POLICY_NEEDS_BINDING.into(),
+                ))
+        };
         match policy.kind {
+            CriterionEvidenceRequirement::ReportOnly => {
+                if policy.required_evidence.is_some() {
+                    return Err(StoreError::InvalidAssignment(
+                        REPORT_ONLY_BINDS_NOTHING.into(),
+                    ));
+                }
+            }
             CriterionEvidenceRequirement::SourceInspection => {
-                if !is_inspection_requirement(requirement) {
+                if !is_inspection_requirement(requirement()?) {
                     return Err(StoreError::InvalidAssignment(
                         SOURCE_INSPECTION_REQUIREMENT_FORM.into(),
                     ));
                 }
             }
             CriterionEvidenceRequirement::ValidationExecution => {
+                let requirement = requirement()?;
                 let argv = required_command_argv(requirement)
                     .filter(|_| !requirement.starts_with(super::evidence::INSPECTION_PREFIX))
                     .ok_or_else(|| StoreError::InvalidAssignment(
@@ -135,7 +135,6 @@ impl AcceptanceCriterion {
                     ));
                 }
             }
-            CriterionEvidenceRequirement::ReportOnly => unreachable!(),
         }
         Ok(())
     }

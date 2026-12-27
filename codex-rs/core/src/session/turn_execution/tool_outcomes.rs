@@ -53,7 +53,7 @@ impl SamplingToolOutcome {
             compilation_evidence_reused: signal
                 .is_some_and(crate::validation_task::is_compilation_evidence_reuse),
             plan: plan.filter(|_| !refused),
-            review_gap: signal.is_some_and(|value| is_plan_update(value) && value["review_gap"] == true),
+            verification_gap: signal.is_some_and(|value| is_plan_update(value) && value["verification_gap"] == true),
             plan_status_revision: signal
                 .filter(|signal| is_plan_update(signal))
                 .filter(|signal| {
@@ -467,7 +467,7 @@ pub(super) struct SamplingToolOutcome {
     pub(super) compilation_evidence_reused: bool,
     pub(super) plan: Option<UpdatePlanArgs>,
     pub(super) plan_status_revision: Option<String>,
-    pub(super) review_gap: bool,
+    pub(super) verification_gap: bool,
     pub(super) quiet_code_mode_result: bool,
     pub(super) source_evidence: Option<Value>,
     pub(super) source_artifact_id: Option<String>,

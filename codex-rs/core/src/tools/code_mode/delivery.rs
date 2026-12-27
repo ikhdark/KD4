@@ -27,7 +27,7 @@ mod evidence;
 mod passive_wait;
 mod retained_answer;
 
-const NESTED_WORK_UNSETTLED: &str = "Nested work was unsettled when review coverage was checked.";
+const NESTED_WORK_UNSETTLED: &str = "Nested work was unsettled when delivery eligibility was checked.";
 
 #[derive(Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -56,7 +56,7 @@ pub(super) enum DeliveryRefusal {
     OutputBudgetChanged,
     RetainedAnswerStale,
     EvidenceRecoveryPending,
-    CandidateReviewGap,
+    VerificationGap,
 }
 
 pub(super) struct CodeModeDeliveryIntent {
@@ -68,15 +68,15 @@ pub(super) struct CodeModeDeliveryIntent {
 }
 
 impl super::CodeModePacketAdmission {
-    fn review_gap_refusal(&mut self, turn_id: &str, gap: String, prior: Option<JsonValue>) -> JsonValue {
-        // Recovery alone cannot make an answer valid after a review gap.
+    fn verification_gap_refusal(&mut self, turn_id: &str, gap: String, prior: Option<JsonValue>) -> JsonValue {
+        // Evidence recovery alone does not establish delivery eligibility.
         // Preserve other diagnostics and exact selectors, not an empty retry.
         self.retained_answers.remove(turn_id);
         if let Some(mut refusal) = prior {
-            refusal["candidate_review"] = serde_json::json!({"gap":gap});
+            refusal["verification_gap"] = gap.into();
             refusal
         } else {
-            serde_json::json!({"category":DeliveryRefusal::CandidateReviewGap, "reason":gap})
+            serde_json::json!({"category":DeliveryRefusal::VerificationGap, "reason":gap})
         }
     }
 }
@@ -143,11 +143,11 @@ impl CodeModeService {
 
     // The last plan response may have been printed in another cell, superseded,
     // or followed by edits. Recheck at terminal delivery, including empty retries.
-    pub(super) async fn delivery_review(
+    pub(super) async fn delivery_scope(
         &self,
         cell_id: &str,
         exec: &super::ExecContext,
-    ) -> Option<Result<crate::session::candidate_review::DeliveryScope, String>> {
+    ) -> Option<Result<crate::session::candidate::DeliveryScope, String>> {
         if exec.turn.session_source.is_non_root_agent() {
             return None;
         }
@@ -163,7 +163,7 @@ impl CodeModeService {
             }
             Arc::clone(&intent.tracker)
         };
-        Some(crate::session::candidate_review::current(&exec.session, &exec.turn, &tracker).await.0)
+        Some(crate::session::candidate::delivery_scope(&exec.session, &exec.turn, &tracker).await)
     }
 
     // Called while the plan update itself is the only unsettled nested call.
@@ -188,7 +188,7 @@ impl CodeModeService {
         turn: &TurnContext,
         response: &RuntimeResponse,
         command_states: &[JsonValue],
-        review: Option<Result<crate::session::candidate_review::DeliveryScope, String>>,
+        scope: Option<Result<crate::session::candidate::DeliveryScope, String>>,
     ) -> Result<Option<ValidatedDelivery>, JsonValue> {
         let mut admission = self.lock_packets();
         admission.restore_terminal(cell_id.as_str());
@@ -285,16 +285,16 @@ impl CodeModeService {
         let obligations = || admission.turn_recovery_maps(&turn.sub_id).flatten();
         let recovery = (primary.is_none() && obligations().any(|(_, coverage)| !coverage.recovered()))
             .then(|| delivery_recovery_refusal(obligations()));
-        let review = review.transpose();
+        let scope = scope.transpose();
         if refusal != Some(DeliveryRefusal::TurnChanged)
-            && let Err(gap) = review
+            && let Err(gap) = scope
         {
             let prior = primary.or(recovery).or_else(|| {
                 delivery.and_then(Result::err).filter(|error| {
                     super::receipt_status(&error["category"]) != Some(DeliveryRefusal::EmptyOutput)
                 })
             });
-            return Err(admission.review_gap_refusal(&turn.sub_id, gap, prior));
+            return Err(admission.verification_gap_refusal(&turn.sub_id, gap, prior));
         }
         if let Some(refusal) = primary {
             return Err(refusal);
@@ -303,8 +303,8 @@ impl CodeModeService {
             return Ok(None);
         };
         if let Ok(answer) = &mut delivery {
-            answer.review = review.as_ref().ok().cloned().flatten();
+            answer.scope = scope.as_ref().ok().cloned().flatten();
         }
-        resolve_retained_answer(turn, limit, admission, intent, recovery, review, delivery)
+        resolve_retained_answer(turn, limit, admission, intent, recovery, scope, delivery)
     }
 }

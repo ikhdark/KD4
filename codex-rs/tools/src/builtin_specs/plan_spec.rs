@@ -81,20 +81,12 @@ const PLAN_WORKER_PROOF_DESCRIPTION: &str = "For a predeclared worker_evidence r
      Requires a successful sealed receipt citing that inspection, current dependencies, no negative verdict, and the exact current expected_revision. \
      Cite at most eight worker proofs per inventory update. \
      The harness rechecks the attempt, receipt and source at settlement; acquisition alone does not prove examination or correctness.";
-const PLAN_FINDING_DESCRIPTION: &str = "Open defect and evidence, or unresolved coverage.";
-const PLAN_VERDICT_DESCRIPTION: &str =
-    "Root only. Record the integrated candidate assessment with a plan update. Not independent acceptance. Clean requires no open findings.";
-const PLAN_FINDINGS_DESCRIPTION: &str =
-    "Current open findings; changes_needed requires at least one. The receipt limit is not a limit on findings: preserve every open occurrence in the inventory and cite it in evidence if details do not fit.";
-const PLAN_REVIEW_EVIDENCE_DESCRIPTION: &str = "Identify the affected consumer, original failure, regression risk checked, outcome and disposition of prior findings. \
-     Compilation, syntax and Git checks do not establish behavior. \
-     Use insufficient_evidence for material gaps.";
 const PLAN_RECEIPT_DESCRIPTION: &str = concat!(
     "By default set_plan_status selects status_v1 or its checked delivery attestation checked_status_v1 automatically. ",
     "The latter requests reconciliation only for eligible root delivery; otherwise it is equivalent to status_v1. ",
     "Both return changed statuses and unresolved IDs for status-only, no-op and already-satisfied effects; other effects return the standard view. ",
     "Use full_v1 for tagged full display state, including per-step CAS revisions. ",
-    "Omission preserves the standard Code Mode view; omitted receipt on direct set and inventory calls may omit unrelated inventory rows."
+    "Omit receipt for the standard Code Mode view."
 );
 const PLAN_REQUESTS_DESCRIPTION: &str =
     "Optional evidence-backed rework/necessity/time annotations for at most 128 retained requests (32 KiB packet). rework requires revision evidence; any unnecessary label requires necessityEvidenceRef. Totals require complete classification. Does not complete requirements or authorize work.";
@@ -133,7 +125,6 @@ const PLAN_BLOCKED_SOURCE_DESCRIPTION: &str = concat!(
     "That original requirement must reserve supply to the user and forbid creation and substitution, e.g. Only the user can provide `PATH`; do not create or substitute it.",
 );
 const PLAN_EXPECTED_REVISION_DESCRIPTION: &str = "Current exact plan revision.";
-const PLAN_RESOLVE_REVISION_DESCRIPTION: &str = "Exact current plan revision.";
 const UPDATE_PLAN_DESCRIPTION: &str = concat!(
     "Update a progress checklist or pin task requirements through its existing owner. ",
     "For edits choose one of plan (replace), set (status changes), inventory, or nonempty pin. ",
@@ -198,7 +189,7 @@ pub fn create_update_plan_tool_for_role(is_worker: bool) -> ToolSpec {
     };
     let delivery = if is_worker { WORKER_PLAN_DELIVERY } else { ROOT_PLAN_DELIVERY };
     // Workers can cite their own validation receipts and reconcile earlier pin
-    // sources. Only the root can submit a review, bind workers or obtain retirement approval.
+    // sources. Only the root can bind workers or obtain retirement approval.
     let fields = |mut common: BTreeMap<String, JsonSchema>, root: BTreeMap<String, JsonSchema>| {
         if !is_worker {
             common.extend(root);
@@ -405,11 +396,6 @@ pub fn create_update_plan_tool_for_role(is_worker: bool) -> ToolSpec {
             }, Some(DISPOSITIONS.into()))),
         ]), None, Some(false.into()))
     };
-    let finding = JsonSchema::object(BTreeMap::from([
-        ("path".into(), bounded_text("Affected source path.", 1024)),
-        ("origin".into(), JsonSchema::string_enum(codex_protocol::plan_tool::FindingOrigin::ALL.iter().map(|v| json!(v)).collect(), None)),
-        ("finding".into(), bounded_text(PLAN_FINDING_DESCRIPTION, 1024)),
-    ]), Some(vec!["path".into(), "origin".into(), "finding".into()]), Some(false.into()));
     let properties = fields(BTreeMap::from([
         ("receipt".into(), JsonSchema::string_enum(vec![json!("status_v1"), json!("full_v1"), json!("checked_status_v1")], Some(PLAN_RECEIPT_DESCRIPTION.into()))),
         ("measurements".into(), JsonSchema::object(BTreeMap::from([
@@ -445,12 +431,6 @@ pub fn create_update_plan_tool_for_role(is_worker: bool) -> ToolSpec {
             PLAN_SCOPE_CHANGE_REVIEWED_REVISION_DESCRIPTION.into())).allow_null()),
         ("resolve".into(), JsonSchema::array(JsonSchema::string(None), Some(RESOLVE.into()))),
     ]), BTreeMap::from([
-        ("self_review".into(), JsonSchema::object(BTreeMap::from([
-            ("verdict".into(), JsonSchema::string_enum(codex_protocol::plan_tool::ReviewVerdict::ALL.iter().map(|v| json!(v)).collect(),
-                Some(PLAN_VERDICT_DESCRIPTION.into()))),
-            ("findings".into(), bounded_array(finding, Some(PLAN_FINDINGS_DESCRIPTION.into()), 64)),
-            ("evidence".into(), bounded_text(PLAN_REVIEW_EVIDENCE_DESCRIPTION, 2048)),
-        ]), Some(vec!["verdict".into(), "evidence".into()]), Some(false.into()))),
         ("superseded".into(), JsonSchema::array(JsonSchema::object(BTreeMap::from([
             ("step_id".into(), JsonSchema::string(None)),
             ("reason".into(), JsonSchema::string(None)),
@@ -524,7 +504,7 @@ pub fn create_update_plan_tool_for_role(is_worker: bool) -> ToolSpec {
                 ("pin".into(), empty_array()),
                 ("inventory".into(), JsonSchema::null(None)),
                 ("resolve".into(), nonempty_array()),
-                ("expected_revision".into(), nonblank_text(PLAN_RESOLVE_REVISION_DESCRIPTION)),
+                ("expected_revision".into(), nonblank_text(PLAN_EXPECTED_REVISION_DESCRIPTION)),
                 ("expected_step_revisions".into(), JsonSchema::null(None)),
                 ("explanation".into(), JsonSchema::null(None)),
             ]), Some(vec!["resolve".into(), "expected_revision".into()]), None),

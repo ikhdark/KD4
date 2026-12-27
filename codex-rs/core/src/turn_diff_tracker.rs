@@ -78,9 +78,9 @@ impl Ord for TrackedPath {
 }
 
 /// Only native endpoint custody crosses an unfinished plan's turn boundary.
-/// Neither file bodies nor a clean assessment are retained.
+/// Neither file bodies nor a delivery snapshot are retained.
 #[derive(Clone, Default)]
-pub(crate) struct ReviewEndpoints(std::sync::Arc<std::sync::Mutex<EndpointSet>>);
+pub(crate) struct PlanEndpoints(std::sync::Arc<std::sync::Mutex<EndpointSet>>);
 
 #[derive(Default)]
 struct EndpointSet {
@@ -89,7 +89,7 @@ struct EndpointSet {
     incomplete: bool,
 }
 
-impl ReviewEndpoints {
+impl PlanEndpoints {
     fn record(&self, path: Option<&AbsolutePathBuf>) {
         let mut endpoints = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         match path {
@@ -122,7 +122,7 @@ pub struct TurnDiffTracker {
     mutation_revision: u64,
     attributed_mutation_revision: u64,
     observed_patch_mutation: bool,
-    review: ReviewEndpoints,
+    plan_endpoints: PlanEndpoints,
     /// Command executions without admission proof that they were read-only.
     unproven_command_revision: u64,
     /// Commands classified as mutating from argv, for reporting only.
@@ -166,7 +166,7 @@ impl Default for TurnDiffTracker {
             mutation_revision: 0,
             attributed_mutation_revision: 0,
             observed_patch_mutation: false,
-            review: ReviewEndpoints::default(),
+            plan_endpoints: PlanEndpoints::default(),
             unproven_command_revision: 0,
             command_mutation_intent_revision: 0,
             read_only_command_calls: HashSet::new(),
@@ -268,7 +268,7 @@ impl TurnDiffTracker {
             self.invalidation_reported = false;
         }
         self.valid = false;
-        self.review.record(None);
+        self.plan_endpoints.record(None);
         self.rendered_diffs.clear();
         self.aggregate_dirty = true;
     }
@@ -280,7 +280,7 @@ impl TurnDiffTracker {
             codex_apply_patch::invalidate_change_ownership_hints();
             self.unproven_command_revision = self.unproven_command_revision.saturating_add(1);
             if classified_mutation {
-                self.review.record(None);
+                self.plan_endpoints.record(None);
                 self.command_mutation_intent_revision =
                     self.command_mutation_intent_revision.saturating_add(1);
             }
@@ -372,9 +372,9 @@ impl TurnDiffTracker {
     }
 
     /// Local files this turn is known to have patched. An incomplete diff still
-    /// names them, unlike `review_endpoints`.
+    /// names them, unlike `plan_endpoints`.
     pub(crate) fn patched_paths(&self) -> BTreeSet<PathBuf> {
-        let endpoints = self.review.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let endpoints = self.plan_endpoints.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         self.baseline_by_path
             .keys()
             .chain(self.current_by_path.keys())
@@ -391,23 +391,23 @@ impl TurnDiffTracker {
         self.valid && self.unavailable_paths.is_empty()
     }
 
-    pub(crate) fn inherit_review_endpoints(&mut self, previous: &ReviewEndpoints) {
-        if std::sync::Arc::ptr_eq(&self.review.0, &previous.0) {
+    pub(crate) fn inherit_plan_endpoints(&mut self, previous: &PlanEndpoints) {
+        if std::sync::Arc::ptr_eq(&self.plan_endpoints.0, &previous.0) {
             return;
         }
         // Hooks may already have run before plan restoration.
         {
-            let early = self.review.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let early = self.plan_endpoints.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             let mut retained = previous.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             retained.paths.extend(early.paths.iter().cloned());
             retained.behavior.inherit_early(&early.behavior);
             retained.incomplete |= early.incomplete;
         }
-        self.review = previous.clone();
+        self.plan_endpoints = previous.clone();
     }
 
-    pub(crate) fn review_endpoints(&self) -> Option<Vec<PathBuf>> {
-        let endpoints = self.review.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    pub(crate) fn plan_endpoints(&self) -> Option<Vec<PathBuf>> {
+        let endpoints = self.plan_endpoints.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         (self.patch_tracking_complete() && !endpoints.incomplete
             && (!self.observed_patch_mutation || !self.native_patch_paths.is_empty()))
             .then(|| endpoints.paths.iter().cloned().collect())

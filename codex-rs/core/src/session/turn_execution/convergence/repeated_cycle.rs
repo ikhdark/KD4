@@ -14,8 +14,6 @@ use super::super::TurnExecutionControl;
 use super::super::WaitOwnerAdapter;
 use super::SamplingConvergenceDecision;
 
-const OWNER_IS_TERMINAL: &str =
-    "The authoritative owner is terminal and its state is unchanged. Complete now from the existing owner result; do not call another tool.";
 const OWNER_IS_BLOCKED: &str =
     "The authoritative owner is blocked and requires main-agent action. Do not repeat the unchanged wait. Act on the blocker and finish independent work. If no in-scope action can resolve it, report only the affected work as blocked.";
 const BLOCKED_AGENT_RECEIPTS: &str = concat!(
@@ -137,48 +135,11 @@ impl TurnExecutionControl {
                     ledger.blocked_wait_gate = None;
                 }
             }
-            // A child assignment or code-mode cell becoming terminal proves
-            // that wait is done, not that the consuming turn has no work left.
-            if observation.disposition == AuthoritativeWaitDisposition::Terminal
-                && (unresolved_requirements || observation.result.adapter.is_dependency())
-            {
-                return SamplingConvergenceDecision::default();
-            }
-
-            if observation.disposition == AuthoritativeWaitDisposition::Terminal
-                && observation.result.surfaceable_message.is_some()
-            {
-                // The owner has already supplied the exact assistant text for
-                // this terminal state. Surface it directly instead of making
-                // the model restate an authoritative completion.
-                return SamplingConvergenceDecision {
-                    continuation: ContinuationDisposition::SurfaceExistingResult,
-                    proven_loop_activated: false,
-                    authoritative_wait: Some(AuthoritativeWaitResolution::Terminal(
-                        observation.result,
-                    )),
-                    ..Default::default()
-                };
-            }
             return match observation.disposition {
-                AuthoritativeWaitDisposition::Terminal => {
-                    // A terminal owner result without designated assistant
-                    // text still needs one semantic final response. The exact
-                    // owner receipt is already authoritative, so make that
-                    // generation tool-free on its first observation.
-                    SamplingConvergenceDecision {
-                        continuation: ContinuationDisposition::TerminalCompletionRequired,
-                        directive: Some(
-                            OWNER_IS_TERMINAL
-                                .to_string(),
-                        ),
-                        proven_loop_activated: false,
-                        authoritative_wait: Some(AuthoritativeWaitResolution::Terminal(
-                            observation.result,
-                        )),
-                        guard: None,
-                    }
-                }
+                // Waits observe child assignments and Code Mode cells. Finishing a
+                // dependency never completes the turn; only an explicit delivery
+                // or artifact handoff above can supply a final answer.
+                AuthoritativeWaitDisposition::Terminal => SamplingConvergenceDecision::default(),
                 AuthoritativeWaitDisposition::Blocked => {
                     self.directive_issued = true;
                     self.dispatch_ledger

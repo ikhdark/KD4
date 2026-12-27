@@ -170,7 +170,7 @@ impl ToolExecutor<ToolInvocation> for SaveTurnDiffHandler {
                             .owned_operation_receipt(sequence)
                             .ok_or_else(|| tracker.owned_operation_summary()),
                     ),
-                    None => match tracker.exact_export_diff(None) {
+                    None => match tracker.exact_export_diff() {
                         Ok(diff) => TrackedExport::Net(diff),
                         Err(paths) => {
                             TrackedExport::Unexportable(paths, tracker.owned_operation_summary())

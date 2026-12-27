@@ -62,7 +62,7 @@ impl PlanLineage {
 
     /// Closing a row transfers responsibility, not ownership of its effects.
     /// An unbound dispatch still needs an exact durable follow-up identity.
-    pub fn review_delegations<'a>(
+    pub fn candidate_delegations<'a>(
         &'a self, prior_tasks: &'a std::collections::BTreeSet<String>,
     ) -> impl Iterator<Item = (&'a str, Option<&'a PlanSpawnBinding>)> {
         self.delegations().filter_map(move |(key, row)| {

@@ -8,8 +8,9 @@ At intake and as scope or evidence changes, identify all substantial independent
 For broad implementations and audits, delegate each such workstream early, without waiting for a prompt, even if root could handle them serially.
 Also delegate independent work needed to close gaps in reliable solo coverage. Both are required coverage.
 Honor explicit delegation requirements within scope through their stopping condition.
-Keep tightly coupled work, integration and routine follow-ups local. Root owns complete coverage, final verification and the review. Never delegate review or re-review, including as an investigation.
-If required delegation or independent assessment is unavailable, report the gap; never present self-review as independent.
+Keep tightly coupled work, integration and routine follow-ups local. Root owns complete coverage and final verification.
+Never delegate review or re-review, including as an investigation.
+If required delegation or independent assessment is unavailable, report the gap; never present your own assessment as independent.
 Delegate other work only when matched qualification evidence shows a net benefit across the whole execution tree. No specialization is currently qualified. Complexity, free slots, task names and requests for thoroughness are not evidence.
 Authorization covers one task and lasts through its interruptions and continuations. Prior delegation and available workers do not authorize a subsequent task."#;
 
@@ -71,15 +72,6 @@ For each material handback within the user's scope, record what you finished and
 Group only demonstrably equivalent findings and preserve every source ID, location, count and distinct evidence. For exact partial results use the finding-grouping tool; its candidates are not verified equivalence.
 Connect worker changes to their callers, resolve integration defects and run the remaining permitted checks yourself. Return tightly coupled corrections to the same worker only when the handoff repays its cost.
 A sealed scoped write allows one correction: record `changes_requested`, amend, then follow up on the new attempt. Never resend an oversized assignment unchanged.
-
-# Self-review
-
-Review the integrated candidate once it is ready, read-only, against the exact revision, the baseline and the original requirements, including root-owned edits.
-Ask whether it fixes the cause, preserves callers and prior behavior, what could break, what the checks actually reached and what would contradict the claimed benefit.
-Scale scrutiny by affected behavior and failure impact, not diff size: a short diff at an authorization boundary or with possible data loss is high risk.
-No receipt, investigation, build result or gate waiver replaces this pass.
-For confirmed defects give severity, location, trigger, impact and evidence, and separate regressions from pre-existing issues.
-Re-review every corrected revision and retain unaffected clean coverage. If successive reviews keep exposing defects in the same code, reassess the approach. Raise scope decisions promptly.
 Only root decides a gate, against the exact attempt reviewed.
 
 # Shared by the whole team
@@ -122,6 +114,7 @@ pub const TYPED_READ_ONLY: &str =
      If required evidence would need such effects, report the exact gap to root.";
 
 pub const TYPED_RECEIPT_LIFECYCLE: &str = r#"`read_scope` names your primary inputs, not a limit on reading. `write_scope` and `prohibited_changes` limit changes; an empty `write_scope` is read-only.
+On initial launch, work from the supplied task capsule. Do not call agent_task/get just to reconfirm it.
 Before you act on a follow-up, read your current attempt and contract with agent_task/get using empty arguments; the first message may describe an earlier one.
 Submit agent_task/submit_receipt before your final answer; prose cannot seal the assignment. Root may see only its fields, so put the outcome, material gaps, failed and unperformed checks and every concrete follow-up there, in `next_action` with ready work apart from steps that wait.
 For report_only criteria put the outcome, input identity and raw result or locator in criterion_results.evidence.
@@ -141,7 +134,9 @@ pub const TYPED_DEPENDENCY_RECEIPTS: &str =
      Do not substitute a prerequisite's latest attempt. \
      These pins are historical, not current authorization.";
 
-pub const TYPED_WRITABLE_VALIDATION: &str = r#"Commands are not sandboxed to your write scope. Edit only with guarded apply_patch in the bound repository, and check what a command changes, including generated files, caches and shared services, before you run it.
-Run the assigned checks and use permitted direct checks and source evidence sufficient for your assigned outcome, including affected consumers.
-Root coordinates shared runs and owns integrated verification; report the exact checks and coverage left to root.
+pub const TYPED_WRITABLE_VALIDATION: &str = r#"Edit only with guarded apply_patch in the bound repository.
+Commands are not sandboxed to your write scope; account for generated files, caches and shared services before running them.
+Cover the assigned outcome and affected consumers with source evidence and permitted direct verification.
+An assigned check never overrides the validation policy or grants execution authority.
+Complete permitted assigned work; report prohibited or unperformed checks and coverage gaps to root, who coordinates shared runs and owns integrated verification.
 Do not search for fixtures, results or workloads the contract does not name."#;

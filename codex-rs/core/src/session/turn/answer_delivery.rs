@@ -36,10 +36,10 @@ const MISSING_ANSWER_REPAIR_DIRECTIVE: &str = concat!(
 );
 
 const REQUIRED_FINAL_ANSWER: &str = "Send a nonempty final_answer.";
-const AUTHORIZED_EMPTY_FINAL_ANSWER: &str = concat!(
-    "If all required work is complete, you may send an exactly empty completed final_answer instead. ",
-    "Later accepted input revokes this permission.",
-);
+// Only the current request policy grants this option. A repair notice
+// retained after new input must not appear to grant it independently.
+const AUTHORIZED_EMPTY_FINAL_ANSWER: &str =
+    "For completion without prose, follow the current <answer_delivery> instructions.";
 
 pub(super) fn missing_answer_repair_directive(turn: &TurnContext) -> String {
     let final_answer = if super::request_policy::no_prose_authorized(turn) {

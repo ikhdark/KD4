@@ -21,7 +21,8 @@ use super::loop_state::TurnLoopState;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum LogicalGenerationAdmission {
     Regular,
-    Terminal { forced: bool },
+    Terminal,
+    WorkerHandoff,
     Exhausted,
 }
 
@@ -72,7 +73,7 @@ impl LogicalGenerationBudget {
     /// A request refused before dispatch produced no response, so its terminal
     /// admission does not spend the turn's one terminal allowance.
     pub(super) fn release_undispatched(&mut self, admission: LogicalGenerationAdmission) {
-        if matches!(admission, LogicalGenerationAdmission::Terminal { .. }) {
+        if matches!(admission, LogicalGenerationAdmission::Terminal | LogicalGenerationAdmission::WorkerHandoff) {
             self.terminal_generation_used = false;
             self.terminal_generation_refunded = true;
         }
@@ -109,7 +110,7 @@ impl LogicalGenerationBudget {
                 return LogicalGenerationAdmission::Exhausted;
             }
             self.terminal_generation_used = true;
-            return LogicalGenerationAdmission::Terminal { forced: false };
+            return LogicalGenerationAdmission::Terminal;
         }
         if !self.regular_generations_exhausted {
             return LogicalGenerationAdmission::Regular;
@@ -118,7 +119,7 @@ impl LogicalGenerationBudget {
             return LogicalGenerationAdmission::Exhausted;
         }
         self.terminal_generation_used = true;
-        LogicalGenerationAdmission::Terminal { forced: true }
+        LogicalGenerationAdmission::WorkerHandoff
     }
 
     pub(super) fn can_admit(self, terminal_requested: bool) -> bool {
@@ -163,39 +164,13 @@ pub(super) const HANDOFF_DID_NOT_FIT: &str = concat!(
     "Resume from retained evidence.",
 );
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum ForcedTerminalReason {
-    GenerationBudget,
-    SubagentContextBudget,
-}
-
-impl ForcedTerminalReason {
-    pub(super) fn directive(self) -> &'static str {
-        macro_rules! synthesis {
-            ($trigger:literal, $detail:literal, $report:literal) => {
-                concat!(
-                    $trigger,
-                    "Work is suspended, not completed. ",
-                    $detail,
-                    "Do not call tools. ",
-                    $report,
-                )
-            };
-        }
-        match self {
-            Self::GenerationBudget => synthesis!(
-                "An explicit terminal boundary requires a final tool-free synthesis. ",
-                "",
-                "Summarize completed work and truthfully report remaining work, failed validation, running processes, and how to resume."
-            ),
-            Self::SubagentContextBudget => synthesis!(
-                "This spawned agent reached its context budget. ",
-                "This is the final tool-free synthesis request. ",
-                "Report what you covered, and list the unread files or byte ranges and any unfinished work exactly, so the parent can split the remaining scope."
-            ),
-        }
-    }
-}
+pub(super) const WORKER_HANDOFF_DIRECTIVE: &str = concat!(
+    "This spawned agent reached its context budget. ",
+    "Work is suspended, not completed. ",
+    "This is the final tool-free synthesis request. ",
+    "Do not call tools. ",
+    "Report what you covered, and list the unread files or byte ranges and any unfinished work exactly, so the parent can split the remaining scope.",
+);
 
 /// Counts a mid-turn context-pressure event. A spawned agent at its budget
 /// gets one forced final synthesis instead of another context window.
@@ -233,18 +208,10 @@ pub(super) fn observe_context_pressure_event(
     reached
 }
 
-async fn record_forced_terminal_budget_boundary(
-    sess: &Session,
-    turn_context: &TurnContext,
-    reason: ForcedTerminalReason,
-) {
-    let message = match reason {
-        ForcedTerminalReason::GenerationBudget =>
-            "This turn reached an explicit terminal boundary. Work is suspended; the assistant will report completed and unfinished work. Send another message to resume.".to_string(),
-        ForcedTerminalReason::SubagentContextBudget => format!(
-            "This spawned agent reached its budget of {MAX_SUBAGENT_CONTEXT_PRESSURE_EVENTS} compactions in one turn. It will report what it covered and the unread scope so its parent can split the remaining work."
-        ),
-    };
+async fn record_worker_handoff_boundary(sess: &Session, turn_context: &TurnContext) {
+    let message = format!(
+        "This spawned agent reached its budget of {MAX_SUBAGENT_CONTEXT_PRESSURE_EVENTS} compactions in one turn. It will report what it covered and the unread scope so its parent can split the remaining work."
+    );
     sess.send_event(turn_context, EventMsg::Warning(WarningEvent { message }))
         .await;
 }
@@ -287,7 +254,6 @@ pub(super) enum GenerationAdmission {
         generation_budget_admission: LogicalGenerationAdmission,
         /// The request a forced terminal boundary replaced.
         request_before_forced_terminal: Option<GenerationRequestDisposition>,
-        budget_forced_terminal: Option<ForcedTerminalReason>,
     },
     Exhausted,
 }
@@ -302,18 +268,13 @@ pub(super) async fn admit_generation(
     let generation_budget_admission =
         logical_generation_budget.admit(generation_request.terminal_completion_only);
     let mut request_before_forced_terminal = None;
-    let budget_forced_terminal = match generation_budget_admission {
-        LogicalGenerationAdmission::Regular => None,
-        LogicalGenerationAdmission::Terminal { forced } => {
-            if forced {
+    match generation_budget_admission {
+        LogicalGenerationAdmission::Regular => {}
+        LogicalGenerationAdmission::Terminal | LogicalGenerationAdmission::WorkerHandoff => {
+            if generation_budget_admission == LogicalGenerationAdmission::WorkerHandoff {
                 request_before_forced_terminal = Some(generation_request.clone());
             }
             generation_request = generation_request.require_terminal_completion();
-            forced.then_some(if state.subagent_context_budget_reached {
-                ForcedTerminalReason::SubagentContextBudget
-            } else {
-                ForcedTerminalReason::GenerationBudget
-            })
         }
         LogicalGenerationAdmission::Exhausted => {
             state.defer_pending_input = true;
@@ -329,20 +290,12 @@ pub(super) async fn admit_generation(
     // A replacement for a refused terminal generation keeps its directive;
     // the boundary warning was already sent.
     let replaces_refused_terminal = logical_generation_budget.take_terminal_refund();
-    if let Some(reason) = budget_forced_terminal
-        && !replaces_refused_terminal
-    {
-        record_forced_terminal_budget_boundary(
-            sess.as_ref(),
-            turn_context.as_ref(),
-            reason,
-        )
-        .await;
+    if generation_budget_admission == LogicalGenerationAdmission::WorkerHandoff && !replaces_refused_terminal {
+        record_worker_handoff_boundary(sess, turn_context).await;
     }
     GenerationAdmission::Admitted {
         generation_request,
         generation_budget_admission,
         request_before_forced_terminal,
-        budget_forced_terminal,
     }
 }

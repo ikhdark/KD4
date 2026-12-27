@@ -1,8 +1,9 @@
 //! Compose the effective request policy and deliver changes to sampling notices.
 
-use super::generation_budget::ForcedTerminalReason;
+use super::generation_budget::LogicalGenerationAdmission;
 use super::generation_budget::LogicalGenerationBudget;
 use super::generation_budget::MAX_SUBAGENT_CONTEXT_PRESSURE_EVENTS;
+use super::generation_budget::WORKER_HANDOFF_DIRECTIVE;
 
 use codex_context_fragments::RenderedContextFragment;
 use codex_protocol::error::Result as CodexResult;
@@ -142,6 +143,13 @@ pub(super) fn context_notice_item_if_changed(
 }
 
 const EXHAUSTIVE_SCOPE_FEASIBILITY: &str = "exhaustive_scope_feasibility";
+const WORKER_SCOPE: &str = concat!(
+    "Cover the assigned files and ranges, not a sample. ",
+    "Follow relevant evidence beyond the named inputs within existing authority. ",
+    "At handback, list unread ranges and unfinished work exactly so the parent retains the remainder.",
+);
+const HANDOFF_TURN: &str = "Applies only to the final synthesis in turn";
+const LATER_INPUT: &str = "Later user input may resume work.";
 /// Rough text capacity illustration, not a measured token or timing model.
 const SCOPE_ESTIMATE_BYTES_PER_TOKEN: i64 = 4;
 
@@ -161,8 +169,7 @@ fn spawned_agent_context_budget_notice(turn: &TurnContext, events: u32) -> Strin
         .unwrap_or_default();
     let used = if events == 0 { String::new() } else { format!(" Compactions so far: {events}.") };
     format!(
-        "Context budget: {capacity}at {MAX_SUBAGENT_CONTEXT_PRESSURE_EVENTS} compactions this turn you must hand back.{used} \
-        Cover the assigned files and ranges, not a sample. Follow relevant evidence beyond the named inputs within existing authority. At handback, list unread ranges and unfinished work exactly so the parent retains the remainder."
+        "Context budget: {capacity}at {MAX_SUBAGENT_CONTEXT_PRESSURE_EVENTS} compactions this turn you must hand back.{used} {WORKER_SCOPE}"
     )
 }
 
@@ -226,7 +233,7 @@ pub(super) async fn record_sampling_notices(
     turn: &TurnContext,
     sampled_plan: Option<&crate::plan_store::PlanSamplingRevision>,
     mcp_snapshot: &McpToolSnapshot,
-    forced_terminal: Option<ForcedTerminalReason>,
+    admission: LogicalGenerationAdmission,
     budget: LogicalGenerationBudget,
 ) -> CodexResult<()> {
     // Pending discovery is distinct from a failed or cancelled attempt.
@@ -281,13 +288,14 @@ pub(super) async fn record_sampling_notices(
         )
         .await?;
     }
-    if let Some(reason) = forced_terminal {
-        let directive = reason.directive();
+    if admission == LogicalGenerationAdmission::WorkerHandoff {
         record_context_notice_if_changed(
             sess,
             turn,
             "forced_terminal_notice",
-            ContextNoticeUpdate::Upsert(&format!("Applies only to the final synthesis in turn {}. Later user input may resume work.\n{directive}", turn.sub_id)),
+            ContextNoticeUpdate::Upsert(&format!(
+                "{HANDOFF_TURN} {}. {LATER_INPUT}\n{WORKER_HANDOFF_DIRECTIVE}", turn.sub_id,
+            )),
         ).await?;
     }
     Ok(())

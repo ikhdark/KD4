@@ -16,7 +16,7 @@ impl TurnDiffTracker {
         self.record_edit_history(environment_id, delta, call_id);
         if delta.has_cleanup() {
             // Residue is outside the target delta, even after exact rollback.
-            self.review.record(None);
+            self.plan_endpoints.record(None);
         }
         if !delta.is_empty() || delta.has_cleanup() {
             self.observed_patch_mutation = true;
@@ -65,7 +65,7 @@ impl TurnDiffTracker {
             let mut register = |spelling: &Path, path: &Path, native: Option<AbsolutePathBuf>| {
                 let spelling = TrackedPath::new(environment_id, spelling);
                 let endpoint = TrackedPath::new(environment_id, path);
-                self.review.record(if environment_id == codex_exec_server::LOCAL_ENVIRONMENT_ID {
+                self.plan_endpoints.record(if environment_id == codex_exec_server::LOCAL_ENVIRONMENT_ID {
                     native.as_ref()
                 } else {
                     None
@@ -142,7 +142,7 @@ impl TurnDiffTracker {
             }
         }
         if !self.patch_tracking_complete() || (self.observed_patch_mutation && self.native_patch_paths.is_empty()) {
-            self.review.record(None);
+            self.plan_endpoints.record(None);
         }
         self.record_behavior(changed.iter());
         self.refresh_unified_diff(changed);

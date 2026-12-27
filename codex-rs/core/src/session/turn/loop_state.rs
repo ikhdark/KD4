@@ -8,7 +8,7 @@ use codex_protocol::protocol::SurfacedToolResult;
 use codex_protocol::protocol::TurnCompletionAssessment;
 
 use crate::session::step_context::StepContext;
-use crate::session::candidate_review::RuntimeGap;
+use crate::session::candidate::RuntimeGap;
 use crate::session::turn_execution::GenerationRequestDisposition;
 use crate::session::turn_execution::ValidationLaunch;
 use crate::tools::ToolRouter;

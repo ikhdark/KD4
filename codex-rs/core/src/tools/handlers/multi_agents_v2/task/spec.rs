@@ -30,9 +30,9 @@ const AMEND_AGENT_TASK: &str = concat!(
     "Create the one allowed correction attempt for a sealed scoped write after its review gate recorded changes_requested. ",
     "It adds to the original contract and cannot revise an original criterion or its evidence policy. ",
     "It does not notify or start the worker: send followup_task with the new attempt_id to run the correction. ",
-    "The one-correction limit is per assignment; it does not limit authorized repair or root re-review. Keep unresolved obligations open.",
+    "The one-correction limit is per assignment; it does not limit authorized repair or requested reviews. ",
+    "Keep unresolved obligations open.",
 );
-const GET_ASSIGNMENT_ID: &str = "UUIDv7 assignment identifier from agent_control/spawn.";
 const GET_WORKER_ASSIGNMENT_ID: &str = concat!(
     "Omit for your own current task. ",
     "Supply the assignment UUID for another task or with attempt_id.",
@@ -49,7 +49,7 @@ const RECEIPT_CRITERION_EVIDENCE: &str = concat!(
     "Otherwise use this field for a short explanation when evidence needs interpretation. ",
     "For passing criteria, automatic citation covers unambiguous owned source inspections on completed or needs_main receipts, and current validation executions on completed receipts only. ",
     "An empty validation_call_ids disables it. ",
-    "Supply evidence_ref for other required native proof. ",
+    "For ambiguous evidence or other required native proof, supply evidence_ref.call_id. ",
     "The store still validates freshness and applicability; this does not infer coverage or correctness.",
 );
 const EVIDENCE_CALL_ID: &str =
@@ -110,7 +110,7 @@ const ABANDON_REASON: &str = "Why the active task is being abandoned.";
 const TASK_ASSIGNMENT_ID: &str = "UUIDv7 assignment identifier returned by agent_control/spawn.";
 
 pub(super) fn get_agent_task_spec(worker: bool) -> ToolSpec {
-    let assignment_id = if worker { GET_WORKER_ASSIGNMENT_ID } else { GET_ASSIGNMENT_ID };
+    let assignment_id = if worker { GET_WORKER_ASSIGNMENT_ID } else { TASK_ASSIGNMENT_ID };
     let mut parameters = object_schema(
         [
             (

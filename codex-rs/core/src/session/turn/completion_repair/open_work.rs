@@ -11,10 +11,10 @@ use crate::session::Session;
 use crate::tool_history::CONTEXT_ORIGIN_PREFIX;
 
 const OPEN_WORK_NOTICE: &str = concat!(
-    "Final answer deferred: declared work is still open. ",
     "Reconcile the listed obligations against current evidence and finish all remaining authorized, actionable work. ",
     "Do not replay settled actions or close obligations from a prose claim. ",
-    "If a genuine blocker remains, report it and the exact next prerequisite.",
+    "In the final answer, distinguish completed work from genuine blockers or verification gaps. ",
+    "For each blocker, report the exact next prerequisite.",
 );
 
 const INVENTORY_SOURCE: &str = "plan_open_work";
@@ -56,9 +56,9 @@ impl OpenWorkRepair {
     }
 }
 
-pub(super) async fn notice(session: &Session, plan: &PlanExecutionSnapshot) -> String {
+pub(super) async fn notice(session: &Session, plan: &PlanExecutionSnapshot, heading: &'static str) -> String {
     let obligations = session.open_work_repair(plan).await;
-    format!("{OPEN_WORK_NOTICE}\n{obligations}")
+    format!("{heading} {OPEN_WORK_NOTICE}\n{obligations}")
 }
 
 impl Session {

@@ -18,7 +18,7 @@ use codex_protocol::artifact::{
     HistoricalAuthenticity, PathStatus, ReadMode, SelectionStatus, StructuralExtension,
     ToolOutputSelectorStatus,
 };
-use codex_protocol::plan_tool::{ReviewVerdict, StepStatus};
+use codex_protocol::plan_tool::StepStatus;
 use codex_protocol::tool_failure::ToolDispatchState;
 use codex_protocol::tool_failure::ToolEffectsState;
 use codex_protocol::tool_failure::ToolExecutionState;
@@ -71,7 +71,6 @@ static VALUES: LazyLock<String> = LazyLock::new(|| {
         PathStatus { NotFound, Resolved },
         ReadMode { NotFound, UnsupportedText, ByteRanges },
         RetrievalAvailability { Available },
-        ReviewVerdict { Clean },
         SelectionStatus { Failed },
         ToolOutputSelectorStatus { Ok, Invalid, SelectorTooLarge, AggregateOmitted },
         StepStatus { Pending, InProgress, Completed },

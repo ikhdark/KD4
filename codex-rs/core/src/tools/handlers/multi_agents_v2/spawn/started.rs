@@ -40,7 +40,7 @@ pub(super) async fn record_started_worker(
     // Publish the parent coverage link before optional metadata can suspend.
     session.record_delegation_dispatch(turn, &dispatch_id, coverage_id, assignment_id);
     if assignment_kind == AssignmentKind::ScopedWrite {
-        crate::session::candidate_review::track(turn, assignment_id, attempt_id);
+        crate::session::candidate::track(turn, assignment_id, attempt_id);
     }
     let agent_snapshot = session
         .services

@@ -277,11 +277,9 @@ pub(super) enum MissingAnswerRepair {
     Proceed,
 }
 
-const MISSING_ANSWER_OPEN_WORK: &str = concat!(
-    "The response ended without a completed final answer, and the listed plan obligations are open. ",
-    "Reconcile the recorded work without replaying it and finish the remaining authorized work. ",
-    "In the final answer, distinguish completed work from genuine blockers or verification gaps.",
-);
+const MISSING_ANSWER_OPEN_WORK: &str =
+    "The response ended without a completed final answer, and the listed plan obligations are open.";
+const DEFERRED_ANSWER_OPEN_WORK: &str = "Final answer deferred: declared work is still open.";
 
 /// Whether a turn that ended without an answer earns its single repair.
 #[allow(clippy::too_many_arguments)]
@@ -338,8 +336,7 @@ pub(super) async fn repair_answer(
                 settled_state.tool_exposure_revision,
             );
             let (repair, directive) = if let Some(plan) = open_plan.filter(|_| resume_open_work) {
-                let obligations = sess.open_work_repair(plan).await;
-                (repair, format!("{MISSING_ANSWER_OPEN_WORK}\n{obligations}"))
+                (repair, open_work::notice(sess, plan, MISSING_ANSWER_OPEN_WORK).await)
             } else {
                 let repair = repair.require_terminal_completion();
                 state.missing_answer_terminal_repair_revision =
@@ -517,7 +514,8 @@ pub(super) async fn repair_after_stop_hook(
             && let Some(plan) = turn_execution.unresolved_plan()
             && state.open_work_repair.admit(plan)
         {
-            record_developer_steering(sess, turn_context, "open_work_repair", open_work::notice(sess, plan).await).await?;
+            let notice = open_work::notice(sess, plan, DEFERRED_ANSWER_OPEN_WORK).await;
+            record_developer_steering(sess, turn_context, "open_work_repair", notice).await?;
             state.output_state.discard_held_answer(turn_context, &mut state.last_agent_message);
             state.surfaced_result = None;
             request_repair_generation(state, Some(GenerationRequestDisposition::repair(

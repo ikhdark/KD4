@@ -17,7 +17,7 @@ mod tool_response;
 mod conflict_view;
 mod repair_rows;
 mod removed_steps;
-mod review_scope;
+mod delivery_scope;
 
 pub use crate::plan_store::repair_rows::quoted_step;
 pub use history::PlanHistoryReplay;
@@ -330,8 +330,8 @@ impl PlanStore {
         args.needs_scope_inputs(&current)
     }
 
-    /// Retain the immutable requirements without cloning the plan or holding its lock across review.
-    pub async fn review_lineage(&self) -> Arc<PlanLineage> {
+    /// Retain the immutable requirements without cloning the plan or holding its lock across asynchronous evidence collection.
+    pub async fn delivery_lineage(&self) -> Arc<PlanLineage> {
         Arc::clone(&self.current.lock().await.lineage)
     }
 

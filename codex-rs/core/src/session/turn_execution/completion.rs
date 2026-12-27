@@ -110,19 +110,6 @@ impl SamplingRequestSignalCollector {
         if !(direct_owner || code_mode_owner) {
             return None;
         }
-        if observation.disposition == AuthoritativeWaitDisposition::Terminal
-            && !observation.result.adapter.is_dependency()
-        {
-            if !state.all_outcomes_recorded()
-                || state.outcomes.iter().any(|outcome| {
-                    outcome.kind != SamplingToolOutcomeKind::Success
-                        || outcome.canonical_artifact_required
-                        || outcome.background_process_id.is_some()
-                })
-            {
-                return None;
-            }
-        }
         Some(observation.clone())
     }
 
@@ -149,7 +136,7 @@ impl SamplingRequestSignalCollector {
             return false;
         }
         let is_update = |outcome: &SamplingToolOutcome| {
-            !outcome.review_gap && outcome.plan.is_some()
+            !outcome.verification_gap && outcome.plan.is_some()
                 && outcome.plan_status_revision.as_deref() == Some(revision)
         };
         match rest {
@@ -211,7 +198,7 @@ impl SamplingRequestSignalCollector {
         session: &crate::session::Session,
         turn: &crate::session::TurnContext,
         tracker: &crate::tools::context::SharedTurnDiffTracker,
-    ) -> Option<crate::session::candidate_review::DeliveryScope> {
+    ) -> Option<crate::session::candidate::DeliveryScope> {
         let scope = {
             let state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             let delivery = state.explicit_completion.as_ref()?;
@@ -219,7 +206,7 @@ impl SamplingRequestSignalCollector {
                 return None;
             }
             state.call_for_ordinal(delivery.ordinal)
-                .and_then(|call| crate::session::candidate_review::DeliveryScope::take(turn, call))
+                .and_then(|call| crate::session::candidate::DeliveryScope::take(turn, call))
         };
         if let Some(scope) = scope && scope.is_current(session, turn, tracker).await {
             return Some(scope);
@@ -257,7 +244,7 @@ impl SamplingRequestSignalCollector {
             || state.outcomes.iter().any(|outcome| {
                 // Only this delivery's own cell rechecked its nested plan results
                 // after settlement. A sibling gap is not cleared by tool success.
-                if *delivery_verified && outcome.review_gap && !admitted_cell(outcome) {
+                if *delivery_verified && outcome.verification_gap && !admitted_cell(outcome) {
                     return true;
                 }
                 let successful_terminal = outcome.kind == SamplingToolOutcomeKind::Success

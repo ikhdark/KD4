@@ -88,12 +88,10 @@ pub(super) async fn drain_and_record_pending_inputs(
         let task = active.task.as_mut().ok_or(CodexErr::TurnAborted)?;
         let input = if initial_mailbox_only {
             sess.input_queue
-                .take_initial_mailbox_for_state(Some(&state), initial_input, true)
+                .take_initial_mailbox_for_state(&state, initial_input)
                 .await
         } else {
-            sess.input_queue
-                .take_pending_for_state(Some(&state), true)
-                .await
+            sess.input_queue.take_pending_for_state(&state).await
         };
         if input.is_empty() {
             return Ok(RecordedInputOutcome::default());
@@ -105,7 +103,7 @@ pub(super) async fn drain_and_record_pending_inputs(
         let (sent, completion) = tokio::sync::oneshot::channel();
         task.auxiliary_tasks.spawn(async move {
             let result =
-                inspect_and_record_owned_input(&owner, &turn, batch, &cancellation, Some(state))
+                inspect_and_record_owned_input(&owner, &turn, batch, &cancellation, &state)
                     .await;
             let _ = sent.send(result);
         });
@@ -123,20 +121,18 @@ async fn inspect_and_record_owned_input(
     turn: &Arc<TurnContext>,
     input: Vec<TurnInput>,
     cancellation: &CancellationToken,
-    state: Option<Arc<tokio::sync::Mutex<crate::state::TurnState>>>,
+    state: &InputState,
 ) -> CodexResult<RecordedInputOutcome> {
-    let inspected = inspect_inputs(owner, turn, &input, state.as_deref())
+    let inspected = inspect_inputs(owner, turn, &input, Some(state))
         .or_cancel(cancellation)
         .await
         .map_err(|_| CodexErr::TurnAborted)??;
     if cancellation.is_cancelled() {
         return Err(CodexErr::TurnAborted);
     }
-    if let Some(state) = &state {
-        let replay = super::super::InFlightTurnInput::inspected(&inspected.items, &inspected.prompt_context);
-        state.lock().await.input_in_flight = replay;
-    }
-    record_inspected_batch(owner, turn, &inspected.items, state.as_deref(), Some(cancellation)).await?;
+    let replay = super::super::InFlightTurnInput::inspected(&inspected.items, &inspected.prompt_context);
+    state.lock().await.input_in_flight = replay;
+    record_inspected_batch(owner, turn, &inspected.items, Some(state), Some(cancellation)).await?;
     Ok(inspected.outcome)
 }
 
@@ -233,12 +229,7 @@ async fn record_inspected_batch(
             TurnInput::InterAgentCommunication(mail) =>
                 sess.record_inter_agent_communication(turn, mail.clone()).await,
         };
-        if let Err(error) = result {
-            if state.is_none() && steering.is_some() {
-                sess.input_queue.restore_transferred_startup_input(input.to_vec()).await;
-            }
-            return Err(error.into());
-        }
+        result?;
         // Use the same committed steering identity as the durable prompt owner.
         // Rejected prompts, automatic context and agent mail are not user corrections.
         if let TurnInput::UserInput { content, identity, .. } = item

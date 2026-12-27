@@ -122,7 +122,7 @@ use codex_protocol::error::Result as CodexResult;
 
 mod agent_delivery;
 mod approvals;
-pub(crate) mod candidate_review;
+pub(crate) mod candidate;
 mod context_contributors;
 mod context_projection;
 mod context_update;

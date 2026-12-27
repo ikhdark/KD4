@@ -127,14 +127,14 @@ impl Session {
     async fn publish_delegation_coverage(
         &self,
         staged: Option<codex_conversation::plan_store::StagedPlanUpdate<'_>>,
-        review: Option<(&TurnContext, candidate_review::Delivery)>,
+        delivery: Option<(&TurnContext, candidate::Delivery)>,
     ) -> std::io::Result<()> {
         if let Some(staged) = staged {
             self.persist_rollout_items_then_sync(&[
                 RolloutItem::ResponseItem(staged.snapshot_item()),
             ]).await?;
-            if let Some((turn, binding)) = review {
-                candidate_review::commit_published(staged, turn, &[binding]);
+            if let Some((turn, binding)) = delivery {
+                candidate::commit_published(staged, turn, &[binding]);
             } else {
                 staged.commit_published();
             }
@@ -251,7 +251,7 @@ impl Session {
     }
 
     /// Close only the sender's delivery row. Failed or incomplete work stays
-    /// with the parent; user requirements and candidate review are separate.
+    /// with the parent; user requirements and runtime evidence are separate.
     pub(crate) async fn settle_completed_delegations(self: &Arc<Self>) {
         self.settle_delivered_followups().await;
         self.settle_spawn_rows(None, None, None).await;
@@ -359,7 +359,7 @@ impl Session {
                     // Re-observe the exact eligible attempt after publication and
                     // history waits. A superseding correction or stale source
                     // must not settle the original parent's durable row.
-                    let review_turn = session.settlement_turn().await;
+                    let settlement_turn = session.settlement_turn().await;
                     let coordinator = session.services.agent_control.task_coordinator();
                     let (Some(tasks), Some(root)) = (coordinator.store(), coordinator.root_session_id())
                         else { return Ok(None); };
@@ -376,7 +376,7 @@ impl Session {
                         assignment_id: staged_dispatch.assignment_id,
                     };
                     let staged = store.stage_completed_spawn(&binding, &evidence).await?;
-                    Ok::<_, std::io::Error>(Some((_publication, _history, staged, review_turn, guard)))
+                    Ok::<_, std::io::Error>(Some((_publication, _history, staged, settlement_turn, guard)))
                 };
                 let prepared = tokio::select! {
                     biased;
@@ -391,12 +391,12 @@ impl Session {
                     result = prepare => result,
                 };
                 let result = async {
-                    let Some((_publication, _history, staged, review_turn, _guard)) = prepared? else { return Ok(()); };
+                    let Some((_publication, _history, staged, settlement_turn, _guard)) = prepared? else { return Ok(()); };
                     if stop.is_cancelled() || deadline.is_some_and(|end| tokio::time::Instant::now() >= end) {
                         return Ok(());
                     }
-                    let delivery = candidate_review::Delivery::Exact(staged_dispatch.assignment_id, expected_attempt);
-                    session.publish_delegation_coverage(staged, review_turn.as_deref().map(|turn| (turn, delivery))).await?;
+                    let delivery = candidate::Delivery::Exact(staged_dispatch.assignment_id, expected_attempt);
+                    session.publish_delegation_coverage(staged, settlement_turn.as_deref().map(|turn| (turn, delivery))).await?;
                     let open = session.services.session_extension_data.get_or_init(DelegationDispatches::default);
                     open.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
                         .retain(|entry| entry.coverage_id != staged_dispatch.coverage_id);
@@ -435,15 +435,15 @@ impl Session {
             for candidate in ready {
                 let (_history, _inputs) = session
                     .plan_scope_inputs_for_turn(Some(&candidate.turn_id)).await?;
-                let review_turn = session.settlement_turn().await;
+                let settlement_turn = session.settlement_turn().await;
                 let Some((settlement, guard)) = store.guard_followup_settlement(&root, &sender, &candidate)
                     .await.map_err(std::io::Error::other)? else { continue; };
                 if let Some(evidence) = settlement.evidence {
                     let staged = plan.stage_delivered_followup(
                         &settlement.turn_id, &settlement.call_id, &evidence,
                     ).await?;
-                    let delivery = candidate_review::Delivery::Exact(settlement.assignment_id, settlement.attempt_id);
-                    session.publish_delegation_coverage(staged, review_turn.as_deref().map(|turn| (turn, delivery))).await?;
+                    let delivery = candidate::Delivery::Exact(settlement.assignment_id, settlement.attempt_id);
+                    session.publish_delegation_coverage(staged, settlement_turn.as_deref().map(|turn| (turn, delivery))).await?;
                 }
                 // Nonqualifying immutable receipts leave the row open; a
                 // newer attempt must not get another try at this old row.

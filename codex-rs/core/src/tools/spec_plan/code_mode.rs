@@ -34,8 +34,7 @@ const LAZY_MANAGE_PROCESS: &str =
     "manage_process (interact with one owned process or wait for a group)";
 const LAZY_TOOL_SEARCH: &str = "tool_search (ranked discovery of deferred capabilities)";
 const WORKER_PLAN: &str = r#"update_plan (assignment checklist; read resolve_tool("update_plan").description and its arguments before use)"#;
-// The base instructions ask for self_review here; this line is all a request says about where.
-const LAZY_UPDATE_PLAN: &str = r#"update_plan (checklist, pinned requirements, and required self_review for planned edits; read resolve_tool("update_plan").description and its sections arguments and closing_steps_in_code_mode before the first call)"#;
+const LAZY_UPDATE_PLAN: &str = r#"update_plan (checklist and pinned requirements; read resolve_tool("update_plan").description and its sections arguments and closing_steps_in_code_mode before the first call)"#;
 
 const SEARCH_FILES: &str = concat!(
     r#"- `await search_files(pattern, {path?, glob?, fixed?, ignore_case?, result?, hidden?, no_ignore?})`: ripgrep over files below path. "#,

@@ -274,7 +274,7 @@ pub(crate) fn run_turn<'a>(
         let mut turn_execution =
             TurnExecutionControl::new_with_timing(Arc::clone(&turn_context.turn_timing_state))
                 .with_active_plan(sess.services.plan_store.execution_snapshot().await);
-        super::candidate_review::remember_inherited(
+        super::candidate::remember_inherited(
             &sess, &turn_context, turn_execution.plan_snapshot(), &mut *turn_diff_tracker.lock().await,
         );
         turn_execution.rehydrate_argument_failures(sess.state.lock().await.history.raw_items());
@@ -427,7 +427,6 @@ pub(crate) fn run_turn<'a>(
                 generation_request,
                 generation_budget_admission,
                 request_before_forced_terminal,
-                budget_forced_terminal,
             ) = match admit_generation(
                 &mut state,
                 &sess,
@@ -441,12 +440,10 @@ pub(crate) fn run_turn<'a>(
                     generation_request,
                     generation_budget_admission,
                     request_before_forced_terminal,
-                    budget_forced_terminal,
                 } => (
                     generation_request,
                     generation_budget_admission,
                     request_before_forced_terminal,
-                    budget_forced_terminal,
                 ),
                 GenerationAdmission::Exhausted => break 'sampling_loop,
             };
@@ -495,7 +492,7 @@ pub(crate) fn run_turn<'a>(
                 &recorded_input,
                 generation_id,
                 &generation_request,
-                budget_forced_terminal,
+                generation_budget_admission,
                 logical_generation_budget,
                 window_id,
                 &mut turn_execution,
@@ -630,14 +627,10 @@ pub(crate) fn run_turn<'a>(
                     }
                     let needs_follow_up = decide_follow_up(
                         &mut state,
-                        &sess,
-                        &turn_context,
-                        &generation_request,
+                        generation_budget_admission,
                         model_needs_follow_up,
                         has_pending_input,
-                        budget_forced_terminal,
-                    )
-                    .await;
+                    );
                     let ReconciledDelivery {
                         delivery_scope,
                         carried_delivery,
@@ -657,7 +650,7 @@ pub(crate) fn run_turn<'a>(
                         &request_hooks,
                         &generation_request,
                         allows_ordinary_final_reconciliation,
-                        budget_forced_terminal,
+                        generation_budget_admission,
                         ordinary_root,
                         gate_plan_final,
                         has_pending_input,

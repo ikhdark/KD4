@@ -7,7 +7,7 @@ use super::DeliveryRefusal;
 pub(in crate::tools::code_mode) struct ValidatedDelivery {
     pub(in crate::tools::code_mode) text: String,
     pub(in crate::tools::code_mode) text_tokens: usize,
-    pub(super) review: Option<crate::session::candidate_review::DeliveryScope>,
+    pub(super) scope: Option<crate::session::candidate::DeliveryScope>,
 }
 
 fn direct_delivery_text(
@@ -82,7 +82,7 @@ fn direct_delivery_text(
     Ok(ValidatedDelivery {
         text: message,
         text_tokens,
-        review: None,
+        scope: None,
     })
 }
 

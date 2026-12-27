@@ -60,7 +60,7 @@ pub struct PlanToolOutput {
     /// Delegation rows the request named in `resolve`; the rest of it was applied.
     pub(super) resolve_skipped: Vec<String>,
     pub(super) delegations: crate::plan_store::PlanDelegationObservations,
-    pub(super) candidate_review: Option<JsonValue>,
+    pub(super) verification_gap: Option<String>,
 }
 
 const PLAN_UPDATED_MESSAGE: &str = "Plan updated";
@@ -97,8 +97,8 @@ impl PlanToolOutput {
                 "reason": crate::plan_store::DELEGATION_ROWS_NOT_RESOLVED,
             });
         }
-        if let Some(review) = &self.candidate_review {
-            response["candidate_review"] = review.clone();
+        if let Some(gap) = &self.verification_gap {
+            response["verification_gap"] = gap.as_str().into();
         }
         if status_v1 {
             response["obligations"] = serde_json::json!(obligations);
@@ -213,7 +213,7 @@ impl ToolOutput for PlanToolOutput {
             "effect": self.effect.as_str(),
             "revision": self.revision,
             "no_progress": self.effect.is_no_progress(),
-            "review_gap": self.candidate_review.as_ref().is_some_and(|r| !r["gap"].is_null()),
+            "verification_gap": self.verification_gap.is_some(),
         }))
     }
 

@@ -113,34 +113,18 @@ impl AgentControl {
                 "typed spawn parent changed during admission".to_string(),
             ));
         }
-        let requested_source = SessionSource::SubAgent(SubAgentSource::ThreadSpawn {
-            parent_thread_id: source_parent_thread_id,
-            depth,
-            agent_path,
-            agent_nickname: None,
-            agent_role: None,
-        });
         let state = self.upgrade()?;
         let cleanup_admission = PendingSpawnCleanupAdmission::try_reserve()?;
-        self.check_execution_capacity(&requested_source)?;
+        self.check_spawn_execution_capacity()?;
         // V2 residency owns the configured resident limit. The registry token still reserves
         // identity/path state, but must not apply that same bound a second time.
         let mut reservation = self.state.reserve_spawn();
-        let (prepared_source, agent_metadata) = match requested_source {
-            SessionSource::SubAgent(SubAgentSource::ThreadSpawn {
-                parent_thread_id,
-                depth,
-                agent_path,
-                ..
-            }) => self.prepare_thread_spawn(
-                &mut reservation,
-                parent_thread_id,
-                depth,
-                agent_path,
-                /*preferred_agent_nickname*/ None,
-            )?,
-            _ => unreachable!("requested source was validated above"),
-        };
+        let (prepared_source, agent_metadata) = self.prepare_thread_spawn(
+            &mut reservation,
+            source_parent_thread_id,
+            depth,
+            agent_path,
+        )?;
         let residency_slot = self
             .reserve_v2_residency_slot(&state, /*protected_thread_id*/ None)
             .await?;

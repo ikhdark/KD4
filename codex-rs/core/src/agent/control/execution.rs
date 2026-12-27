@@ -86,13 +86,8 @@ impl AgentControl {
 
     /// Reject known execution saturation early without tying up an active slot
     /// during spawn preparation. Initial submission still acquires a real permit.
-    pub(super) fn check_execution_capacity(
-        &self,
-        session_source: &SessionSource,
-    ) -> CodexResult<()> {
-        if super::is_thread_spawn(session_source)
-            && self.agent_execution_limiter.permits().available_permits() == 0
-        {
+    pub(super) fn check_spawn_execution_capacity(&self) -> CodexResult<()> {
+        if self.agent_execution_limiter.permits().available_permits() == 0 {
             return Err(CodexErr::AgentLimitReached {
                 max_threads: self.agent_execution_limiter.max_threads(),
             });

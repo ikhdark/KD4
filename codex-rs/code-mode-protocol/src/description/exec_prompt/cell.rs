@@ -7,8 +7,10 @@ pub(super) const FIRST_STEPS: &str = r#"Read named paths directly instead of lis
 - Construct, preview, apply and review each fully decided edit in one cell, with all coupled changes in the same patch. Run dependent checks only against the final source after successful publication.
 - In the cell that acquires evidence, print together the excerpts and fields you expect to need, within the output limit, not the read receipts or whole corpus. Storing a value does not show it to you; return to the model when a result needs judgment or changes the next action, not just to print saved values."#;
 
-pub(super) const DELIVERY: &str = r#"- When all remaining work and checks are decided and a short final answer can be computed from complete results, make // @exec: {"deliver": true} the first line of that cell. Await the work and its checks, then print only the answer. The host may deliver it without another model call.
-- Before answering, use `require_checks({name: actual === expected, ...})` on the required facts. It checks caller-supplied booleans, not evidence or coverage. Establish result identities and population completeness from authoritative evidence and derive expectations from the contract. Never weaken a check that fails.
+pub(super) const DELIVERY: &str = r#"- When all remaining work and checks are decided and a short answer can be computed mechanically from complete results, put // @exec: {"deliver": true} on the first line of the cell doing that work.
+Await the work and checks, then print only the computed answer, not intermediate values for another call to format. The host may deliver it without another model call.
+- Before answering, use `require_checks({name: actual === expected, ...})` on the required facts. Run each known check in the cell that obtains its last input.
+It checks caller-supplied booleans, not evidence or coverage. Establish result identities and population completeness from authoritative evidence and derive expectations from the contract. Never weaken a check that fails.
 - If delivery is refused, follow delivery_refused.category and its evidence; see `/workflows/declared_workflows/delivery`. Print no failure answer in the cell.
 - Use a normal final for long reports, genuine blockers or answers needing judgment."#;
 
@@ -23,14 +25,13 @@ pub(super) const STATE: &str = r#"- JS bindings reset per exec. store(key,value)
 macro_rules! checked_plan_delivery {
     () => {
         concat!(
-            "For planned edits the root passes {self_review} as the fourth argument to set_plan_status. ",
             "Only a root cell with first line // @exec: {\"deliver\": true} can also resolve a simple checklist's sole original current input automatically. ",
-            "To attest final completion, call require_checks on the completed checks before awaiting set_plan_status with completed statuses and no resolveIds (or undefined with a clean self_review). ",
+            "To attest final completion, call require_checks on the completed checks before awaiting set_plan_status with completed statuses and no resolveIds. ",
             "Let the helper select the receipt and the host check eligibility; do not infer closure. ",
             "When the root must reconcile pins explicitly, pass every ready verified pin ID. ",
             "Pass [] on that explicit path only if no pin is ready; do not resolve an unverified pin. ",
-            "Before answering, inspect unresolved and candidate_review.gap; a gap prevents automatic resolution. ",
-            "Resolve actionable gaps before answering; report genuine blockers or uncertainty without closing the affected obligations or claiming a clean review. ",
+            "Before answering, inspect unresolved and verification_gap; a gap prevents automatic resolution. ",
+            "Resolve actionable gaps; report genuine blockers or uncertainty without closing the affected obligations. ",
             "Inventory and independent evidence gates still apply."
         )
     };
@@ -80,7 +81,7 @@ const DELIVERY_WORKFLOW: &str = concat!(
     "For evidence_recovery_pending, pass each complete delivery_refused.recovery entry to await select_output(entry), not just its arguments; check selection_complete. ",
     "After those selections are complete, if any entry has more_missing_ranges:true or delivery_refused.omitted_recovery_count is positive, an eligible empty delivery retry asks the owner for the next batch. Use any new recovery entries, not guessed selectors or a replay. ",
     "For output_budget with a kept retained answer and required_tokens, if the answer is still valid and required_tokens <= max_retry_tokens, retry with only // @exec: {\"deliver\": true, \"max_output_tokens\": N}, replacing N with required_tokens. If it exceeds the cap, print a shorter valid replacement or give a normal final. ",
-    "For candidate_review_gap or an attached delivery_refused.candidate_review.gap, resolve actionable review gaps before claiming completion; evidence recovery alone does not correct a review gap. ",
+    "For verification_gap or an attached delivery_refused.verification_gap, resolve the reported issue before claiming completion; evidence recovery alone does not establish verification. ",
     "Failed or unsettled work, truncated output and changed input can also refuse delivery. Settle or reconcile the affected work before answering, without replaying effects. ",
     "Native gates apply automatically, and unresolved plan obligations can still block the turn after cell delivery. ",
     empty_delivery_retry!(),
@@ -103,6 +104,16 @@ pub(super) fn declared_workflows() -> serde_json::Value {
     })
 }
 
+const PERSIST: &str = concat!(
+    "By default stored values are runtime-local. ",
+    "First-line // @exec: {\"persist\":true} requests session durability for this and subsequent cells (committed JSON values, not live JS closures). ",
+    "To restore after restart request it in the first cell, before storing new values; check notices and listKeys().",
+);
+const STATE_BOUNDARY: &str = concat!(
+    "Store compact exact identities, not replay instructions. ",
+    "See persist for durability and restart.",
+);
+
 pub(super) fn cell_state() -> serde_json::Value {
     serde_json::json!({
         "helpers": ["store", "load", "listKeys", "deleteStored", "notify", "image", "setTimeout", "clearTimeout", "yield_control"],
@@ -116,7 +127,7 @@ pub(super) fn cell_state() -> serde_json::Value {
             "On bulk failure, read_rows describes compact array entries in nested_result_recovery_directory; object entries keep their original shape."
         ),
         "integers": "Native JSON results hold integers outside JavaScript's safe range as BigInt, which does not mix with Number in arithmetic. JSON.stringify writes their exact digits (not with a property-list replacer); JSON.parse of that text rounds them. text(result) shows them as {\"$bigint\":\"...\"}.",
-        "persist": "By default stored values are runtime-local. First-line // @exec: {\"persist\":true} requests durable named state for this and subsequent cells, not live functions. To restore after restart request it in the first cell, before storing new values; check notices and listKeys().",
+        "persist": PERSIST,
         "settlement": concat!(
             "Outstanding unawaited calls cause a cell error and cancellation, not rollback, and an uncaught rejection ends the cell. ",
             "Earlier effects survive failure; recover receipts, never replay them. ",
@@ -136,6 +147,6 @@ pub(super) fn cell_state() -> serde_json::Value {
             "New user steering, internal completions and agent messages with trigger_turn: true end a wait without terminating a valid cell. ",
             "A pending explicit yield may precede a finished cell's retained terminal result: follow the live cell ID until wait returns the terminal result and closes it."
         ),
-        "boundary": "Store compact exact identities, not replay instructions. State is runtime-local by default; the persist pragma requests session durability for this and subsequent cells (committed JSON values, not live JS closures)."
+        "boundary": STATE_BOUNDARY
     })
 }

@@ -17,8 +17,6 @@ pub(crate) struct Publication {
     session_writes: usize,
     operation_id: Option<String>,
     sha256: Option<String>,
-    #[serde(skip)]
-    warned: bool,
 }
 
 #[derive(Default)]
@@ -30,15 +28,6 @@ pub(in crate::turn_diff_tracker) struct EditHistory {
 impl EditHistory {
     pub(super) fn files(&self) -> std::sync::MutexGuard<'_, HashMap<TrackedPath, Publication>> {
         self.session.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
-
-    pub(super) fn warned(&self, pending: &[(TrackedPath, String)]) {
-        let mut files = self.files();
-        for (path, _) in pending {
-            if let Some(file) = files.get_mut(path) {
-                file.warned = true;
-            }
-        }
     }
 }
 
@@ -79,18 +68,5 @@ impl TurnDiffTracker {
                 });
             }
         }
-    }
-
-    /// Report only warned paths touched this turn, retaining their session
-    /// totals across changes in instructions and overlap-streak resets.
-    pub(crate) fn review_notices(&self) -> Vec<String> {
-        let files = self.edit_history.files();
-        let mut notices = self.edit_history.last_this_turn.keys().filter_map(|path| {
-            let file = files.get(path).filter(|file| file.warned)?;
-            let name = self.display_path(path);
-            Some(format!("Repeated-edit warning: {name:?} ({} committed writes this session).", file.session_writes))
-        }).collect::<Vec<_>>();
-        notices.sort_unstable();
-        notices
     }
 }

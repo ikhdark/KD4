@@ -245,16 +245,16 @@ impl Session {
             };
             match checked {
                 Ok(Some(active)) => Some(active),
-                checked => {
-                    let result = match checked {
-                        Ok(None) => self.discard_stale_followup(mail).await,
-                        Err(error) => Err(error),
-                        Ok(Some(_)) => unreachable!(),
-                    };
+                Ok(None) => {
+                    let result = self.discard_stale_followup(mail).await;
                     startup_guard.recover().await;
                     result?;
                     // Let pending-work scheduling select the next valid wake.
                     return Err(CodexErr::TurnAborted);
+                }
+                Err(error) => {
+                    startup_guard.recover().await;
+                    return Err(error.into());
                 }
             }
         } else {
@@ -266,7 +266,7 @@ impl Session {
                     == (self.thread_id.to_string(), turn_context.sub_id.clone()));
         let start_tx = {
             let mut active = self.active_turn.lock().await;
-            let reservation_is_current = active.as_ref().is_some_and(|turn| {
+            let reservation = active.as_mut().filter(|turn| {
                 turn.task.is_none()
                     && turn.terminal.is_none()
                     && Arc::ptr_eq(&turn.turn_state, &turn_state)
@@ -276,13 +276,10 @@ impl Session {
                         .load(std::sync::atomic::Ordering::Acquire)
             });
             'install: {
-                if !reservation_is_current {
+                let Some(turn) = reservation else {
                     break 'install Err(CodexErr::Fatal(
                         START_RESERVATION_LOST.into(),
                     ));
-                }
-                let Some(turn) = active.as_mut() else {
-                    unreachable!("validated taskless turn reservation must remain present");
                 };
                 let done_clone = Arc::clone(&done);
                 let worker_done_clone = Arc::clone(&worker_done);

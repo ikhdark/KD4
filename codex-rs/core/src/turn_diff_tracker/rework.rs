@@ -146,14 +146,6 @@ const EDIT_OVERLAP: &str = "Committed edit overlap or repetition: ";
 const EDIT_OVERLAP_CAUSE: &str = "Edited again without a new failure or instruction.";
 
 impl TurnDiffTracker {
-    /// A recorded review re-arms an advisory without discarding span evidence,
-    /// advancing the write clock or making a failed command count as progress.
-    pub(crate) fn mark_reviewed(&mut self) {
-        for edits in self.edit_audit.files.values_mut() {
-            edits.advised = false;
-        }
-    }
-
     pub(crate) fn reset_edit_audit(&mut self) {
         self.edit_audit = EditAudit::default();
     }
@@ -184,7 +176,6 @@ impl TurnDiffTracker {
         if pending.is_empty() || !self.valid {
             return None;
         }
-        self.edit_history.warned(&pending);
         let details = pending.iter().take(4).map(|(path, reason)| {
             let name = self.display_path(path);
             let name = name.chars().take(240).collect::<String>();

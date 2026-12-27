@@ -43,7 +43,7 @@ fn attach_delivery_decision(
             {
                 // Unlike a sealed-receipt handoff, this answer passed the cell owner's
                 // command and artifact settlement checks.
-                if let Some(scope) = delivery.review {
+                if let Some(scope) = delivery.scope {
                     scope.admit(&exec.turn, call_id);
                 }
                 signal.insert("explicit_completion_delivery_verified".into(), true.into());

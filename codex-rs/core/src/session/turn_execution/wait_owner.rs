@@ -46,13 +46,6 @@ impl WaitOwnerAdapter {
             Self::CodeModeDelivery => "code_mode_delivery",
         }
     }
-
-    pub(super) fn is_dependency(self) -> bool {
-        match self {
-            Self::MultiAgentV2 | Self::CodeModeCell => true,
-            Self::ArtifactHandoff | Self::AgentReceipt | Self::CodeModeDelivery => false,
-        }
-    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]

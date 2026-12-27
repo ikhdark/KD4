@@ -326,7 +326,7 @@ pub(crate) async fn completion_notes(
     let mut open = own.open(&turn.sub_id);
     // The legacy timestamp advisory remains for other projects. It cannot
     // prove or suppress a KD4 runtime obligation.
-    if !crate::session::candidate_review::requires_runtime(turn) {
+    if !crate::session::candidate::requires_runtime(turn) {
         let patched = tracker.lock().await.patched_paths();
         open.edits.extend(
             tokio::task::spawn_blocking(move || changed_code(patched)).await.unwrap_or_default(),

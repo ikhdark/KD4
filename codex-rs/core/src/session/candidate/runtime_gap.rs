@@ -1,5 +1,6 @@
 //! Keep exact runtime verification debt separate from its bounded presentation.
 
+use codex_code_mode::VERIFY_FEATURE_GUIDANCE;
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 
@@ -12,9 +13,10 @@ const PRIMARY_ENVIRONMENT_NONLOCAL: &str =
 
 const REQUIRED: &str = concat!(
     "KD4 harness changes require execution through the affected consumer on the final source revision. ",
-    "Use KDR to analyze recorded execution and KDB for authorized binary benchmarks. ",
-    "Direct disposable non-test workloads belong in .local/scratch/. ",
-    "Set verify_feature workdir to the scratch workload or KDB/KDR project directory and bind the final source inputs to the observed consumer output. ",
+    "Analyze recorded execution directly or with KDR; use KDB only for authorized binary benchmarks. ",
+    "Prefer an existing workload that reaches the affected consumer; otherwise use a disposable non-test script or program in .local/scratch/. ",
+    "Use verify_feature for the real case under the validation policy; a missing binding is not a request to rebuild KD4. ",
+    "Set workdir to the scratch workload or KDB/KDR project directory and bind the final source inputs to the observed consumer output. ",
     "Use the listed inputs and absent paths in the authorized workload where relevant; existing paths need matching verified_sources entries and deletions need verified_removed entries. ",
     "Historical observations alone, compilation, reads, syntax checks and unrelated runs do not establish this binding. ",
     "Omitted paths also remain open; use fresh gap output after covering listed paths. ",
@@ -42,7 +44,7 @@ impl RuntimeGap {
     pub(crate) fn message(&self) -> String {
         match self {
             Self::MissingBaseline => super::MISSING_BASELINE.into(),
-            Self::CandidateChanged => super::CANDIDATE_CHANGED_DURING_REVIEW.into(),
+            Self::CandidateChanged => super::CANDIDATE_CHANGED.into(),
             Self::UnknownEndpoints => UNKNOWN.into(),
             Self::MissingPrimaryEnvironment => PRIMARY_ENVIRONMENT_MISSING.into(),
             Self::NonLocalEnvironment => PRIMARY_ENVIRONMENT_NONLOCAL.into(),
@@ -67,7 +69,7 @@ impl RuntimeGap {
                     "omitted_absent_count": removed.len() - absent.len(),
                     "unaddressable_path_count": unaddressable_path_count,
                 });
-                format!("{REQUIRED}\n{uncovered}")
+                format!("{REQUIRED} {VERIFY_FEATURE_GUIDANCE}\n{uncovered}")
             }
         }
     }

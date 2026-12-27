@@ -27,12 +27,14 @@ const PLAN_RECEIPT_NATIVE_FOLLOWUP_DESCRIPTION: &str =
     "Only the original native follow-up can settle this row. Do not submit a closing disposition.";
 const PLAN_RECEIPT_RESOLVE_SKIPPED_DESCRIPTION: &str =
     "Delegation rows named in resolve; not settled by it. The rest of the update was applied.";
-const PLAN_RECEIPT_CANDIDATE_REVIEW_DESCRIPTION: &str =
-    "Root self-report and host-observed revision coverage. Not independent proof.";
+const PLAN_RECEIPT_VERIFICATION_GAP_DESCRIPTION: &str =
+    "Required runtime evidence or endpoint coverage is incomplete. Automatic input resolution was withheld.";
 const PLAN_RECEIPT_PINNED_REQUIREMENTS_DESCRIPTION: &str =
     "Current pin states by ID. Text and source are in display receipts. Use unresolved for open obligations.";
-const PLAN_RECEIPT_RECEIPT_DESCRIPTION: &str =
-    "summary_v1 indicates unrelated direct inventory rows were omitted. full_v1 includes all display rows and per-step CAS revisions. Standard output without filtering has no receipt tag unless full_v1 was requested.";
+const PLAN_RECEIPT_RECEIPT_DESCRIPTION: &str = concat!(
+    "full_v1 includes all display rows and per-step CAS revisions. ",
+    "The standard unfiltered display has no receipt tag.",
+);
 const PLAN_RECEIPT_STEP_REVISIONS_DESCRIPTION: &str =
     "full_v1 only: observed revision of each current step, keyed by its stable step ID for expected_step_revisions.";
 const PLAN_RECEIPT_LINEAGE_COMPLETE_DESCRIPTION: &str =
@@ -100,7 +102,7 @@ pub(super) fn update_plan_output_schema() -> Value {
     let status_output = json!({
         "type":"object","properties":{
             "resolve_skipped":resolve_skipped,
-            "candidate_review":{"type":"object","description":PLAN_RECEIPT_CANDIDATE_REVIEW_DESCRIPTION},
+            "verification_gap":{"type":"string","description":PLAN_RECEIPT_VERIFICATION_GAP_DESCRIPTION},
             "receipt":{"const":"status_v1"},"changed":changed,"unresolved":unresolved,
             "obligations":obligations,"pending":pending,
             "pinned_requirements":{"type":"object","description":PLAN_RECEIPT_PINNED_REQUIREMENTS_DESCRIPTION,"additionalProperties":{
@@ -120,7 +122,7 @@ pub(super) fn update_plan_output_schema() -> Value {
                 {"properties":{"receipt":{"const":"full_v1"}},"required":["receipt","step_revisions"]}
             ],
             "properties":{
-                "candidate_review":{"type":"object","description":PLAN_RECEIPT_CANDIDATE_REVIEW_DESCRIPTION},
+                "verification_gap":{"type":"string","description":PLAN_RECEIPT_VERIFICATION_GAP_DESCRIPTION},
                 "receipt":{"enum":["summary_v1","full_v1"],"description":PLAN_RECEIPT_RECEIPT_DESCRIPTION},
                 "current_plan":{"type":"object","properties":{
                     "explanation":{"type":["string","null"]},

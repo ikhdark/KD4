@@ -170,12 +170,11 @@ impl TurnDiffTracker {
 
     /// Errs with the display paths whose changes it cannot diff. An empty list
     /// means command effects invalidated the whole diff.
-    fn ensure_exact_diff(&self, selected: Option<&str>) -> Result<(), Vec<String>> {
+    fn ensure_exact_diff(&self) -> Result<(), Vec<String>> {
         if !self.valid {
             return Err(Vec::new());
         }
         let unavailable: Vec<_> = self.unavailable_paths.iter()
-            .filter(|path| selected.is_none_or(|environment| environment == path.environment_id))
             .map(|path| self.display_path(path)).collect();
         if !unavailable.is_empty() {
             return Err(unavailable);
@@ -187,8 +186,7 @@ impl TurnDiffTracker {
             .iter()
             .chain(self.current_by_path.iter())
             .filter(|(path, content)| {
-                selected.is_none_or(|environment| environment == path.environment_id)
-                    && content.mode.is_none()
+                content.mode.is_none()
                     && (self.baseline_by_path.contains_key(*path)
                         != self.current_by_path.contains_key(*path))
             })
@@ -203,7 +201,7 @@ impl TurnDiffTracker {
     /// A lock-consistent historical view for review, not a live filesystem
     /// snapshot. Never drain UI deltas or silently drop a different environment.
     pub(crate) fn review_snapshot(&self, environment: &str, max_bytes: usize) -> Result<String, String> {
-        self.ensure_exact_diff(None).map_err(|_| {
+        self.ensure_exact_diff().map_err(|_| {
             DIFF_PARTIAL.to_owned()
         })?;
         let too_large = || DIFF_TOO_LARGE.to_owned();
@@ -238,22 +236,20 @@ impl TurnDiffTracker {
     }
 
     /// Machine replay is one executor-root-relative patch, never the UI's
-    /// environment-prefixed aggregate. Selection of a partial environment set
-    /// is explicit; omitted selection refuses rather than dropping edits.
-    pub(crate) fn exact_export_diff(&self, selected: Option<&str>)
+    /// environment-prefixed aggregate. Refuse rather than dropping edits.
+    pub(crate) fn exact_export_diff(&self)
         -> Result<Option<(String, String)>, Vec<String>>
     {
-        self.ensure_exact_diff(selected)?;
+        self.ensure_exact_diff()?;
         let environments = self.rendered_diffs.keys().map(|(_, path)| path.environment_id.clone())
             .collect::<BTreeSet<_>>();
-        let environment = match selected {
-            Some(id) => id.to_string(),
-            None if environments.len() > 1 => return Err(environments.into_iter()
-                .map(|id| format!("environment {id}: a single replay patch cannot span execution environments")).collect()),
-            None => match environments.into_iter().next() { Some(id) => id, None => return Ok(None) },
-        };
+        if environments.len() > 1 {
+            return Err(environments.into_iter()
+                .map(|id| format!("environment {id}: a single replay patch cannot span execution environments")).collect());
+        }
+        let Some(environment) = environments.into_iter().next() else { return Ok(None) };
         let mut diff = String::new();
-        for (_, left) in self.rendered_diffs.keys().filter(|(_, path)| path.environment_id == environment) {
+        for (_, left) in self.rendered_diffs.keys() {
             let right = self.rename_destination(left).unwrap_or(left);
             let left_name = self.relative_workspace_path(left).ok_or_else(|| vec![self.display_path(left)])?;
             let right_name = self.relative_workspace_path(right).ok_or_else(|| vec![self.display_path(right)])?;

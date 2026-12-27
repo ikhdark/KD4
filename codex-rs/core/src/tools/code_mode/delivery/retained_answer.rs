@@ -14,7 +14,7 @@ const RETAINED_ANSWER_DISCARDED: &str =
 const RETAINED_ANSWER_KEPT: &str =
     "kept; once recovered, a deliver cell that prints nothing delivers it unchanged. Print a new answer instead if the recovered evidence changes it.";
 const RETAINED_ANSWER_STALE: &str =
-    "input, candidate, review scope or output schema changed after the refusal; print the answer";
+    "input, candidate, plan scope or output schema changed after the refusal; print the answer";
 
 /// A finished answer whose delivery waited only on evidence recovery. Once the
 /// evidence is recovered, a deliver cell that prints nothing delivers it
@@ -31,17 +31,17 @@ pub(super) fn resolve_retained_answer(
     mut admission: std::sync::MutexGuard<'_, super::super::CodeModePacketAdmission>,
     intent: CodeModeDeliveryIntent,
     recovery: Option<JsonValue>,
-    review: Result<Option<crate::session::candidate_review::DeliveryScope>, String>,
+    scope: Result<Option<crate::session::candidate::DeliveryScope>, String>,
     delivery: Result<ValidatedDelivery, JsonValue>,
 ) -> Result<Option<ValidatedDelivery>, JsonValue> {
     let retained_answers = &mut admission.retained_answers;
     let stale = delivery.is_err() && retained_answers.get(&turn.sub_id).is_some_and(|retained| {
-        let same_review = match (&retained.delivery.review, review.as_ref().ok().and_then(Option::as_ref)) {
+        let same_scope = match (&retained.delivery.scope, scope.as_ref().ok().and_then(Option::as_ref)) {
             (None, None) => true,
             (Some(old), Some(current)) => old.matches(current),
             _ => false,
         };
-        !same_review || retained.schema != intent.schema || retained.input_activity.has_changed().unwrap_or(true)
+        !same_scope || retained.schema != intent.schema || retained.input_activity.has_changed().unwrap_or(true)
     });
     if stale {
         retained_answers.remove(&turn.sub_id);

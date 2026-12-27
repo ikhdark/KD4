@@ -6,7 +6,7 @@ use codex_protocol::error::Result as CodexResult;
 
 use crate::session::turn_execution::AuthoritativeWaitOwnerResult;
 use crate::session::turn_execution::SamplingRequestBaselines;
-use crate::session::candidate_review::DeliveryScope;
+use crate::session::candidate::DeliveryScope;
 use crate::session::session::Session;
 use crate::session::step_context::StepContext;
 use crate::session::turn_context::TurnContext;
@@ -20,7 +20,7 @@ use crate::session::turn_execution::TurnExecutionControl;
 use crate::tools::context::SharedTurnDiffTracker;
 use crate::turn_timing::ContinuationCause;
 
-use super::generation_budget::ForcedTerminalReason;
+use super::generation_budget::LogicalGenerationAdmission;
 use super::loop_state::TurnLoopState;
 use super::request_context::record_developer_steering;
 
@@ -30,7 +30,7 @@ const OPEN_PLAN_HOLDS_DELIVERY: &str = concat!(
     "call only update_plan, directly or as the sole tool in a Code Mode cell with no output; emit no prose. ",
     "Use plan_revision as expected_revision and set[].step_id from unfinished_steps (or the listed indexes in set_plan_status). ",
     "If needed, include only fulfilled IDs listed as resolve obligations, even when a step happens to have the same ID. Never put inventory IDs in resolve. ",
-    "For the eligible checked input-closure path, arm require_checks then call set_plan_status with completed status pairs and omitted resolve IDs (undefined with a clean self_review). Otherwise use explicit fulfilled IDs as permitted. ",
+    "For the eligible checked input-closure path, arm require_checks then call set_plan_status with completed status pairs and omitted resolve IDs. Otherwise use explicit fulfilled IDs as permitted. ",
     "Resolve-only, inventory changes, structural edits, recovery reads, or missing or stale proof require normal continuation. ",
     "The runtime checks whether it can publish the original; do not close obligations just to release it.",
 );
@@ -38,7 +38,7 @@ const OPEN_PLAN_HOLDS_DELIVERY: &str = concat!(
 /// Tool-owned final text held for one ordinary plan-only reconciliation.
 pub(super) struct BlockedNativeDelivery {
     pub(super) result: AuthoritativeWaitOwnerResult,
-    pub(super) review: super::super::candidate_review::DeliveryScope,
+    pub(super) delivery_scope: DeliveryScope,
     pub(super) user_intent_epoch: u64,
     pub(super) scope: SamplingRequestBaselines,
     pub(super) plan_revision: String,
@@ -104,7 +104,7 @@ pub(super) async fn reconcile_held_delivery(
     request_hooks: &Arc<codex_hooks::Hooks>,
     generation_request: &GenerationRequestDisposition,
     allows_ordinary_final_reconciliation: impl Fn() -> bool,
-    budget_forced_terminal: Option<ForcedTerminalReason>,
+    admission: LogicalGenerationAdmission,
     ordinary_root: bool,
     gate_plan_final: bool,
     has_pending_input: bool,
@@ -113,7 +113,7 @@ pub(super) async fn reconcile_held_delivery(
     tool_result_continuation: bool,
     sampled_assistant_output: bool,
 ) -> ReconciledDelivery {
-    let unsteered_request = budget_forced_terminal.is_none()
+    let unsteered_request = admission != LogicalGenerationAdmission::WorkerHandoff
         && !has_pending_input
         && sess.input_queue.is_current_user_intent(step_context.user_intent_epoch)
         && !server_end_turn_false
@@ -164,7 +164,7 @@ pub(super) async fn reconcile_held_delivery(
         && proof.scope.same_draft_scope(request_baselines)
         && proof.scope.same_draft_scope(&settled_draft_scope())
         && request_signals.reconciled_only_plan_status(&plan.revision)
-        && proof.review.is_current(sess, turn_context, turn_diff_tracker).await
+        && proof.delivery_scope.is_current(sess, turn_context, turn_diff_tracker).await
     {
         Some(SamplingConvergenceDecision {
             continuation: ContinuationDisposition::SurfaceExistingResult,
@@ -184,7 +184,7 @@ pub(super) async fn reconcile_held_delivery(
             let plan = turn_execution.unresolved_plan()?;
             Some(BlockedNativeDelivery {
                 result: request_signals.explicit_completion()?,
-                review: delivery_scope.clone()?,
+                delivery_scope: delivery_scope.clone()?,
                 user_intent_epoch: step_context.user_intent_epoch,
                 scope: settled_draft_scope(),
                 plan_revision: plan.revision.clone(),

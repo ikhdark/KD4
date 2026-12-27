@@ -184,34 +184,30 @@ impl AgentRegistry {
         }
     }
 
-    fn reserve_agent_nickname(&self, names: &[&str], preferred: Option<&str>) -> Option<String> {
+    fn reserve_agent_nickname(&self, names: &[&str]) -> Option<String> {
         let mut active_agents = self
             .active_agents
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut reset_pool = false;
-        let agent_nickname = if let Some(preferred) = preferred {
-            preferred.to_string()
+        if names.is_empty() {
+            return None;
+        }
+        let available_name = names
+            .iter()
+            .map(|name| format_agent_nickname(name, active_agents.nickname_reset_count))
+            .filter(|name| !active_agents.used_agent_nicknames.contains(name))
+            .choose(&mut rand::rng());
+        let agent_nickname = if let Some(name) = available_name {
+            name
         } else {
-            if names.is_empty() {
-                return None;
-            }
-            let available_name = names
-                .iter()
-                .map(|name| format_agent_nickname(name, active_agents.nickname_reset_count))
-                .filter(|name| !active_agents.used_agent_nicknames.contains(name))
-                .choose(&mut rand::rng());
-            if let Some(name) = available_name {
-                name
-            } else {
-                active_agents.used_agent_nicknames.clear();
-                active_agents.nickname_reset_count += 1;
-                reset_pool = true;
-                format_agent_nickname(
-                    names.choose(&mut rand::rng())?,
-                    active_agents.nickname_reset_count,
-                )
-            }
+            active_agents.used_agent_nicknames.clear();
+            active_agents.nickname_reset_count += 1;
+            reset_pool = true;
+            format_agent_nickname(
+                names.choose(&mut rand::rng())?,
+                active_agents.nickname_reset_count,
+            )
         };
         active_agents
             .used_agent_nicknames
@@ -280,14 +276,10 @@ impl Drop for AgentTreeClosingGuard {
 }
 
 impl SpawnReservation {
-    pub(crate) fn reserve_agent_nickname_with_preference(
-        &mut self,
-        names: &[&str],
-        preferred: Option<&str>,
-    ) -> Result<String> {
+    pub(crate) fn reserve_agent_nickname(&mut self, names: &[&str]) -> Result<String> {
         let agent_nickname = self
             .state
-            .reserve_agent_nickname(names, preferred)
+            .reserve_agent_nickname(names)
             .ok_or_else(|| {
                 CodexErr::UnsupportedOperation("no available agent nicknames".to_string())
             })?;

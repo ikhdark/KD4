@@ -30,7 +30,7 @@ use crate::turn_timing::TurnTimingGuard;
 
 use super::LOG_TARGET;
 use super::background_completions::collect_ready_commands_before_history;
-use super::generation_budget::ForcedTerminalReason;
+use super::generation_budget::LogicalGenerationAdmission;
 use super::generation_budget::LogicalGenerationBudget;
 use super::input::RecordedInputOutcome;
 use super::loop_state::TurnLoopState;
@@ -57,7 +57,7 @@ pub(super) async fn dispatch_logical_request(
     recorded_input: &RecordedInputOutcome,
     generation_id: ModelGenerationId,
     generation_request: &GenerationRequestDisposition,
-    budget_forced_terminal: Option<ForcedTerminalReason>,
+    admission: LogicalGenerationAdmission,
     logical_generation_budget: &LogicalGenerationBudget,
     window_id: String,
     turn_execution: &mut TurnExecutionControl,
@@ -109,7 +109,7 @@ pub(super) async fn dispatch_logical_request(
         turn_context.as_ref(),
         step_context.plan_sampling_revision.as_ref(),
         step_context.mcp_tool_snapshot().await,
-        budget_forced_terminal,
+        admission,
         *logical_generation_budget,
     )
     .await?;

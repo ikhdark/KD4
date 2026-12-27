@@ -1,4 +1,4 @@
-//! Net runnable edits of a turn and its unfinished plan, not command intent or review scope.
+//! Net runnable edits of a turn and its unfinished plan, not command intent or delivery scope.
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
@@ -72,12 +72,12 @@ fn volume_relative(path: &Path) -> &Path {
 
 impl TurnDiffTracker {
     pub(super) fn record_behavior<'a>(&self, paths: impl Iterator<Item = &'a TrackedPath>) {
-        let mut review = self
-            .review
+        let mut endpoints = self
+            .plan_endpoints
             .0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let edits = &mut review.behavior;
+        let edits = &mut endpoints.behavior;
         for key in paths {
             let native = self.native_patch_paths.get(key).and_then(Option::as_ref);
             let path = native.map_or(key.path.as_path(), AbsolutePathBuf::as_path);
@@ -120,12 +120,12 @@ impl TurnDiffTracker {
         &self,
         select: impl Fn(&BehaviorEdits, &Change) -> bool,
     ) -> Option<BTreeSet<PathBuf>> {
-        let review = self
-            .review
+        let endpoints = self
+            .plan_endpoints
             .0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let edits = &review.behavior;
+        let edits = &endpoints.behavior;
         if edits.incomplete {
             return None;
         }

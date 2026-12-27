@@ -133,12 +133,6 @@ impl PlanHandler {
         } else {
             None
         };
-        let mut self_review = arguments.as_object_mut().and_then(|args| args.remove("self_review"))
-            .map(serde_json::from_value::<crate::session::candidate_review::SelfReview>)
-            .transpose().map_err(invalid_arguments)?;
-        if let Some(review) = &self_review {
-            review.validate(&turn).map_err(no_effects)?;
-        }
         let measurements = arguments.as_object_mut().and_then(|arguments| arguments.remove("measurements"))
             .map(|packet| turn.turn_timing_state.validate_measurement_annotations(&packet))
             .transpose().map_err(no_effects)?;
@@ -148,7 +142,6 @@ impl PlanHandler {
         requested_args.anchor_work_input = true;
         requested_args.checked_delivery = matches!(receipt, PlanReceipt::Status { checked: true })
             && measurements.is_none()
-            && self_review.as_ref().is_none_or(|review| review.is_clean())
             && !turn.session_source.is_non_root_agent()
             && matches!(&source, ToolCallSource::CodeMode { cell_id, .. }
                 if session.services.code_mode_service.checked_plan_delivery(cell_id, &turn));
@@ -311,24 +304,24 @@ impl PlanHandler {
                 .await
                 .ok_or_else(cancelled)?
                 .current_mutation_revision();
-            if measurements.is_none() && self_review.is_none() {
+            if measurements.is_none() {
                 requested_args.bind_closure_scope(
                     &turn.sub_id, step_context.user_intent_epoch, mutation_revision,
                 );
             }
             let cites_native_validation = !requested_args.validated_receipts.is_empty()
                 || !requested_args.verified_worker_proofs.is_empty();
-            // Automatic input resolution is decided during staging. Inspect the candidate
-            // first and reuse this observation for the receipt, including a failed check.
-            let checked_review = if requested_args.checked_delivery {
-                let lineage = session.services.plan_store.review_lineage().await;
-                let review = cancellation_token.run_until_cancelled(
-                    crate::session::candidate_review::observe(
-                        &session, &turn, &tracker, step_context.user_intent_epoch, self_review.take(), &lineage,
+            // Automatic input resolution happens during staging. Check the
+            // existing lineage first, and reuse that result in the receipt.
+            let checked_coverage = if requested_args.checked_delivery {
+                let lineage = session.services.plan_store.delivery_lineage().await;
+                let coverage = cancellation_token.run_until_cancelled(
+                    crate::session::candidate::plan_coverage(
+                        &session, &turn, &tracker, step_context.user_intent_epoch, &lineage, &[],
                     ),
                 ).await.ok_or_else(cancelled)?;
-                requested_args.checked_delivery = review.permits_checked_delivery();
-                Some(review)
+                requested_args.checked_delivery = coverage.is_complete();
+                Some(coverage)
             } else {
                 None
             };
@@ -354,10 +347,10 @@ impl PlanHandler {
             // Observe the proposed closures without registering anything until
             // this exact stage commits. The stage already holds the plan lock.
             let closing = staged.newly_completed_spawns(&session.thread_id.to_string())
-                .map(|binding| crate::session::candidate_review::Delivery::Spawn(binding.assignment_id))
+                .map(|binding| crate::session::candidate::Delivery::Spawn(binding.assignment_id))
                 .collect::<Vec<_>>();
             let resolves_input = !requested_resolve.is_empty()
-                && crate::session::candidate_review::requires_runtime(&turn)
+                && crate::session::candidate::requires_runtime(&turn)
                 && requested_resolve.iter().any(|id| staged.update.lineage.is_input_pin(id));
             let mut output = PlanToolOutput {
                 receipt,
@@ -371,27 +364,30 @@ impl PlanHandler {
                     .filter(|id| staged.update.lineage.is_delegation_row(id))
                     .collect(),
                 delegations: Default::default(),
-                candidate_review: None,
+                verification_gap: None,
             };
-            let review = if checked_review.is_some() {
-                checked_review
+            let coverage = if checked_coverage.is_some() {
+                checked_coverage
             } else if !turn.session_source.is_non_root_agent()
-                && (self_review.is_some() || output.all_steps_completed() || resolves_input)
+                && (output.all_steps_completed() || resolves_input)
             {
                 Some(cancellation_token.run_until_cancelled(
-                    crate::session::candidate_review::observe_update(
-                        &session, &turn, &tracker, step_context.user_intent_epoch, self_review, &output.lineage, &closing,
+                    crate::session::candidate::plan_coverage(
+                        &session, &turn, &tracker, step_context.user_intent_epoch, &output.lineage, &closing,
                     ),
                 ).await.ok_or_else(cancelled)?)
             } else {
                 None
             };
-            if let Some(review) = &review {
-                review.check_closure(resolves_input)?;
+            if let Some(coverage) = &coverage {
+                if resolves_input && let Some(gap) = &coverage.runtime_gap {
+                    return Err(no_effects(gap.message()));
+                }
+                output.verification_gap = coverage.message();
             }
             if !staged.needs_publication() {
-                if let Some(review) = review {
-                    output.candidate_review = review.publish(&turn, &tracker, &output.lineage).await;
+                if coverage.is_some() {
+                    turn.extension_data.get_or_init(|| crate::session::candidate::PlanObserved);
                 }
                 if let Some(measurements) = measurements {
                     turn.turn_timing_state.record_measurement_annotations(measurements);
@@ -409,14 +405,14 @@ impl PlanHandler {
                 .map_err(|error| FunctionCallError::RespondToModel(format!(
                     "durable plan publication failed: {error}; the previous plan and revision are unchanged"
                 )))?;
-            let update = crate::session::candidate_review::commit_published(staged, &turn, &closing);
+            let update = crate::session::candidate::commit_published(staged, &turn, &closing);
             drop(worker_proof_guard);
             if let Some(measurements) = measurements {
                 turn.turn_timing_state.record_measurement_annotations(measurements);
             }
             drop(scope_guard);
-            if let Some(review) = review {
-                output.candidate_review = review.publish(&turn, &tracker, &output.lineage).await;
+            if coverage.is_some() {
+                turn.extension_data.get_or_init(|| crate::session::candidate::PlanObserved);
             }
             if cites_native_validation
                 || !update.lineage.obligation_summary(&update.current).unresolved.is_empty()

@@ -23,7 +23,6 @@ use crate::thread_manager::ThreadManagerState;
 use std::collections::HashMap;
 use std::sync::Arc;
 use super::AgentControl;
-use super::spawn;
 use tokio::sync::watch;
 use tracing::warn;
 pub(crate) use reservation::ConsumedTypedSpawn;
@@ -375,7 +374,6 @@ impl AgentControl {
         parent_thread_id: ThreadId,
         depth: i32,
         agent_path: Option<AgentPath>,
-        preferred_agent_nickname: Option<String>,
     ) -> CodexResult<(SessionSource, AgentMetadata)> {
         if depth == 1 {
             self.state.register_root_thread(parent_thread_id);
@@ -384,15 +382,7 @@ impl AgentControl {
         if let Some(agent_path) = agent_path.as_ref() {
             reservation.reserve_agent_path(agent_path)?;
         }
-        let candidate_names = if preferred_agent_nickname.is_some() {
-            Vec::new()
-        } else {
-            spawn::default_agent_nickname_list()
-        };
-        let agent_nickname = Some(reservation.reserve_agent_nickname_with_preference(
-            &candidate_names,
-            preferred_agent_nickname.as_deref(),
-        )?);
+        let agent_nickname = Some(reservation.reserve_agent_nickname(&default_agent_nickname_list())?);
         let session_source = SessionSource::SubAgent(SubAgentSource::ThreadSpawn {
             parent_thread_id,
             depth,
