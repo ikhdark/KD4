@@ -171,9 +171,7 @@ async fn assess_completion_state(
         && (execution.plan_snapshot().is_some() || delivery.is_some()
             || crate::session::candidate::requires_runtime(turn_context))
     {
-        let (current, coverage) = crate::session::candidate::current(
-            sess, turn_context, tracker, delivery.is_some() && !hook_may_have_changed_state,
-        ).await;
+        let (current, coverage) = crate::session::candidate::current(sess, turn_context, tracker).await;
         if let Some(scope) = delivery {
             stale_delivery = if hook_may_have_changed_state {
                 !scope.unchanged_after_hook(sess, turn_context).await
@@ -187,7 +185,8 @@ async fn assess_completion_state(
                 &mut assessment.task_disposition, "required runtime evidence",
             );
             assessment.verification_gaps.push(gap.message());
-        } else if let Some(gap) = coverage.endpoint_gap {
+        }
+        if let Some(gap) = coverage.endpoint_gap {
             crate::task_disposition::TaskSettlement::HandoffWithGaps.record(
                 &mut assessment.task_disposition, "incomplete endpoint coverage",
             );

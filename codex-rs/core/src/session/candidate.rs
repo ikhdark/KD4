@@ -32,8 +32,6 @@ const UNKNOWN_COMMAND_EFFECTS: &str =
     "A mutating command supplied no authoritative endpoint inventory.";
 const INCOMPLETE_ENDPOINTS: &str =
     "Endpoint coverage is incomplete; the host cannot identify all candidate effects.";
-const SNAPSHOT_UNAVAILABLE: &str =
-    "The host could not establish the current files for answer delivery.";
 
 // A no-op plan closure can reclaim an otherwise unrelated finished plan.
 pub(crate) struct PlanObserved;
@@ -102,8 +100,6 @@ async fn active_lineage(session: &Session, turn: &TurnContext) -> Option<Arc<Pla
 
 #[derive(Default)]
 struct Paths {
-    // One entry per path; a recursive scope subsumes a single-file observation.
-    workers: BTreeMap<PathBuf, BTreeMap<String, bool>>,
     unavailable: bool,
     runtime: behavior::Required,
 }
@@ -268,29 +264,8 @@ async fn delivered_paths(
             cache.get_or_init(|| worker)
         };
         paths.runtime.include_worker(worker, turn).await;
-        if !worker.scopes.is_empty() {
-            let files = paths.workers.entry(worker.root.clone()).or_default();
-            for scope in &worker.scopes {
-                *files.entry(scope.path.clone()).or_default() |= scope.recursive;
-            }
-        }
     }
     (paths, published)
-}
-
-type Candidate = BTreeMap<PathBuf, SourceManifest>;
-
-fn capture(root_files: Vec<PathBuf>, mut paths: Paths) -> Option<Candidate> {
-    for file in root_files {
-        let parent = file.parent()?;
-        let root = codex_git_utils::get_git_repo_root(parent).unwrap_or_else(|| parent.to_owned());
-        let relative = file.strip_prefix(&root).ok()?.to_str()?.replace('\\', "/");
-        paths.workers.entry(root).or_default().entry(relative).or_insert(false);
-    }
-    paths.workers.into_iter().map(|(root, files)| {
-        let scopes = files.into_iter().map(|(path, recursive)| RepoScope { path, recursive }).collect::<Vec<_>>();
-        Some((root.clone(), capture_source_manifest(&root, &scopes).ok()?))
-    }).collect()
 }
 
 // Track activity that could make an answer stale even if file hashes match.
@@ -318,7 +293,6 @@ impl Revision {
 pub(crate) struct DeliveryScope {
     revision: Revision,
     lineage: Option<Arc<PlanLineage>>,
-    manifest: Option<Arc<Candidate>>,
 }
 
 // Attach to the actual exec/wait call, not the last cell to finish.
@@ -342,27 +316,13 @@ impl DeliveryScope {
         delivery_scope(session, turn, tracker).await.is_ok_and(|now| self.matches(&now))
     }
 
-    // The Stop receipt may explain the tracker's unknown mutation, but
-    // cannot explain away an actual change to an admitted endpoint.
     pub(crate) async fn unchanged_after_hook(&self, session: &Session, turn: &TurnContext) -> bool {
         if self.revision.epoch != session.input_queue.incorporated_user_intent_epoch() {
             return false;
         }
         let _publication = session.services.plan_store.publication_guard().await;
         let lineage = active_lineage(session, turn).await;
-        if !self.same_requirements(lineage.as_deref()) {
-            return false;
-        }
-        let Some(manifest) = &self.manifest else { return true };
-        if !turn.file_system_sandbox_policy().has_full_disk_read_access() {
-            return false;
-        }
-        let manifest = Arc::clone(manifest);
-        tokio::task::spawn_blocking(move || {
-            manifest.iter().all(|(root, manifest)| {
-                capture_source_manifest(root, &manifest.scopes).is_ok_and(|now| now.sha256 == manifest.sha256)
-            })
-        }).await.unwrap_or(false)
+        self.same_requirements(lineage.as_deref())
     }
 
     fn same_requirements(&self, other: Option<&PlanLineage>) -> bool {
@@ -376,14 +336,6 @@ impl DeliveryScope {
     pub(crate) fn matches(&self, other: &Self) -> bool {
         self.revision == other.revision
             && self.same_requirements(other.lineage.as_deref())
-            && match (&self.manifest, &other.manifest) {
-                (None, None) => true,
-                (Some(left), Some(right)) => left.len() == right.len()
-                    && left.iter().all(|(root, manifest)| {
-                        right.get(root).is_some_and(|m| m.sha256 == manifest.sha256)
-                    }),
-                _ => false,
-            }
     }
 }
 
@@ -410,21 +362,21 @@ pub(crate) async fn plan_coverage(
     session: &Session, turn: &TurnContext, tracker: &SharedTurnDiffTracker,
     epoch: u64, lineage: &Arc<PlanLineage>, closing: &[Delivery],
 ) -> Coverage {
-    observe(session, turn, tracker, epoch, Some(Arc::clone(lineage)), closing, false).await.1
+    observe(session, turn, tracker, epoch, Some(Arc::clone(lineage)), closing).await.1
 }
 
 async fn observe(
     session: &Session, turn: &TurnContext, tracker: &SharedTurnDiffTracker,
-    epoch: u64, lineage: Option<Arc<PlanLineage>>, closing: &[Delivery], for_delivery: bool,
+    epoch: u64, lineage: Option<Arc<PlanLineage>>, closing: &[Delivery],
 ) -> (DeliveryScope, Coverage) {
     let (revision, root_files, mut required) = {
         let t = tracker.lock().await;
         (Revision::new(epoch, &t), lineage.as_ref().and_then(|_| t.plan_endpoints()), behavior::Required::observe(&t, turn))
     };
     let mut coverage = Coverage::default();
-    let mut manifest = None;
+    let scope = DeliveryScope { revision, lineage };
     let mut bindings_changed = false;
-    if let Some(lineage) = lineage.as_deref() {
+    if let Some(lineage) = scope.lineage.as_deref() {
         let (mut paths, published) = delivered_paths(session, turn, lineage, closing).await;
         if requires_runtime(turn) {
             required.include_workers(&mut paths);
@@ -436,20 +388,8 @@ async fn observe(
             Some(UNKNOWN_COMMAND_EFFECTS)
         } else if paths.unavailable {
             Some(WORKER_COVERAGE_PENDING)
-        } else if let Some(files) = root_files {
-            // Only an authored answer needs an endpoint snapshot for later
-            // comparison on retry, sibling settlement or after a Stop hook.
-            if for_delivery && (!files.is_empty() || !paths.workers.is_empty()) {
-                if turn.file_system_sandbox_policy().has_full_disk_read_access() {
-                    manifest = tokio::task::spawn_blocking(move || capture(files, paths))
-                        .await.ok().flatten().map(Arc::new);
-                }
-                manifest.is_none().then_some(SNAPSHOT_UNAVAILABLE)
-            } else {
-                None
-            }
         } else {
-            Some(INCOMPLETE_ENDPOINTS)
+            root_files.is_none().then_some(INCOMPLETE_ENDPOINTS)
         };
         coverage.runtime_gap = if missing_baseline && requires_runtime(turn) {
             Some(RuntimeGap::MissingBaseline)
@@ -461,32 +401,36 @@ async fn observe(
             .iter().any(|(binding, cache)| {
                 published.get(binding).is_none_or(|prior| !Arc::ptr_eq(prior, cache))
             });
+    } else if !requires_runtime(turn) {
+        return (scope, coverage);
     } else {
         coverage.runtime_gap = required.gap(turn).await;
     }
     let current = Revision::new(session.input_queue.incorporated_user_intent_epoch(), &*tracker.lock().await);
     if current != revision || bindings_changed {
-        coverage.endpoint_gap = Some(CANDIDATE_CHANGED);
+        if scope.lineage.is_some() {
+            coverage.endpoint_gap = Some(CANDIDATE_CHANGED);
+        }
         if requires_runtime(turn) {
             coverage.runtime_gap.get_or_insert(RuntimeGap::CandidateChanged);
         }
     }
-    (DeliveryScope { revision, lineage, manifest }, coverage)
+    (scope, coverage)
 }
 
 pub(crate) async fn current(
-    session: &Session, turn: &TurnContext, tracker: &SharedTurnDiffTracker, for_delivery: bool,
+    session: &Session, turn: &TurnContext, tracker: &SharedTurnDiffTracker,
 ) -> (DeliveryScope, Coverage) {
     let _publication = session.services.plan_store.publication_guard().await;
     let epoch = session.input_queue.incorporated_user_intent_epoch();
     let lineage = active_lineage(session, turn).await;
-    observe(session, turn, tracker, epoch, lineage, &[], for_delivery).await
+    observe(session, turn, tracker, epoch, lineage, &[]).await
 }
 
 pub(crate) async fn delivery_scope(
     session: &Session, turn: &TurnContext, tracker: &SharedTurnDiffTracker,
 ) -> Result<DeliveryScope, String> {
-    let (scope, coverage) = current(session, turn, tracker, true).await;
+    let (scope, coverage) = current(session, turn, tracker).await;
     match coverage.message() {
         Some(gap) => Err(gap),
         None => Ok(scope),
