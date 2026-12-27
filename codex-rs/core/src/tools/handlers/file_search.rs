@@ -31,8 +31,6 @@ const FILE_SEARCH_MAX_COUNT_DESCRIPTION: &str =
     "JSON mode only: 1..1001 matching lines per file, including any caller lookahead.";
 const FILE_SEARCH_DESCRIPTION: &str =
     "Read-only search backend for search_files. Prefer that helper for parsed counts, coverage, hydration and pagination. Fixed ripgrep argv: nonempty paths, 1-64 patterns (none for inventory), and ordered globs; original helper path/glob cardinality is preserved. No shell, caller-selected executable, preprocessing, config file, or write options. Returns exact stdout/stderr and exit_code (0 matches, 1 no match, 2 partial/error), not a command handle. Requires bundled ripgrep and a local full-disk-read environment. Capture is bounded to 8 MiB per stream and 60 seconds; overflow, invalid UTF-8, cancellation and unsupported environments fail explicitly, never as complete search coverage. Does not grant worker command execution.";
-const FILE_SEARCH_ENVIRONMENT_RECEIPT_DESCRIPTION: &str =
-    "Actual execution environment and resolution of the requested search roots.";
 const FILE_SEARCH_NEEDS_FULL_DISK_READ: &str =
     "file_search requires local full-disk read access; use read_file search selectors for known files";
 const FILE_SEARCH_OVER_CAPTURE: &str = "file search exceeded exact capture";
@@ -134,10 +132,7 @@ impl ToolExecutor<ToolInvocation> for FileSearchHandler {
                     "streams_complete":{"const":true},
                     "execution_state":{"const":ExecutionState::Exited},
                     "process_exited":{"const":true},
-                    "environment_receipt":{
-                        "type":"object",
-                        "description":FILE_SEARCH_ENVIRONMENT_RECEIPT_DESCRIPTION
-                    }
+                    "environment_receipt":{"type":"object"}
                 },
                 "required":["exit_code","stdout","stderr","search_backend","streams_complete","execution_state","process_exited","environment_receipt"],
                 "additionalProperties":false

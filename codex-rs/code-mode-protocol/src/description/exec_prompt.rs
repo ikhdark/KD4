@@ -38,6 +38,8 @@ mod tools;
 
 pub(super) use output::{RECOVER_OUTPUT, SAVE_SELECTED_TEXT};
 pub(super) use processes::FINISH_STDIN;
+pub use prototypes::VERIFY_FEATURE_GUIDANCE;
+pub use prototypes::evidence_helper_guidance;
 
 /// The compatibility locator indexes executable helpers and native contracts.
 pub const EXEC_REFERENCE_LOCATOR: &str = exec_reference_locator!();
@@ -85,7 +87,7 @@ fn build_exec_helper_index() -> String {
         "kind": "exec_helper_index",
         "schema_version": 1,
         "availability": "Helpers use the cell's currently admitted tools. This index grants no permission.",
-        "tool_discovery": "Resolve the advertised group name and pass {operation, arguments} to the callable. Use its .description or .section(name) for the current native contract.",
+        "tool_discovery": tools::DISCOVERY,
         "workflows": workflows,
     });
     format!("{index:#}\n")
@@ -119,7 +121,7 @@ pub fn build_exec_tool_description(capabilities: impl Into<ExecCapabilities>) ->
         cell::FAILURES,
         &output::limits(),
         cell::STATE,
-        tools::DISCOVERY,
+        &format!("- {}", tools::DISCOVERY),
         "",
         &tools::helpers(&WORKFLOWS.map(|(name, _)| name).join(", ")),
         if patch { edits::RECIPES } else { "" },

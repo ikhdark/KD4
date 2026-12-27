@@ -49,29 +49,13 @@ pub(super) struct McpResourcePreview {
 }
 
 impl McpResourcePreview {
-    fn pointer(&mut self, key: &str, component: &str, field: Option<&str>) {
-        if self.pointers.len() == MAX_PREDETERMINED_MCP_RESOURCE_POINTERS {
-            return;
-        }
-        let escaped = component.replace('~', "~0").replace('/', "~1");
-        let (id, pointer) = match field {
-            Some(field) => (
-                format!("mcp-resource:{key}:{component}:{field}"),
-                format!("/{key}/{escaped}/{field}"),
-            ),
-            None => (
-                format!("mcp-resource:{key}:{component}"),
-                format!("/{key}/{escaped}"),
-            ),
-        };
-        self.pointers
-            .push(ToolOutputProjectionJsonPointer { id, pointer });
-    }
-
-    fn row_pointer(&mut self, key: &str, index: usize, field: Option<&str>) {
+    fn row_pointer(&mut self, key: &str, index: usize) {
         self.reduced = true;
         if self.pointers.len() < MAX_PREDETERMINED_MCP_RESOURCE_POINTERS {
-            self.pointer(key, &index.to_string(), field);
+            self.pointers.push(ToolOutputProjectionJsonPointer {
+                id: format!("mcp-resource:{key}:{index}"),
+                pointer: format!("/{key}/{index}"),
+            });
         }
     }
 
@@ -146,11 +130,11 @@ impl McpResourcePreview {
         let mut visible_servers = BTreeSet::new();
         for (index, entry) in entries.iter().enumerate() {
             let Some(fields) = entry.as_object() else {
-                self.row_pointer(key, index, None);
+                self.row_pointer(key, index);
                 continue;
             };
             if budget.remaining <= 1 {
-                self.row_pointer(key, index, None);
+                self.row_pointer(key, index);
                 if !single_server && let Some(server) = fields.get("server").and_then(Value::as_str) {
                     omitted_servers.insert(server);
                 }
@@ -173,7 +157,7 @@ impl McpResourcePreview {
                 ));
                 continue;
             }
-            self.row_pointer(key, index, None);
+            self.row_pointer(key, index);
             if let Some(compact) = fit_inventory_entry(&candidate, budget) {
                 if let Some(server) = candidate.get("server").and_then(|value| value.as_str()) {
                     visible_servers.insert(server);

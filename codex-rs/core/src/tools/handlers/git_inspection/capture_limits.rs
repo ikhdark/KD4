@@ -3,10 +3,13 @@
 use codex_git_utils::{MAX_INSPECTION_ENTRIES, MAX_PATCH_BYTES, PatchEncoding};
 use serde_json::json;
 
-const DIFF_FILE_RECORDS_CAPPED: &str =
-    "The full file inventory exceeds the native record cap. For file records only, stream the same comparison in an authorized read-only Git workflow using the reported git_args and the same hardened read settings, including a private index for unstaged diffs. Preserve the full rename candidate set and apply any post-rename path projection afterward. Mutable endpoints require a fresh observation, not completion of the earlier capture.";
-const DIFF_PATCH_TEXT_CAPPED: &str =
-    "The full patch exceeds the native delivery cap. Stream it in an authorized read-only Git workflow using the reported git_args, captured revisions and the same hardened read settings, including a private index for unstaged diffs. Preserve the original selection and full rename candidate set, applying any post-rename path projection afterward. Mutable endpoints require a fresh observation, not completion of the earlier capture.";
+const DIFF_FILE_RECORDS_CAPPED: &str = "The full file inventory exceeds the native record cap.";
+const DIFF_PATCH_TEXT_CAPPED: &str = "The full patch exceeds the native delivery cap.";
+const DIFF_CAPTURE_RECOVERY: &str = concat!(
+    "For results above those caps, stream the same comparison in an authorized read-only Git workflow using the reported git_args, captured revisions and the same hardened read settings, including a private index for unstaged diffs. ",
+    "Preserve the original selection and full rename candidate set, applying any post-rename path projection afterward. ",
+    "Mutable endpoints require a fresh observation, not completion of the earlier capture.",
+);
 const LITERAL_HISTORY_CAPPED: &str =
     "Literal history caps at 100 native records. For all matches, use an authorized read-only Git log at the returned head on the same literal paths, with equivalent hardened patch settings, escaped -G selection, and no merges, renames or rename following. Count matching added and deleted lines, not Git log records.";
 const COMMIT_RECORDS_CAPPED: &str =
@@ -48,11 +51,16 @@ pub(super) fn add_capture_limit_guidance(
 ) {
     let endpoint = if range { &value["endpoint_diff"] } else { &*value };
     let mut guidance = Vec::new();
+    let mut capped = Vec::new();
+    let mut advise = |retry: Option<String>, limit: &'static str| match retry {
+        Some(retry) => guidance.push(retry),
+        None => capped.push(limit),
+    };
     if endpoint["files_truncated"] == true {
         let retry = native_limit_retry(
             "max_files", max_files, MAX_INSPECTION_ENTRIES, endpoint["total_files"].as_u64(),
         );
-        guidance.push(retry.unwrap_or_else(|| DIFF_FILE_RECORDS_CAPPED.into()));
+        advise(retry, DIFF_FILE_RECORDS_CAPPED);
     }
     if max_patch_bytes > 0 && endpoint["patch_truncated"] == true {
         let required = endpoint["total_patch_bytes"].as_u64().map(|raw_bytes| {
@@ -68,7 +76,11 @@ pub(super) fn add_capture_limit_guidance(
             }
         });
         let retry = native_limit_retry("max_patch_bytes", max_patch_bytes, MAX_PATCH_BYTES, required);
-        guidance.push(retry.unwrap_or_else(|| DIFF_PATCH_TEXT_CAPPED.into()));
+        advise(retry, DIFF_PATCH_TEXT_CAPPED);
+    }
+    if !capped.is_empty() {
+        capped.push(DIFF_CAPTURE_RECOVERY);
+        guidance.push(capped.join(" "));
     }
     if value["commits_truncated"] == true {
         let (ceiling, capped) = if literal_history {

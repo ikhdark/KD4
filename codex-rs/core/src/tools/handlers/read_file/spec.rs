@@ -29,10 +29,13 @@ const READ_FILE_REVISION_DESCRIPTION: &str =
     "Read an exact Git blob at this commit revision instead of the workspace. Path is repository-root-relative (repository selected by environment cwd). Resolves once to immutable commit_oid/blob_oid in git_source; reuse returned commit_oid as revision to pin later selectors, or recover the retained snapshot. All source selectors and the 8 MiB UTF-8 limit apply. Local environments with full disk read access only; no fetching, filters, text conversion or replacement objects. Historical path/URI are distinct from workspace evidence. Omit for current contents.";
 const READ_FILE_IF_FILE_REVISION_DESCRIPTION: &str =
     "Opaque file_revision from a live filesystem byte-range read at any file size. Requires live filesystem selectors (bytes, lines, tail or non-enclosing literal search) and refuses changed file identity or metadata. Not a hash, snapshot, or if_source_hash freshness shortcut. Cannot combine with revision or if_source_hash.";
-const READ_FILE_IF_SOURCE_HASH_DESCRIPTION: &str =
-    "Optional source_sha256 from a previous read, whole or a 12–64 character hexadecimal prefix: on a match returns unchanged:true without content or retention. Reacquire current contents through the same authorized owner and compare the whole selected representation, not just requested ranges. On a match and complete selector resolution, return unchanged:true without content or retention; invalid, missing or partial selections keep their normal results. Omit when you need content (including a new selection); a match is not evidence that you previously acquired these selectors. Default rendered HTML and explicit exact markup have different identities.";
-const READ_FILE_FORCE_FRESH_DESCRIPTION: &str =
-    "Bypass structured-action replay lookup and storage. An explicit revision still selects that Git blob.";
+const READ_FILE_IF_SOURCE_HASH_DESCRIPTION: &str = concat!(
+    "Previous source_sha256 (12–64 hex digits): only a hash match and complete selector resolution return unchanged:true without content or retention. ",
+    "The same authorized owner reacquires and compares the whole selected representation, not just requested ranges. ",
+    "Invalid, missing or partial selections keep their normal results. ",
+    "Omit when you need content, including a new selection; a match does not prove prior selector coverage. ",
+    "Default rendered HTML and explicit exact markup have different identities.",
+);
 const READ_FILE_FULL_SNAPSHOT_DESCRIPTION: &str = concat!(
     "Code Mode only, without selectors: use the bounded script payload for the first snapshot page. ",
     "Pass recovery.arguments to tools.read_tool_output for a retained remainder when provided. ",
@@ -180,8 +183,7 @@ fn read_file_description() -> String {
             "partial ranges do not. ",
             "Automatically budgeted unencoded pages end before an incomplete UTF-8 character when a nonempty valid prefix fits. ",
             "Explicitly split slices still return exact base64. ",
-            "At most 64 KiB of raw bytes per script call; ",
-            "direct pages may be smaller to fit delivery. ",
+            "At most 64 KiB of raw bytes per script call. ",
             "Compatible byte ranges are merged before I/O within each revision-bound delivery group, then sliced and encoded at original selector boundaries. ",
             "Live results retain selector_index (including duplicates); ",
             "merging grants no extra coverage or revision guarantee. ",
@@ -244,7 +246,7 @@ pub(super) fn create_read_file_tool() -> ToolSpec {
             ("revision".to_string(), JsonSchema::string(Some(READ_FILE_REVISION_DESCRIPTION.into())).allow_null()),
             ("if_file_revision".to_string(), JsonSchema::string(Some(READ_FILE_IF_FILE_REVISION_DESCRIPTION.into())).allow_null()),
             ("if_source_hash".to_string(), JsonSchema { pattern: Some("^[0-9a-fA-F]{12,64}$".into()), ..JsonSchema::string(Some(READ_FILE_IF_SOURCE_HASH_DESCRIPTION.to_string())) }.allow_null()),
-            ("force_fresh".to_string(), JsonSchema::boolean(Some(READ_FILE_FORCE_FRESH_DESCRIPTION.to_string()))),
+            ("force_fresh".to_string(), JsonSchema::boolean(None)),
             ("full_snapshot".to_string(), JsonSchema::boolean(Some(READ_FILE_FULL_SNAPSHOT_DESCRIPTION.into()))),
             ("resume_filter".to_string(), JsonSchema::object(BTreeMap::from([
                 ("parent_cell_id".into(), JsonSchema::string(Some(RESUME_FILTER_PARENT_CELL_ID_DESCRIPTION.into()))),

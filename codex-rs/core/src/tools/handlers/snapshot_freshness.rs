@@ -39,8 +39,19 @@ const SNAPSHOT_FRESHNESS_SNAPSHOT_ID_DESCRIPTION: &str =
     "Exact snapshot_id returned by inspect_files/read_history for this path and environment. Missing history remains unknown.";
 const SNAPSHOT_FRESHNESS_CHECKS_DESCRIPTION: &str =
     "1–32 independent checks, in input order. Mutually exclusive with all single-file fields. Invalid identities return unknown without losing successful siblings.";
-const SNAPSHOT_FRESHNESS_DESCRIPTION: &str =
-    "Check current raw file bytes against an existing snapshot identity without redisplaying or retaining content. Supply single-file fields or checks (1–32); each item needs exactly one of source_sha256 or snapshot_id. Independent ordered matches/changed/unknown outcomes share one checksum acquisition per resolved environment/path within this call, even with different expected hashes. Acquisition is bounded (at most 4 paths in flight; intervals may overlap), not an atomic workspace snapshot. Source identity and UTC observation intervals are recorded; duplicate results retain the original interval, not a later freshness claim. Reuses checksum_file's authorized revision-guarded streaming SHA-256, including large/binary files: size/mtime alone never prove freshness. Unavailable/denied/unstable sources, missing/ambiguous attribution and unsupported backends remain unknown. HTML snapshot IDs are unknown, as is a mismatching hash that may identify rendered HTML or decoded UTF-16 text rather than raw bytes. Host/Git locators are not current filesystem sources. A match is point-in-time content equality, not acquisition/semantic coverage or a continuing guarantee. Never reruns a producer or refreshes historical snapshots.";
+const SNAPSHOT_FRESHNESS_DESCRIPTION: &str = concat!(
+    "Check current raw file bytes against an existing snapshot identity without redisplaying or retaining content. ",
+    "Supply single-file fields or checks (1–32); each item needs exactly one of source_sha256 or snapshot_id. ",
+    "Independent ordered matches/changed/unknown outcomes share one checksum acquisition per resolved environment/path within this call, even with different expected hashes. ",
+    "Acquisition is bounded (at most 4 paths in flight; intervals may overlap), not an atomic workspace snapshot. ",
+    "Source identity and UTC observation intervals are recorded; duplicate results retain the original interval, not a later freshness claim. ",
+    "Reuses the inspect_files/checksum operation's authorized revision-guarded streaming SHA-256, including large/binary files: size/mtime alone never prove freshness. ",
+    "Unavailable/denied/unstable sources, missing/ambiguous attribution and unsupported backends remain unknown. ",
+    "HTML snapshot IDs are unknown, as is a mismatching hash that may identify rendered HTML or decoded UTF-16 text rather than raw bytes. ",
+    "Host/Git locators are not current filesystem sources. ",
+    "A match is point-in-time content equality, not acquisition/semantic coverage or a continuing guarantee. ",
+    "Never reruns a producer or refreshes historical snapshots.",
+);
 
 pub(crate) struct CheckSnapshotFreshnessHandler;
 

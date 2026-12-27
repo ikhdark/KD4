@@ -9,7 +9,6 @@ use codex_http_client::RetryAfter;
 use codex_http_client::RouteAwareClientPoolError;
 use codex_http_client::RouteAwareRequestError;
 use codex_protocol::error::CodexErr;
-use codex_protocol::error::RefreshTokenFailedReason;
 use http::StatusCode;
 use serde_json::Value;
 
@@ -19,41 +18,21 @@ pub(super) fn cancelled_error() -> FunctionCallError {
     FunctionCallError::RespondToModel(WEB_SEARCH_CANCELLED_MESSAGE.to_string())
 }
 
-const PROVIDER_KEY_MISSING: &str =
-    "A required provider API key is missing. Restore the configured credential before retrying.";
-const PROVIDER_LOGIN_EXPIRED: &str =
-    "The provider login can no longer be refreshed. Sign in again before retrying.";
-const PROVIDER_REQUEST_INVALID: &str =
-    "The provider configuration could not construct a valid request. Correct it before retrying.";
-const PROVIDER_CREDENTIALS_INACCESSIBLE: &str =
-    "Provider credentials or their runtime could not be accessed. Check credential availability if the problem persists.";
+const PROVIDER_CREDENTIALS_INACCESSIBLE: &str = concat!(
+    "Provider credentials or their runtime could not be accessed. ",
+    "Check credential availability if the problem persists.",
+);
+const PROVIDER_UNAVAILABLE: &str =
+    "The current provider or authentication state could not be used for web search.";
+const PROVIDER_SETUP_FAILED: &str = "Provider setup did not finish successfully.";
 
 pub(super) fn provider_setup_error(error: CodexErr) -> FunctionCallError {
+    // The account snapshot reports I/O failures and changes of authority.
+    // Cancellation is handled by the caller, outside provider setup.
     let message = match error {
-        CodexErr::TurnAborted | CodexErr::Interrupted => return cancelled_error(),
-        CodexErr::EnvVar(_) => {
-            PROVIDER_KEY_MISSING
-        }
-        CodexErr::RefreshTokenFailed(error)
-            if matches!(
-                error.reason,
-                RefreshTokenFailedReason::Expired
-                    | RefreshTokenFailedReason::Exhausted
-                    | RefreshTokenFailedReason::Revoked
-            ) =>
-        {
-            PROVIDER_LOGIN_EXPIRED
-        }
-        CodexErr::RequestBuild(_) => {
-            PROVIDER_REQUEST_INVALID
-        }
-        CodexErr::Io(_) | CodexErr::RefreshTokenFailed(_) => {
-            PROVIDER_CREDENTIALS_INACCESSIBLE
-        }
-        CodexErr::UnsupportedOperation(_) => {
-            "The current provider or authentication state could not be used for web search."
-        }
-        _ => "Provider setup did not finish successfully.",
+        CodexErr::Io(_) => PROVIDER_CREDENTIALS_INACCESSIBLE,
+        CodexErr::UnsupportedOperation(_) => PROVIDER_UNAVAILABLE,
+        _ => PROVIDER_SETUP_FAILED,
     };
     setup_error(message)
 }
@@ -71,11 +50,13 @@ pub(super) fn http_setup_error(error: RouteAwareRequestError) -> FunctionCallErr
     const INVALID_ENDPOINT: &str =
         "The provider endpoint configuration is invalid. Correct it before retrying.";
 
+    const ROUTE_UNRESOLVED: &str = "The outbound network route could not be resolved.";
+    const CLIENT_CA_ERROR: &str = "The HTTP client could not be built with the configured CA bundle.";
+    const CLIENT_BUILD_FAILED: &str = "Local HTTP client construction failed.";
+
     let message = match error {
         RouteAwareRequestError::Timeout => return search_deadline_error(),
-        RouteAwareRequestError::Route(PoolError::Resolve(_)) => {
-            "The outbound network route could not be resolved."
-        }
+        RouteAwareRequestError::Route(PoolError::Resolve(_)) => ROUTE_UNRESOLVED,
         RouteAwareRequestError::Route(PoolError::Build(BuildError::InvalidProxyConfig { .. })) => {
             PROXY_CONFIG_INVALID
         }
@@ -87,13 +68,9 @@ pub(super) fn http_setup_error(error: RouteAwareRequestError) -> FunctionCallErr
         ))) => CA_BUNDLE_INVALID,
         RouteAwareRequestError::Route(PoolError::Build(BuildError::CustomCa(
             CaError::BuildClientWithCustomCa { .. },
-        ))) => "The HTTP client could not be built with the configured CA bundle.",
-        RouteAwareRequestError::Route(PoolError::Build(_) | PoolError::BuildTask(_)) => {
-            "Local HTTP client construction failed."
-        }
-        RouteAwareRequestError::Build(_) => INVALID_ENDPOINT,
-        RouteAwareRequestError::Request(error) if error.is_builder() => INVALID_ENDPOINT,
-        _ => "HTTP client setup did not finish successfully.",
+        ))) => CLIENT_CA_ERROR,
+        RouteAwareRequestError::Build(_) | RouteAwareRequestError::Request(_) => INVALID_ENDPOINT,
+        _ => CLIENT_BUILD_FAILED,
     };
     setup_error(message)
 }
@@ -142,11 +119,11 @@ const SEARCH_BACKEND_UNAVAILABLE: &str =
     "The Codex live web backend (alpha/search) is unavailable at the ChatGPT Codex endpoint. No evidence was retrieved.";
 const SEARCH_PAYLOAD_TOO_LARGE: &str =
     "Web search rejected the payload as too large; no evidence was retrieved.";
-const SEARCH_QUOTA_EXHAUSTED: &str =
-    "Web search is unavailable for this account's current quota or plan. User action is required before retrying.";
 const SEARCH_RESPONSE_INVALID: &str =
     "Web search failed to obtain a valid service response. No evidence was retrieved; retry only if the evidence is still needed.";
 
+// Standalone search uses the unary HTTP endpoint, not Responses stream events.
+// HTTP rejections arrive as TransportError::Http, including their bounded body.
 pub(super) fn search_error(error: &ApiError) -> FunctionCallError {
     let message = match error {
         ApiError::ProviderFailure { code: Some(code), .. } if code == ApiError::SEARCH_DEADLINE_CODE => {
@@ -166,56 +143,23 @@ pub(super) fn search_error(error: &ApiError) -> FunctionCallError {
                 RESPONSE_INCOMPLETE,
             );
         }
-        ApiError::Api { status, .. } | ApiError::Transport(TransportError::Http { status, .. })
-            if matches!(*status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) =>
-        {
-            SEARCH_ACCESS_DENIED
-        }
-        ApiError::Api { status, .. } | ApiError::Transport(TransportError::Http { status, .. })
-            if *status == StatusCode::NOT_FOUND =>
-        {
-            SEARCH_BACKEND_UNAVAILABLE
-        }
-        ApiError::Api { status, .. } | ApiError::Transport(TransportError::Http { status, .. })
-            if *status == StatusCode::PAYLOAD_TOO_LARGE =>
-        {
-            return FunctionCallError::RespondToModel(limit_rejection(SEARCH_PAYLOAD_TOO_LARGE));
-        }
-        ApiError::Api { status, message } if is_request_rejection(*status) => {
-            return FunctionCallError::RespondToModel(request_rejection(Some(message)));
-        }
-        ApiError::Transport(TransportError::Http { status, body, .. })
-            if is_request_rejection(*status) =>
-        {
-            return FunctionCallError::RespondToModel(request_rejection(body.as_deref()));
-        }
-        ApiError::Api { status, .. } | ApiError::Transport(TransportError::Http { status, .. })
-            if is_retryable_status(*status) =>
-        {
-            return temporary_search_error(search_retry_after(error));
-        }
-        ApiError::InvalidRequest { message } => {
-            return FunctionCallError::RespondToModel(request_rejection(Some(message)));
-        }
-        ApiError::ContextWindowExceeded => {
-            return FunctionCallError::RespondToModel(limit_rejection(SEARCH_CONTEXT_ERROR));
-        }
-        ApiError::QuotaExceeded | ApiError::UsageNotIncluded => {
-            SEARCH_QUOTA_EXHAUSTED
-        }
-        ApiError::CyberPolicy { .. } => SEARCH_POLICY_ERROR,
-        ApiError::RateLimit(_) | ApiError::ServerOverloaded { .. } | ApiError::Retryable { .. } => {
-            return temporary_search_error(search_retry_after(error));
-        }
-        _ => {
-            SEARCH_RESPONSE_INVALID
-        }
+        ApiError::Transport(TransportError::Http { status, body, .. }) => match *status {
+            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => SEARCH_ACCESS_DENIED,
+            StatusCode::NOT_FOUND => SEARCH_BACKEND_UNAVAILABLE,
+            StatusCode::PAYLOAD_TOO_LARGE => {
+                return FunctionCallError::RespondToModel(limit_rejection(SEARCH_PAYLOAD_TOO_LARGE));
+            }
+            StatusCode::BAD_REQUEST | StatusCode::UNPROCESSABLE_ENTITY => {
+                return FunctionCallError::RespondToModel(request_rejection(body.as_deref()));
+            }
+            status if is_retryable_status(status) => {
+                return temporary_search_error(search_retry_after(error));
+            }
+            _ => SEARCH_RESPONSE_INVALID,
+        },
+        _ => SEARCH_RESPONSE_INVALID,
     };
     FunctionCallError::RespondToModel(message.to_string())
-}
-
-fn is_request_rejection(status: StatusCode) -> bool {
-    matches!(status, StatusCode::BAD_REQUEST | StatusCode::UNPROCESSABLE_ENTITY)
 }
 
 fn is_retryable_status(status: StatusCode) -> bool {
@@ -229,10 +173,6 @@ pub(super) fn search_retry_after(error: &ApiError) -> Option<RetryAfter> {
         {
             transport.retry_after()
         }
-        ApiError::ServerOverloaded { retry_after }
-        | ApiError::Retryable {
-            delay: retry_after, ..
-        } => *retry_after,
         _ => None,
     }
 }

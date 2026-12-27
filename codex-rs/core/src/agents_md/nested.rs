@@ -15,6 +15,7 @@ use std::sync::Mutex as StdMutex;
 
 use codex_conversation::context::world_state::NestedAgentsMdDocument;
 use codex_conversation::context::world_state::NestedAgentsMdState;
+use codex_conversation::instruction_snapshot::instruction_recovery;
 use codex_exec_server::ExecutorFileSystem;
 use codex_utils_absolute_path::AbsolutePathBuf;
 use codex_utils_path_uri::PathUri;
@@ -40,8 +41,7 @@ use super::project_instruction_source_header;
 
 const LOOKUP_FAILED: &str = concat!(
     "Project instructions for this directory could not be established. ",
-    "Before affected work, recover this directory's applicable AGENTS.override.md, AGENTS.md, or configured fallback in that order. ",
-    "If recovery is blocked, pause only affected work and continue permitted independent work.",
+    "Before affected work, recover this directory's applicable AGENTS.override.md, AGENTS.md, or configured fallback in that order.",
 );
 const RETAINED_GUIDANCE: &str =
     "Previously read instructions follow; current contents could not be verified.";
@@ -578,9 +578,9 @@ impl NestedGuidance {
             .filter_map(|directory| {
                 let candidate = candidates.get(directory);
                 let text = match (scoped_texts.remove(directory), unverified.contains(directory)) {
-                    (Some(text), true) => format!("{LOOKUP_FAILED}\n{RETAINED_GUIDANCE}\n\n{text}"),
+                    (Some(text), true) => format!("{}\n{RETAINED_GUIDANCE}\n\n{text}", instruction_recovery(LOOKUP_FAILED)),
                     (Some(text), false) => text,
-                    (None, true) => LOOKUP_FAILED.to_owned(),
+                    (None, true) => instruction_recovery(LOOKUP_FAILED),
                     // Found, but empty or beyond the size limit. One notice names
                     // every omitted file of the batch.
                     (None, false) if candidate.is_some() => omission_notice.take()?,

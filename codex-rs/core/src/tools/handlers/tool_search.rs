@@ -50,8 +50,8 @@ use result_cache::MAX_TOOL_SEARCH_CACHE_ENTRY_BYTES;
 use result_cache::MAX_TOOL_SEARCH_RESULT_CACHE;
 use result_cache::ToolSearchReuseKey;
 
-const CALL_READ_FILE_DIRECTLY: &str =
-    "If `read_file` is in your tool list, call it directly; this search does not load it.";
+const USE_NESTED_READ_FILE: &str =
+    "If available, call `tools.read_file` inside Code Mode; deferred search does not load it.";
 const SEARCH_BY_CAPABILITY_TERMS: &str =
     "Use plain-language capability terms to search for alternatives.";
 
@@ -382,12 +382,12 @@ impl ToolSearchHandler {
             && (named_batch || key.query.split_whitespace().count() == 1
                 || query_terms.iter().all(|term| term.contains('_')))
         {
-            // Eager native tools are outside this deferred index. Give a
-            // conditional call hint without implying the tool is available.
-            let guidance = if key.source.is_none() && key.query == "read_file" {
-                CALL_READ_FILE_DIRECTLY
-            } else {
-                SEARCH_BY_CAPABILITY_TERMS
+            // Neither eager tools nor Code Mode helpers are loaded by deferred search.
+            let guidance = match (key.source.as_deref(), key.query.as_str()) {
+                (None, "read_file") => USE_NESTED_READ_FILE,
+                (None, name) => codex_code_mode::evidence_helper_guidance(name)
+                    .unwrap_or(SEARCH_BY_CAPABILITY_TERMS),
+                (Some(_), _) => SEARCH_BY_CAPABILITY_TERMS,
             };
             return Err(FunctionCallError::RespondToModel(exact_tool_names_unknown(missing_names.iter().map(String::as_str).collect::<Vec<_>>().join(", "), guidance)));
         }

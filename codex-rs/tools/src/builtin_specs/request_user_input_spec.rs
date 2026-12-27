@@ -30,12 +30,11 @@ const ARTIFACT_HANDOFF_DESCRIPTION: &str = concat!(
     "Direct interactive root calls only. ",
     "When the entire request is to choose one of two already verified build artifacts, ask one question with exactly two distinct, nonblank option labels. ",
     "Bind each label to its artifact in displayed order; the host supplies descriptions. ",
-    "A native click returns the selected artifact's path, digest and size after rechecking both files. ",
+    "Only artifact_handoff.status=selected confirms a native choice and returns its path, digest and size after rechecking both files. ",
     "The host adds a dismissal control that selects nothing and grants no consent. ",
+    "Do not infer a choice from answers; reverify changed artifacts before offering another choice. ",
     "This neither runs nor publishes either file; leave it absent when further work is required.",
 );
-const SCOPE_REDUCTION_APPROVAL_DESCRIPTION: &str =
-    "Pass this exact reference once as update_plan.scope_reduction_approval with the shown revision and complete approved superseded ID set.";
 const REQUEST_USER_INPUT_DESCRIPTION: &str = concat!(
     "Request user input for one to three short questions. ",
     "Decision questions stay pending until the user answers or cancels, even without a recorded plan; no recommendation is selected automatically for them. ",
@@ -50,27 +49,6 @@ const ROOT_INPUT_DESCRIPTION: &str = concat!(
     "Without approval continue all original actionable work. ",
     "The scope reduction choice does not change scope until the matching update_plan succeeds.",
 );
-const ANSWERS_DESCRIPTION: &str =
-    "Answers keyed by question id. Missing answers are not user approval.";
-const INTERRUPTED_DESCRIPTION: &str =
-    "Whether the request was interrupted before normal completion.";
-const DISPOSITION_DESCRIPTION: &str =
-    "How the request ended. Timed-out answers are automatic defaults, not user approval. Legacy clients may omit this field.";
-const ARTIFACT_HANDOFF_RESULT_DESCRIPTION: &str = concat!(
-    "Only artifact_handoff.status=selected authorizes returning that path, digest and size as the selected artifact. ",
-    "dismissed, no_structured_selection and artifact_state_changed mean no artifact was selected; do not infer a choice from answers. ",
-    "If the artifacts changed, reverify both before offering another choice, if still requested.",
-);
-const SCOPE_INPUT_PROVENANCE_DESCRIPTION: &str =
-    "Host-authenticated input references for pinning. Ordinary answers cannot authorize a reduction.";
-const ROOT_SCOPE_INPUT_PROVENANCE_DESCRIPTION: &str = concat!(
-    "Host-authenticated input references for pinning, plus an exact structured scope reduction approval only when an enumerated affirmative native option was selected. ",
-    "Ordinary answers, later steering, and default, interrupted, or dismissed responses cannot authorize a reduction.",
-);
-const PIN_INPUT_REFERENCES_DESCRIPTION: &str =
-    "For pinning, use the exact {input_id, sha256} matching the accepted input as update_plan.pin[].source. These references alone are not approval to retire scope.";
-const PIN_INPUT_REVISION_DESCRIPTION: &str =
-    "After reconciling later user input, pass this exact value as update_plan.scope_change_reviewed_revision for a pin from earlier accepted input. Do not use the plan revision here.";
 pub const REQUEST_USER_INPUT_TOOL_NAME: &str = "request_user_input";
 
 const QUESTION_HEADER: &str = "Short header label shown in the UI.";
@@ -237,13 +215,12 @@ pub fn create_request_user_input_tool() -> ToolSpec {
 
 pub fn create_request_user_input_tool_for_role(is_worker: bool) -> ToolSpec {
     let ordinary = ordinary_parameters();
-    let (description, parameters, provenance) = if is_worker {
-        (REQUEST_USER_INPUT_DESCRIPTION.to_owned(), ordinary, SCOPE_INPUT_PROVENANCE_DESCRIPTION)
+    let (description, parameters) = if is_worker {
+        (REQUEST_USER_INPUT_DESCRIPTION.to_owned(), ordinary)
     } else {
         (
             format!("{REQUEST_USER_INPUT_DESCRIPTION} {ROOT_INPUT_DESCRIPTION}"),
             root_parameters(ordinary),
-            ROOT_SCOPE_INPUT_PROVENANCE_DESCRIPTION,
         )
     };
     let mut output_schema = json!({
@@ -251,7 +228,6 @@ pub fn create_request_user_input_tool_for_role(is_worker: bool) -> ToolSpec {
         "properties": {
             "answers": {
                 "type": "object",
-                "description": ANSWERS_DESCRIPTION,
                 "additionalProperties": {
                     "type": "object",
                     "properties": {
@@ -261,28 +237,19 @@ pub fn create_request_user_input_tool_for_role(is_worker: bool) -> ToolSpec {
                     "additionalProperties": false
                 }
             },
-            "interrupted": {
-                "type": "boolean",
-                "description": INTERRUPTED_DESCRIPTION
-            },
+            "interrupted": { "type": "boolean" },
             "disposition": {
                 "type": "string",
-                "enum": RequestUserInputDisposition::ALL,
-                "description": DISPOSITION_DESCRIPTION
+                "enum": RequestUserInputDisposition::ALL
             },
             "scope_input_provenance": {
                 "type": "object",
-                "description": provenance,
                 "properties": {
                     "scope_change_refs": {
                         "type": "array",
-                        "description": PIN_INPUT_REFERENCES_DESCRIPTION,
                         "items": super::plan_spec::input_reference_schema()
                     },
-                    "scope_change_reviewed_revision": {
-                        "type": "string",
-                        "description": PIN_INPUT_REVISION_DESCRIPTION
-                    }
+                    "scope_change_reviewed_revision": { "type": "string" }
                 },
                 "required": ["scope_change_refs", "scope_change_reviewed_revision"],
                 "additionalProperties": false
@@ -293,12 +260,9 @@ pub fn create_request_user_input_tool_for_role(is_worker: bool) -> ToolSpec {
     });
     if !is_worker {
         let properties = &mut output_schema["properties"];
-        properties["scope_input_provenance"]["properties"]["scope_reduction_approval"] = json!(JsonSchema {
-            description: Some(SCOPE_REDUCTION_APPROVAL_DESCRIPTION.into()),
-            ..super::plan_spec::input_reference_schema()
-        });
+        properties["scope_input_provenance"]["properties"]["scope_reduction_approval"] =
+            json!(super::plan_spec::input_reference_schema());
         properties["artifact_handoff"] = json!({
-            "description": ARTIFACT_HANDOFF_RESULT_DESCRIPTION,
             "oneOf": [
                 {
                     "type": "object",

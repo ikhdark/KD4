@@ -11,21 +11,6 @@ use codex_tools::{JsonSchema, ToolSpec};
 
 const TOOL: &str = "declare_edit_intents";
 const REFUSAL_KIND: &str = "edit_intent_validation";
-const INTENT_PATH: &str = "Repository-relative declared edit path, not authority to edit.";
-const INTENT_BASE_REVISION: &str =
-    "Omit for the active attempt's dispatch state, including a file that did not exist yet. Supply an exact source hash or immutable revision for another base or a path outside the dispatch scopes.";
-const DECLARE_EDIT_INTENTS: &str = "Replace advisory edit intentions for an active assignment/attempt. \
-    Declare exact paths and optional inclusive line regions (omit for whole file) before editing. \
-    Omitted bases use that attempt’s dispatch state; explicit revisions are declarations, not verified. \
-    use intents:[] to retire them. \
-    Overlapping active declarations identify competing assignments and notify reachable peers. \
-    Different bases have incomparable regions and warn conservatively. \
-    Terminal/superseded attempts are excluded. \
-    Declarations are not locks, freshness checks, scope grants or overwrite permission; \
-    revalidate actual edit guards before publication.";
-const INTENT_ASSIGNMENT_ID: &str =
-    "A worker omits it for its own assignment; the root must name it.";
-const INTENT_ATTEMPT_ID: &str = "A worker omits it for its own attempt; the root must name it.";
 
 fn overlap_notice(assignment_id: AssignmentId, attempt_id: AttemptId, warnings: &str) -> String {
     format!(
@@ -48,19 +33,19 @@ impl ToolExecutor<ToolInvocation> for Handler {
         let region = schema::object_schema([("start", line()), ("end", line())], &["start", "end"]);
         let intent = schema::object_schema(
             [
-                ("path", JsonSchema::string(Some(INTENT_PATH.into()))),
-                ("base_revision", JsonSchema::string(Some(INTENT_BASE_REVISION.into()))),
+                ("path", JsonSchema::string(None)),
+                ("base_revision", JsonSchema::string(None)),
                 ("region", region),
             ],
             &["path"],
         );
         schema::function_spec(
             TOOL,
-            DECLARE_EDIT_INTENTS,
+            "", // Compatibility route only; never offered in agent_task.
             schema::object_schema(
                 [
-                    ("assignment_id", JsonSchema::string(Some(INTENT_ASSIGNMENT_ID.into()))),
-                    ("expected_attempt_id", JsonSchema::string(Some(INTENT_ATTEMPT_ID.into()))),
+                    ("assignment_id", JsonSchema::string(None)),
+                    ("expected_attempt_id", JsonSchema::string(None)),
                     ("intents", JsonSchema { max_items: Some(128), ..JsonSchema::array(intent, None) }),
                 ],
                 &["intents"],

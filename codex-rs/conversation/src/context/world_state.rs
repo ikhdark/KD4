@@ -39,7 +39,6 @@ pub use snapshot::WorldStateSnapshot;
 use retained_delivery::delivery_digest;
 use retained_delivery::retained_texts;
 use section::ErasedWorldStateSection;
-use section::PreparedSnapshot;
 use section::SectionHistory;
 use section::SectionRender;
 use section::serialize_snapshot;
@@ -93,7 +92,6 @@ impl WorldState {
     ) -> (WorldStateFragments, WorldStateSnapshot) {
         let mut fragments = Vec::new();
         let snapshot = self.render_with(
-            None,
             |_| SectionHistory::Full(retained_items),
             |id, fragment| fragments.push((id, fragment)),
         );
@@ -110,9 +108,8 @@ impl WorldState {
     ) -> (Vec<Box<dyn ContextualUserFragment>>, WorldStateSnapshot) {
         let mut fragments = Vec::new();
         let snapshot = self.render_with(
-            previous,
             |id| SectionHistory::Retained {
-                snapshot: previous.and_then(|previous| previous.section(id)),
+                snapshot: previous.and_then(|previous| previous.sections.get(id)),
                 items,
             },
             |_, fragment| fragments.push(fragment),
@@ -122,7 +119,6 @@ impl WorldState {
 
     fn render_with<'a>(
         &self,
-        previous_snapshot: Option<&WorldStateSnapshot>,
         mut history: impl FnMut(&str) -> SectionHistory<'a>,
         mut emit: impl FnMut(&'static str, Box<dyn ContextualUserFragment>),
     ) -> WorldStateSnapshot {
@@ -133,14 +129,12 @@ impl WorldState {
         for (id, section) in ordered {
             let _render_span =
                 tracing::trace_span!(target: "codex_core::context::world_state", "world_state.render_section", section_id = *id).entered();
-            let SectionRender {
-                previous,
-                snapshot: prepared_snapshot,
-                fragments: delivery,
-            } = section.render_fragments(history(id));
-            let rejected_snapshot = match &previous {
-                PreviousSectionState::Known(previous) => Some(*previous),
-                PreviousSectionState::Absent | PreviousSectionState::Unknown => None,
+            let (rejected_snapshot, snapshot, delivery) = match section.render_fragments(history(id)) {
+                SectionRender::ReusePrevious(accepted) => {
+                    sections.insert((*id).to_string(), Arc::clone(accepted));
+                    continue;
+                }
+                SectionRender::Rendered { previous, snapshot, fragments } => (previous, snapshot, fragments),
             };
             let required = section.required();
             let mut rendered = Vec::with_capacity(delivery.len());
@@ -187,22 +181,7 @@ impl WorldState {
                 }
             };
 
-            if matches!(prepared_snapshot, PreparedSnapshot::ReusePrevious) {
-                // resolve_previous validated the retained delivery receipt.
-                let accepted = previous_snapshot
-                    .and_then(|snapshot| snapshot.sections.get(*id))
-                    .unwrap_or_else(|| unreachable!("snapshot reuse requires a known previous snapshot"));
-                sections.insert((*id).to_string(), Arc::clone(accepted));
-                continue;
-            }
-            let snapshot = if snapshot_advanced {
-                match prepared_snapshot {
-                    PreparedSnapshot::Typed(snapshot) => snapshot,
-                    PreparedSnapshot::ReusePrevious => unreachable!(),
-                }
-            } else {
-                rejected_snapshot.cloned()
-            };
+            let snapshot = if snapshot_advanced { snapshot } else { rejected_snapshot.cloned() };
             if let Some(mut snapshot) = snapshot {
                 if section.records_delivery()
                     && let Some(object) = snapshot.as_object_mut()

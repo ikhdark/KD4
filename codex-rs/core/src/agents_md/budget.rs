@@ -1,4 +1,5 @@
 use crate::context::UserInstructions as ContextUserInstructions;
+use codex_conversation::instruction_snapshot::instruction_recovery;
 use codex_exec_server::ExecutorFileSystem;
 use codex_utils_path_uri::PathUri;
 use futures::StreamExt;
@@ -35,8 +36,6 @@ const TRUNCATED_DOC_GUIDANCE: &str =
     "Before working in this file's scope, read the missing instructions.";
 const LIVE_SOURCE_GUIDANCE: &str =
     "This reads the live source; if it changed, reread this file in full.";
-const BLOCKED_RECOVERY_GUIDANCE: &str =
-    "If recovery is blocked, pause only affected work and continue permitted independent work.";
 const UNREAD_DOC_GUIDANCE: &str =
     "The following instruction files were found but could not be read completely. Before affected work, read the exact live files in their named environments; any cached bodies are not a fresh read.";
 
@@ -144,10 +143,11 @@ pub(super) fn project_doc_omission_notice(documents: &[ProjectDocOmission], reco
     let manifest = serde_json::to_vec(documents).unwrap_or_default();
     let manifest_sha256 = hex::encode(Sha256::digest(&manifest));
     let notice = format!(
-        "{PROJECT_DOC_OMISSION_PREFIX} count={} bytes={} manifest_sha256={}. {OMITTED_DOC_GUIDANCE} {BLOCKED_RECOVERY_GUIDANCE}",
+        "{PROJECT_DOC_OMISSION_PREFIX} count={} bytes={} manifest_sha256={}. {}",
         documents.len(),
         source_bytes,
         manifest_sha256,
+        instruction_recovery(OMITTED_DOC_GUIDANCE),
     );
     project_doc_path_rows(notice, documents, recovery, "omitted")
 }
@@ -156,7 +156,7 @@ pub(super) fn project_doc_read_failure_notice(
     documents: &[ProjectDocOmission],
     recovery: &str,
 ) -> (String, bool) {
-    let notice = format!("{UNREAD_DOC_GUIDANCE} {BLOCKED_RECOVERY_GUIDANCE}");
+    let notice = instruction_recovery(UNREAD_DOC_GUIDANCE);
     project_doc_path_rows(notice, documents, recovery, "unread")
 }
 
@@ -480,7 +480,8 @@ fn project_doc_truncation_notice(
         arguments["encoding"] = serde_json::json!("base64");
     }
     notice.push_str(&format!(
-        "\n{TRUNCATED_DOC_GUIDANCE} In environment {environment_id}, continue with read_file: {arguments}. Follow any continuation and read the remaining bytes through {original_bytes}. {LIVE_SOURCE_GUIDANCE} {BLOCKED_RECOVERY_GUIDANCE}"
+        "\n{TRUNCATED_DOC_GUIDANCE} In environment {environment_id}, continue with read_file: {arguments}. Follow any continuation and read the remaining bytes through {original_bytes}. {}",
+        instruction_recovery(LIVE_SOURCE_GUIDANCE),
     ));
     notice
 }

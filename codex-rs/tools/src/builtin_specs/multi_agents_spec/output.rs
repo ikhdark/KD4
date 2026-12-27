@@ -107,12 +107,11 @@ pub(super) fn report_recovery_arguments(pointer: &str) -> Value {
     })
 }
 
-pub(super) fn agent_previous_status_output_schema(previous_status_description: &str) -> Value {
+pub(super) fn agent_previous_status_output_schema() -> Value {
     json!({
         "type": "object",
         "properties": {
             "previous_status": {
-                "description": previous_status_description,
                 "allOf": [agent_status_output_schema()]
             }
         },

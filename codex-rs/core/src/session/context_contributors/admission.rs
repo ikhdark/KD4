@@ -11,7 +11,7 @@ use super::take_prompt_fragment_with_identity;
 use crate::session::session::Session;
 use crate::session::turn_context::TurnContext;
 
-const RECOVERY_AT_ADMISSION: &str = "Exact recovery is established at admission.";
+const RECOVERY_UNAVAILABLE: &str = "Recovery unavailable:";
 const POLICY_INCOMPLETE: &str =
     "Required policy INCOMPLETE: no policy excerpt was admitted. Do not proceed with actions requiring it until recovered in full.";
 const CONTRIBUTION_INCOMPLETE: &str =
@@ -21,7 +21,6 @@ impl Session {
     pub(super) async fn admit_context_contributions(
         &self,
         turn_context: &TurnContext,
-        estimate: bool,
         retention_digests: Option<&[ContextFragmentDigest]>,
         retained_contributions: Vec<RenderedFragment>,
         contributions: Vec<(String, usize, PromptFragment)>,
@@ -43,7 +42,7 @@ impl Session {
                 fragment.clone(),
                 &mut extension_context_budget,
                 &turn_context.sub_id,
-                Some(index),
+                index,
             );
             let admitted = if admitted.is_none()
                 && (policy
@@ -52,26 +51,17 @@ impl Session {
                         .flatten()
                         .any(|digest| digest.key == key))
             {
-                let recovery = if estimate {
-                    RECOVERY_AT_ADMISSION.to_string()
-                } else {
-                    match self.retain_context_source(if policy { "extension_policy" } else { "extension_context" }, serde_json::json!([
-                        {"role":if fragment.slot() == PromptSlot::ContextualUser { "user" } else { "developer" },
-                         "producer":key, "text":fragment.text()}
-                    ])).await {
-                        Ok(recovery) => recovery.to_string(),
-                        Err(error) => format!("Recovery unavailable: {error}"),
-                    }
+                let source = if policy { "extension_policy" } else { "extension_context" };
+                let body = serde_json::json!([{
+                    "role": if fragment.slot() == PromptSlot::ContextualUser { "user" } else { "developer" },
+                    "producer": key, "text": fragment.text(),
+                }]);
+                let recovery = match self.retain_context_source(source, body).await {
+                    Ok(recovery) => recovery.to_string(),
+                    Err(error) => format!("{RECOVERY_UNAVAILABLE} {error}"),
                 };
-                let notice = if policy {
-                    format!(
-                        "{POLICY_INCOMPLETE} {recovery}"
-                    )
-                } else {
-                    format!(
-                        "{CONTRIBUTION_INCOMPLETE} {recovery}"
-                    )
-                };
+                let incomplete = if policy { POLICY_INCOMPLETE } else { CONTRIBUTION_INCOMPLETE };
+                let notice = format!("{incomplete} {recovery}");
                 Some((
                     if fragment.slot() == PromptSlot::ContextualUser {
                         PromptSlot::ContextualUser

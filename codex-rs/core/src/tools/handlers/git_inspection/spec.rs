@@ -42,8 +42,32 @@ const GIT_DIFF_COMPACT_LAYER_CONTENTS_DESCRIPTION: &str =
     "Layer view only. Default false. Put each exact body once in layer_contents; each non-null layer links to its body with a zero-based content_index and retains its own identity and byte count. layer_encoding still controls body encoding.";
 const GIT_DIFF_IF_LAYER_SHA256_DESCRIPTION: &str =
     "Optional observation_sha256 from a prior layer_view of the same exact path. Refuse a changed observation; this is not an atomic snapshot token.";
-const GIT_DIFF_PURPOSE: &str =
-    "Inspect one explicit Git comparison: staged, unstaged, or two immutable revisions. For staged with exactly one literal path, layer_view:true is a separate non-atomic observation of committed, index and raw worktree contents, including untracked or missing layers. For revisions, use_merge_base:true selects the sole common ancestor instead of the supplied base as the left diff endpoint; it cannot be combined with include_history. For revisions, include_history:true also returns the base..head commit-range summary with endpoint_diff separate from commit history; traversal/max_commits apply only to history. Otherwise optional source_ranges resolves hunks into exact old/new source text and line ranges with configurable context from the SAME Git capture, binding each side to its path/mode/blob OID, including deletions and renames. Zero line_count denotes an anchor, not a source line. Working-tree blob IDs identify captured normalized content, not stored/recoverable objects or current raw bytes. diff_sha256 binds the full capture even when returned patch/files are truncated. A metadata_only capture has null total_patch_bytes and patch_truncated and cannot guard source ranges. Use source_ranges.if_diff_sha256 with matching paths/context and a patch-bearing capture to reject stale coordinates. Binary/non-UTF-8/non-regular source ranges remain explicitly unavailable; pure renames/mode changes have no source hunks. Coverage is only changed lines with context, never complete behavioral review or read_file history/retention credit. Returns comparison endpoints, status/modes/raw OIDs, rename similarity, binary flags and exact Git patch hunks; never reconstructs diffs from turn patch tracking.";
+const GIT_DIFF_DESCRIPTION: &str = concat!(
+    "Inspect one explicit Git comparison: staged, unstaged, or two immutable revisions. ",
+    "For staged with exactly one literal path, layer_view:true is a separate non-atomic observation of committed, index and raw worktree contents, including untracked or missing layers. ",
+    "For revisions, use_merge_base:true selects the sole common ancestor instead of the supplied base as the left diff endpoint; it cannot be combined with include_history. ",
+    "For revisions, include_history:true also returns the base..head commit-range summary with endpoint_diff separate from commit history; traversal/max_commits apply only to history. ",
+    "Otherwise optional source_ranges resolves hunks into exact old/new source text and line ranges with configurable context from the SAME Git capture, binding each side to its path/mode/blob OID, including deletions and renames. ",
+    "Zero line_count denotes an anchor, not a source line. ",
+    "Working-tree blob IDs identify captured normalized content, not stored/recoverable objects or current raw bytes. ",
+    "diff_sha256 binds the full capture even when returned patch/files are truncated. ",
+    "A metadata_only capture has null total_patch_bytes and patch_truncated and cannot guard source ranges. ",
+    "Use source_ranges.if_diff_sha256 with matching paths/context and a patch-bearing capture to reject stale coordinates. ",
+    "Binary/non-UTF-8/non-regular source ranges remain explicitly unavailable; pure renames/mode changes have no source hunks. ",
+    "Coverage is only changed lines with context, never complete behavioral review or read_file history/retention credit. ",
+    "Returns comparison endpoints, status/modes/raw OIDs, rename similarity, binary flags and exact Git patch hunks; never reconstructs diffs from turn patch tracking. ",
+    "Ordinary diffs exclude untracked files. ",
+    "Mutable index/working-tree endpoints are observations, not coherent snapshots or content identities; raw all-zero OIDs mean unavailable. ",
+    "Unstaged comparisons cover checked-out submodule commits, not dirty submodule work trees. ",
+    "Patch data is an exact prefix, UTF-8 where possible or hex to preserve non-UTF-8 bytes. ",
+    "Full selected totals remain separate from explicit file/patch/commit truncation; bounded stderr warnings keep their start and end, including Git's rename-limit diagnostics, and mark omitted bytes. ",
+    "Rename detection uses 50% similarity and a 1000-candidate limit. ",
+    "Git's built-in EOL/encoding normalization is preserved, but configured clean/process filters, external diff and textconv are disabled. ",
+    "Local full-disk-read environments only. ",
+    "No fetches or repository writes. ",
+    "Unsupported/missing history, conflicts, non-UTF-8 paths, timeout or capture above 8 MiB fail explicitly, never as no changes. ",
+    "Retention recovers the exact returned observation, not bytes or records beyond the requested capture limits; capture_limit_guidance identifies alternatives for truncated observations.",
+);
 
 fn max_patch_bytes_description(default_patch: impl std::fmt::Display) -> String {
     format!("Maximum returned patch text bytes; default {default_patch}, or 0 with source_ranges. Hex patches carry half as many raw bytes. 0 does not return a patch; without source_ranges it captures metadata only. A truncated patch is an exact prefix and may end mid-hunk.")
@@ -55,12 +79,6 @@ fn max_files_description(default_files: impl std::fmt::Display) -> String {
 
 fn max_commits_description() -> String {
     format!("History only: maximum topologically ordered commit records returned; default {DEFAULT_MAX_COMMITS}. total_commits is separate.")
-}
-
-fn git_diff_description(purpose: impl std::fmt::Display) -> String {
-    format!(
-        "{purpose} Ordinary diffs exclude untracked files. Mutable index/working-tree endpoints are observations, not coherent snapshots or content identities; raw all-zero OIDs mean unavailable. Unstaged comparisons cover checked-out submodule commits, not dirty submodule work trees. Patch data is an exact prefix, UTF-8 where possible or hex to preserve non-UTF-8 bytes. Full selected totals remain separate from explicit file/patch/commit truncation; bounded stderr warnings keep their start and end, including Git's rename-limit diagnostics, and mark omitted bytes. Rename detection uses 50% similarity and a 1000-candidate limit. Git's built-in EOL/encoding normalization is preserved, but configured clean/process filters, external diff and textconv are disabled. Local full-disk-read environments only. No fetches or repository writes. Unsupported/missing history, conflicts, non-UTF-8 paths, timeout or capture above 8 MiB fail explicitly, never as no changes. An oversized direct result returns a retained output receipt. Retention recovers the exact returned observation, not bytes or records beyond the requested capture limits; capture_limit_guidance identifies alternatives for truncated observations."
-    )
 }
 
 pub(super) fn create_git_inspection_tool() -> ToolSpec {
@@ -96,10 +114,9 @@ pub(super) fn create_git_inspection_tool() -> ToolSpec {
     properties.insert("layer_encoding".into(), JsonSchema::string_enum(vec![json!(LayerEncoding::Utf8OrHex), json!(LayerEncoding::Hex)], Some(GIT_DIFF_LAYER_ENCODING_DESCRIPTION.into())));
     properties.insert("compact_layer_contents".into(), JsonSchema::boolean(Some(GIT_DIFF_COMPACT_LAYER_CONTENTS_DESCRIPTION.into())));
     properties.insert("if_layer_sha256".into(), JsonSchema::string(Some(GIT_DIFF_IF_LAYER_SHA256_DESCRIPTION.into())));
-    let purpose = GIT_DIFF_PURPOSE;
     ToolSpec::Function(ResponsesApiTool {
         name: "git_diff".into(),
-        description: git_diff_description(purpose),
+        description: GIT_DIFF_DESCRIPTION.into(),
         strict: false,
         defer_loading: None,
         parameters: JsonSchema::object(properties, Some(vec!["comparison".into()]), Some(false.into())),

@@ -284,10 +284,7 @@ pub(super) fn append_bounded_user_messages(
         let mut short_remaining = cost.short_text;
         let mut content = Vec::new();
         while let Some(&part) = message.content.get(part_index) {
-            if groups.peek().is_some_and(|group| group.parts.start == part_index) {
-                let Some(image) = groups.next() else {
-                    unreachable!("peeked image group");
-                };
+            if let Some(image) = groups.next_if(|group| group.parts.start == part_index) {
                 if image.retained {
                     content.extend(message.content[image.parts.clone()].iter().map(|&part| part.clone()));
                 }

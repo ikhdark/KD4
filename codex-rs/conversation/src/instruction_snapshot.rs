@@ -2,6 +2,12 @@
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
+const BLOCKED_RECOVERY_GUIDANCE: &str =
+    "If recovery is blocked, pause only affected work and continue permitted independent work.";
+
+pub fn instruction_recovery(action: &str) -> String {
+    format!("{action} {BLOCKED_RECOVERY_GUIDANCE}")
+}
 const INSTRUCTIONS_REFRESHED: &str =
     "Result provenance: active_instruction_snapshot; freshness: global_snapshot_retained_project_files_refreshed_for_this_sampling_step.";
 const INSTRUCTIONS_INCOMPLETE_READ: &str =

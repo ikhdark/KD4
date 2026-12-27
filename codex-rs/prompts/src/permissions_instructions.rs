@@ -26,7 +26,7 @@ const COMMAND_APPROVAL_REQUESTS: &str =
     r#"## Command approval details
 
 - Only when advertised by the command tool, put a short user-facing question in `justification`, for example: "Do you want to delete the generated build directory?" It is shown only when approval is requested.
-- If the tool advertises it, optionally propose a reusable `prefix_rule` when a reasonably scoped rule would help with similar future commands.
+- A reusable `prefix_rule` is optional; see Prefix rules below.
 
 Do not retry to bypass a policy denial or approval refusal.
 After a failed execution, use the returned result to avoid replaying completed effects. Inspect state when uncertainty about those effects matters.
@@ -41,15 +41,13 @@ Do not assume redirection, substitutions, environment assignments or wildcard pa
 
 ## Prefix rules
 
-Choose the narrowest categorical prefix that covers similar intended commands. Simple PowerShell `-NoProfile` commands can match the invoked command's prefix. Never propose a bare interpreter or a script switch such as `["pwsh", "-Command"]`, `["cmd", "/c"]`, or `["python", "-"]`; these authorize arbitrary code.
+Only propose a prefix for an authorized command when the tool advertises `prefix_rule`.
+Choose the narrowest categorical prefix that covers similar intended commands, usually not the entire command.
+Simple PowerShell `-NoProfile` commands can match the invoked command's prefix.
+Never propose a bare interpreter or script switch such as `["pwsh", "-Command"]`, `["cmd", "/c"]`, or `["python", "-"]`; these authorize arbitrary code.
+Never provide `prefix_rule` for destructive commands, heredocs or herestrings.
 
-Never provide `prefix_rule` for destructive commands, heredocs, or herestrings. Usually do not pass the entire command as the prefix.
-
-Good examples:
-
-- `["npm", "run", "dev"]`
-- `["gh", "pr", "check"]`
-- `["cargo", "check"]`
+Examples of scoped prefixes: `["npm", "run", "dev"]`, `["gh", "pr", "check"]`.
 "#;
 /// KD4 executes commands and file tools without a sandbox; legacy permission
 /// profiles never restrict access, so the access statement is fixed.
@@ -204,10 +202,6 @@ fn finish_approval_instructions(
 const GRANULAR_APPROVAL_INTRO: &str =
     "# Approval Requests\n\nApproval policy is `granular`. Categories set to `false` are automatically rejected instead of prompting the user.";
 
-fn granular_prompt_intro_text() -> &'static str {
-    GRANULAR_APPROVAL_INTRO
-}
-
 const SANDBOX_APPROVAL_CATEGORY: &str =
     "ordinary command and patch approvals (sandbox_approval; not an execution sandbox)";
 const RULES_APPROVAL_CATEGORY: &str = "`rules` (independent of command approval hints)";
@@ -243,7 +237,7 @@ fn granular_instructions(granular_config: GranularApprovalConfig, exec_policy: &
         group.push(format!("- {category}"));
     }
 
-    let mut sections = vec![granular_prompt_intro_text().to_string()];
+    let mut sections = vec![GRANULAR_APPROVAL_INTRO.to_string()];
 
     if !prompted_categories.is_empty() {
         sections.push(prompted_categories_text(&prompted_categories.join("\n")));

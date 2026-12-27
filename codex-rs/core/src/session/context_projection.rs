@@ -22,13 +22,11 @@ impl Session {
         &self,
         turn_context: &TurnContext,
         world_state: &WorldState,
-        estimate: bool,
         represented_context: Option<&TurnContextItem>,
         represented_digests: Option<&[ContextFragmentDigest]>,
         staged_world_state: Option<&WorldStateSnapshot>,
     ) -> InitialContextBuild {
         let mut contextual_user_sections = Vec::<String>::with_capacity(2);
-        let stable_contextual_user_sections = Vec::<String>::with_capacity(2);
         let (previous_turn_settings, session_source, retractable) = {
             let state = self.state.lock().await;
             (
@@ -64,7 +62,6 @@ impl Session {
         } = self
             .collect_context_contributions(
                 turn_context,
-                estimate,
                 represented_digests,
                 &retained_history,
             )
@@ -98,11 +95,6 @@ impl Session {
                 crate::context_manager::updates::build_developer_update_item(usage_hint_sections)
         {
             stable_items.push(usage_hint_message);
-        }
-        if let Some(message) = crate::context_manager::updates::build_contextual_user_message(
-            stable_contextual_user_sections,
-        ) {
-            stable_items.push(message);
         }
         // Model catalog approval wording can change without a model slug/settings
         // change. The typed TurnContextItem cannot reconstruct that prior text, so

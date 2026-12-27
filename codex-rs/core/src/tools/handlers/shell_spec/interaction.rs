@@ -53,14 +53,13 @@ fn event_filter_contains_description() -> String {
 }
 
 fn write_stdin_yield_description(
-    default_timeout_ms: impl std::fmt::Display,
     nested_timeout_ms: impl std::fmt::Display,
     max_timeout_ms: impl std::fmt::Display,
 ) -> String {
     format!(
         "Wait before yielding output. \
          Non-empty writes default to {write_default} ms and cap at {input_cap} ms. \
-         Bounded empty polls default to {default_timeout_ms} ms directly or {nested_timeout_ms} ms in Code Mode and cap at {max_timeout_ms} ms, subject to any earlier nested deadline. \
+         Bounded empty polls default to {nested_timeout_ms} ms and cap at {max_timeout_ms} ms, subject to any earlier nested deadline. \
          Closing stdin is input, capped at {input_cap} ms; waits below {idle_floor} ms are honored down to {minimum} ms only when new output is pending, otherwise a {idle_floor} ms floor applies. \
          Omitting this on an empty poll defaults to waiting for output or exit. \
          A wait deadline does not terminate the process.",
@@ -92,8 +91,6 @@ fn write_stdin_description() -> String {
 
 pub(crate) fn create_write_stdin_tool_with_max_timeout(max_timeout_ms: u64) -> ToolSpec {
     let max_timeout_ms = max_timeout_ms.max(crate::unified_exec::MIN_EMPTY_YIELD_TIME_MS);
-    let default_timeout_ms =
-        crate::unified_exec::DEFAULT_MAX_BACKGROUND_TERMINAL_TIMEOUT_MS.min(max_timeout_ms);
     let nested_timeout_ms = max_timeout_ms.min(
         crate::tools::code_mode::NESTED_DEFAULT_POLL.as_millis() as u64,
     );
@@ -155,7 +152,7 @@ pub(crate) fn create_write_stdin_tool_with_max_timeout(max_timeout_ms: u64) -> T
         (
             "yield_time_ms".to_string(),
             bounded_integer(
-                write_stdin_yield_description(default_timeout_ms, nested_timeout_ms, max_timeout_ms),
+                write_stdin_yield_description(nested_timeout_ms, max_timeout_ms),
                 crate::unified_exec::MIN_YIELD_TIME_MS,
                 // The request is an upper bound, not permission to exceed the
                 // owner's configured cap. Accept the standard helper budget;

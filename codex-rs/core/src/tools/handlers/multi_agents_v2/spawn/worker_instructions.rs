@@ -12,13 +12,11 @@ use codex_protocol::agent_execution_guidance as guidance;
 use crate::tools::handlers::multi_agents_v2::schema::RECEIPT_TEMPLATE_STATUSES;
 
 const RECEIPT_EVIDENCE_PLACEHOLDER: &str = "<actual result or locator>";
-const RECEIPT_ARGUMENTS: &str = "Base agent_task/submit_receipt arguments for the contract admitted at spawn; \
-    when submitting, use these directly, without printing its description first (replace each placeholder; \
-    a correction may add criterion IDs but never removes the original IDs; \
-    the host lists every file you patched, so add declared_changes ([{path, summary}]) only for a file whose change needs explaining; \
-    add blockers, risks or next_action only when they exist; \
-    omit validation_call_ids for auto-citation of unambiguous passing inspections on completed or needs_main receipts and current executions on completed receipts only; \
-    for other passing native criteria or ambiguous evidence supply criterion_results[].evidence_ref with call_id):";
+const RECEIPT_ARGUMENTS: &str = concat!(
+    "Base agent_task/submit_receipt arguments for the contract admitted at spawn. ",
+    "Replace the placeholders and submit directly without printing the description first. ",
+    "A correction may add criterion IDs but never removes the original IDs:",
+);
 
 // Keep receipt instructions in child configuration, not the canonical capsule.
 // Select access guidance and its matching receipt example together.

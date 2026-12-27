@@ -4,6 +4,7 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Duration;
 
+use codex_conversation::instruction_snapshot::instruction_recovery;
 use codex_protocol::tool_failure::ToolFailure;
 use codex_protocol::tool_failure::ToolFailureCode;
 use codex_utils_path_uri::PathUri;
@@ -32,7 +33,7 @@ const PATCH_GUIDANCE_CANCELLED: &str =
 const FRESH_PATCH: &str =
     "Wait for the next model request to receive the applicable guidance, follow any recovery notice, and reconsider a fresh guarded patch. Do not replay automatically.";
 const SCOPE_RECOVERY: &str =
-    "Recover the applicable instruction scope before resubmitting affected work. If recovery is blocked, continue only permitted independent work.";
+    "Recover the applicable instruction scope before resubmitting affected work.";
 
 enum Inspection {
     Clear,
@@ -126,8 +127,8 @@ impl NestedGuidance {
         };
         let (message, next) = match inspection {
             Inspection::Clear => return Ok(()),
-            Inspection::NeedsDelivery => (PATCH_GUIDANCE_PENDING, FRESH_PATCH),
-            Inspection::Unavailable => (PATCH_GUIDANCE_UNAVAILABLE, SCOPE_RECOVERY),
+            Inspection::NeedsDelivery => (PATCH_GUIDANCE_PENDING, FRESH_PATCH.to_owned()),
+            Inspection::Unavailable => (PATCH_GUIDANCE_UNAVAILABLE, instruction_recovery(SCOPE_RECOVERY)),
         };
         self.note_patch_directories(owner, directories);
         let mut failure = ToolFailure::handler_refusal(
@@ -135,7 +136,7 @@ impl NestedGuidance {
             message,
             "nested_project_instructions",
         );
-        failure.safe_next_actions.push(next.into());
+        failure.safe_next_actions.push(next);
         Err(FunctionCallError::structured(failure))
     }
 }

@@ -95,7 +95,7 @@ const READ_FILE_OUTPUT_ERROR_SOURCE_SHA256_DESCRIPTION: &str =
 const READ_FILE_OUTPUT_OMITTED_CANDIDATES_DESCRIPTION: &str =
     "Undelivered candidates, or null if the scan was incomplete.";
 const READ_FILE_OUTPUT_OMITTED_DIAGNOSTICS_DESCRIPTION: &str =
-    "Diagnostic entries omitted only from direct delivery to fit its exact budget; omitted diagnostics are not complete selector coverage.";
+    "Omitted diagnostic counts indicate incomplete selector coverage.";
 const READ_FILE_OUTPUT_SOURCE_INSPECTION_DESCRIPTION: &str =
     "Optional task-owned native proof of complete original-byte current source acquisition. Not semantic correctness or permission to write.";
 const READ_FILE_OUTPUT_INSPECTION_PROOF_ERROR_DESCRIPTION: &str =
@@ -103,7 +103,7 @@ const READ_FILE_OUTPUT_INSPECTION_PROOF_ERROR_DESCRIPTION: &str =
 const READ_FILE_OUTPUT_RECOVERY_DESCRIPTION: &str =
     "Immutable continuation hint: snapshot binds the retained selector representation; remaining_selectors lists the admitted first batch. Call tools.read_tool_output(recovery.arguments) when present; never rerun the producer. If omitted_selectors is nonzero, arguments may be absent. Batch uncovered selectors against snapshot.artifact_id: page continuation, incomplete rows' search value.missing_context, child_selectors for errors or empty search hydration (include any byte suffix through canonical_range.end), and continuations not covered by exact children. Limit successful search continuations to remaining matches on the requested page. On a resumable continuation_stop, pass its remaining_selectors as selectors with the same artifact_id. Completeness describes this receipt, not future recovery.";
 const READ_FILE_OUTPUT_RECOVERY_MAX_BYTES_DESCRIPTION: &str =
-    "Code-mode recipes retain the script payload budget; direct recipes keep the default display-sized cap.";
+    "Recovery recipes retain the script payload budget.";
 const READ_FILE_OUTPUT_PAGE_SELECTORS_DESCRIPTION: &str =
     "First up to eight independent pages of continuation, in source order. Fetch in parallel; continuation retains the full remaining extent.";
 const READ_FILE_OUTPUT_SNAPSHOT_ERROR_DESCRIPTION: &str =

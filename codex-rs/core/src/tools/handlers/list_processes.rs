@@ -28,8 +28,15 @@ use crate::tools::handlers::function_arguments_required;
 use crate::tools::registry::CoreToolRuntime;
 use crate::tools::registry::ToolExecutor;
 
-const LIST_PROCESSES_DESCRIPTION: &str =
-    "List processes on this local Windows host without starting a shell: a Toolhelp snapshot plus limited-information process handles. Filters combine with AND; entries within names or pids combine with OR. Command lines are read only for command_line_regex or include_command_line. Protected, exited or identity-unverified processes can lack path, times, memory or command line; they are counted, and with command_line_regex they cannot match, so absence among them is unknown. Point-in-time and read-only: processes can exit and ids be reused afterwards, parent_pid may name an exited or reused process, and nothing is signaled or stopped. after_pid takes a fresh live snapshot with no guarantee against changes or PID reuse across pages. For an oversized direct result, use read_tool_output with the returned recovery arguments to recover that exact captured page instead.";
+const LIST_PROCESSES_DESCRIPTION: &str = concat!(
+    "List processes on this local Windows host without starting a shell: a Toolhelp snapshot plus limited-information process handles. ",
+    "Filters combine with AND; entries within names or pids combine with OR. ",
+    "Command lines are read only for command_line_regex or include_command_line. ",
+    "Protected, exited or identity-unverified processes can lack path, times, memory or command line; they are counted, and with command_line_regex they cannot match, so absence among them is unknown. ",
+    "Point-in-time and read-only: processes can exit and ids be reused afterwards, parent_pid may name an exited or reused process, and nothing is signaled or stopped. ",
+    "after_pid takes a fresh live snapshot with no guarantee against changes or PID reuse across pages. ",
+    "To recover an already captured page, use read_tool_output with any returned recovery arguments.",
+);
 const LIST_PROCESSES_NAMES_DESCRIPTION: &str =
     "Image names, case-insensitive; .exe is optional and * matches any run (python, rustc.exe, cargo-*). At most 64.";
 const LIST_PROCESSES_PIDS_DESCRIPTION: &str = "Process ids. At most 64.";

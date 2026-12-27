@@ -13,12 +13,12 @@ pub(super) const PUBLICATION: &str = concat!(
     "Check review.complete, review.changes_complete, review.diagnostics and file.preservation independently. ",
     "Show each review.files entry once with text(file); if file.next_page is defined, show review_patch.pages(file,{remaining:true}).pages in order. ",
     "Missing headers require original rows and review.readbacks. ",
-    "For advanced or larger plans see `/workflows/file_workflows`; use diff_turn_changes and verify live endpoints separately when review is unsupported.",
+    "When review is unsupported, use diff_turn_changes and verify live endpoints separately.",
 );
 
 pub(super) const RECIPES: &str = concat!(
-    "- Specialized standalone edits (exact lines, generated literals and small creates), dependency guards, staging, raw publication and review: ",
-    "`/workflows/file_workflows`. Preserve revision guards, ambiguity stops, readback and no replay.",
+    "- Advanced or larger plans, specialized standalone edits (exact lines, generated literals and small creates), dependency guards, staging, raw publication and review: `/workflows/file_workflows`. ",
+    "Preserve revision guards, ambiguity stops, readback and no replay.",
 );
 
 pub(super) fn file_workflows() -> serde_json::Value {

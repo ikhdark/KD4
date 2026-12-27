@@ -14,9 +14,9 @@ const REQUEST_RECOMMENDED_PLUGIN_DESCRIPTION: &str = "# Suggest a recommended pl
      Use this tool only when all of the following are true:\n\
      - The user explicitly asks to use a specific plugin that is not already available in the current context or active `tools` list.\n\
      - Tool search is unavailable, or it has already been exhausted and did not find or make the requested tool callable.\n\
-     - The plugin is listed in `<recommended_plugins>`.\n\n\
-     Do not use it for adjacent capabilities, broad recommendations, or plugins that merely seem useful. \
-     Briefly explain why the plugin can help with the current request in `suggest_reason`.";
+     - The plugin is listed in `<recommended_plugins>`.";
+const PLUGIN_INSTALL_EXCLUSIONS: &str =
+    "\n\nDo not use it for adjacent capabilities, broad recommendations, or plugins that merely seem useful.";
 const PLUGIN_INSTALL_NOT_PARALLEL: &str =
     "\n\nIMPORTANT: DO NOT call this tool in parallel with other tools.";
 const PLUGIN_INSTALL_SUGGEST_REASON_DESCRIPTION: &str =
@@ -25,8 +25,7 @@ const PLUGIN_INSTALL_SUGGEST_REASON_DESCRIPTION: &str =
 fn request_discovered_plugin_description() -> String {
     format!(
         "# Request plugin install\n\n\
-         Use this tool only after `{LIST_AVAILABLE_PLUGINS_TO_INSTALL_TOOL_NAME}` returns a plugin that exactly matches the user's explicit request.\n\n\
-         Do not use it for adjacent capabilities, broad recommendations, or tools that merely seem useful. \
+         Use this tool only after `{LIST_AVAILABLE_PLUGINS_TO_INSTALL_TOOL_NAME}` returns a plugin that exactly matches the user's explicit request. \
          Pass the returned `id` as `tool_id`."
     )
 }
@@ -61,6 +60,7 @@ pub(super) fn create_request_plugin_install_tool(handler: &RequestPluginInstallH
             REQUEST_RECOMMENDED_PLUGIN_DESCRIPTION.to_string(),
         ),
     };
+    description.push_str(PLUGIN_INSTALL_EXCLUSIONS);
     description.push_str(PLUGIN_INSTALL_NOT_PARALLEL);
     let id = handler.id_field().to_string();
     let properties = BTreeMap::from([

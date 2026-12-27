@@ -45,8 +45,10 @@ const WAIT_DEPENDENCIES: &str = concat!(
     "Report whether this worker's declared prerequisites are ready, not child completion. ",
     "The first call returns ready and blockers; pass typed_deltas[0].dependency_readiness.cursor as dependency_cursor to wait for a change.",
 );
+const WAIT_IMMEDIATE_SNAPSHOT: &str =
+    "Use agent_team/list or agent_task/get for an immediate status snapshot.";
 const WAIT_TIMEOUT_CORRECTION: &str =
-    "Use a value in the advertised range, omit timeout_ms for event-driven waiting, or use agent_team/list/agent_task/get for an immediate status snapshot.";
+    "Use a value in the advertised range or omit timeout_ms for event-driven waiting.";
 const WAIT_ACCEPTANCE_CURSOR: &str =
     "Last delivered typed_deltas[0].acceptance_readiness.cursor; requires acceptance. Duplicate or unrelated updates do not redeliver satisfaction.";
 const WAIT_DEPENDENCY_CURSOR: &str =
@@ -55,40 +57,15 @@ const WAIT_TARGETS: &str =
     "Start a new selection of descendant task names or thread IDs, pinning their current attempts. Duplicates are coalesced. To add or intentionally select new attempts, use targets, not a continuation.";
 const WAIT_CONTINUATION: &str =
     "Pass completion.continuation unchanged to wait for the remaining exact attempts in the same mode. Only timeout_ms may be set for the resumed wait.";
-const WAIT_RESULT_CONTINUATION: &str =
-    "If present, pass this unchanged as continuation. If interrupted before setup finishes, no outcomes were added and this retains the input selection.";
 const WAIT_COMPLETION_MODE: &str =
     "Requires targets. Default any returns one terminal producer; ready returns terminal producers found in the first productive scan; all waits for every selected producer. No mode accepts deliverables.";
 const WAIT_MAILBOX_ONLY: &str =
     "Default false. True waits only for mailbox, deferred-result or new user input; no task-state scan, maintenance nudge or cursor advancement. Cancellation and explicit deadlines still apply.";
-const WAIT_CURSOR: &str =
-    "Omit to continue from the caller's automatically retained cursor. Set a cursor returned by agent_team/wait only to replay from that position.";
-const ACCEPTANCE_READINESS_CURSOR: &str =
-    "Pass as acceptance_cursor to wait for distinct satisfaction.";
-const DEPENDENCY_READINESS_REVISION: &str =
-    "Observation revision, not permission to reuse authority.";
-const DEPENDENCY_READINESS_CURSOR: &str = "Pass as dependency_cursor to wait for a change.";
-const WAIT_RESULT_MESSAGE: &str = "Brief wait summary without the agent's final content.";
-const WAIT_RESULT_TIMED_OUT: &str = "Whether the wait ended at its explicit or enclosing deadline.";
-const WAIT_RESULT_COMPLETION: &str =
-    "Selected-child result: reason, mode, terminal outcomes with optional complete receipts, and pending obligations. unresolved_targets means a new selection was interrupted before binding attempts. Completed is lifecycle only, not acceptance.";
-const WAIT_OUTCOME_RECEIPT: &str =
-    "Complete sealed producer receipt for this exact attempt when it fits the shared byte budget. Not current acceptance or a substitute for verification.";
-const WAIT_OUTCOME_RECEIPT_BATCH: &str =
-    "Optional complete batch of omitted sealed receipts on the first eligible outcome. Read /receipts, check delivery and match both assignment_id and attempt_id. Not acceptance.";
-const WAIT_OUTCOME_RECOVERY: &str =
-    "Recover the exact terminal attempt and its receipt when available, independent of the current attempt or acceptance state.";
-const WAIT_RESULT_CURSOR: &str =
-    "Durable wake position. Omit cursor on ordinary progress waits to continue automatically. Supply an explicit cursor only to replay from that position; readiness modes have their own cursors.";
-const WAIT_RESULT_DELTAS: &str =
-    "Ordinary progress deltas, or one readiness observation at index 0. Input or a deadline can wake the call before an observation.";
-const WAIT_RESULT_TRUNCATED: &str =
-    "Number of durable deltas omitted because of retention or page limits.";
-const WAIT_RESULT_NUDGED: &str =
-    "Stalled live assignments that received their one durable no-progress nudge.";
-const WAIT_RESULT_PREVIOUS_DELIVERY: &str = concat!(
-    "Recovery receipt for the previous automatic-cursor wait result. If it was not received, call the tool in previous_delivery.recovery with its arguments unchanged; follow continuations. ",
-    "For an older receipt without recovery, use previous_delivery.artifact_id with read_tool_output and a root JSON pointer (empty string) or exact byte ranges.",
+const WAIT_CURSOR: &str = concat!(
+    "Omit to continue from the caller's automatically retained cursor. ",
+    "Set a returned cursor only to replay from that position. ",
+    "For a lost automatic wait result, follow previous_delivery.recovery unchanged and continue as needed; ",
+    "for older receipts use read_tool_output with previous_delivery.artifact_id and the empty root JSON pointer or exact bytes.",
 );
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
@@ -152,7 +129,7 @@ impl WaitAgentTimeoutOptions {
             failure.field_errors.push(codex_protocol::tool_failure::ToolFieldError {
                 path: "/timeout_ms".into(),
                 expected: format!("integer in {}..={}", self.min_timeout_ms, self.max_timeout_ms),
-                correction: WAIT_TIMEOUT_CORRECTION.into(),
+                correction: format!("{WAIT_TIMEOUT_CORRECTION} {WAIT_IMMEDIATE_SNAPSHOT}"),
             });
             return Err(crate::FunctionCallError::structured(failure));
         }
@@ -167,7 +144,9 @@ pub fn create_wait_agent_tool_v2(options: WaitAgentTimeoutOptions) -> ToolSpec {
 
 fn wait_timeout_description(options: WaitAgentTimeoutOptions) -> String {
     format!(
-        "Explicit caller deadline in milliseconds, from {} through {}; out-of-range values are rejected before waiting. Use agent_team/list or agent_task/get for an immediate status snapshot. Omit to keep waiting; the default {} ms interval is internal maintenance cadence only and does not return an unchanged result.",
+        "Explicit caller deadline in milliseconds, from {} through {}; out-of-range values are rejected before waiting. \
+         {WAIT_IMMEDIATE_SNAPSHOT} \
+         Omit to keep waiting; the default {} ms interval is internal maintenance cadence only and does not return an unchanged result.",
         options.min_timeout_ms, options.max_timeout_ms, options.default_timeout_ms,
     )
 }
@@ -202,7 +181,7 @@ fn wait_agent_tool_parameters_v2(options: WaitAgentTimeoutOptions, worker: bool)
         ),
         (
             "continuation".into(),
-            continuation_schema(WAIT_CONTINUATION),
+            continuation_schema(Some(WAIT_CONTINUATION)),
         ),
         (
             "completion_mode".to_string(),
@@ -289,7 +268,7 @@ fn wait_agent_tool_parameters_v2(options: WaitAgentTimeoutOptions, worker: bool)
     }
 }
 
-fn continuation_schema(description: &str) -> JsonSchema {
+fn continuation_schema(description: Option<&str>) -> JsonSchema {
     let pending_attempt = JsonSchema::object(
         BTreeMap::from([
             ("assignment_id".into(), JsonSchema::string(None)),
@@ -300,7 +279,7 @@ fn continuation_schema(description: &str) -> JsonSchema {
         Some(false.into()),
     );
     JsonSchema {
-        description: Some(description.into()),
+        description: description.map(str::to_owned),
         ..JsonSchema::object(
             BTreeMap::from([
                 ("mode".into(), JsonSchema::string_enum(CompletionMode::ALL.map(|mode| json!(mode)).into(), None)),
@@ -353,7 +332,7 @@ fn wait_output_schema_v2(worker: bool) -> Value {
     let acceptance = wait_readiness_deltas_schema("acceptance_readiness", json!({
         "type": "object",
         "properties": {
-            "cursor": {"type": "string", "description": ACCEPTANCE_READINESS_CURSOR},
+            "cursor": {"type": "string"},
             "satisfied": {"type": "boolean"},
             "observations": {
                 "type": "array",
@@ -403,8 +382,8 @@ fn wait_output_schema_v2(worker: bool) -> Value {
             "properties": {
                 "assignment_id": {"type": "string"},
                 "attempt_id": {"type": "string"},
-                "revision": {"type": "integer", "description": DEPENDENCY_READINESS_REVISION},
-                "cursor": {"type": "string", "description": DEPENDENCY_READINESS_CURSOR},
+                "revision": {"type": "integer"},
+                "cursor": {"type": "string"},
                 "ready": {"type": "boolean"},
                 "blockers": {"type": "array", "items": blocker}
             },
@@ -415,17 +394,10 @@ fn wait_output_schema_v2(worker: bool) -> Value {
     json!({
         "type": "object",
         "properties": {
-            "message": {
-                "type": "string",
-                "description": WAIT_RESULT_MESSAGE
-            },
-            "timed_out": {
-                "type": "boolean",
-                "description": WAIT_RESULT_TIMED_OUT
-            },
+            "message": {"type": "string"},
+            "timed_out": {"type": "boolean"},
             "completion": {
                 "type": "object",
-                "description": WAIT_RESULT_COMPLETION,
                 "properties": {
                     "reason": {"enum": [
                         ChildCompletionReason::Completed,
@@ -442,13 +414,11 @@ fn wait_output_schema_v2(worker: bool) -> Value {
                                 "attempt_id": {"type": "string"},
                                 "receipt": {
                                     "type": "object",
-                                    "description": WAIT_OUTCOME_RECEIPT,
                                     "additionalProperties": true
                                 },
                                 "receipt_available": {"type": "boolean"},
                                 "receipt_batch_recovery": {
                                     "type": "object",
-                                    "description": WAIT_OUTCOME_RECEIPT_BATCH,
                                     "properties": {
                                         "tool": {"const": "read_tool_output"},
                                         "arguments": report_recovery_arguments("/receipts"),
@@ -461,7 +431,6 @@ fn wait_output_schema_v2(worker: bool) -> Value {
                                 },
                                 "result_recovery": {
                                     "type": "object",
-                                    "description": WAIT_OUTCOME_RECOVERY,
                                     "properties": {
                                         "tool": {"const": "agent_task"},
                                         "arguments": {
@@ -492,7 +461,7 @@ fn wait_output_schema_v2(worker: bool) -> Value {
                     },
                     "pending": {"type": "array", "items": {"type": "object", "additionalProperties": true}},
                     "unresolved_targets": {"type": "array", "items": {"type": "string"}},
-                    "continuation": continuation_schema(WAIT_RESULT_CONTINUATION),
+                    "continuation": continuation_schema(None),
                     "acceptance": {"const": AgentAcceptance::NotEvaluated}
                 },
                 "oneOf": [
@@ -525,26 +494,12 @@ fn wait_output_schema_v2(worker: bool) -> Value {
                 "required": ["reason", "mode", "outcomes", "acceptance"],
                 "additionalProperties": false
             },
-            "cursor": {
-                "type": ["string", "null"],
-                "description": WAIT_RESULT_CURSOR
-            },
-            "typed_deltas": {
-                "description": WAIT_RESULT_DELTAS,
-                "oneOf": deltas
-            },
-            "truncated_count": {
-                "type": "integer",
-                "description": WAIT_RESULT_TRUNCATED
-            },
-            "nudged_assignment_ids": {
-                "type": "array",
-                "items": {"type": "string"},
-                "description": WAIT_RESULT_NUDGED
-            },
+            "cursor": {"type": ["string", "null"]},
+            "typed_deltas": {"oneOf": deltas},
+            "truncated_count": {"type": "integer"},
+            "nudged_assignment_ids": {"type": "array", "items": {"type": "string"}},
             "previous_delivery": {
                 "type": "object",
-                "description": WAIT_RESULT_PREVIOUS_DELIVERY,
                 "properties": {
                     "cursor": {"type": ["string", "null"]},
                     "artifact_id": {"type": "string"},

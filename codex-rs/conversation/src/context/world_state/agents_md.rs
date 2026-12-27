@@ -391,14 +391,11 @@ impl AgentsMdState {
         current: &AgentsMdSnapshot,
         remaining_diff_bytes: Option<usize>,
     ) -> Option<Box<dyn ContextualUserFragment>> {
-        if matches!(previous, PreviousSectionState::Known(previous)
-            if previous.directory == current.directory
-                && previous.text.is_none() == current.text.is_none()
-                && instruction_body(previous) == instruction_body(current))
+        if let PreviousSectionState::Known(previous) = previous
+            && previous.directory == current.directory
+            && previous.text.is_none() == current.text.is_none()
+            && instruction_body(previous) == instruction_body(current)
         {
-            let PreviousSectionState::Known(previous) = previous else {
-                unreachable!()
-            };
             return (previous.freshness != current.freshness
                 || previous.unread_sources_notice != current.unread_sources_notice
                 || previous.has_retained_contributions() != current.has_retained_contributions())

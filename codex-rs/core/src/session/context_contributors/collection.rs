@@ -25,7 +25,6 @@ impl Session {
     pub(in crate::session) async fn collect_context_contributions(
         &self,
         turn_context: &TurnContext,
-        estimate: bool,
         represented_digests: Option<&[ContextFragmentDigest]>,
         retained_history: &ContextManager,
     ) -> ContributedContext {
@@ -38,7 +37,7 @@ impl Session {
         };
         let retention_digests = represented_digests.or(fallback_digests.as_deref());
         let mut all_retained = Vec::new();
-        let batches = self.poll_context_contributors(estimate).await;
+        let batches = self.poll_context_contributors().await;
         for (producer, batch) in batches.into_iter().enumerate() {
             let prefix = format!("{CONTRIBUTION_KEY_PREFIX}{CONTRIBUTION_SCOPE}:{producer}:");
             let Some(batch) = batch else {
@@ -62,7 +61,6 @@ impl Session {
         let rendered_turn_context_fragments = self
             .admit_context_contributions(
                 turn_context,
-                estimate,
                 retention_digests,
                 all_retained,
                 contributions,

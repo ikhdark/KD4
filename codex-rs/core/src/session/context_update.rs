@@ -136,7 +136,6 @@ impl Session {
                     self.build_initial_context_with_world_state_and_mcp(
                         turn_context,
                         world_state.as_ref(),
-                        false,
                     )
                     .await
                     .fragment_digests
@@ -174,7 +173,7 @@ impl Session {
         Vec<ContextFragmentDigest>,
     ) {
         let built = self
-            .build_initial_context_with_world_state_and_mcp(turn_context, world_state, false)
+            .build_initial_context_with_world_state_and_mcp(turn_context, world_state)
             .await;
         (
             built.items,
@@ -187,9 +186,8 @@ impl Session {
         &self,
         turn_context: &TurnContext,
         world_state: &WorldState,
-        estimate: bool,
     ) -> InitialContextBuild {
-        self.build_context_candidate(turn_context, world_state, estimate, None, None, None)
+        self.build_context_candidate(turn_context, world_state, None, None, None)
             .await
     }
 
@@ -276,10 +274,10 @@ impl Session {
         state.has_reference_context_item()
     }
 
-    async fn prepare_context_update_inner(
+    /// Builds the immutable model-visible context candidate used by both planning and commit.
+    pub(crate) async fn prepare_context_update(
         &self,
         step_context: &StepContext,
-        estimate: bool,
     ) -> PreparedContextUpdate {
         let turn_context = Arc::clone(&step_context.turn);
         let (reference_context_item, pending_context_baseline) = {
@@ -318,7 +316,6 @@ impl Session {
             .build_context_candidate(
                 turn_context.as_ref(),
                 world_state.as_ref(),
-                estimate,
                 represented_context_item,
                 represented_fragment_digests,
                 staged_world_state,
@@ -394,30 +391,28 @@ impl Session {
         ) {
             context_items.push(removals);
         }
-        if !estimate {
-            self.services.session_telemetry.counter(
-                "codex.context_update",
-                1,
-                &[
-                    (
-                        "result",
-                        if context_items.is_empty() {
-                            "empty"
-                        } else {
-                            "emitted"
-                        },
-                    ),
-                    (
-                        "projection",
-                        if should_inject_full_context {
-                            "full"
-                        } else {
-                            "delta"
-                        },
-                    ),
-                ],
-            );
-        }
+        self.services.session_telemetry.counter(
+            "codex.context_update",
+            1,
+            &[
+                (
+                    "result",
+                    if context_items.is_empty() {
+                        "empty"
+                    } else {
+                        "emitted"
+                    },
+                ),
+                (
+                    "projection",
+                    if should_inject_full_context {
+                        "full"
+                    } else {
+                        "delta"
+                    },
+                ),
+            ],
+        );
         PreparedContextUpdate {
             turn_context,
             world_state,
@@ -425,15 +420,6 @@ impl Session {
             baseline,
         }
     }
-
-    /// Builds the immutable model-visible context candidate used by both planning and commit.
-    pub(crate) async fn prepare_context_update(
-        &self,
-        step_context: &StepContext,
-    ) -> PreparedContextUpdate {
-        self.prepare_context_update_inner(step_context, false).await
-    }
-
 
     /// Persist the latest turn context snapshot for the first real user turn and for
     /// steady-state turns that emit model-visible context updates.

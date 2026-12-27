@@ -5,6 +5,7 @@ use codex_protocol::models::ResponseItem;
 use serde_json::Value;
 use sha2::Digest;
 use sha2::Sha256;
+use std::sync::Arc;
 
 use super::section::ErasedWorldStateSection;
 use super::section::PreviousSectionState;
@@ -38,7 +39,7 @@ pub(super) fn resolve_previous<'a, T>(
     section: &(impl ErasedWorldStateSection + ?Sized),
     history: SectionHistory<'a>,
     restore: impl FnOnce(&'a Value, &[ResponseItem]) -> Option<T>,
-) -> (PreviousSectionState<'a, Value>, Option<T>) {
+) -> (PreviousSectionState<'a, Arc<Value>>, Option<T>) {
     let (snapshot, items) = match history {
         SectionHistory::Full(items) => {
             let previous = if section.needs_full_history_retraction(items) {

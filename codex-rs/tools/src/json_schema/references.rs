@@ -14,14 +14,11 @@ use super::traversal::SINGLE_SCHEMA_KEYS;
 fn for_each_addressed_schema_child<'a>(
     map: &'a serde_json::Map<String, JsonValue>,
     path: &str,
-    include_definitions: bool,
     visitor: &mut impl FnMut(&'a JsonValue, String, bool),
 ) {
     for table in NAMED_SCHEMA_TABLE_KEYS {
         let definition = table != "properties";
-        if (!definition || include_definitions)
-            && let Some(entries) = map.get(table).and_then(JsonValue::as_object)
-        {
+        if let Some(entries) = map.get(table).and_then(JsonValue::as_object) {
             for (name, schema) in entries {
                 let name = name.replace('~', "~0").replace('/', "~1");
                 visitor(schema, format!("{path}/{table}/{name}"), definition);
@@ -91,7 +88,7 @@ pub(super) fn validate_local_schema_pointers(
         }
     }
     let mut result = Ok(());
-    for_each_addressed_schema_child(map, path, true, &mut |child, path, _| {
+    for_each_addressed_schema_child(map, path, &mut |child, path, _| {
         if result.is_ok() {
             result = validate_local_schema_pointers(child, resource, &path, dialect);
         }
@@ -195,7 +192,7 @@ fn index_schema_positions<'a>(
     definitions: &mut BTreeMap<String, &'a JsonValue>,
 ) {
     if let Some(map) = value.as_object() {
-        for_each_addressed_schema_child(map, &path, true, &mut |child, path, definition| {
+        for_each_addressed_schema_child(map, &path, &mut |child, path, definition| {
             index_schema_positions(child, path, definition, positions, definitions);
         });
     }

@@ -5,6 +5,7 @@ use serde::Deserialize;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
+use std::sync::Arc;
 
 use crate::context::ContextualUserFragment;
 use super::merge_patch::remove_null_object_fields;
@@ -12,23 +13,21 @@ use super::retained_delivery::resolve_previous;
 
 type SectionFragments = Vec<Box<dyn ContextualUserFragment>>;
 
-pub(super) enum PreparedSnapshot {
-    Typed(Option<Value>),
-    ReusePrevious,
-}
-
 pub(super) enum SectionHistory<'a> {
     Full(&'a [ResponseItem]),
     Retained {
-        snapshot: Option<&'a Value>,
+        snapshot: Option<&'a Arc<Value>>,
         items: &'a [ResponseItem],
     },
 }
 
-pub(super) struct SectionRender<'a> {
-    pub(super) previous: PreviousSectionState<'a, Value>,
-    pub(super) snapshot: PreparedSnapshot,
-    pub(super) fragments: SectionFragments,
+pub(super) enum SectionRender<'a> {
+    ReusePrevious(&'a Arc<Value>),
+    Rendered {
+        previous: Option<&'a Value>,
+        snapshot: Option<Value>,
+        fragments: SectionFragments,
+    },
 }
 
 pub(super) trait ErasedWorldStateSection: Send + Sync {
@@ -80,19 +79,13 @@ impl<S: WorldStateSection> ErasedWorldStateSection for S {
             let retained = S::retained_state_context(&snapshot, items)?;
             Some(Some((snapshot, retained)))
         });
-        if matches!(restored, Some(None)) && matches!(previous, PreviousSectionState::Known(_)) {
-            return SectionRender {
-                previous,
-                snapshot: PreparedSnapshot::ReusePrevious,
-                fragments: Vec::new(),
-            };
-        }
-        let (typed_previous, retained) = match (&previous, &restored) {
-            (PreviousSectionState::Known(_), Some(Some((snapshot, retained)))) => {
-                (PreviousSectionState::Known(snapshot), Some(retained))
+        let (previous, typed_previous, retained) = match (previous, &restored) {
+            (PreviousSectionState::Known(raw), Some(None)) => return SectionRender::ReusePrevious(raw),
+            (PreviousSectionState::Known(raw), Some(Some((snapshot, retained)))) => {
+                (Some(raw.as_ref()), PreviousSectionState::Known(snapshot), Some(retained))
             }
-            (PreviousSectionState::Absent, _) => (PreviousSectionState::Absent, None),
-            _ => (PreviousSectionState::Unknown, None),
+            (PreviousSectionState::Absent, _) => (None, PreviousSectionState::Absent, None),
+            _ => (None, PreviousSectionState::Unknown, None),
         };
         let empty = RetainedSectionContext::default();
         let (snapshot, fragments) = WorldStateSection::render_with_snapshot(
@@ -100,9 +93,9 @@ impl<S: WorldStateSection> ErasedWorldStateSection for S {
             typed_previous,
             retained.unwrap_or(&empty),
         );
-        SectionRender {
+        SectionRender::Rendered {
             previous,
-            snapshot: PreparedSnapshot::Typed(serialize_snapshot::<S>(snapshot)),
+            snapshot: serialize_snapshot::<S>(snapshot),
             fragments,
         }
     }

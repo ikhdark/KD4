@@ -52,7 +52,7 @@ pub trait McpServerContributor<C: Sync>: Send + Sync {
 ///
 /// Fragments may depend on session and thread state, not on turn-local state.
 pub trait ContextContributor: Send + Sync {
-    /// Read-only preview used by pre-turn context accounting.
+    /// Read-only preview for hosts that estimate context before a turn.
     ///
     /// Estimation must not mutate extension state, consume pending work, emit events, or schedule
     /// follow-up work. The default is valid only when `contribute_thread_context` is side-effect-free;

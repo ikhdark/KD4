@@ -65,6 +65,7 @@ pub(super) fn attach_command_failure_advisory(
 const LINES_COUNT_AT_COMMIT: &str = "git log -L counts lines at the starting commit (default HEAD), not in the working tree. Map the range with git diff -U0 HEAD -- <path>; added lines have no history.";
 const PATH_ABSENT_AT_COMMIT: &str = "This path does not exist at the starting commit (default HEAD). Find moved or split code with git grep -n -F -e <symbol> HEAD.";
 const PATTERN_MATCHED_AT_COMMIT: &str = "The pattern is matched at the starting commit (default HEAD), not against local edits. Find the lines with git grep -n -F -e <literal> HEAD -- <path> and use their numbers.";
+const PATTERN_SEARCHED_BELOW_START: &str = "git searched only from the line in the error, so an earlier match does not count. A start pattern continues after the previous -L range of the same file: write ^/regex/ or ^:funcname to search from line 1. An end pattern must match below its start and takes no ^.";
 const NUMERIC_RANGE: &str = "Pass numbers as one argument after -L: start,end:path, counted at the starting commit (default HEAD); $ and /regex/+offset do not work there.";
 
 fn git_line_history_advisory(line: &str) -> Option<&'static str> {
@@ -77,10 +78,12 @@ fn git_line_history_advisory(line: &str) -> Option<&'static str> {
         Some(
             PATH_ABSENT_AT_COMMIT,
         )
-    } else if reason.starts_with("-L parameter ") && reason.ends_with(": No match") {
-        Some(
-            PATTERN_MATCHED_AT_COMMIT,
-        )
+    } else if let Some(search_start) = unmatched_pattern_search_start(reason) {
+        Some(if search_start > 1 {
+            PATTERN_SEARCHED_BELOW_START
+        } else {
+            PATTERN_MATCHED_AT_COMMIT
+        })
     } else if reason.starts_with("-L argument not 'start,end:file' or ':funcname:file':") {
         Some(
             NUMERIC_RANGE,
@@ -88,4 +91,18 @@ fn git_line_history_advisory(line: &str) -> Option<&'static str> {
     } else {
         None
     }
+}
+
+/// The line where git began a pattern search that found nothing. The pattern itself is quoted
+/// before it, so the line is read from the end.
+fn unmatched_pattern_search_start(reason: &str) -> Option<u64> {
+    let (_, search) = reason
+        .strip_prefix("-L parameter ")?
+        .rsplit_once(" starting at line ")?;
+    let (line, result) = search.split_once(": ")?;
+    // A regex reports "No match" and a function name "no match".
+    if !result.eq_ignore_ascii_case("no match") {
+        return None;
+    }
+    line.parse().ok()
 }

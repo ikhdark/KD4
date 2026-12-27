@@ -116,7 +116,7 @@ pub(super) fn take_prompt_fragment_with_identity(
     fragment: PromptFragment,
     budget: &mut ModelContextBudget,
     turn_id: &str,
-    contribution_index: Option<usize>,
+    contribution_index: usize,
 ) -> Option<(PromptSlot, String)> {
     let rendered = fragment.text().to_string();
     let slot = fragment.slot();
@@ -125,12 +125,7 @@ pub(super) fn take_prompt_fragment_with_identity(
     }
     // Charge each fragment as its own normal message, including its envelope and turn ID.
     // Grouping fragments into fewer messages later can only reduce this conservative charge.
-    let identify = |text: &str| {
-        contribution_index.map_or_else(
-            || text.to_string(),
-            |index| crate::stable_context::turn_contribution_text(index, text),
-        )
-    };
+    let identify = |text: &str| crate::stable_context::turn_contribution_text(contribution_index, text);
     let message_bytes =
         |text: &str| rendered_context_contribution_bytes(slot, identify(text), turn_id);
     if slot == PromptSlot::DeveloperPolicy {
@@ -195,7 +190,6 @@ fn push_rendered_prompt_fragment(
 impl Session {
     pub(super) async fn poll_context_contributors(
         &self,
-        estimate: bool,
     ) -> Vec<Option<Vec<PromptFragment>>> {
         // Poll contributors concurrently, but yield their fragments in registration order.
         let mut pending = FuturesOrdered::new();
@@ -207,17 +201,10 @@ impl Session {
             .iter()
             .enumerate()
         {
-            let contribution = if estimate {
-                contributor.estimate_thread_context(
-                    &self.services.session_extension_data,
-                    &self.services.thread_extension_data,
-                )
-            } else {
-                contributor.contribute_thread_context(
-                    &self.services.session_extension_data,
-                    &self.services.thread_extension_data,
-                )
-            };
+            let contribution = contributor.contribute_thread_context(
+                &self.services.session_extension_data,
+                &self.services.thread_extension_data,
+            );
             pending.push_back(async move {
                 match tokio::time::timeout_at(deadline, contribution).await {
                     Ok(fragments) if fragments.iter().any(PromptFragment::is_unavailable) => None,

@@ -29,7 +29,7 @@ use crate::tools::registry::ToolExecutor;
 
 const LOOKUP_EXECUTABLE_ALL_MATCHES_DESCRIPTION: &str =
     "With name only, return all distinct matching path strings in first-match order. Incomplete/unsupported census is an error, never an empty result. Different paths may reference the same underlying image.";
-const SUPPLY_LOOKUP_ARGUMENTS: &str = "Supply lookup_executable function arguments.";
+const SUPPLY_LOOKUP_ARGUMENTS: &str = "Supply arguments for inspect_environment/executable.";
 const CORRECT_LOOKUP_FORM: &str = "Provide a single name or a batch in names, not both.";
 const CORRECT_ALL_MATCHES: &str = "Omit all_matches for a names batch.";
 const CORRECT_LOOKUP_NAME: &str = "Supply a literal name or path without NUL, wildcards or quotes.";
@@ -37,7 +37,20 @@ const CORRECT_AMBIGUOUS_LOOKUP_PATH: &str =
     "Replace the drive-relative or rooted-without-drive path.";
 
 fn lookup_executable_description() -> String {
-    format!("Resolve a literal executable name/path (`name`) or 1-{MAX_LOOKUP_NAMES} independent names/paths (`names`, mutually exclusive) using the selected Windows execution environment's PATH and PATHEXT, without starting a shell or launching the result. Bare names search PATH directories in order, then PATHEXT suffixes in order. A PATHEXT extension is checked as-is; another dotted name (python3.12) is checked as-is first, then with each PATHEXT suffix. The current directory is searched only when a PATH entry names it (for example `.`) or the name is a path; empty PATH entries are ignored. Relative paths and PATH entries use the selected environment cwd. Missing PATHEXT defaults to .COM;.EXE;.BAT;.CMD; empty PATHEXT stays empty. Uses the executor process environment, not shell profiles, aliases, functions or command-specific env overrides. Reads go through the selected environment's filesystem; inaccessible candidates, unresolvable (for example drive-relative) PATH entries and probe-limit failures are errors, not proof of absence. Returns the first matching regular file or found:false. Set all_matches:true with a single name for the full ordered path census and a shadowed flag. Availability at lookup time does not establish trust, launch permission, successful execution, or future availability. An oversized direct result returns an exact retained-result receipt with read_tool_output arguments instead of repeating the probes. No permission or validation policy is changed.")
+    format!(
+        "Resolve a literal executable name/path (`name`) or 1-{MAX_LOOKUP_NAMES} independent names/paths (`names`, mutually exclusive) using the selected Windows execution environment's PATH and PATHEXT, without starting a shell or launching the result. \
+         Bare names search PATH directories in order, then PATHEXT suffixes in order. \
+         A PATHEXT extension is checked as-is; another dotted name (python3.12) is checked as-is first, then with each PATHEXT suffix. \
+         The current directory is searched only when a PATH entry names it (for example `.`) or the name is a path; empty PATH entries are ignored. \
+         Relative paths and PATH entries use the selected environment cwd. \
+         Missing PATHEXT defaults to .COM;.EXE;.BAT;.CMD; empty PATHEXT stays empty. \
+         Uses the executor process environment, not shell profiles, aliases, functions or command-specific env overrides. \
+         Reads go through the selected environment's filesystem; inaccessible candidates, unresolvable (for example drive-relative) PATH entries and probe-limit failures are errors, not proof of absence. \
+         Returns the first matching regular file or found:false. \
+         Set all_matches:true with a single name for the full ordered path census and a shadowed flag. \
+         Availability at lookup time does not establish trust, launch permission, successful execution, or future availability. \
+         No permission or validation policy is changed."
+    )
 }
 
 fn lookup_name_description() -> String {

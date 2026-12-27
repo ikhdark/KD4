@@ -342,6 +342,39 @@ pub(super) fn argument_schema_diagnostic_with_focus(
         (!errors.is_empty()).then_some(errors.as_slice())
     }
 
+    /// The only alternative that accepts the value's own type, fields and tag.
+    /// Every other one rejects the value itself, so its errors describe a form
+    /// the caller did not use. None when no form, or more than one, fits.
+    fn fitting_form<'a, 'i>(
+        error: &jsonschema::ValidationError<'i>,
+        forms: &'a [Vec<jsonschema::ValidationError<'i>>],
+    ) -> Option<&'a [jsonschema::ValidationError<'i>]> {
+        use jsonschema::error::ValidationErrorKind;
+        let value_path = error.instance_path().as_str();
+        let rejects_value = |error: &jsonschema::ValidationError<'i>| {
+            let path = error.instance_path().as_str();
+            let on_value = path == value_path;
+            let on_member = path.rsplit_once('/').is_some_and(|(parent, _)| parent == value_path);
+            match error.kind() {
+                ValidationErrorKind::Required { .. }
+                | ValidationErrorKind::AdditionalProperties { .. }
+                | ValidationErrorKind::UnevaluatedProperties { .. }
+                | ValidationErrorKind::Type { .. } => on_value,
+                ValidationErrorKind::Constant { .. } => on_value || on_member,
+                ValidationErrorKind::Enum { options } => (on_value || on_member)
+                    && options.as_array().is_some_and(|options| options.len() == 1),
+                _ => false,
+            }
+        };
+        // A list the bound cut may hide the error that rules its form out.
+        if forms.iter().any(|form| form.is_empty() || form.len() > MAX_FIELD_ERRORS) {
+            return None;
+        }
+        let mut fitting = forms.iter().filter(|form| !form.iter().any(rejects_value));
+        let form = fitting.next()?;
+        fitting.next().is_none().then_some(form.as_slice())
+    }
+
     // Do not put a truncated (and potentially different) JSON Pointer on the
     // wire. Compute the escaped length before copying any caller-provided key.
     fn member_path(parent: &str, name: &str) -> Option<String> {
@@ -460,23 +493,33 @@ pub(super) fn argument_schema_diagnostic_with_focus(
         if *remaining == 0 {
             return true;
         }
+        let forms = match error.kind() {
+            ValidationErrorKind::AnyOf { context }
+            | ValidationErrorKind::OneOfNotValid { context } => context.as_slice(),
+            _ => &[],
+        };
+        // Name the mistake inside the form in use. The union itself and the
+        // forms not in use would otherwise fill the bounded message first.
+        if let Some(form) = fitting_form(error, forms) {
+            let mut omitted = false;
+            for error in form {
+                omitted |= append(error, schema, messages, fields, remaining);
+            }
+            return omitted;
+        }
         *remaining -= 1;
         messages.push(describe(error, schema));
         let (rejected_fields, incomplete_paths) = field_errors(error, schema);
         let mut omitted = incomplete_paths || fields.len() + rejected_fields.len() > MAX_FIELD_ERRORS;
         fields.extend(rejected_fields.into_iter().take(MAX_FIELD_ERRORS.saturating_sub(fields.len())));
-        if let ValidationErrorKind::AnyOf { context }
-        | ValidationErrorKind::OneOfNotValid { context } = error.kind()
-        {
-            // Branch errors are supplied by this validation, not another pass
-            // or a guessed choice of the caller's intended branch.
-            for branch in context {
-                for error in branch {
-                    if *remaining == 0 {
-                        return true;
-                    }
-                    omitted |= append(error, schema, messages, fields, remaining);
+        // Branch errors are supplied by this validation, not another pass
+        // or a guessed choice of the caller's intended branch.
+        for branch in forms {
+            for error in branch {
+                if *remaining == 0 {
+                    return true;
                 }
+                omitted |= append(error, schema, messages, fields, remaining);
             }
         }
         omitted

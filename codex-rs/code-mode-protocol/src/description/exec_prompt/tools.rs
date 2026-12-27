@@ -1,21 +1,23 @@
 //! Tool discovery, the way into the reference, and lazy contracts.
 
-use super::EXEC_REFERENCE_LOCATOR;
-
 pub(super) const DISCOVERY: &str = concat!(
-    "- Use declared tools directly. For others, `const fn = resolve_tool(name)` returns the admitted callable or undefined. ",
+    "Use declared tools directly. ",
+    "For others, `const fn = resolve_tool(name)` returns the admitted callable or undefined. ",
     "Use `ALL_TOOL_NAMES` for exact names; no search is required to call one. ",
     "Check fn.description and the listed fn.section(name) before `await fn(args)`; never infer arguments from a name. ",
     "For a group check `resolve_tool(group,{operation})` and pass {operation, arguments}. ",
     "Batch resolution and capability search: /workflows/tool_discovery.",
 );
 
+const HELPER_REFERENCE: &str = concat!(
+    "Helpers. Full contracts for admitted tools are under /workflows. ",
+    "Example JSON pointer: `await tools.read_file({path:\"", exec_reference_locator!(),
+    "\", selectors:[{kind:\"json_pointer\", pointer:\"/workflows/processes\"}]})`. ",
+    "Names: ",
+);
+
 pub(super) fn helpers(workflows: &str) -> String {
-    format!(
-        "Helpers. A name like `/workflows/processes` is a JSON pointer into `{EXEC_REFERENCE_LOCATOR}`, which holds the full contracts: \
-         `await tools.read_file({{path:\"{EXEC_REFERENCE_LOCATOR}\", selectors:[{{kind:\"json_pointer\", pointer:\"/workflows/processes\"}}]}})`. \
-         Names: {workflows}."
-    )
+    format!("{HELPER_REFERENCE}{workflows}.")
 }
 
 const RESOLVE_TOOL_CONTRACT: &str = concat!(
@@ -27,7 +29,8 @@ const RESOLVE_TOOL_CONTRACT: &str = concat!(
 );
 
 const NAMESPACE_INSTRUCTIONS_REFERENCE: &str = concat!(
-    "In ALL_TOOLS, namespace_instructions_ref names the catalog entry that carries the shared namespace_instructions. ",
+    "Namespace instructions may appear in .description or its listed guidance section. ",
+    "In ALL_TOOLS, when namespace_instructions_ref is present, it names the entry carrying shared namespace_instructions. ",
     "Match that reference against entry.name in the same array and read the matching entry's namespace_instructions, which may be on the selected entry itself. ",
     "This reference is neither a callable path nor an authorization.",
 );
@@ -44,7 +47,10 @@ pub(super) fn tool_discovery() -> serde_json::Value {
     })
 }
 
-const LAZY_NESTED_TOOL_SCHEMA_GUIDANCE: &str = r#"Stable built-in contracts may follow; external and omitted contracts remain lazy. Omission is not deactivation: resolve known exact names locally; calls still pass current authorization."#;
+const LAZY_NESTED_TOOL_SCHEMA_GUIDANCE: &str = concat!(
+    "Stable built-in contracts may follow; external and omitted contracts remain lazy. ",
+    "Omission is not deactivation; calls still pass current authorization.",
+);
 
 pub(super) fn append_contracts(description: &mut String) {
     // The grammar is stable; callers can append eager built-in contracts to

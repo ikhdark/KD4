@@ -8,18 +8,15 @@ pub(super) const READS: &str = concat!(
     "row.value.source_sha256 identifies the original. For Git use revision with a full commit OID and repository-relative paths.\n",
     "- For known lines use `{line_ranges:{[path]:[[start,end]]}}` instead of full, 1-based inclusive. ",
     "Check row.value.selection_complete and line_windows; `show_source(rows,[0])` shows retained lines, not missing coverage.\n",
-    "- Store and reuse full rows: `show_source(rows,[0,10,30],[1,/fn |struct/])` takes [file,start,end] or [file,pattern] by index or row path, up to 32 paths. ",
-    "A store key can replace rows. Do not reprint spans already shown. ",
+    "- For known targets, show the needed excerpts in the read cell: `show_source(rows,[0,10,30],[1,/fn |struct/])`. ",
+    "Use [file,start,end] or [file,pattern] by index or row path, up to 32 paths. ",
+    "Store full rows for later decisions; a store key can replace rows. Do not reprint spans already shown. ",
     "For literal hits with context use `source_batch(rows).find(literals,context)` on up to 32 distinct full rows. ",
     "Exact spans, symbols, outlines, refresh and moves: `/workflows/source_evidence`.",
 );
 
-pub(super) const GUIDANCE: &str = concat!(
-    "- Nested AGENTS.md instructions are given to you when a file read or a patch first touches their directory; shell commands and searches do not trigger this. ",
-    "Additional workflows for admitted tools are in `",
-    exec_reference_locator!(),
-    "` under /workflows.",
-);
+pub(super) const GUIDANCE: &str =
+    "- Nested AGENTS.md instructions are given to you when a file read or a patch first touches their directory; shell commands and searches do not trigger this.";
 
 const READ_FILES: &str = "See reads for settled file batches. For ordered [path,start,end] tuples across paths use read_windows under /workflows/source_operations.";
 const READ_SOURCES: &str = "For structured navigation over up to 32 distinct paths, const b = await read_sources(paths,{full:true}) combines read_files and source_batch. Store b.rows, not the methods; use source_batch(load(key)) to reuse them. See source_batch for methods and limits.";

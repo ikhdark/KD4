@@ -31,7 +31,13 @@ const READ_TOOL_OUTPUT_RECOVERY_DESCRIPTION: &str =
 pub(crate) const READ_TOOL_OUTPUT_MAX_BYTES: usize = 16_384;
 
 fn max_bytes_description() -> String {
-    format!("Maximum delivered source bytes. Direct calls default to and are capped at {READ_TOOL_OUTPUT_MAX_BYTES}. Code-mode scripts default to {READ_TOOL_OUTPUT_SCRIPT_MAX_BYTES} bytes and automatically drain selected snapshot continuations within that source budget, a 1 MiB serialized payload cap, and 64 continuation pages; an explicit smaller limit is preserved. Print only needed evidence. Metadata/escaping can produce a smaller page with a structured resumable stop.")
+    format!(
+        "Maximum delivered source bytes. \
+         Scripts default to {READ_TOOL_OUTPUT_SCRIPT_MAX_BYTES} bytes and automatically drain selected snapshot continuations within that source budget, a 1 MiB serialized payload cap, and 64 continuation pages. \
+         An explicit smaller limit is preserved. \
+         Print only needed evidence. \
+         Metadata/escaping can produce a smaller page with a structured resumable stop."
+    )
 }
 
 pub(crate) use codex_protocol::artifact::script_pages::PAGE_BYTES as READ_TOOL_OUTPUT_SCRIPT_MAX_BYTES;

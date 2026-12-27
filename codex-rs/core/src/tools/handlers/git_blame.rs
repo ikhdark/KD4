@@ -21,8 +21,20 @@ use crate::tools::handlers::function_arguments_required;
 use crate::tools::registry::CoreToolRuntime;
 use crate::tools::registry::ToolExecutor;
 
-const GIT_BLAME_DESCRIPTION: &str =
-    "Secondary Git attribution for one repository-root-relative regular UTF-8 file and a one-based inclusive line range (maximum 200 lines; file limit 8 MiB). revision defaults to HEAD and resolves once to an immutable commit. source:revision (default) blames that committed blob, ignoring working-tree edits; source:working_tree captures current bytes and blames them against that resolved commit with Git's built-in EOL normalization (as git_diff), following index-tracked renames and marking changed/new lines working_tree with no commit attribution. Working-tree attribution is explicitly unavailable for files with filter/working-tree-encoding/ident attributes or a path .gitattributes present in the index but missing or unreadable in the working tree, during a merge, or for untracked paths that are not exactly a file of this repository (case, symlinked directory, submodule). blob_oid identifies the blamed content (after EOL normalization); working-tree blobs are not written to Git and may not remain current. Groups bind final ranges to original paths/line starts and commit IDs; zero-OID pseudo-commits are never committed authorship. Missing repositories/revisions/objects/files or exhausted history are explicit unavailable_reason, not clean/no-change results. Boundary commits with unavailable parents are unavailable_history, not definitive origins; true roots remain committed. range_complete measures requested-line coverage; history_complete is separate. No fetching, filters/textconv, hooks, writes to the repository or author-intent inference. Local environments with full disk read access only. This does not read source text for review coverage: use read_file (with the returned commit_oid for committed source) and prioritize missing source reads over blame. Oversized direct results retain the exact attribution observation, not source bytes.";
+const GIT_BLAME_DESCRIPTION: &str = concat!(
+    "Secondary Git attribution for one repository-root-relative regular UTF-8 file and a one-based inclusive line range (maximum 200 lines; file limit 8 MiB). ",
+    "revision defaults to HEAD and resolves once to an immutable commit. ",
+    "source:revision (default) blames that committed blob, ignoring working-tree edits; source:working_tree captures current bytes and blames them against that resolved commit with Git's built-in EOL normalization (as in inspect_git/diff), following index-tracked renames and marking changed/new lines working_tree with no commit attribution. ",
+    "Working-tree attribution is explicitly unavailable for files with filter/working-tree-encoding/ident attributes or a path .gitattributes present in the index but missing or unreadable in the working tree, during a merge, or for untracked paths that are not exactly a file of this repository (case, symlinked directory, submodule). ",
+    "blob_oid identifies the blamed content (after EOL normalization); working-tree blobs are not written to Git and may not remain current. ",
+    "Groups bind final ranges to original paths/line starts and commit IDs; zero-OID pseudo-commits are never committed authorship. ",
+    "Missing repositories/revisions/objects/files or exhausted history are explicit unavailable_reason, not clean/no-change results. ",
+    "Boundary commits with unavailable parents are unavailable_history, not definitive origins; true roots remain committed. ",
+    "range_complete measures requested-line coverage; history_complete is separate. ",
+    "No fetching, filters/textconv, hooks, writes to the repository or author-intent inference. ",
+    "Local environments with full disk read access only. ",
+    "This does not read source text for review coverage: use read_file (with the returned commit_oid for committed source) and prioritize missing source reads over blame.",
+);
 const GIT_BLAME_PATH_DESCRIPTION: &str =
     "Repository-root-relative path; no traversal or absolute paths.";
 const GIT_BLAME_START_DESCRIPTION: &str = "First line, inclusive, one-based.";

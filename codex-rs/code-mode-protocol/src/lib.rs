@@ -34,6 +34,8 @@ pub use description::SCRIPT_RUNNING;
 pub use description::build_exec_tool_description;
 pub use description::build_wait_tool_description;
 pub use description::exec_helper_index;
+pub use description::VERIFY_FEATURE_GUIDANCE;
+pub use description::evidence_helper_guidance;
 pub use description::is_code_mode_nested_tool;
 pub use description::normalize_code_mode_identifier;
 pub use description::parse_exec_source;

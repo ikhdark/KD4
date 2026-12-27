@@ -21,8 +21,26 @@ use crate::tools::handlers::function_arguments_required;
 use crate::tools::registry::CoreToolRuntime;
 use crate::tools::registry::ToolExecutor;
 
-const GIT_STATUS_DESCRIPTION: &str =
-    "Inspect Git's machine-readable NUL-delimited porcelain status with separate staged (HEAD to index), unstaged (index to working tree), untracked and conflicted views. Files with both staged and unstaged edits belong to both views, retaining both exact X/Y status columns (space means unchanged). Use compact_files to store each displayed record once. path is the current/destination repository-root-relative path; original_path preserves the rename/copy source, never a parsed arrow string. Conflicts appear only in conflicted, not as staged resolutions. total_files counts unique status records; view totals overlap and remain complete when their file lists are truncated. Untracked directories are expanded to individual files; ignored files are excluded. Status paths limit changed-file selection, not a tracked-path existence check. Mutable observations are not coherent snapshots. Submodules report checked-out commit changes, not dirty nested working trees. Uses a private index copy, disables configured clean/process filters, hooks and fsmonitor, and never refreshes or locks the caller's index. Where suppressed conversion matters, the worktree column can differ from ordinary Git status; see warnings. No fetching or repository writes. Local full-disk-read environments only; failures, non-UTF-8 paths, timeouts and capture above 8 MiB fail explicitly, never as a clean view. Opt in with wait_ms/baseline for deduplicated working-tree/index/ref notifications and with include_ownership for advisory operation/agent lineage. Add ownership_only for bounded displayed-path hints without a baseline; events alone prove no change and hints authorize no overwrite. Use git_diff for patch contents of one comparison. No source-read credit. An oversized direct result retains the exact returned observation, not files outside the capture limit.";
+const GIT_STATUS_DESCRIPTION: &str = concat!(
+    "Inspect Git's machine-readable NUL-delimited porcelain status with separate staged (HEAD to index), unstaged (index to working tree), untracked and conflicted views. ",
+    "Files with both staged and unstaged edits belong to both views, retaining both exact X/Y status columns (space means unchanged). ",
+    "Use compact_files to store each displayed record once. ",
+    "path is the current/destination repository-root-relative path; original_path preserves the rename/copy source, never a parsed arrow string. ",
+    "Conflicts appear only in conflicted, not as staged resolutions. ",
+    "total_files counts unique status records; view totals overlap and remain complete when their file lists are truncated. ",
+    "Untracked directories are expanded to individual files; ignored files are excluded. ",
+    "Status paths limit changed-file selection, not a tracked-path existence check. ",
+    "Mutable observations are not coherent snapshots. ",
+    "Submodules report checked-out commit changes, not dirty nested working trees. ",
+    "Uses a private index copy, disables configured clean/process filters, hooks and fsmonitor, and never refreshes or locks the caller's index. ",
+    "Where suppressed conversion matters, the worktree column can differ from ordinary Git status; see warnings. ",
+    "No fetching or repository writes. ",
+    "Local full-disk-read environments only; failures, non-UTF-8 paths, timeouts and capture above 8 MiB fail explicitly, never as a clean view. ",
+    "Opt in with wait_ms/baseline for deduplicated working-tree/index/ref notifications and with include_ownership for advisory operation/agent lineage. ",
+    "Add ownership_only for bounded displayed-path hints without a baseline; events alone prove no change and hints authorize no overwrite. ",
+    "Use inspect_git/diff for patch contents of one comparison. ",
+    "No source-read credit.",
+);
 const GIT_STATUS_WAIT_MS_DESCRIPTION: &str =
     "Opt in to working-tree notifications: 0 captures a baseline; 1..300000 subscribes to relevant paths plus index/refs BEFORE baseline capture, then rechecks authoritative Git/content state. Duplicate events are ignored. Event overflow is rechecked against that state; lost or degraded coverage returns rescan_required, never proof of a change. Wait budget starts after capture; Git reads retain their own bounded deadlines. No atomic snapshot. Raw capture is bounded to 10000 selected files, 8 MiB/file and 64 MiB total. Refusal means no baseline or wait result for the requested selection.";
 const GIT_STATUS_BASELINE_DESCRIPTION: &str =

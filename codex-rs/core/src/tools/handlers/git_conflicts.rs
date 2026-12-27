@@ -23,8 +23,24 @@ use crate::tools::handlers::function_arguments_required;
 use crate::tools::registry::CoreToolRuntime;
 use crate::tools::registry::ToolExecutor;
 
-const GIT_CONFLICTS_DESCRIPTION: &str =
-    "Inventory conflicts from Git's NUL-delimited unmerged index entries, grouped by repository-root-relative path with exact mode/OID and stages (1 base, 2 ours, 3 theirs). Absent stages remain absent, including delete/modify and add/add conflicts. Every returned path is unmerged even when markers are absent: binary files, deleted files and manually edited worktrees may have none. Optional worktree marker hints give 1-based lines and start/base/separator/end kinds, respecting conflict-marker-size (default 7), CRLF and diff3/zdiff3 delimiters. Delimiter-shaped text is a candidate, not proof of an active marker block. NUL-containing data is reported as binary; symlinks/special files are not intentionally followed. Scans are bounded to 8 MiB per returned file and 32 MiB total, with explicit byte/budget/read failures. At most 1000 marker locations are returned across all files; markers_omitted counts detected locations excluded by either marker limit, not markers in unscanned bytes. A shared marker_size_error describes an unavailable attribute read. total_files covers all selected index conflicts even when files is truncated. Missing markers NEVER imply resolution. Mutable index/worktree observations are not a coherent snapshot. Read-only: never resolves, stages, refreshes or locks the index; no filters, hooks, fetches or repository writes. Local full-disk-read environments only. Index errors, non-UTF-8 paths, timeout and Git capture above 8 MiB fail explicitly, never as no conflicts. No source-read credit. An oversized direct result retains the exact returned observation, not files or markers outside the capture limits.";
+const GIT_CONFLICTS_DESCRIPTION: &str = concat!(
+    "Inventory conflicts from Git's NUL-delimited unmerged index entries, grouped by repository-root-relative path with exact mode/OID and stages (1 base, 2 ours, 3 theirs). ",
+    "Absent stages remain absent, including delete/modify and add/add conflicts. ",
+    "Every returned path is unmerged even when markers are absent: binary files, deleted files and manually edited worktrees may have none. ",
+    "Optional worktree marker hints give 1-based lines and start/base/separator/end kinds, respecting conflict-marker-size (default 7), CRLF and diff3/zdiff3 delimiters. ",
+    "Delimiter-shaped text is a candidate, not proof of an active marker block. ",
+    "NUL-containing data is reported as binary; symlinks/special files are not intentionally followed. ",
+    "Scans are bounded to 8 MiB per returned file and 32 MiB total, with explicit byte/budget/read failures. ",
+    "At most 1000 marker locations are returned across all files; markers_omitted counts detected locations excluded by either marker limit, not markers in unscanned bytes. ",
+    "A shared marker_size_error describes an unavailable attribute read. ",
+    "total_files covers all selected index conflicts even when files is truncated. ",
+    "Missing markers NEVER imply resolution. ",
+    "Mutable index/worktree observations are not a coherent snapshot. ",
+    "Read-only: never resolves, stages, refreshes or locks the index; no filters, hooks, fetches or repository writes. ",
+    "Local full-disk-read environments only. ",
+    "Index errors, non-UTF-8 paths, timeout and Git capture above 8 MiB fail explicitly, never as no conflicts. ",
+    "No source-read credit.",
+);
 const GIT_CONFLICTS_PATHS_DESCRIPTION: &str =
     "Literal case-sensitive repository-root-relative files/directories; omitted means all conflicts.";
 const GIT_CONFLICTS_MAX_FILES_DESCRIPTION: &str =

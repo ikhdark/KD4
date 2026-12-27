@@ -15,8 +15,6 @@ const INTERRUPT_AGENT: &str = concat!(
     "Pass only the intended targets, never every row from agent_team/list. ",
     "The agent remains available for messages and follow-up tasks.",
 );
-const INTERRUPT_PREVIOUS_STATUS: &str =
-    "The agent status observed before the interrupt request was handled.";
 
 pub fn create_interrupt_agent_tool_v2() -> ToolSpec {
     let properties = BTreeMap::from([(
@@ -30,6 +28,6 @@ pub fn create_interrupt_agent_tool_v2() -> ToolSpec {
         strict: false,
         defer_loading: None,
         parameters: JsonSchema::object(properties, Some(vec!["target".to_string()]), Some(false.into())),
-        output_schema: Some(agent_previous_status_output_schema(INTERRUPT_PREVIOUS_STATUS).into()),
+        output_schema: Some(agent_previous_status_output_schema().into()),
     })
 }

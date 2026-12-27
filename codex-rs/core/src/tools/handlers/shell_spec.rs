@@ -31,8 +31,11 @@ const SHELL_QUIET_ON_SUCCESS_DESCRIPTION: &str =
     "Opt in to a compact, explicit success receipt only after exit code 0, complete capture and recoverable output. Defaults to false. Failures, signals, running/unknown outcomes and retention failures keep normal diagnostics. Applies to this call only; request it again on manage_process/interact when collecting a long-running command.";
 const SHELL_SCRIPT_BODY_DESCRIPTION: &str =
     "Explicit PowerShell 7 source that Codex encodes at runtime, for multiline scripts or nested quoting. Use `program`/`args` for executables.";
-const SHELL_OUTPUT_ENCODING_DESCRIPTION: &str =
-    "Code Mode only: explicitly decode exact terminal stdout and stderr. Direct calls with this option are refused before launch. Requires complete non-PTY streams in this call. Raw output and artifacts are unchanged.";
+const SHELL_OUTPUT_ENCODING_DESCRIPTION: &str = concat!(
+    "Code Mode only: explicitly decode exact terminal stdout and stderr. ",
+    "Requires complete non-PTY streams in this call. ",
+    "Raw output and artifacts are unchanged.",
+);
 const SHELL_ENV_DESCRIPTION: &str =
     "Environment overrides scoped to this command only; values are literal strings, never shell-expanded. Use with standalone program/args when shell assignments prevent command admission. Does not change the session or global environment.";
 const SHELL_WORKDIR_DESCRIPTION: &str =
@@ -43,8 +46,11 @@ const SHELL_PIPE_STDIN_DESCRIPTION: &str =
     "Keep piped stdin open for manage_process/interact; requires tty=false. Defaults to false (immediate EOF). Finish input with manage_process/interact close_stdin=true, not a terminal control character.";
 const SHELL_ARTIFACT_ONLY_ON_SUCCESS_DESCRIPTION: &str =
     "Code Mode: omit inline streams only for completely retained terminal success. Otherwise return the ordinary receipt.";
-const SHELL_MAX_OUTPUT_TOKENS_DESCRIPTION: &str =
-    "Display cap for this result; omit it unless deliberately shrinking a display. Inside exec each result is already bounded by the cell limit with envelope reserve, independently of earlier prints, and direct calls are capped at 10000 tokens. Zero returns only execution controls.";
+const SHELL_MAX_OUTPUT_TOKENS_DESCRIPTION: &str = concat!(
+    "Display cap for this result; omit it unless deliberately shrinking a display. ",
+    "Each result is bounded by the cell limit with envelope reserve, independently of earlier prints. ",
+    "Zero returns only execution controls.",
+);
 const SHELL_JUSTIFICATION_DESCRIPTION: &str =
     "Short user-facing approval question, shown only if this command requires approval.";
 const SHELL_PREFIX_RULE_DESCRIPTION: &str =
@@ -57,15 +63,13 @@ fn yield_time_ms_description() -> String {
     format!(
         "Wait before yielding output; inside `exec`, noninteractive commands default to {nested} ms so the host finishes them without model polling (a plain rg search returns its live handle and partial output after {search} ms), so omit it unless the command must outlive the cell. \
          For independent non-writing commands, use Promise.allSettled in the same cell to overlap work and preserve each outcome. \
-         Shorten the wait only when the command must outlive the cell. \
-         Otherwise defaults to {validation} ms for recognized validation, build, install, and discovery commands (including command chains), and {ordinary} ms for other commands ({interactive} ms for interactive commands inside `exec`). \
+         Interactive commands default to {interactive} ms or {validation} ms for recognized validation, build, install and discovery commands (including command chains). \
          Explicit values are clamped to {minimum}-{maximum} ms. \
          On Windows, the session's first command may wait up to {windows_floor} ms despite a shorter request, only while it has shown no output or is still printing; a command that finished, or went quiet after output, returns at the requested time. \
          Nested calls may yield up to {margin} ms before their wrapper deadline to return a live session handle.",
         nested = super::unified_exec::NESTED_NONINTERACTIVE_EXEC_YIELD_TIME_MS,
         search = super::unified_exec::NESTED_SEARCH_EXEC_YIELD_TIME_MS,
         validation = crate::unified_exec::MAX_YIELD_TIME_MS,
-        ordinary = super::unified_exec::default_exec_yield_time_ms(),
         interactive = super::unified_exec::NESTED_EXEC_YIELD_TIME_MS,
         minimum = crate::unified_exec::MIN_YIELD_TIME_MS,
         maximum = crate::unified_exec::MAX_INITIAL_YIELD_TIME_MS,

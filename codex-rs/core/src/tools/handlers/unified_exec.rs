@@ -22,7 +22,6 @@ pub(super) use observation_window::DEFAULT_WRITE_STDIN_YIELD_TIME_MS;
 pub(super) use observation_window::NESTED_EXEC_YIELD_TIME_MS;
 pub(super) use observation_window::NESTED_NONINTERACTIVE_EXEC_YIELD_TIME_MS;
 pub(super) use observation_window::NESTED_SEARCH_EXEC_YIELD_TIME_MS;
-pub(super) use observation_window::default_exec_yield_time_ms;
 use arguments::ExecCommandEnvironmentArgs;
 use post_hook::post_unified_exec_tool_use_payload;
 use post_hook::unified_exec_hook_name;
