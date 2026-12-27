@@ -6,7 +6,6 @@ use std::sync::Arc;
 
 use codex_file_system::write_bytes_atomically;
 
-use crate::remaining_admission_time;
 use crate::run_blocking_artifact_io;
 
 pub fn artifact_residency_file(
@@ -14,18 +13,6 @@ pub fn artifact_residency_file(
     thread_id: &str,
     exclusive: bool,
 ) -> std::io::Result<File> {
-    artifact_residency_file_with_deadline(home, thread_id, exclusive, None)
-}
-
-fn artifact_residency_file_with_deadline(
-    home: &Path,
-    thread_id: &str,
-    exclusive: bool,
-    deadline: Option<tokio::time::Instant>,
-) -> std::io::Result<File> {
-    if let Some(deadline) = deadline {
-        remaining_admission_time(deadline)?;
-    }
     let directory = home.join("tool-output-residency");
     std::fs::create_dir_all(&directory)?;
     let file = File::options()
@@ -34,18 +21,12 @@ fn artifact_residency_file_with_deadline(
         .read(true)
         .write(true)
         .open(directory.join(format!("{thread_id}.lock")))?;
-    if let Some(deadline) = deadline {
-        remaining_admission_time(deadline)?;
-    }
     if exclusive {
         file.try_lock()
     } else {
         file.try_lock_shared()
     }
     .map_err(std::io::Error::from)?;
-    if let Some(deadline) = deadline {
-        remaining_admission_time(deadline)?;
-    }
     Ok(file)
 }
 

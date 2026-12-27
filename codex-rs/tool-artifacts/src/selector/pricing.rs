@@ -31,7 +31,7 @@ pub(crate) fn response_fits_recovery_retry_avoidance_ceiling(
 pub(crate) struct SelectorResponseCost {
     envelopes: [TokenCountEstimate; 2],
     results: TokenCountEstimate,
-    pub(crate) parts: Vec<SelectorPartCost>,
+    parts: Vec<SelectorPartCost>,
 }
 
 #[derive(Clone, Copy)]
@@ -75,7 +75,7 @@ impl SelectorResponseCost {
         clippy::expect_used,
         reason = "empty-result envelopes serialize only strings, integer ranges, booleans and a fixed status enum; fallback costs could admit oversized output"
     )]
-    pub(crate) fn new(metadata: &LogicalArtifactMetadata, previous: &[ToolOutputSelectorResult]) -> Self {
+    pub(crate) fn new(metadata: &LogicalArtifactMetadata) -> Self {
         let mut envelope = ReadToolOutputResult {
             artifact_id: metadata.artifact_id.clone(),
             canonical_sha256: metadata.canonical_sha256.clone(),
@@ -90,7 +90,7 @@ impl SelectorResponseCost {
             serialized_len(&envelope).expect("envelope serializes"),
         );
         envelope.complete = true;
-        let mut cost = Self {
+        Self {
             envelopes: [
                 incomplete,
                 TokenCountEstimate::from_byte_count(
@@ -98,12 +98,8 @@ impl SelectorResponseCost {
                 ),
             ],
             results: TokenCountEstimate::default(),
-            parts: Vec::with_capacity(previous.len()),
-        };
-        for result in previous {
-            cost.push(selector_serialized_cost(result));
+            parts: Vec::new(),
         }
-        cost
     }
 
     pub(crate) fn size(&self, complete: bool) -> TokenCountEstimate {

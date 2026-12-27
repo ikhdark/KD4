@@ -45,8 +45,8 @@ use match_count::search_count_cache;
 use enclosing::resolve_enclosing_items;
 
 #[derive(Clone, Copy)]
-pub(crate) enum SearchBudget {
-    ResponseTokens(usize),
+pub(crate) enum SearchBudget<'a> {
+    ResponseTokens { ceiling: usize, previous: &'a SelectorResponseCost },
     SelectorBytes(usize),
 }
 
@@ -129,10 +129,9 @@ fn regex_needs_prefilter() -> String {
 pub(crate) fn search_logical_artifact(
     source: &SelectorSource<'_>,
     selector: ToolOutputSelector,
-    budget: SearchBudget,
+    budget: SearchBudget<'_>,
     source_bytes: usize,
     previous_results: &[ToolOutputSelectorResult],
-    previous_cost: Option<&SelectorResponseCost>,
     cancellation: Option<&CancellationToken>,
 ) -> ToolOutputSelectorResult {
     if selection_cancelled(cancellation) {
@@ -319,14 +318,6 @@ pub(crate) fn search_logical_artifact(
     };
     let build_result = |count| page.build(count);
 
-    let owned_cost;
-    let previous_cost = match previous_cost {
-        Some(cost) => cost,
-        None => {
-            owned_cost = SelectorResponseCost::new(metadata, previous_results);
-            &owned_cost
-        }
-    };
     let finish_search = |mut candidate: ToolOutputSelectorResult, parts: Vec<SearchHydration>| {
         if let Some(value) = candidate.value.as_mut() {
             value["hydrated_ranges"] = Value::Array(parts.into_iter()
@@ -339,7 +330,7 @@ pub(crate) fn search_logical_artifact(
         let serialized = serialized_len(candidate)
             .map_or(usize::MAX, |bytes| bytes.saturating_add(body_bytes));
         match budget {
-            SearchBudget::ResponseTokens(ceiling) => previous_cost.with_next(
+            SearchBudget::ResponseTokens { ceiling, previous } => previous.with_next(
                 SelectorPartCost {
                     serialized: TokenCountEstimate::from_byte_count(serialized),
                     successful: candidate.status == ToolOutputSelectorStatus::Ok,
@@ -350,7 +341,7 @@ pub(crate) fn search_logical_artifact(
         }
     };
     let wire_ceiling = match budget {
-        SearchBudget::ResponseTokens(ceiling) => codex_utils_string::approx_bytes_for_tokens(ceiling),
+        SearchBudget::ResponseTokens { ceiling, .. } => codex_utils_string::approx_bytes_for_tokens(ceiling),
         SearchBudget::SelectorBytes(ceiling) => ceiling,
     };
     let mut delivered = Vec::new();

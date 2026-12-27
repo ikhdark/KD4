@@ -11,7 +11,7 @@ use super::line_index::CommandLogReader;
 use crate::ToolOutputSelector;
 use crate::ToolOutputSelectorStatus;
 use crate::selector::exact::tail_selector_result;
-use crate::selector::exact::tail_window_limit;
+use crate::selector::exact::tail_window;
 
 fn tail_of_retained_prefix(note: impl std::fmt::Display) -> String {
     format!("This tail ends the retained prefix, not the command's output: {note}.")
@@ -23,19 +23,19 @@ pub(super) fn select_tail(
     remaining: &mut usize,
 ) -> Result<serde_json::Value, crate::ReadToolOutputError> {
     let FinishedLog { file, capture, cancellation, .. } = log;
-    let mut selected = match tail_window_limit(selector, *remaining) {
+    let mut selected = match tail_window(selector, *remaining) {
         Err(message) => crate::invalid_selector_result(selector.clone(), message),
         Ok(_) if *remaining == 0 => crate::ToolOutputSelectorResult::state(
             selector.clone(), ToolOutputSelectorStatus::AggregateOmitted,
         ),
-        Ok(limit) => {
+        Ok(tail) => {
             let length = capture.retained_bytes;
-            let count = length.min(limit as u64) as usize;
+            let count = length.min(tail.read_limit() as u64) as usize;
             let mut reader = CommandLogReader { file, cancellation };
             reader.seek(SeekFrom::Start(length - count as u64)).map_err(io_error)?;
             let mut window = vec![0; count];
             reader.read_exact(&mut window).map_err(io_error)?;
-            tail_selector_result(selector.clone(), &window, length, *remaining)
+            tail_selector_result(tail, &window, length)
         }
     };
     if let Some(CaptureCeiling { note, .. }) = &capture.ceiling

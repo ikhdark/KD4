@@ -1,3 +1,4 @@
+//! Acquire byte ranges and checksums against a stable file revision.
 use std::path::Path;
 use tokio::io;
 use tokio_util::sync::CancellationToken;
@@ -99,16 +100,22 @@ pub(super) fn checksum_file_sync(
     };
     // Files spanning more than two read chunks overlap acquisition of later
     // chunks with hashing; smaller files keep the single-thread loop.
-    let mut outcome = ChunkedChecksum::Unavailable;
-    if metadata.len() > PIPELINED_CHECKSUM_MIN_BYTES {
-        outcome = checksum_chunks_pipelined(&file, metadata.len(), cancel, &mut consume)?;
-    }
-    if matches!(outcome, ChunkedChecksum::Unavailable) {
-        outcome = checksum_chunks_sequential(&file, metadata.len(), cancel, &mut consume)?;
-    }
+    let outcome = if metadata.len() > PIPELINED_CHECKSUM_MIN_BYTES {
+        checksum_chunks_pipelined(&file, metadata.len(), cancel, &mut consume)?
+    } else {
+        ChunkedChecksum::Unavailable
+    };
     let file_bytes = match outcome {
         ChunkedChecksum::Complete(file_bytes) => file_bytes,
-        ChunkedChecksum::Changed | ChunkedChecksum::Unavailable => return Ok(None),
+        ChunkedChecksum::Changed => return Ok(None),
+        ChunkedChecksum::Unavailable => {
+            let Some(file_bytes) =
+                checksum_chunks_sequential(&file, metadata.len(), cancel, &mut consume)?
+            else {
+                return Ok(None);
+            };
+            file_bytes
+        }
     };
     if file_bytes != metadata.len() || revision != file_range_revision(&file, &file.metadata()?)? {
         return Ok(None);
@@ -156,7 +163,7 @@ fn checksum_chunks_sequential(
     expected_len: u64,
     cancel: &CancellationToken,
     consume: &mut dyn FnMut(&[u8]),
-) -> io::Result<ChunkedChecksum> {
+) -> io::Result<Option<u64>> {
     let mut buffer = vec![0u8; FILE_READ_CHUNK_SIZE];
     let mut check = vec![0u8; FILE_READ_CHUNK_SIZE];
     let mut file_bytes = 0u64;
@@ -164,16 +171,16 @@ fn checksum_chunks_sequential(
         check_file_system_cancelled(cancel)?;
         let read = read_full_at(file, file_bytes, &mut buffer)?;
         if read == 0 {
-            return Ok(ChunkedChecksum::Complete(file_bytes));
+            return Ok(Some(file_bytes));
         }
         if read_full_at(file, file_bytes, &mut check[..read])? != read
             || buffer[..read] != check[..read]
         {
-            return Ok(ChunkedChecksum::Changed);
+            return Ok(None);
         }
         file_bytes += read as u64;
         if file_bytes > expected_len {
-            return Ok(ChunkedChecksum::Changed);
+            return Ok(None);
         }
         consume(&buffer[..read]);
     }

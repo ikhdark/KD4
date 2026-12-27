@@ -112,7 +112,7 @@ pub(crate) fn too_large_result(
     // then each additional child once; removing a suffix cannot affect either.
     let children = std::mem::take(&mut result.child_selectors);
     if !children.is_empty() {
-        let mut size = SelectorResponseCost::new(metadata, &[])
+        let mut size = SelectorResponseCost::new(metadata)
             .with_next(selector_serialized_cost(&result), metadata.complete)
             .add_delimited(TokenCountEstimate::new(",\"child_selectors\":[]"));
         for child in children {

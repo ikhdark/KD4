@@ -48,6 +48,6 @@ impl CommandSearchSnapshot {
             Ok(source) => source,
             Err(error) => return invalid_selector_result(selector, error.for_model()),
         };
-        search_logical_artifact(&source, selector, SearchBudget::SelectorBytes(wire_bytes), source_bytes, &[], None, cancellation)
+        search_logical_artifact(&source, selector, SearchBudget::SelectorBytes(wire_bytes), source_bytes, &[], cancellation)
     }
 }

@@ -226,15 +226,6 @@ pub async fn create_raw_output_artifact(
     thread_id: &str,
     output: &[u8],
 ) -> RawOutputArtifact {
-    create_raw_output_artifact_inner(codex_home, thread_id, output, true).await
-}
-
-async fn create_raw_output_artifact_inner(
-    codex_home: &Path,
-    thread_id: &str,
-    output: &[u8],
-    durable: bool,
-) -> RawOutputArtifact {
     let directory = codex_home.join("tool-output").join(thread_id);
     let residency = match acquire_artifact_residency(codex_home, thread_id).await {
         Ok(owner) => owner,
@@ -305,15 +296,14 @@ async fn create_raw_output_artifact_inner(
                 )
                 .await;
             }
-            if durable
-                && let Err(error) = write_raw_capture_metadata(
-                    &path,
-                    Some(id),
-                    retained.len() as u64,
-                    !truncated,
-                    retained_sha256,
-                )
-                .await
+            if let Err(error) = write_raw_capture_metadata(
+                &path,
+                id,
+                retained.len() as u64,
+                !truncated,
+                retained_sha256,
+            )
+            .await
             {
                 let _ = unlock_output_file(file).await;
                 return failed_with_owned_path(
@@ -341,7 +331,6 @@ async fn create_raw_output_artifact_inner(
                 }
             };
             let handle = Arc::new(file);
-            // Lazy creation can be published before the writer's optional finish.
             defer_artifact_sync(&path);
             enforce_retention_after_upsert(
                 &directory,
@@ -355,7 +344,7 @@ async fn create_raw_output_artifact_inner(
                 bytes: retained.len() as u64,
                 truncated,
                 handle,
-                finalized: durable,
+                finalized: true,
                 ceiling_gap: None,
             }
         }
@@ -388,12 +377,11 @@ async fn invalidate_raw_capture_metadata(path: &Path) -> std::io::Result<()> {
 // mutation, so cancellation or a partial status write can never retain true.
 async fn write_raw_capture_metadata(
     path: &Path,
-    id: Option<ToolOutputArtifactId>,
+    id: ToolOutputArtifactId,
     retained_bytes: u64,
     capture_complete: bool,
     retained_sha256: String,
 ) -> std::io::Result<u64> {
-    let id = id.ok_or_else(|| std::io::Error::other("raw capture has no artifact identity"))?;
     let bytes = serde_json::to_vec(&RawCaptureMetadata {
         raw_capture_version: 2,
         artifact_id: id.to_string(),
@@ -512,7 +500,7 @@ pub async fn replace_raw_output_artifact(
             }
             if let Err(error) = write_raw_capture_metadata(
                 path,
-                Some(*id),
+                *id,
                 retained.len() as u64,
                 !truncated,
                 retained_sha256,

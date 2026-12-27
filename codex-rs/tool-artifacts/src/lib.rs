@@ -115,7 +115,7 @@ use selector::exact::{
     exact_script_fragment_price, exact_selector_result, oversized_json_selection,
 };
 use selector::pricing::{
-    SelectorPartCost, SelectorResponseCost, largest_fitting_byte_prefix,
+    largest_fitting_byte_prefix,
     response_fits_recovery_token_ceiling, successful_byte_selector_result,
 };
 use selector::ranges::{invalid_selector_result, normalize_tool_output_selectors_with_fit};

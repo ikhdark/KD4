@@ -60,15 +60,12 @@ fn merged_selector_still_completes(
     fragment_token_ceiling: usize,
     final_token_ceiling: usize,
 ) -> bool {
-    let selected = select_logical_artifact(
+    let selected = select_exact_artifact(
         source,
         selector.clone(),
         fragment_token_ceiling,
         final_token_ceiling,
-        &[],
-        None,
         usize::MAX,
-        None,
         None,
     );
     match selected.status {
@@ -115,21 +112,13 @@ fn select_logical_artifact(
     fragment_token_ceiling: usize,
     final_token_ceiling: usize,
     previous_results: &[ToolOutputSelectorResult],
-    previous_cost: Option<&SelectorResponseCost>,
+    previous_cost: &SelectorResponseCost,
     structured_source_bytes: usize,
     structured_cache: Option<&structured::SnapshotRows>,
     cancellation: Option<&CancellationToken>,
 ) -> ToolOutputSelectorResult {
     let (metadata, snapshot) = (source.metadata, source.snapshot);
     if matches!(selector, ToolOutputSelector::Structured { .. }) {
-        let owned_cost;
-        let previous_cost = match previous_cost {
-            Some(cost) => cost,
-            None => {
-                owned_cost = SelectorResponseCost::new(metadata, previous_results);
-                &owned_cost
-            }
-        };
         // Like search, a page measures the whole response, including results
         // already selected in this transaction. Its projected JSON is also
         // charged against the caller's remaining source-byte budget, so that
@@ -153,13 +142,26 @@ fn select_logical_artifact(
         return search_logical_artifact(
             source,
             selector,
-            SearchBudget::ResponseTokens(final_token_ceiling),
+            SearchBudget::ResponseTokens { ceiling: final_token_ceiling, previous: previous_cost },
             structured_source_bytes,
             previous_results,
-            previous_cost,
             cancellation,
         );
     }
+    select_exact_artifact(
+        source, selector, fragment_token_ceiling, final_token_ceiling, structured_source_bytes, cancellation,
+    )
+}
+
+fn select_exact_artifact(
+    source: &SelectorSource<'_>,
+    selector: ToolOutputSelector,
+    fragment_token_ceiling: usize,
+    final_token_ceiling: usize,
+    source_bytes: usize,
+    cancellation: Option<&CancellationToken>,
+) -> ToolOutputSelectorResult {
+    let (metadata, snapshot) = (source.metadata, source.snapshot);
     if matches!(selector, ToolOutputSelector::JsonPointer { .. })
         && let Ok(Some(range)) = selector_range(&selector, source)
         && let Ok(bytes) = validated_snapshot_range(snapshot, range)
@@ -204,7 +206,7 @@ fn select_logical_artifact(
         return too_large_result(selector, range, children, metadata, snapshot, fragment_token_ceiling);
     }
     let mut result = if matches!(selector, ToolOutputSelector::Tail { .. }) {
-        snapshot_tail_result(&selector, snapshot, structured_source_bytes)
+        snapshot_tail_result(&selector, snapshot, source_bytes)
     } else {
         exact_selector_result(source, selector.clone())
     };
@@ -363,7 +365,7 @@ pub(crate) fn select_tool_output_snapshot_indexed(
         unavailable_ranges: metadata.unavailable_ranges.clone(),
         results: Vec::with_capacity(selectors.len()),
     };
-    let mut cost = SelectorResponseCost::new(metadata, &[]);
+    let mut cost = SelectorResponseCost::new(metadata);
     let retry_ceiling = token_ceiling.saturating_add(RECOVERY_RETRY_AVOIDANCE_TOKEN_MARGIN);
     for (index, selector) in selectors.iter().enumerate() {
         check_selection_cancelled(cancellation)?;
@@ -424,7 +426,7 @@ pub(crate) fn select_tool_output_snapshot_indexed(
                     fragment_ceiling,
                     selection_ceiling,
                     &response.results,
-                    Some(&cost),
+                    &cost,
                     structured_source_bytes,
                     structured_cache,
                     cancellation,
@@ -439,7 +441,7 @@ pub(crate) fn select_tool_output_snapshot_indexed(
             let complete = (response.results.is_empty() || response.complete)
                 && completed.is_complete();
             if cost.with_next(completed_cost, complete).tokens() <= retry_ceiling
-                || SelectorResponseCost::new(metadata, &[])
+                || SelectorResponseCost::new(metadata)
                     .with_next(completed_cost, true)
                     .tokens()
                     <= retry_ceiling
@@ -448,31 +450,28 @@ pub(crate) fn select_tool_output_snapshot_indexed(
             }
         }
         response.complete = (response.results.is_empty() || response.complete) && selected.is_complete();
-        cost.push(selector_serialized_cost(&selected));
-        response.results.push(selected);
-        if cost.size(response.complete).tokens() <= retry_ceiling {
-            continue;
-        }
-        let Some(selected) = response.results.last_mut() else {
-            unreachable!("the selected result was just appended");
-        };
-        if selected.status == ToolOutputSelectorStatus::Ok {
-            let previous = &*selected;
-            let fits_alone = SelectorResponseCost::new(metadata, &[])
-                .with_next(selector_serialized_cost(previous), previous.is_complete())
+        let selected_cost = selector_serialized_cost(&selected);
+        cost.push(selected_cost);
+        let over_budget = cost.size(response.complete).tokens() > retry_ceiling;
+        if over_budget && selected.status == ToolOutputSelectorStatus::Ok {
+            let fits_alone = SelectorResponseCost::new(metadata)
+                .with_next(selected_cost, selected.is_complete())
                 .tokens()
                 <= retry_ceiling;
-            let omitted = aggregate_omitted_result(
-                previous.selector.clone(),
-                previous,
-                previous.child_selectors.clone(),
+            selected = aggregate_omitted_result(
+                selected.selector.clone(),
+                &selected,
+                selected.child_selectors.clone(),
                 metadata,
                 snapshot,
                 token_ceiling.min(RECOVERY_FRAGMENT_TOKEN_CEILING),
                 fits_alone,
             );
-            *selected = omitted;
-            cost.replace(cost.parts.len() - 1, selector_serialized_cost(selected));
+            cost.replace(index, selector_serialized_cost(&selected));
+        }
+        response.results.push(selected);
+        if !over_budget {
+            continue;
         }
         response.complete = false;
         // A later selector can exhaust the envelope after an earlier value has

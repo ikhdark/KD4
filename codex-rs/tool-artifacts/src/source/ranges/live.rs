@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 
 use super::scan::{Hits, Index, Reader};
 use super::{FileSelector, MAX_SERIALIZED_RANGE_BYTES, RangeReadOptions, range_row};
-use crate::selector::exact::{successful_exact_selector_result, tail_selector_result, tail_window_limit};
+use crate::selector::exact::{successful_exact_selector_result, tail_selector_result, tail_window};
 use crate::selector::search::{SearchPage, mark_missing_search_context};
 use crate::{ToolOutputSelector as Selector, ToolOutputSelectorResult as Row, ToolOutputSelectorStatus as Status};
 
@@ -148,12 +148,12 @@ pub(super) async fn select(
             }
             FileSelector::Exact(s @ Selector::Tail { .. }) => {
                 let budget = remaining.min(raw);
-                match tail_window_limit(s, budget) {
+                match tail_window(s, budget) {
                     Err(message) => refused(request, &message),
-                    Ok(limit) => {
-                        let start = size.saturating_sub(limit as u64);
+                    Ok(tail) => {
+                        let start = size.saturating_sub(tail.read_limit() as u64);
                         let body = reader.body(CanonicalByteRange::new(start, size)).await?;
-                        let row = tail_selector_result(s.clone(), &body, size, budget);
+                        let row = tail_selector_result(tail, &body, size);
                         let mut value = json!(row);
                         if let Some(range) = row.canonical_range {
                             let selected = &body[(range.start - start) as usize..];

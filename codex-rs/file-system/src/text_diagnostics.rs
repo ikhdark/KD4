@@ -197,39 +197,14 @@ impl TextDiagnosticsScanner {
         }
         self.unit[self.unit_len] = byte;
         self.unit_len += 1;
-        if matches!(self.encoding, Encoding::Utf8) {
-            match std::str::from_utf8(&self.unit[..self.unit_len]) {
-                Ok(text) => {
-                    let character = text.chars().next();
-                    self.unit_len = 0;
-                    if let Some(character) = character {
-                        self.character(character);
-                    }
-                }
-                Err(error) => {
-                    if let Some(length) = error.error_len() {
-                        self.fail(
-                            self.bytes_seen - self.unit_len as u64,
-                            length as u8,
-                            DecodingErrorKind::InvalidUtf8Sequence,
-                        );
-                    }
-                }
-            }
-            return;
-        }
-        let width = match self.encoding {
-            Encoding::Utf8 => unreachable!("UTF-8 handled above"),
-            Encoding::Utf16Le | Encoding::Utf16Be => 2,
-            Encoding::Utf32Le | Encoding::Utf32Be => 4,
-        };
-        if self.unit_len != width {
-            return;
-        }
-        self.unit_len = 0;
+        let width = self.unit_len;
         let character = match self.encoding {
-            Encoding::Utf8 => unreachable!("UTF-8 handled above"),
+            Encoding::Utf8 => return self.utf8_unit(),
             Encoding::Utf16Le | Encoding::Utf16Be => {
+                if width != 2 {
+                    return;
+                }
+                self.unit_len = 0;
                 let pair = [self.unit[0], self.unit[1]];
                 let unit = if matches!(self.encoding, Encoding::Utf16Le) {
                     u16::from_le_bytes(pair)
@@ -256,8 +231,17 @@ impl TextDiagnosticsScanner {
                     char::from_u32(u32::from(unit))
                 }
             }
-            Encoding::Utf32Le => char::from_u32(u32::from_le_bytes(self.unit)),
-            Encoding::Utf32Be => char::from_u32(u32::from_be_bytes(self.unit)),
+            Encoding::Utf32Le | Encoding::Utf32Be => {
+                if width != 4 {
+                    return;
+                }
+                self.unit_len = 0;
+                char::from_u32(if matches!(self.encoding, Encoding::Utf32Le) {
+                    u32::from_le_bytes(self.unit)
+                } else {
+                    u32::from_be_bytes(self.unit)
+                })
+            }
         };
         match character {
             Some(character) => self.character(character),
@@ -270,6 +254,27 @@ impl TextDiagnosticsScanner {
                     DecodingErrorKind::InvalidUtf32Scalar
                 },
             ),
+        }
+    }
+
+    fn utf8_unit(&mut self) {
+        match std::str::from_utf8(&self.unit[..self.unit_len]) {
+            Ok(text) => {
+                let character = text.chars().next();
+                self.unit_len = 0;
+                if let Some(character) = character {
+                    self.character(character);
+                }
+            }
+            Err(error) => {
+                if let Some(length) = error.error_len() {
+                    self.fail(
+                        self.bytes_seen - self.unit_len as u64,
+                        length as u8,
+                        DecodingErrorKind::InvalidUtf8Sequence,
+                    );
+                }
+            }
         }
     }
 

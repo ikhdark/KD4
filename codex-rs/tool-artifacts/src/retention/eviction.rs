@@ -501,7 +501,7 @@ pub(crate) fn retention_usage_locked_blocking(directory: &Path) -> RetentionUsag
         return usage;
     }
     RetentionUsage {
-        thread_bytes: log_bytes_in_directory_blocking(&directory, false).unwrap_or(u64::MAX),
+        thread_bytes: log_bytes_in_directory_blocking(&directory).unwrap_or(u64::MAX),
         global_bytes: without_shared_retention_lock(&root, || {
             log_bytes_in_tool_output_root_blocking(&root)
         })
@@ -510,16 +510,13 @@ pub(crate) fn retention_usage_locked_blocking(directory: &Path) -> RetentionUsag
     }
 }
 
-fn log_bytes_in_directory_blocking(
-    directory: &Path,
-    include_protected: bool,
-) -> std::io::Result<u64> {
+fn log_bytes_in_directory_blocking(directory: &Path) -> std::io::Result<u64> {
     let family_sizes = logical_artifact_sizes_in_directory(directory)?;
     let mut entries = std::fs::read_dir(directory)?;
     let mut bytes = 0_u64;
     while let Some(entry) = entries.next().transpose()? {
         if entry.path().extension().and_then(|value| value.to_str()) == Some("log") {
-            if !include_protected && artifact_is_protected_blocking(&entry.path())? {
+            if artifact_is_protected_blocking(&entry.path())? {
                 continue;
             }
             let path = entry.path();
@@ -548,7 +545,7 @@ fn log_bytes_in_tool_output_root_blocking(root: &Path) -> std::io::Result<u64> {
     while let Some(entry) = entries.next().transpose()? {
         if entry.file_name() != ARTIFACT_RECLAIM_QUARANTINE && entry.metadata()?.is_dir() {
             bytes = bytes
-                .checked_add(log_bytes_in_directory_blocking(&entry.path(), false)?)
+                .checked_add(log_bytes_in_directory_blocking(&entry.path())?)
                 .ok_or_else(|| {
                     std::io::Error::new(
                         std::io::ErrorKind::InvalidData,

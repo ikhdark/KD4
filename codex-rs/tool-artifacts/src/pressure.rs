@@ -51,7 +51,7 @@ fn storage_member(name: &str) -> Option<(&str, bool)> {
 
 /// Inventory only committed artifact families, not staging files or unrelated
 /// files. Physical totals deduplicate opened file IDs across the whole scope.
-fn inventory(directory: &Path, artifact_id: &str, family_only: bool) -> std::io::Result<Value> {
+fn inventory(directory: &Path, artifact_id: &str) -> std::io::Result<Value> {
     match std::fs::symlink_metadata(directory) {
         Ok(metadata)
             if metadata.is_dir()
@@ -78,9 +78,6 @@ fn inventory(directory: &Path, artifact_id: &str, family_only: bool) -> std::io:
         let Some((stem, payload)) = storage_member(name) else {
             continue;
         };
-        if family_only && stem != artifact_id {
-            continue;
-        }
         let allocation = allocation(&entry.path())?;
         thread.add(&allocation, payload)?;
         if stem == artifact_id {
@@ -138,7 +135,7 @@ pub async fn audit(directory: PathBuf, artifact_id: String) -> Value {
         let path = normalized_retention_path(&directory.join(format!("{artifact_id}.log")));
         let eviction = lock_retention_registry().evictions.iter().rev()
             .find(|receipt| receipt.path == path).map(|receipt| receipt.value.clone());
-        let storage = match inventory(&directory, &artifact_id, false) {
+        let storage = match inventory(&directory, &artifact_id) {
             Ok(value) => value,
             Err(error) => serde_json::json!({
                 "status":StorageStatus::Unknown, "thread":null, "artifact":null, "error":error.to_string(),

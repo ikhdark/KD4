@@ -146,21 +146,17 @@ pub async fn read_ranges(
         fs, path, cancellation_token,
         revision: args.if_file_revision.map(str::to_owned), size: None,
     };
-    if selectors.iter().any(|s| !matches!(s, FileSelector::Exact(ToolOutputSelector::Bytes { .. }))) {
+    let Some(requested) = selectors.iter().map(|selector| match selector {
+        FileSelector::Exact(ToolOutputSelector::Bytes { start, end }) => Some((*start, *end)),
+        _ => None,
+    }).collect::<Option<Vec<_>>>() else {
         if args.encoding.is_some() {
             return Err(error(ENCODING_NEEDS_BYTES.into()));
         }
         return live::select(&mut reader, selectors, &args, environment_id).await.map_err(error);
-    }
-    let mut requested = Vec::new();
-    for selector in selectors {
-        let FileSelector::Exact(ToolOutputSelector::Bytes { start, end }) = selector else {
-            unreachable!("non-byte selections routed to live selection");
-        };
-        if end <= start {
-            return Err(error(BYTE_RANGE_FORM.into()));
-        }
-        requested.push((*start, *end));
+    };
+    if requested.iter().any(|(start, end)| end <= start) {
+        return Err(error(BYTE_RANGE_FORM.into()));
     }
     let mut remaining = args.max_bytes;
     let mut readback_sha256 = None;

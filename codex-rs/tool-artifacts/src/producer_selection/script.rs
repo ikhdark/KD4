@@ -5,7 +5,6 @@ use std::sync::OnceLock;
 use codex_protocol::artifact::script_pages;
 use codex_tools::CanonicalByteRange;
 use codex_tools::CanonicalToolResult;
-use codex_utils_string::TokenCountEstimate;
 
 use crate::selector::exact::aggregate_omitted_result;
 use crate::selector::exact::snapshot_tail_result;
@@ -15,8 +14,6 @@ use super::super::RECOVERY_AGGREGATE_TOKEN_CEILING;
 use super::super::ReadToolOutputError;
 use super::super::ReadToolOutputResult;
 use super::super::SearchBudget;
-use super::super::SelectorPartCost;
-use super::super::SelectorResponseCost;
 use super::super::ToolOutputSelector;
 use super::super::ToolOutputSelectorResult;
 use super::super::ToolOutputSelectorStatus;
@@ -88,7 +85,6 @@ pub fn select_file_snapshot_for_script(
     // The envelope and previously selected fragments do not change while
     // admitting the next selector. Size each fragment once instead of
     // serializing the growing prefix (up to 64 times).
-    let mut cost = SelectorResponseCost::new(&metadata, &[]);
     let envelope_bytes = script_pages::serialized_len(&response).unwrap_or(selection_limit);
     let checkpoints = OnceLock::new();
     let source = SelectorSource::new(&metadata, &canonical.bytes, &selectors, &checkpoints, None)?;
@@ -123,7 +119,6 @@ pub fn select_file_snapshot_for_script(
                 SearchBudget::SelectorBytes(remaining),
                 usize::MAX,
                 &response.results,
-                Some(&cost),
                 None,
             )
         } else if let Some(range) = oversized_json_selection(
@@ -147,11 +142,6 @@ pub fn select_file_snapshot_for_script(
             // Reserve enough room for all remaining selectors' overflow metadata.
             let serialized = script_pages::serialized_len(&selected)
                 .map_err(|error| ReadToolOutputError::InvalidRange(error.to_string()))?;
-            let selected_cost = SelectorPartCost {
-                serialized: TokenCountEstimate::from_byte_count(serialized),
-                successful: selected.status == ToolOutputSelectorStatus::Ok,
-                complete: selected.complete,
-            };
             let next_bytes = result_bytes
                 .saturating_add(serialized)
                 .saturating_add(usize::from(!response.results.is_empty()));
@@ -164,7 +154,6 @@ pub fn select_file_snapshot_for_script(
             }
             if terminal || (fits && !semantic_overflow) {
                 result_bytes = next_bytes;
-                cost.push(selected_cost);
                 response.results.push(selected);
                 break;
             }
@@ -241,11 +230,6 @@ pub fn select_file_snapshot_for_script(
             result_bytes = result_bytes
                 .saturating_add(serialized)
                 .saturating_add(usize::from(!response.results.is_empty()));
-            cost.push(SelectorPartCost {
-                serialized: TokenCountEstimate::from_byte_count(serialized),
-                successful: omitted.status == ToolOutputSelectorStatus::Ok,
-                complete: omitted.complete,
-            });
             response.results.push(omitted);
             break;
         }

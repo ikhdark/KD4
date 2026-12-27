@@ -23,7 +23,7 @@ pub(crate) use subdivision::internally_drain_exact_subdivisions;
 pub(crate) use subdivision::too_large_result;
 pub(crate) use tail::snapshot_tail_result;
 pub(crate) use tail::tail_selector_result;
-pub(crate) use tail::tail_window_limit;
+pub(crate) use tail::tail_window;
 use json_miss::json_pointer_miss_hint;
 
 pub(crate) fn successful_exact_selector_result(

@@ -41,24 +41,16 @@ pub(super) fn finite_number(value: &Value) -> Option<f64> {
     value.as_f64().or_else(|| value.as_str()?.parse().ok()).filter(|x| x.is_finite())
 }
 
-pub(super) fn project(expr: &Expression, row: &Value) -> Result<Value> {
+fn project(expr: &Expression, row: &Value) -> Value {
     let get = |p: &str| row.pointer(p).unwrap_or(&Value::Null);
-    let Expression::Derived {
-        op,
-        pointer,
-        other,
-        n,
-    } = expr
-    else {
-        let Expression::Pointer(p) = expr else {
-            unreachable!()
-        };
-        return Ok(get(p).clone());
+    let (op, pointer, other, n) = match expr {
+        Expression::Pointer(pointer) => return get(pointer).clone(),
+        Expression::Derived { op, pointer, other, n } => (op, pointer, other, n),
     };
     let v = get(pointer);
     let s = v.as_str();
     let b = other.as_deref().map(get);
-    Ok(match op {
+    match op {
         Scalar::ByteLen => json!(s.map(str::len)),
         Scalar::CharLen => json!(s.map(|s| s.chars().count())),
         Scalar::LineCount => json!(s.map(|s| s.lines().count())),
@@ -77,7 +69,7 @@ pub(super) fn project(expr: &Expression, row: &Value) -> Result<Value> {
                 v.clone()
             }
         }
-    })
+    }
 }
 
 fn alias_returned_container(alias: &str, first: impl std::fmt::Display) -> String {
@@ -103,7 +95,7 @@ pub(super) fn project_fields(
 ) -> Result<Fields> {
     let mut fields = Fields::new();
     for (alias, expr) in select {
-        let v = project(expr, row)?;
+        let v = project(expr, row);
         if v.is_object() || v.is_array() {
             return Err(alias_returned_container(alias, first));
         }
