@@ -6,7 +6,6 @@ use std::sync::Mutex;
 
 use codex_protocol::protocol::TurnTimingToolCallSource;
 use tokio::time::Instant as TokioInstant;
-use tokio_util::sync::CancellationToken;
 
 use crate::FunctionCallError;
 use crate::tools::context::ToolDispatchState;
@@ -18,7 +17,6 @@ use crate::tools::tool_dispatch_trace::ToolDispatchTiming;
 
 use super::ToolCallRuntime;
 use super::ToolCallWorkspaceEvidenceContext;
-use super::WorkspaceEvidenceBaselineSlot;
 use super::timing::ToolCallTimingGuard;
 use super::timing::tool_dispatch_outcome;
 
@@ -69,44 +67,34 @@ impl ToolCallRuntime {
         self,
         call: ToolCall,
         resolved: Result<ResolvedToolCall, FunctionCallError>,
-        source: ToolCallSource,
-        cancellation_token: CancellationToken,
-        admitted_revision: Option<Arc<Mutex<Option<u64>>>>,
-        workspace_evidence_baseline_slot: Option<WorkspaceEvidenceBaselineSlot>,
+        invocation: &codex_code_mode::CodeModeNestedToolCall,
+        cancellation: &codex_code_mode::NestedCancellation,
+        admitted_revision: Arc<Mutex<Option<u64>>>,
         dispatch_state: Arc<ToolDispatchState>,
     ) -> impl std::future::Future<Output = Result<AnyToolResult, FunctionCallError>> {
+        let source = ToolCallSource::CodeMode {
+            cell_id: invocation.cell_id.to_string(),
+            parent_call_id: invocation.parent_tool_call_id.clone(),
+            runtime_tool_call_id: invocation.runtime_tool_call_id.clone(),
+            nested_deadline: invocation.nested_deadline,
+            // The caller records the reason before signalling cancellation.
+            cancellation_cause: Some(cancellation.cause_cell()),
+        };
+        let cancellation_token = cancellation.token().clone();
         let timing = Arc::new(ToolDispatchTiming::new_with_turn_clock(
             Arc::clone(&self.step_context.turn.turn_timing_state),
             TokioInstant::now(),
             /*eager*/ false,
         ));
-        let accepted = if let ToolCallSource::CodeMode { parent_call_id, .. } = &source {
-            self.step_context.turn.tool_call_acceptance.try_accept(|| {
-                self.step_context
-                    .turn
-                    .turn_timing_state
-                    .try_record_accepted_tool_call(
-                        &call.call_id,
-                        timing.execution_id(),
-                        TurnTimingToolCallSource::CodeMode,
-                        parent_call_id.as_deref(),
-                        call.tool_name.name.as_str(),
-                    )
-            })
-        } else {
-            self.step_context.turn.tool_call_acceptance.try_accept(|| {
-                self.step_context
-                    .turn
-                    .turn_timing_state
-                    .try_record_accepted_tool_call(
-                        &call.call_id,
-                        timing.execution_id(),
-                        TurnTimingToolCallSource::Direct,
-                        None,
-                        call.tool_name.name.as_str(),
-                    )
-            })
-        };
+        let accepted = self.step_context.turn.tool_call_acceptance.try_accept(|| {
+            self.step_context.turn.turn_timing_state.try_record_accepted_tool_call(
+                &call.call_id,
+                timing.execution_id(),
+                TurnTimingToolCallSource::CodeMode,
+                invocation.parent_tool_call_id.as_deref(),
+                call.tool_name.name.as_str(),
+            )
+        });
         async move {
             if !accepted {
                 return Err(FunctionCallError::Fatal(format!(
@@ -132,8 +120,7 @@ impl ToolCallRuntime {
                     cancellation_token,
                     Arc::clone(&timing),
                     ToolCallWorkspaceEvidenceContext {
-                        admitted_revision,
-                        baseline_slot: workspace_evidence_baseline_slot,
+                        admitted_revision: Some(admitted_revision),
                         dispatch_state: Some(dispatch_state),
                         ..Default::default()
                     },

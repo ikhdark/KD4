@@ -40,19 +40,10 @@ pub(super) fn remote_wait_request(
     session: &RemoteSession,
     mut request: WaitRequest,
 ) -> Result<WireWaitRequest, String> {
-    let cell_id = match remote_cell_id(session, &request.cell_id) {
-        Ok(id)
-            if !request
-                .recovery
-                .as_ref()
-                .is_some_and(|recovery| recovery.terminal_only) =>
-        {
-            id
-        }
-        result => {
-            let Some(recovery) = request.recovery.as_mut() else {
-                return result.map(|_| unreachable!());
-            };
+    let cell_id = match (remote_cell_id(session, &request.cell_id), request.recovery.as_mut()) {
+        (result, None) => result?,
+        (Ok(id), Some(recovery)) if !recovery.terminal_only => id,
+        (_, Some(recovery)) => {
             // Only a terminal-receipt lookup may cross the generation fence.
             recovery.terminal_only = true;
             WireCellId::new(request.cell_id.as_str())

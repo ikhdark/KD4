@@ -296,9 +296,9 @@ pub async fn persist_tool_history_mutations_with_writer(
     mutations: &[(u64, ToolHistoryMutation)],
     writer: Arc<std::sync::Mutex<ToolHistoryJournalWriter>>,
 ) -> Result<u64, String> {
-    if mutations.is_empty() {
+    let Some(&(last_sequence, _)) = mutations.last() else {
         return Ok(0);
-    }
+    };
     let path = journal_path(codex_home, thread_id);
     let ledger = ledger_path(codex_home, thread_id);
     let writer_id = writer_id.to_owned();
@@ -395,7 +395,7 @@ pub async fn persist_tool_history_mutations_with_writer(
                 .as_ref()
                 .is_some_and(|stamp| stamp.len == append_offset.saturating_add(persisted_bytes))
         {
-            sequences.insert(writer_id, records.last().unwrap_or_else(|| unreachable!("nonempty batch")).sequence);
+            sequences.insert(writer_id, last_sequence);
             writer.validated_sources = Some(ValidatedJournalSources {
                 ledger,
                 journal: appended_stamp,

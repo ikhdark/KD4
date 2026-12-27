@@ -3,7 +3,6 @@
 use std::borrow::Cow;
 
 use codex_protocol::tool_failure::ToolFailure;
-use serde::Serialize;
 use serde_json::Value;
 
 use super::Remaining;
@@ -16,17 +15,18 @@ fn owner_failure_summary(owner: &serde_json::Map<String, Value>) -> Value {
     let message = owner.get("message").and_then(Value::as_str).unwrap_or_default();
     // Even if every byte needs JSON escaping, this prefix fits the envelope.
     let end = message.floor_char_boundary(message.len().min(192));
-    let mut summary = serde_json::json!({
-        "message": &message[..end],
-        "message_truncated": end != message.len(),
-        "diagnostics_omitted": true,
-        "original_record": PREVIOUS_ATTEMPT_LOOKUP,
-        "live_operation_count": owner.get("live_operations")
-            .and_then(Value::as_array).map_or(0, Vec::len),
-    });
+    let mut summary = serde_json::Map::from_iter([
+        ("message".into(), Value::from(&message[..end])),
+        ("message_truncated".into(), Value::from(end != message.len())),
+        ("diagnostics_omitted".into(), Value::Bool(true)),
+        ("original_record".into(), Value::from(PREVIOUS_ATTEMPT_LOOKUP)),
+        ("live_operation_count".into(), Value::from(
+            owner.get("live_operations").and_then(Value::as_array).map_or(0, Vec::len),
+        )),
+    ]);
     for key in ["code", "execution_state", "dispatch_state", "effects", "retry_safe"] {
         if let Some(value) = owner.get(key) {
-            summary[key] = value.clone();
+            summary.insert(key.into(), value.clone());
         }
     }
     // Copy small actionable fields whole, never truncate recovery arguments.
@@ -36,7 +36,7 @@ fn owner_failure_summary(owner: &serde_json::Map<String, Value>) -> Value {
             insert_small_field(&mut summary, key, value);
         }
     }
-    summary
+    Value::Object(summary)
 }
 
 pub(super) fn bounded_owner_failure(owner: &ToolFailure) -> Value {
@@ -49,11 +49,11 @@ pub(super) fn bounded_owner_failure(owner: &ToolFailure) -> Value {
     }
 }
 
-fn insert_small_field(summary: &mut Value, key: &str, value: &impl Serialize) {
+fn insert_small_field(summary: &mut serde_json::Map<String, Value>, key: &str, value: &Value) {
     if serde_json::to_writer(Remaining(MAX_OWNER_FAILURE_BYTES), value).is_ok() {
-        summary[key] = serde_json::json!(value);
+        summary.insert(key.into(), value.clone());
         if serde_json::to_writer(Remaining(MAX_OWNER_FAILURE_BYTES), &*summary).is_err() {
-            summary.as_object_mut().unwrap_or_else(|| unreachable!("summary is an object")).remove(key);
+            summary.remove(key);
         }
     }
 }

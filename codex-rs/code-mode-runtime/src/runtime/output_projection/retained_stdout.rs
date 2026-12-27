@@ -5,6 +5,10 @@ use codex_protocol::git_eol_warning::WARNING_OPENING;
 use codex_protocol::git_eol_warning::split_warning;
 use serde_json::Value;
 
+const STDOUT_SHAPE: &str = "script: .stdout is the exact string";
+const OUTPUT_SHAPE: &str =
+    "script: .output is display text; .stdout and .stderr are separate strings";
+
 /// Compact only the whole presentation of an exact retained command result.
 pub(super) fn compact_retained_stdout(raw: &Value, printed: &mut serde_json::Map<String, Value>) {
     let (Some(stdout), Some(stderr), Some(display)) =
@@ -32,6 +36,7 @@ pub(super) fn compact_retained_stdout(raw: &Value, printed: &mut serde_json::Map
         || raw["retained_artifact_complete"] != true
         || raw["raw_output_artifact_retention_limit_hit"] != false
         || printed.get("output").and_then(Value::as_str) != Some(display)
+        || printed.contains_key("display_only")
         || printed.contains_key("stdout_line_runs")
     {
         return;
@@ -72,7 +77,8 @@ pub(super) fn compact_retained_stdout(raw: &Value, printed: &mut serde_json::Map
             // (including its artifact route) to shrink as well.
             let plain = serde_json::json!({"output": display}).to_string();
             select_command_layout(
-                printed, display, artifact_id, &plain, plain.len() - 1, std::iter::once(candidate),
+                printed, display, artifact_id, OUTPUT_SHAPE, &plain, plain.len() - 1,
+                std::iter::once(candidate),
             );
         }
         return;
@@ -110,7 +116,8 @@ pub(super) fn compact_retained_stdout(raw: &Value, printed: &mut serde_json::Map
     // Exact stdout layouts still require a quarter of the whole encoding saved.
     let plain = serde_json::json!({"output": stdout}).to_string();
     select_command_layout(
-        printed, stdout, artifact_id, &plain, plain.len() * 3 / 4, candidates.flatten(),
+        printed, stdout, artifact_id, STDOUT_SHAPE, &plain, plain.len() * 3 / 4,
+        candidates.flatten(),
     );
 }
 
@@ -180,6 +187,7 @@ fn select_command_layout(
     printed: &mut serde_json::Map<String, Value>,
     display: &str,
     artifact_id: &str,
+    shape: &str,
     plain: &str,
     max_encoded_bytes: usize,
     candidates: impl Iterator<Item = Value>,
@@ -187,7 +195,10 @@ fn select_command_layout(
     let mut plain_tokens = None;
     let mut best = None;
     for mut candidate in candidates {
-        candidate["raw_output_artifact_id"] = Value::from(artifact_id);
+        // Label the layout before its rows and charge the label to both savings thresholds.
+        let Some(layout) = candidate.as_object_mut() else { continue; };
+        layout.shift_insert(0, "display_only".into(), Value::from(shape));
+        layout.insert("raw_output_artifact_id".into(), Value::from(artifact_id));
         let serialized = candidate.to_string();
         let bytes = serialized.len();
         if bytes > max_encoded_bytes {

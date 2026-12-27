@@ -27,7 +27,7 @@ pub(super) async fn refuse_recursion(
     let message = format!("{PUBLIC_TOOL_NAME} cannot invoke itself");
     let failure = crate::tools::handlers::argument_refusal(message.clone(), "nested_recursion");
     let previous = operation_evidence::publish_rejection(
-        identity, tool_kind, None, failure.failure(), request_started_at.elapsed(), None,
+        identity, tool_kind, failure.failure(), request_started_at.elapsed(), None,
     );
     operation_evidence::wait_for_previous(previous, cancellation).await;
     exec.session
@@ -64,7 +64,7 @@ pub(super) async fn refuse_payload(
         Arc::new(serde_json::json!({"tool_failure":failure.failure(),
             "payload_authority":"requested"})), &error);
     let previous = operation_evidence::publish_rejection(
-        identity, tool_kind, None, failure.failure(), request_started_at.elapsed(), retention.map(|retention| retention.work),
+        identity, tool_kind, failure.failure(), request_started_at.elapsed(), retention.map(|retention| retention.work),
     );
     operation_evidence::wait_for_previous(previous, cancellation).await;
     let (retained_output, output_truncated, _) = bounded_failed_nested_text(&error);

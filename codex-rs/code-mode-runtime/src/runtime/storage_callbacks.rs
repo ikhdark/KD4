@@ -10,6 +10,7 @@ use super::RuntimeState;
 use super::StoredValue;
 use super::stored_value_entry_bytes;
 use super::stored_value_limit_message;
+use super::stored_values::STORAGE_LIMIT_ADVICE;
 use super::value::throw_type_error;
 pub(super) use expired_search_keys::expired_search_keys_callback;
 pub(super) use list_keys::list_keys_callback;
@@ -17,8 +18,6 @@ pub(super) use snapshot_bytes::snapshot_bytes;
 
 const REQUIRED_EVIDENCE_TOO_LARGE: &str =
     "Required hidden evidence did not fit; the value was not stored.";
-const ENTRY_LIMIT_ADVICE: &str =
-    "Reuse an existing key or delete only an obsolete one. Preserve results; do not rerun producers.";
 const STAGED_WRITES_ADVICE: &str = "If the cell fails, none of its staged writes commit.";
 
 pub(super) fn store_callback(
@@ -168,7 +167,7 @@ fn reject_store_admission(scope: &mut v8::PinScope<'_, '_>, entry_limit: bool) {
     {
         state.storage_limit_rejected = true;
         throw_type_error(scope, &format!(
-            "Session storage has {MAX_SESSION_STORED_VALUES} entries; a new key cannot fit. {ENTRY_LIMIT_ADVICE}"
+            "Session storage has {MAX_SESSION_STORED_VALUES} entries; a new key cannot fit. {STORAGE_LIMIT_ADVICE}"
         ));
     } else {
         reject_storage_limit(scope);

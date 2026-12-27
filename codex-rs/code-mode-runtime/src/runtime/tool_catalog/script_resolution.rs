@@ -2,10 +2,11 @@
 
 use super::EnabledToolCatalog;
 
-const RESOLVE_WITH_DISCOVERY: &str =
-    "Resolve an exact candidate with resolve_tool(name); check ALL_TOOL_NAMES or use tool_search for discovery. No tool was invoked.";
+const NO_INVOCATION: &str = "No tool was invoked.";
+const EMPTY_CATALOG: &str = "No nested tools are enabled.";
 const RESOLVE_FROM_NAMES: &str =
-    "Check ALL_TOOL_NAMES and resolve an exact candidate with resolve_tool(name). No tool was invoked.";
+    "Check ALL_TOOL_NAMES and resolve an exact candidate with resolve_tool(name).";
+const CAPABILITY_SEARCH: &str = " Use tool_search for capability discovery.";
 
 #[derive(serde::Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -68,7 +69,14 @@ impl EnabledToolCatalog {
         }
     }
 
+    pub(in crate::runtime) fn resolution_guidance(&self) -> String {
+        let names = if self.tools.is_empty() { EMPTY_CATALOG } else { RESOLVE_FROM_NAMES };
+        let search = if self.native_index("tool_search").is_some() { CAPABILITY_SEARCH } else { "" };
+        format!("{NO_INVOCATION} {names}{search}")
+    }
+
     pub(in crate::runtime) fn resolution_diagnostic(&self, requested: Option<&str>) -> serde_json::Value {
+        let mut helper_guidance = None;
         let (status, candidates) = match requested
             .filter(|name| !name.trim().is_empty() && name.len() <= 4096)
             .map(|name| self.script_resolution(name))
@@ -87,8 +95,11 @@ impl EnabledToolCatalog {
                 }).collect();
                 (ResolutionStatus::Ambiguous, matches)
             }
-            Some(ScriptToolResolution::Missing(name)) => (ResolutionStatus::NotFound, self.tools.iter()
-                .filter(|tool| !name.is_empty() && tool.global_name.contains(name)).collect()),
+            Some(ScriptToolResolution::Missing(name)) => {
+                helper_guidance = codex_code_mode_protocol::evidence_helper_guidance(name);
+                (ResolutionStatus::NotFound, self.tools.iter()
+                    .filter(|tool| !name.is_empty() && tool.global_name.contains(name)).collect())
+            }
             // An error rendering a property call can refer to an enabled
             // name that is callable through resolve_tool instead.
             Some(ScriptToolResolution::Resolved(index)) => (ResolutionStatus::NotFound, vec![&self.tools[index]]),
@@ -112,11 +123,7 @@ impl EnabledToolCatalog {
             "status": status,
             "omitted_candidate_count": total.saturating_sub(candidates.len()),
             "candidates": candidates,
-            "recovery": if self.native_index("tool_search").is_some() {
-                RESOLVE_WITH_DISCOVERY
-            } else {
-                RESOLVE_FROM_NAMES
-            }
+            "recovery": helper_guidance.map(str::to_owned).unwrap_or_else(|| self.resolution_guidance())
         })
     }
 }

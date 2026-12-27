@@ -12,7 +12,6 @@ use crate::tools::context::ToolDispatchState;
 use crate::tools::context::ToolPayload;
 use crate::tools::parallel::ToolCallRuntime;
 use crate::tools::router::ToolCall;
-use crate::tools::router::ToolCallSource;
 
 use super::ExecContext;
 use super::PUBLIC_TOOL_NAME;
@@ -51,27 +50,24 @@ struct SelectedTool {
 pub(super) async fn call_nested_tool(
     exec: ExecContext,
     tool_runtime: ToolCallRuntime,
-    invocation: CodeModeNestedToolCall,
+    mut invocation: CodeModeNestedToolCall,
     cancellation: NestedCancellation,
 ) -> Result<JsonValue, FunctionCallError> {
-    let cancellation_token = cancellation.token().clone();
     let request_started_at = std::time::Instant::now();
     let CodeModeNestedToolCall {
-        cell_id,
-        parent_tool_call_id,
-        runtime_tool_call_id,
-        causal_predecessors,
-        tool_name,
+        ref cell_id,
+        ref parent_tool_call_id,
+        ref runtime_tool_call_id,
+        ref tool_name,
         tool_kind,
-        input,
-        nested_deadline,
-        buffered_output_bytes: _,
+        ..
     } = invocation;
+    let input = invocation.input.take();
     let nested_call_id = format!(
         "{PUBLIC_TOOL_NAME}-{}-{runtime_tool_call_id}",
         cell_id.as_str()
     );
-    let native_name = tool_runtime.native_name(&tool_name);
+    let native_name = tool_runtime.native_name(tool_name);
     // The payload is built after admission. A native read is no group and its
     // hooks match by name, so a stand-in answers for it until the dispatch does.
     let native_read_without_hooks = native_name.is_some_and(codex_code_mode::is_read_name)
@@ -85,11 +81,11 @@ pub(super) async fn call_nested_tool(
     let dispatch_state = Arc::new(ToolDispatchState::new());
     let identity = operation_evidence::CallIdentity {
         exec: &exec,
-        cell_id: &cell_id,
+        cell_id,
         call_id: &nested_call_id,
         parent_call_id: parent_tool_call_id.as_deref(),
-        runtime_tool_call_id: &runtime_tool_call_id,
-        tool_name: &tool_name,
+        runtime_tool_call_id,
+        tool_name,
         native_name,
     };
     let (packet_ordinal, recovery_only) = exec
@@ -107,7 +103,7 @@ pub(super) async fn call_nested_tool(
             if let Some(JsonValue::Object(details)) = failure.details.as_mut() {
                 details.insert("call_id".to_string(), serde_json::json!(&nested_call_id));
                 details.insert("cell_id".to_string(), serde_json::json!(cell_id.as_str()));
-                details.insert("runtime_tool_call_id".to_string(), serde_json::json!(&runtime_tool_call_id));
+                details.insert("runtime_tool_call_id".to_string(), serde_json::json!(runtime_tool_call_id));
             }
             FunctionCallError::structured(failure)
         })?;
@@ -119,7 +115,7 @@ pub(super) async fn call_nested_tool(
         tool_runtime: &tool_runtime,
         cancellation: &cancellation,
     };
-    if is_exec_tool_name(&tool_name) {
+    if is_exec_tool_name(tool_name) {
         return Err(refused_call::refuse_recursion(admitted, tool_kind, request_started_at).await);
     }
     // The first poll runs under the user-intent fence (invoke_with_user_intent)
@@ -129,14 +125,14 @@ pub(super) async fn call_nested_tool(
     // Handler entry re-checks the fence before any effect.
     tokio::task::yield_now().await;
 
-    let payload = match build_nested_tool_payload(tool_kind, &tool_name, native_name, input) {
+    let payload = match build_nested_tool_payload(tool_kind, tool_name, native_name, input) {
         Ok(payload) => payload,
         Err(error) => {
             return Err(refused_call::refuse_payload(admitted, tool_kind, request_started_at, error).await);
         }
     };
     exec.turn.turn_timing_state.record_nested_dependencies(cell_id.as_str(),
-        &runtime_tool_call_id, parent_tool_call_id.as_deref(), causal_predecessors);
+        runtime_tool_call_id, parent_tool_call_id.as_deref(), invocation.causal_predecessors.take());
     let call = ToolCall {
         tool_name: tool_name.clone(),
         call_id: nested_call_id.clone(),
@@ -165,19 +161,9 @@ pub(super) async fn call_nested_tool(
         .handle_tool_call_with_admitted_revision(
             call,
             resolved,
-            ToolCallSource::CodeMode {
-                cell_id: cell_id.to_string(),
-                parent_call_id: parent_tool_call_id.clone(),
-                runtime_tool_call_id: runtime_tool_call_id.clone(),
-                nested_deadline,
-                // Whoever stops this call records why before signalling; the
-                // aborted-result formatter reads it rather than assuming the
-                // user interrupted.
-                cancellation_cause: Some(cancellation.cause_cell()),
-            },
-            cancellation_token,
-            Some(Arc::clone(&admitted_revision)),
-            None,
+            &invocation,
+            &cancellation,
+            Arc::clone(&admitted_revision),
             Arc::clone(&dispatch_state),
         )
         .await;

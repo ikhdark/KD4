@@ -32,10 +32,11 @@ struct AttemptPages {
 
 impl AttemptPages {
     fn push(&mut self, attempt: Arc<OperationAttempt>) {
-        if self.len.is_multiple_of(ATTEMPT_PAGE_SIZE) {
-            self.pages.push(Arc::new(Vec::new()));
-        }
-        Arc::make_mut(self.pages.last_mut().unwrap_or_else(|| unreachable!("an append has a page"))).push(attempt);
+        let page = match self.pages.last_mut() {
+            Some(page) if page.len() < ATTEMPT_PAGE_SIZE => page,
+            _ => self.pages.push_mut(Arc::new(Vec::new())),
+        };
+        Arc::make_mut(page).push(attempt);
         self.len += 1;
     }
 

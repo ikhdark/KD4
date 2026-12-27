@@ -22,11 +22,13 @@ const TOOL_NAME_ALLOCATION_FAILED: &str = "failed to allocate tool name";
 const CALLBACK_INDEX_OUT_OF_RANGE: &str = "tool callback index exceeds u32";
 
 /// Bare call forms the model reaches for inside a cell. Each forwards to the
-/// native `exec_command` nested tool when it is enabled; otherwise calling one throws
-/// a TypeError that names the canonical `tools.<name>(...)` form and the
-/// enabled tool names, so a single bad guess never loses the whole round.
+/// native `exec_command` nested tool when enabled. Otherwise point to the
+/// same discovery names and resolution guidance as the public resolver.
 const EXEC_COMMAND_ALIASES: &[&str] = &["exec", "exec_command", "execTool", "shell"];
 const EXEC_COMMAND_GLOBAL_NAME: &str = "exec_command";
+const MISSING_COMMAND: &str =
+    "No native `exec_command` is enabled in this cell, so `exec(...)` cannot run a command.";
+const AVAILABLE_NAMES: &str = "Enabled names: ";
 
 pub(super) fn install_tool_aliases<'s>(
     scope: &mut v8::PinScope<'s, '_>,
@@ -55,28 +57,21 @@ fn missing_exec_alias_callback(
     _args: v8::FunctionCallbackArguments,
     _retval: v8::ReturnValue<v8::Value>,
 ) {
-    let enabled_names = scope
+    let catalog = scope
         .get_slot::<RuntimeState>()
-        .map(|state| {
-            state
-                .enabled_tools
-                .tools
-                .iter()
-                .map(|tool| tool.global_name.clone())
-                .collect::<Vec<_>>()
-        })
+        .map(|state| Arc::clone(&state.enabled_tools))
         .unwrap_or_default();
-    let listed = if enabled_names.is_empty() {
-        "(no nested tools are enabled)".to_string()
-    } else {
-        enabled_names.join(", ")
-    };
-    throw_type_error(
-        scope,
-        &format!(
-            "no native `exec_command` nested tool is enabled in this cell, so `exec(...)` cannot run a command; call `await tools.<name>(...)` with one of: {listed}"
-        ),
-    );
+    let guidance = catalog.resolution_guidance();
+    let mut message = format!("{MISSING_COMMAND} {guidance}");
+    if !catalog.tools.is_empty() {
+        let names = (0..catalog.tools.len())
+            .map(|index| catalog.presentation_name(index))
+            .collect::<Vec<_>>();
+        message.push(' ');
+        message.push_str(AVAILABLE_NAMES);
+        message.push_str(&names.join(", "));
+    }
+    throw_type_error(scope, &message);
 }
 
 pub(super) fn build_all_tool_names_value<'s>(

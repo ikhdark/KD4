@@ -278,13 +278,6 @@ pub(crate) enum CompletionCommit {
     Rejected(Arc<CellEvent>),
 }
 
-pub(super) enum ObservationDelivery {
-    Running(ObservationSender),
-    Delivered,
-    Buffered,
-    Closed,
-}
-
 impl CellState {
 
     pub(crate) fn with_cancellation(tool_cancellation: NestedCancellation) -> Self {
@@ -476,73 +469,16 @@ impl CellState {
         drop(retired);
     }
 
-    pub(super) fn route_observation(&self, response_tx: ObservationSender) -> ObservationDelivery {
-        let mut phase = self
+    pub(super) fn running_observer(&self, response_tx: ObservationSender) -> Option<ObservationSender> {
+        let phase = self
             .phase
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        match std::mem::replace(&mut *phase, CellPhase::Tombstone) {
-            CellPhase::Running => {
-                *phase = CellPhase::Running;
-                ObservationDelivery::Running(response_tx)
-            }
-            CellPhase::Completed {
-                pending_initial_yield_items: Some(content_items),
-                event,
-            } => {
-                // The pending explicit yield precedes completion for every
-                // observation mode; a failed send leaves it pending.
-                match response_tx.send(Ok(CellResponse::Yield(CellEvent::ExplicitYield {
-                    content_items,
-                }))) {
-                    Ok(()) => {
-                        *phase = CellPhase::Completed {
-                            pending_initial_yield_items: None,
-                            event,
-                        };
-                        ObservationDelivery::Buffered
-                    }
-                    Err(Ok(CellResponse::Yield(CellEvent::ExplicitYield { content_items }))) => {
-                        *phase = CellPhase::Completed {
-                            pending_initial_yield_items: Some(content_items),
-                            event,
-                        };
-                        ObservationDelivery::Buffered
-                    }
-                    Err(_) => unreachable!("only the sent initial yield can be returned"),
-                }
-            }
-            CellPhase::Completed {
-                pending_initial_yield_items: None,
-                event,
-            } => match self.send_completion(response_tx, event) {
-                Ok(()) => ObservationDelivery::Delivered,
-                Err(event) => {
-                    *phase = CellPhase::Completed {
-                        pending_initial_yield_items: None,
-                        event,
-                    };
-                    ObservationDelivery::Buffered
-                }
-            },
-            CellPhase::Terminating {
-                response_tx: termination_tx,
-            } => {
-                *phase = CellPhase::Terminating {
-                    response_tx: termination_tx,
-                };
-                let _ = response_tx.send(Err(CellError::Closed));
-                ObservationDelivery::Closed
-            }
-            CellPhase::CompletionClaimed(event) => {
-                *phase = CellPhase::CompletionClaimed(event);
-                let _ = response_tx.send(Err(CellError::Closed));
-                ObservationDelivery::Closed
-            }
-            CellPhase::Tombstone => {
-                let _ = response_tx.send(Err(CellError::Closed));
-                ObservationDelivery::Closed
-            }
+        if matches!(*phase, CellPhase::Running) {
+            Some(response_tx)
+        } else {
+            let _ = response_tx.send(Err(CellError::Closed));
+            None
         }
     }
 

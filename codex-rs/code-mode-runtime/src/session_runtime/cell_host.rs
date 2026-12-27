@@ -34,6 +34,7 @@ use crate::runtime::StoredValue;
 use crate::runtime::stored_values_with_writes_within_limits;
 use pending_spill::PendingTerminalSpill;
 use storage_failure::StoreCommitFailure;
+use storage_failure::snapshot_precommit_error;
 use storage_failure::snapshot_precommit_timeout;
 use storage_failure::storage_failure_event;
 use storage_failure::storage_failure_event_with_status;
@@ -286,15 +287,7 @@ impl<D: SessionRuntimeDelegate> CellHost for RuntimeCellHost<D> {
                         );
                         let timeout_error = match stage_event.as_ref() {
                             CellEvent::Completed { error_text, .. } => {
-                                let timeout = snapshot_precommit_timeout(CellEvent::Completed {
-                                    content_items: Vec::new(),
-                                    error_text: error_text.clone(),
-                                    output_loss: None,
-                                });
-                                match timeout {
-                                    CellEvent::Completed { error_text, .. } => error_text,
-                                    _ => unreachable!("completion annotation preserves event kind"),
-                                }
+                                Some(snapshot_precommit_error(error_text.as_deref()))
                             }
                             _ => None,
                         };
@@ -309,18 +302,16 @@ impl<D: SessionRuntimeDelegate> CellHost for RuntimeCellHost<D> {
                 }
                 staged = tokio::time::timeout_at(deadline, staging) => staged,
             };
-            let (gate, staged, pending, permits, storage_owner) = match staged {
+            let staged = match staged {
                 Ok(Ok((gate, Ok((staged, pending, permits)), owner))) =>
-                    (gate, staged, pending, permits, owner),
-                result => {
-                    let reason = match result {
-                        Ok(Ok((_, Err(error), _))) => error,
-                        Ok(Err(error)) => error.to_string(),
-                        Err(_) => {
-                            "deadline expired; staged files remain owned and cannot publish".into()
-                        }
-                        Ok(Ok((_, Ok(_), _))) => unreachable!(),
-                    };
+                    Ok((gate, staged, pending, permits, owner)),
+                Ok(Ok((_, Err(error), _))) => Err(error),
+                Ok(Err(error)) => Err(error.to_string()),
+                Err(_) => Err("deadline expired; staged files remain owned and cannot publish".into()),
+            };
+            let (gate, staged, pending, permits, storage_owner) = match staged {
+                Ok(staged) => staged,
+                Err(reason) => {
                     let (event, pending_yield) =
                         materialize_terminal_parts(event, pending_initial_yield_items).await;
                     return cell_state.commit_completion_with_event(
@@ -352,47 +343,40 @@ impl<D: SessionRuntimeDelegate> CellHost for RuntimeCellHost<D> {
                 );
             };
             stored_values = values;
-            Some((gate, staged, pending, permits, storage_owner))
+            Some(((gate, staged, permits, storage_owner, Arc::clone(&event)), pending))
         } else {
             drop(gate);
             None
         };
-        let mut staged = staged.map(|(gate, staged, pending, permits, owner)| {
-            (gate, staged, Some(pending), permits, owner)
-        });
-        let completed = staged.as_ref().map(|_| Arc::clone(&event));
+        let (staged, mut pending) = staged.unzip();
         let mut publication_admitted = false;
         let commit = cell_state.commit_shared_completion(
             event, pending_initial_yield_items.map(Arc::unwrap_or_clone), |event| {
                 // Check inside the phase barrier: staging and lock readiness
                 // do not authorize a durable commit after its deadline.
-                if staged.is_some() && tokio::time::Instant::now() >= deadline {
-                    let (mut pending, timeout_error) = staged.as_mut()
-                        .and_then(|(_, _, prepared, _, _)| prepared.take())
-                        .unwrap_or_else(|| unreachable!("durable staging prepared the provisional event"));
-                    if let CellEvent::Completed { error_text, .. } = &mut pending {
-                        *error_text = timeout_error;
+                let event = if let Some((mut pending, timeout_error)) = pending.take() {
+                    if tokio::time::Instant::now() >= deadline {
+                        if let CellEvent::Completed { error_text, .. } = &mut pending {
+                            *error_text = timeout_error;
+                        }
+                        return Arc::new(pending);
                     }
-                    return Arc::new(pending);
-                }
-                publication_admitted = staged.is_some();
+                    publication_admitted = true;
+                    Arc::new(pending)
+                } else {
+                    event
+                };
                 if writes_fit && !conflicting_write && !conflicting_read {
                     crate::runtime::apply_stored_value_writes(
                         &mut stored_values,
                         stored_value_writes,
                     );
                 }
-                if let Some((_, _, pending, _, _)) = staged.as_mut() {
-                    let (pending, _) = pending.take()
-                        .unwrap_or_else(|| unreachable!("durable staging prepared the provisional event"));
-                    Arc::new(pending)
-                } else {
-                    event
-                }
+                event
             });
         drop(stored_values);
-        if let (Some(durable), Some((gate, staged, pending, permits, storage_owner)), Some(completed)) =
-            (durable, staged, completed)
+        if let (Some(durable), Some((gate, staged, permits, storage_owner, completed))) =
+            (durable, staged)
         {
             if !publication_admitted {
                 // Cancellation or expiry before the decision cannot publish.
@@ -465,7 +449,7 @@ impl<D: SessionRuntimeDelegate> CellHost for RuntimeCellHost<D> {
             if cells.remove(&self.cell_id).is_none() {
                 return finalized_termination;
             }
-            if event.is_some() {
+            if let Some(event) = event {
                 let mut terminal = self
                     .inner
                     .terminal_cells
@@ -481,32 +465,28 @@ impl<D: SessionRuntimeDelegate> CellHost for RuntimeCellHost<D> {
                 {
                     durability_confirmed = true;
                     let bytes = completed.retained_bytes();
-                    Some((Arc::new(CachedCellEvent::Durable(completed)), bytes))
+                    (Arc::new(CachedCellEvent::Durable(completed)), bytes)
                 } else {
-                    let inline = match event {
-                        Some(ref fallback) if matches!(fallback.as_ref(), CellEvent::Completed { .. }) =>
-                            state.shared_terminal_event().or(event),
-                        _ => event,
+                    let event = if matches!(event.as_ref(), CellEvent::Completed { .. }) {
+                        state.shared_terminal_event().unwrap_or(event)
+                    } else {
+                        event
                     };
-                    inline.map(|event| {
-                        let bytes = cell_event_resident_bytes(&event);
-                        let inline = Arc::new(CachedCellEvent::Inline(event, bytes));
-                        if let Some(admission) = (bytes > TERMINAL_CELL_CACHE_MAX_BYTES)
-                            .then(|| self.admit_spill(bytes)).flatten()
-                        {
-                            pending_spill = Some((Arc::clone(&inline), bytes, admission));
-                            (inline, 0)
-                        } else {
-                            (inline, bytes)
-                        }
-                    })
-                };
-                if let Some(candidate) = candidate {
-                    if let Some(items) = pending_yield_items {
-                        terminal.retain_initial_yield(self.cell_id.clone(), items);
+                    let bytes = cell_event_resident_bytes(&event);
+                    let inline = Arc::new(CachedCellEvent::Inline(event, bytes));
+                    if let Some(admission) = (bytes > TERMINAL_CELL_CACHE_MAX_BYTES)
+                        .then(|| self.admit_spill(bytes)).flatten()
+                    {
+                        pending_spill = Some((Arc::clone(&inline), bytes, admission));
+                        (inline, 0)
+                    } else {
+                        (inline, bytes)
                     }
-                    terminal.insert_cached(self.cell_id.clone(), candidate, &mut retired_spills);
+                };
+                if let Some(items) = pending_yield_items {
+                    terminal.retain_initial_yield(self.cell_id.clone(), items);
                 }
+                terminal.insert_cached(self.cell_id.clone(), candidate, &mut retired_spills);
             }
         }
         state.mark_terminal_transferred();

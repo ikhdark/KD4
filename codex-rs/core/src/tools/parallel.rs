@@ -72,7 +72,6 @@ use crate::tools::parallel::workspace_classification::is_passive_workspace_poll;
 use crate::tools::parallel::workspace_classification::native_file_classification;
 pub(crate) use crate::tools::parallel::workspace_classification::native_workspace_analysis_cwd;
 pub(crate) use crate::tools::parallel::workspace_classification::WorkspaceAdmission;
-pub(crate) use workspace_evidence::WorkspaceEvidenceBaselineSlot;
 pub(in crate::tools) use workspace_gate::WORKSPACE_GATE_TIMEOUT_KIND;
 use workspace_gate::WorkspaceGateGuard;
 use workspace_gate::WorkspaceGlobalHolders;

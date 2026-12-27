@@ -36,7 +36,6 @@ pub(crate) use self::lifecycle::CellState;
 pub(crate) use self::lifecycle::CellToolCall;
 pub(crate) use self::lifecycle::CompletionCommit;
 use self::lifecycle::CompletionDelivery;
-use self::lifecycle::ObservationDelivery;
 use self::lifecycle::ObservationSender;
 pub(crate) use self::lifecycle::prepend_initial_yield;
 use crate::TaskFailureHandler;
@@ -154,7 +153,6 @@ async fn run_cell<H: CellHost>(
     let mut admitted_output_bytes = 0usize;
     let mut observer = Some(initial_observer);
     let mut termination = false;
-    let mut runtime_closed = false;
     let mut runtime_failure_reported = false;
     let mut yield_timer: Option<std::pin::Pin<Box<tokio::time::Sleep>>> = None;
     // Keep the item and byte boundary while no observer owns an explicit yield.
@@ -193,10 +191,11 @@ async fn run_cell<H: CellHost>(
         ).await;
     };
     loop {
+        let finalizing = finalization.is_some();
         // Observation floods cannot keep an already-ready runtime event below
         // the biased command branch indefinitely. An idle runtime still lets
         // commands progress without waiting for a new runtime event.
-        if !runtime_closed && queued_event.is_none()
+        if !finalizing && queued_event.is_none()
             && command_streak >= OBSERVATION_COMMAND_BURST
         {
             queued_event = match event_rx.try_recv() {
@@ -214,15 +213,6 @@ async fn run_cell<H: CellHost>(
                 drop(command_rx.take());
                 begin_termination(&runtime_terminate_handle, &tool_cancellation);
                 notification_cancellation_token.cancel();
-                if runtime_closed && finalization.is_none() {
-                    cancel_callbacks(&mut notification_tasks, &mut tool_tasks).await;
-                    finish_termination(
-                        &cell_state,
-                        observer.take().map(|observer| observer.response_tx),
-                        std::mem::take(&mut content_items),
-                    );
-                    break;
-                }
             }
             _ = async {
                 if let Some(yield_timer) = yield_timer.as_mut() {
@@ -257,7 +247,7 @@ async fn run_cell<H: CellHost>(
             } => {
                 match next_finalization {
                     FinalizationStep::CallbacksDrained(completion) => {
-                        if termination || cancellation_token.is_cancelled() {
+                        if cancellation_token.is_cancelled() {
                             finish_termination(
                                 &cell_state,
                                 observer.take().map(|observer| observer.response_tx),
@@ -302,17 +292,15 @@ async fn run_cell<H: CellHost>(
                 if response_tx.is_closed() {
                     continue;
                 }
-                let response_tx = if finalization.is_some() {
-                    // The state commit may be visible while owned publication is
-                    // still pending. Do not let a later observer claim it ahead
-                    // of the actor's current observer or drop finalization.
+                // Only finalization can publish completion. While it is pending,
+                // a later observer must not claim it ahead of the current one.
+                let response_tx = if finalizing {
                     response_tx
                 } else {
-                    match cell_state.route_observation(response_tx) {
-                        ObservationDelivery::Running(response_tx) => response_tx,
-                        ObservationDelivery::Delivered => break,
-                        ObservationDelivery::Buffered | ObservationDelivery::Closed => continue,
-                    }
+                    let Some(response_tx) = cell_state.running_observer(response_tx) else {
+                        continue;
+                    };
+                    response_tx
                 };
                 if observer
                     .as_ref()
@@ -321,7 +309,7 @@ async fn run_cell<H: CellHost>(
                     observer = None;
                     yield_timer = None;
                 }
-                if observer.is_some() || termination {
+                if observer.is_some() {
                     let _ = response_tx.send(Err(CellError::Busy));
                     continue;
                 }
@@ -350,7 +338,7 @@ async fn run_cell<H: CellHost>(
             maybe_event = async {
                 if let Some(event) = queued_event.take() {
                     event
-                } else if runtime_closed {
+                } else if finalizing {
                     std::future::pending::<Option<RuntimeEvent>>().await
                 } else {
                     event_rx.recv().await
@@ -358,8 +346,7 @@ async fn run_cell<H: CellHost>(
             } => {
                 command_streak = 0;
                 let Some(event) = maybe_event else {
-                    runtime_closed = true;
-                    if termination || cancellation_token.is_cancelled() {
+                    if cancellation_token.is_cancelled() {
                         cancel_callbacks(&mut notification_tasks, &mut tool_tasks).await;
                         finish_termination(
                             &cell_state,
@@ -369,7 +356,6 @@ async fn run_cell<H: CellHost>(
                         break;
                     }
                     if !runtime_failure_reported {
-                        runtime_failure_reported = true;
                         task_failure_handler(
                             "code-mode V8 runtime thread ended unexpectedly".to_string(),
                         );
@@ -466,7 +452,6 @@ async fn run_cell<H: CellHost>(
                         host.nested_parent_unavailable(&runtime_tool_call_id, reason);
                     }
                     RuntimeEvent::Result { stored_value_writes, error_text, output_loss } => {
-                        runtime_closed = true;
                         finalization = Some(drain(
                             RuntimeCompletion { writes: stored_value_writes, error_text, output_loss },
                             std::mem::take(&mut notification_tasks),

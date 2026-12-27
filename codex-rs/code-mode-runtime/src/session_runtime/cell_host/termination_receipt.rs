@@ -15,7 +15,7 @@ impl<D: SessionRuntimeDelegate> RuntimeCellHost<D> {
         event: &mut Option<Arc<CellEvent>>,
         finalized_termination: &mut Option<Arc<CellEvent>>,
     ) {
-        if let Some(terminal) = &*event
+        if let Some(terminal) = event.as_mut()
             && matches!(terminal.as_ref(), CellEvent::Terminated { .. })
             && let Some(durable) = self.inner.durable_state.get().cloned()
         {
@@ -56,11 +56,8 @@ impl<D: SessionRuntimeDelegate> RuntimeCellHost<D> {
             if let Err(reason) = result {
                 // Only a changed termination receipt must go back to the actor.
                 // Its active permit still bounds outstanding close preparations.
-                let Some(original) = event.take() else {
-                    unreachable!("termination has a receipt");
-                };
                 let prep = {
-                    let original = Arc::clone(&original);
+                    let original = Arc::clone(terminal);
                     self.inner.storage_tasks.spawn_blocking(move || {
                         let mut annotated = original.as_ref().clone();
                         if let CellEvent::Terminated { content_items } = &mut annotated {
@@ -74,11 +71,10 @@ impl<D: SessionRuntimeDelegate> RuntimeCellHost<D> {
                 match prep.await {
                     Ok(receipt) => {
                         *finalized_termination = Some(Arc::clone(&receipt));
-                        *event = Some(receipt);
+                        *terminal = receipt;
                     }
                     Err(error) => {
                         tracing::error!(target: super::super::TRACE_TARGET, %error, "termination receipt preparation failed");
-                        *event = Some(original);
                     }
                 }
             }

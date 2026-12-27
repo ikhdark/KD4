@@ -57,7 +57,7 @@ impl DispatchTask {
         let SettledDispatchInput { evidence_call, pending_dispatch, .. } = input;
         let enters_workspace_gate = hook_lease.is_none() && !bypass_outer_gate;
         timing.record_boundary_with_live_gate(ToolLifecycleBoundary::WorkspaceGateWaitStart, enters_workspace_gate);
-        let mut gate_guard = if let Some(lease) = hook_lease {
+        let gate_guard = if let Some(lease) = hook_lease {
             Some(WorkspaceGateGuard::HookExclusive {
                 _guard: Arc::clone(lease),
             })
@@ -124,15 +124,14 @@ impl DispatchTask {
         // Retain the existing exclusive lease through a nested
         // deadline's journal write, even if cleanup releases the
         // handler task first. Do not change shared/bypassed admission.
-        if let Some(slot) = dispatch_deadline_gate
-            && gate_guard.as_ref().is_some_and(|guard| {
-                guard.is_globally_exclusive() || guard.holds_native_footprint()
-            })
-        {
-            let guard = Arc::new(gate_guard.take().unwrap_or_else(|| unreachable!("exclusive gate missing")));
-            let _ = slot.set(Arc::clone(&guard));
-            gate_guard = Some(WorkspaceGateGuard::NestedDeadline { _guard: guard });
-        }
+        let gate_guard = match (dispatch_deadline_gate, gate_guard) {
+            (Some(slot), Some(guard)) if guard.is_globally_exclusive() || guard.holds_native_footprint() => {
+                let guard = Arc::new(guard);
+                let _ = slot.set(Arc::clone(&guard));
+                Some(WorkspaceGateGuard::NestedDeadline { _guard: guard })
+            }
+            (_, guard) => guard,
+        };
         Ok(HandlerAdmission::Admitted(gate_guard))
     }
 }

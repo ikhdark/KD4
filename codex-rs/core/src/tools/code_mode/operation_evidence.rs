@@ -171,20 +171,16 @@ fn payload_json(payload: &ToolPayload) -> JsonValue {
 pub(super) fn publish_rejection(
     identity: CallIdentity<'_>,
     tool_kind: CodeModeToolKind,
-    payload: Option<&ToolPayload>,
     failure: ToolFailure,
     duration: Duration,
     preceding: Option<futures::future::BoxFuture<'static, ()>>,
 ) -> Option<super::PacketRetentionTail> {
-    let payload = payload.map_or_else(
-        || match tool_kind {
-            CodeModeToolKind::Function if identity.native_name == Some(codex_tools::TOOL_SEARCH_TOOL_NAME) =>
-                serde_json::json!({"type": "tool_search", "arguments": null}),
-            CodeModeToolKind::Function => serde_json::json!({"type": "function", "arguments": null}),
-            CodeModeToolKind::Freeform => serde_json::json!({"type": "custom", "input": null}),
-        },
-        payload_json,
-    );
+    let payload = match tool_kind {
+        CodeModeToolKind::Function if identity.native_name == Some(codex_tools::TOOL_SEARCH_TOOL_NAME) =>
+            serde_json::json!({"type": "tool_search", "arguments": null}),
+        CodeModeToolKind::Function => serde_json::json!({"type": "function", "arguments": null}),
+        CodeModeToolKind::Freeform => serde_json::json!({"type": "custom", "input": null}),
+    };
     let result = serde_json::json!({
         "tool_failure": failure,
         "payload_authority": "requested",

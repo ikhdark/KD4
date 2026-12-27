@@ -127,8 +127,14 @@ pub(crate) fn apply_stored_value_writes(
     }
 }
 
+pub(super) const STORAGE_LIMIT_ADVICE: &str = concat!(
+    "Inspect listKeys().usage and paged entry_bytes for charged bytes without loading values. ",
+    "Reuse a superseded key or retire only obsolete keys with deleteStored. ",
+    "Preserve completed results; do not rerun their producers.",
+);
+
 pub(crate) fn stored_value_limit_message() -> String {
     format!(
-        "code mode session storage exceeds its limit of {MAX_SESSION_STORED_VALUES} entries or {MAX_SESSION_STORED_VALUE_BYTES} serialized bytes. Inspect listKeys().usage and paged entry_bytes for charged bytes without loading values; retire only obsolete keys with deleteStored. Preserve completed results; do not rerun their producers."
+        "code mode session storage exceeds its limit of {MAX_SESSION_STORED_VALUES} entries or {MAX_SESSION_STORED_VALUE_BYTES} serialized bytes. {STORAGE_LIMIT_ADVICE}"
     )
 }
