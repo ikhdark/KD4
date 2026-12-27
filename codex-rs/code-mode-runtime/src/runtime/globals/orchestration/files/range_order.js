@@ -5,8 +5,10 @@ const planRowLimit = 256;
 // Replacement text as newline-free lines. A string splits at its LF or CRLF line ends. An
 // array holds one line per element: a line break inside one is as likely a missing escape in
 // code as a second line, so it is refused. One final line end closes the last line; it does
-// not add a blank one.
-function replacementLines(value, field) {
+// not add a blank one. "" between two lines is one blank line. For a range it could also
+// mean a deletion, so there it is refused.
+function replacementLines(value, field, inserting = false) {
+  if (value === "" && inserting) return [""];
   if (value === "")
     throw new TypeError(`${field} is an empty string; use [""] for one blank line or [] to delete a range`);
   const whole = typeof value === "string";

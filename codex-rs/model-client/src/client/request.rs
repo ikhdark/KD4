@@ -338,10 +338,12 @@ impl ModelClient {
         responses_metadata: &CodexResponsesMetadata,
         selection: SelectedInputRepresentation,
     ) -> Result<ResponsesApiRequest> {
-        self.state.provider.validate_model_catalog_identity(
-            model_info.catalog_identity.as_deref(),
-            setup.auth.as_ref(),
-        )?;
+        if self.state.scripted_model.is_none() {
+            self.state.provider.validate_model_catalog_identity(
+                model_info.catalog_identity.as_deref(),
+                setup.auth.as_ref(),
+            )?;
+        }
         validate_request_effort_for_model(model_info, effort.as_ref())
             .map_err(CodexErr::InvalidRequest)?;
         model_info.validate_explicit_flex(service_tier.as_deref())

@@ -244,7 +244,8 @@ pub struct TurnContextItem {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub network: Option<TurnContextNetworkItem>,
     pub model: String,
-    /// Resolved turn setting, not evidence of the tier sent or billed.
+    /// Resolved turn setting, not evidence of the tier sent or billed. A worker
+    /// has none of its own, so it records what its root had.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub service_tier: Option<String>,

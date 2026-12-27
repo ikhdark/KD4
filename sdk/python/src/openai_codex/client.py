@@ -21,7 +21,7 @@ from pydantic import BaseModel
 from ._message_router import MessageRouter, ResponseQueueItem
 from ._run import _raise_for_failed_turn
 from ._version import __version__ as SDK_VERSION
-from .errors import CodexError, TransportClosedError
+from .errors import CodexError, JsonRpcError, TransportClosedError, is_retryable_error
 from .generated.notification_registry import NOTIFICATION_MODELS
 from .generated.v2_all import (
     AccountLoginCompletedNotification,
@@ -63,7 +63,14 @@ from .models import (
     Notification,
     UnknownNotification,
 )
-from .retry import retry_on_overload
+from .retry import (
+    _CALLER_RETRY,
+    _DEFAULT_ATTEMPTS,
+    _DEFAULT_INITIAL_DELAY_S,
+    _DEFAULT_MAX_DELAY_S,
+    _overload_delays,
+    retry_on_overload as retry_on_overload,
+)
 
 ModelT = TypeVar("ModelT", bound=BaseModel)
 ApprovalHandler = Callable[[str, JsonObject | None], JsonObject]
@@ -98,6 +105,7 @@ class _Operation:
     router: MessageRouter
     epoch: int = 0
     generation_bound: bool = False
+    retry_delays: Iterator[float] | None = None
 
 
 @dataclass(slots=True)
@@ -793,7 +801,10 @@ class CodexClient:
     ) -> JsonValue:
         """Send one bounded JSON-RPC operation through this transport generation."""
         control = method in _CONTROL_METHODS
-        with self._operation(rpc_control=control) as operation:
+        line: bytes | None = None
+
+        def exchange(operation: _Operation, request_id: str) -> ResponseQueueItem:
+            nonlocal line
             with self._lifecycle_lock:
                 proc, router = self._proc, self._router
                 if proc is None or self._closing:
@@ -803,16 +814,17 @@ class CodexClient:
                 ) and operation.proc is not proc:
                     raise TransportClosedError("operation belongs to a previous transport")
                 operation.proc, operation.router = proc, router
-                request_id = str(uuid.uuid4())
                 waiter = router.create_response_waiter(
                     request_id, control=control, unobserved_compaction=unobserved_compaction,
                 )
-            sent = received = transferred = False
+            sent = transferred = False
             try:
                 message: JsonObject = {"id": request_id, "method": method}
                 if params is not None:
                     message["params"] = params
-                self._write_message(message, proc=proc)
+                if line is None:
+                    line = self._encode_message(message, self.config.max_message_bytes)
+                self._write_message(message, proc=proc, serialized_line=line)
                 sent = True
                 while True:
                     if method == "turn/start" and operation.cancelled.is_set():
@@ -825,16 +837,11 @@ class CodexClient:
                     else:
                         timeout = self._check_operation(operation)
                     try:
-                        item = waiter.get(timeout=timeout)
-                        received = True
-                        break
+                        return waiter.get(timeout=timeout)
                     except queue.Empty:
                         continue
-                if isinstance(item, BaseException):
-                    raise item
-                return item
             except (TimeoutError, TransportClosedError) as exc:
-                if not sent or received:
+                if not sent:
                     raise
                 if unobserved_compaction:
                     # Async cancellation or a deadline need not discard the exact
@@ -852,6 +859,34 @@ class CodexClient:
             finally:
                 if not transferred:
                     router.discard_response_waiter(request_id)
+
+        with self._operation(rpc_control=control) as operation:
+            request_id = str(uuid.uuid4())
+            delays = operation.retry_delays
+            while True:
+                item = exchange(operation, request_id)
+                # Deliver accepted starts even if async cancellation raced the
+                # acknowledgment: only the owner can clean up the exact turn.
+                if not isinstance(item, BaseException):
+                    return item
+                if not isinstance(item, JsonRpcError):
+                    raise item
+                item._request_method = method
+                if _CALLER_RETRY.get() or not is_retryable_error(item):
+                    raise item
+                if delays is None:
+                    delays = _overload_delays()
+                delay = next(delays, None)
+                if delay is None:
+                    raise item
+                operation.cancelled.wait(min(delay, max(0.0, operation.deadline - time.monotonic())))
+                self._check_operation(operation)
+                # The UUID is the first field. Keep the original bounded wire
+                # snapshot, even if caller-owned nested params have since changed.
+                assert line is not None
+                new_id = str(uuid.uuid4())
+                line = line.replace(request_id.encode("ascii"), new_id.encode("ascii"), 1)
+                request_id = new_id
 
     def notify(self, method: str, params: JsonObject | None = None) -> None:
         """Send a JSON-RPC notification without waiting for a response."""
@@ -1246,9 +1281,9 @@ class CodexClient:
         params: JsonObject | None,
         *,
         response_model: type[ModelT],
-        max_attempts: int = 3,
-        initial_delay_s: float = 0.25,
-        max_delay_s: float = 2.0,
+        max_attempts: int = _DEFAULT_ATTEMPTS,
+        initial_delay_s: float = _DEFAULT_INITIAL_DELAY_S,
+        max_delay_s: float = _DEFAULT_MAX_DELAY_S,
     ) -> ModelT:
         """Retry explicit replayable overloads for a raw request.
 
@@ -1256,14 +1291,15 @@ class CodexClient:
         and late acknowledgment handling; this helper does not provide either.
         """
         with self._operation(rpc_control=method in _CONTROL_METHODS) as operation:
-            return retry_on_overload(
-                lambda: self.request(method, params, response_model=response_model),
-                max_attempts=max_attempts,
-                initial_delay_s=initial_delay_s,
-                max_delay_s=max_delay_s,
-                timeout_s=max(0.0, operation.deadline - time.monotonic()),
-                _cancelled=operation.cancelled,
-            )
+            previous = operation.retry_delays
+            operation.retry_delays = _overload_delays(max_attempts, initial_delay_s, max_delay_s)
+            try:
+                self._check_operation(operation)
+                result = self.request(method, params, response_model=response_model)
+                self._check_operation(operation)
+                return result
+            finally:
+                operation.retry_delays = previous
 
     def wait_for_turn_completed(self, turn_id: str) -> TurnCompletedNotification:
         """Block on the routed turn stream until the matching completion arrives."""

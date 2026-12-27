@@ -23,6 +23,17 @@ pub(super) const MAX_INLINE_RECEIPT_BYTES: usize = 64 * 1024;
 
 pub(super) type ExactResultArtifact = Arc<std::sync::OnceLock<(String, String, u64)>>;
 
+/// The nonzero exit an otherwise successful interaction observed. The command's
+/// own item records that failure; the interaction did what it was asked.
+fn child_failure_exit(result: &JsonValue) -> Option<i64> {
+    use codex_code_mode::command_outcome::{CommandExit, CommandOutcome};
+    let facts = CommandOutcome::from_receipt(result);
+    (facts.exited && facts.exit == CommandExit::Failure
+        && result["error"].is_null() && result["tool_failure"].is_null())
+        .then(|| result["exit_code"].as_i64())
+        .flatten()
+}
+
 /// Try the inline encoding without allocating or traversing a full copy of
 /// the receipt that will instead be archived by the canonical artifact owner.
 fn inline_receipt_text(evidence: &JsonValue) -> Option<String> {
@@ -201,7 +212,7 @@ fn publish_envelope(
     preceding: Option<futures::future::BoxFuture<'static, ()>>,
 ) -> Option<super::PacketRetentionTail> {
     let CallIdentity { exec, cell_id, call_id, parent_call_id, runtime_tool_call_id, tool_name, native_name } = identity;
-    let arguments = serde_json::json!({
+    let mut arguments = serde_json::json!({
         "call_id": call_id, "parent_call_id": parent_call_id,
         "parent_cell_id": cell_id.as_str(),
         "runtime_tool_call_id": runtime_tool_call_id,
@@ -210,7 +221,14 @@ fn publish_envelope(
     // A wait-budget acknowledgement completes the bookkeeping call only.
     // Neither boolean value proves a command outcome. Keep the packet skipped
     // for delivery and leave the real timeout with the collector.
+    let child_exit = (native_name == Some("write_stdin") && outcome == ToolOutputOutcome::Failure)
+        .then(|| child_failure_exit(&result))
+        .flatten();
+    if let Some(code) = child_exit {
+        arguments["child_exit_code"] = code.into();
+    }
     let success = match outcome {
+        _ if child_exit.is_some() => Some(true),
         ToolOutputOutcome::Success | ToolOutputOutcome::Yielded => Some(true),
         ToolOutputOutcome::Skipped if native_name == Some("write_stdin")
             && result["status_only"] == true && result["build_wait_timeout_recorded"].is_boolean() => None,

@@ -18,6 +18,7 @@ use codex_tools::builtin_specs::create_send_message_tool;
 use codex_agent_task_store::AssignmentId;
 use codex_agent_task_store::AttemptId;
 use codex_protocol::error::CodexErr;
+use codex_protocol::protocol::AgentProgressSnapshot;
 use codex_protocol::tool_failure::ToolEffectsState;
 use codex_protocol::tool_failure::ToolFailure;
 use codex_protocol::tool_failure::ToolFailureCode;
@@ -102,7 +103,43 @@ pub(crate) struct SendMessageArgs {
     pub(crate) targets: Option<Vec<String>>,
     pub(crate) message: String,
     pub(crate) message_id: Option<String>,
-    pub(crate) progress: Option<codex_protocol::protocol::AgentProgressSnapshot>,
+    pub(crate) progress: Option<MessageProgress>,
+}
+
+// Only structured progress is replaceable. Never infer its revision from
+// delivery order, or its owner from a recipient or a rebound agent path.
+#[derive(Debug, Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+pub(crate) enum MessageProgress {
+    Explicit(AgentProgressSnapshot),
+    SenderAttempt { revision: u64 },
+}
+
+const PROGRESS_SENDER_UNBOUND: &str =
+    "Only a bound worker can omit both progress identities. Otherwise supply task_id and attempt_id with revision.";
+
+impl MessageProgress {
+    fn resolve(self, invocation: &ToolInvocation) -> Result<AgentProgressSnapshot, FunctionCallError> {
+        match self {
+            Self::Explicit(snapshot) => Ok(snapshot),
+            Self::SenderAttempt { revision } => {
+                let turn = &invocation.step_context.turn;
+                let session = &invocation.session;
+                let binding = session.services.agent_control.task_coordinator()
+                    .binding_for_turn(turn)
+                    .filter(|binding| {
+                        turn.session_source.is_non_root_agent()
+                            && binding.thread_id.as_deref() == Some(session.thread_id.to_string().as_str())
+                    })
+                    .ok_or_else(|| message_refusal(ToolFailureCode::InvalidInput, PROGRESS_SENDER_UNBOUND))?;
+                Ok(AgentProgressSnapshot {
+                    task_id: binding.assignment_id.to_string(),
+                    attempt_id: binding.attempt_id.to_string(),
+                    revision,
+                })
+            }
+        }
+    }
 }
 
 // Both entrypoints accept the spawn result's task_name. Never guess between
@@ -169,6 +206,7 @@ impl SendMessageHandler {
     ) -> Result<Box<dyn crate::tools::context::ToolOutput>, FunctionCallError> {
         let args: SendMessageArgs = parse_message_args(&invocation)?;
         let target = single_target(args.target, args.task_name)?;
+        let progress = args.progress.map(|input| input.resolve(&invocation)).transpose()?;
         match (target, args.targets) {
             (Some(target), None) => handle_message_string_tool(
                 invocation,
@@ -176,7 +214,7 @@ impl SendMessageHandler {
                 target,
                 message_content(args.message)?,
                 args.message_id,
-                args.progress,
+                progress,
                 /*fanout_index*/ None,
             )
             .await
@@ -191,7 +229,7 @@ impl SendMessageHandler {
                         let recipient_invocation = invocation.clone();
                         let message = message.clone();
                         let message_id = args.message_id.clone();
-                        let progress = args.progress.clone();
+                        let progress = progress.clone();
                         async move {
                             let delivery = handle_message_string_tool(
                                 recipient_invocation,
@@ -337,7 +375,7 @@ async fn handle_message_string_tool(
     target: String,
     message: String,
     message_id: Option<String>,
-    progress: Option<codex_protocol::protocol::AgentProgressSnapshot>,
+    progress: Option<AgentProgressSnapshot>,
     fanout_index: Option<usize>,
 ) -> Result<JsonValue, MessageDeliveryFailure> {
     if message_id.as_ref().is_some_and(|id| id.trim().is_empty() || id.len() > 256) {

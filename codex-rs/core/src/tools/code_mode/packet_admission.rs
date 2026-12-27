@@ -303,9 +303,14 @@ impl CodeModeService {
                 metrics.recovery_metadata_bytes =
                     metrics.recovery_metadata_bytes.saturating_sub(pending.metadata_bytes);
             }
+            let settled = &mut metrics.settled_calls;
             if settled_without_effects {
-                metrics.settled_no_effect_calls += 1;
+                settled.without_effects += 1;
+            } else if let Some(name) = pending.identity["tool_name"].as_str() {
+                settled.with_possible_effects.push(name.to_owned());
             }
+            // A call without a result was refused.
+            settled.any_failed |= nested_result.as_ref().is_none_or(|(result, _)| result.failed);
             let mut entry = pending.identity;
             let (observation, completed) = pending.dispatch.completed_packet_observation();
             entry["execution"] = observation;

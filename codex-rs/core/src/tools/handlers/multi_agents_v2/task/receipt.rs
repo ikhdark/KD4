@@ -1,6 +1,7 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
+use crate::agent::attempt_result::stored_attempt_locator;
 use crate::agent::receipt_text::receipt_handoff;
 use codex_agent_task_store::AgentStatusClaim;
 use codex_agent_task_store::AgentTask;
@@ -31,6 +32,7 @@ use super::projection::canonical_task_json;
 use super::projection::receipt_projection_json_pointers;
 use super::super::*;
 
+const SEALED_AS_SUBMITTED: &str = "Sealed as submitted; read it back with result_recovery.";
 const UNLISTED_CHANGES_RISK: &str =
     "Files changed by this attempt may be missing: neither the worker nor a complete host record lists them.";
 const RECONCILE_CRITERION: &str = concat!(
@@ -478,8 +480,39 @@ impl Serialize for SubmitAgentReceiptResult {
     }
 }
 
+/// The worker wrote the receipt in this very call. Its direct reply carries what the host
+/// recorded; scripts and the retained result keep the whole receipt.
+#[derive(Serialize)]
+struct SealedReceiptReply<'a> {
+    receipt: &'static str,
+    completion_evidence: JsonValue,
+    /// Differs from the submission when the host added or resolved entries.
+    risks: &'a [String],
+    result_recovery: JsonValue,
+}
+
 impl ToolOutput for SubmitAgentReceiptResult {
-    json_output_methods!(SUBMIT_AGENT_RECEIPT_TOOL, Some(true));
+    fn log_preview(&self) -> String {
+        tool_output_json_text(self, SUBMIT_AGENT_RECEIPT_TOOL)
+    }
+
+    fn success_for_logging(&self) -> bool {
+        true
+    }
+
+    fn to_response_item(&self, call_id: &str, payload: &ToolPayload) -> ResponseInputItem {
+        let reply = SealedReceiptReply {
+            receipt: SEALED_AS_SUBMITTED,
+            completion_evidence: bounded_receipt_projection(&self.receipt),
+            risks: &self.receipt.risks,
+            result_recovery: stored_attempt_locator(self.receipt.assignment_id, Some(self.receipt.attempt_id)),
+        };
+        tool_output_response_item(call_id, payload, &reply, Some(true), SUBMIT_AGENT_RECEIPT_TOOL)
+    }
+
+    fn code_mode_result(&self, _payload: &ToolPayload) -> JsonValue {
+        tool_output_code_mode_result(self, SUBMIT_AGENT_RECEIPT_TOOL)
+    }
 
     fn projection_metadata(&self) -> Option<codex_tools::ToolOutputProjectionMetadata> {
         bounded_task_projection_metadata(

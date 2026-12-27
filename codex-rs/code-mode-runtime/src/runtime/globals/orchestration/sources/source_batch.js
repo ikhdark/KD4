@@ -66,8 +66,9 @@ const SOURCE_LINE_INDEX_OVER_BUDGET =
   "source exceeds the 250000-line index limit; changing a window cannot shrink this index. Use exact line reads for windows or full_read_text for the original snapshot: ";
 const SOURCE_FIND_OVER_BUDGET =
   "more than 50000 matching lines; partition the original paths or line ranges and keep the same literals";
+const SOURCE_REFRESH_INPUT = "refresh requires full snapshots at their original paths: ";
 
-function installSourceBatch({fail, integer, bytes, isLineWindow}, exactLineSpan) {
+function installSourceBatch({fail, integer, bytes, isLineWindow, refreshFiles}, exactLineSpan) {
   const SourceState = Object.freeze({
     Rejected: BatchStatus.Rejected, Unchanged: "unchanged", Clipped: "clipped", Full: "full", Partial: "partial",
   });
@@ -83,7 +84,8 @@ function installSourceBatch({fail, integer, bytes, isLineWindow}, exactLineSpan)
       const check = (ok, message, evidence = rows) => {
         if (!ok) fail("source_batch: " + message, evidence);
       };
-      check(Array.isArray(rows) && rows.length <= 32, "expected up to 32 read_files rows");
+      check(Array.isArray(rows) && rows.length <= readFilePathLimit,
+        "expected up to " + readFilePathLimit + " read_files rows");
       const entries = new Map();
       const relative = new Map();
       for (const row of rows) {
@@ -111,13 +113,14 @@ function installSourceBatch({fail, integer, bytes, isLineWindow}, exactLineSpan)
           ...(initial.module_resolution && { requested_path: initial.requested_path,
             resolved_path: resolved, module_resolution: initial.module_resolution }),
           ...(git_source && { commit: git_source.commit_oid }) };
-        entries.set(path, { row, info });
+        entries.set(path, { row, info, confined: value.intent === ReadIntent.Confined,
+          git: git_source && { ...git_source, environment_id } });
         const alias = state === SourceState.Full && snapshotRelativePath(row);
         if (alias) relative.set(alias, relative.has(alias) ? null : path);
       }
       const manifest = () => Array.from(entries.values(), ({ info }) => ({ ...info }));
       const delta = prior => {
-        check(Array.isArray(prior) && prior.length <= 32, "expected a prior manifest");
+        check(Array.isArray(prior) && prior.length <= readFilePathLimit, "expected a prior manifest");
         const before = new Map(prior.map(info => [info.path, info]));
         check(before.size === prior.length, "duplicate prior paths");
         const changes = [];
@@ -167,7 +170,7 @@ function installSourceBatch({fail, integer, bytes, isLineWindow}, exactLineSpan)
         }
         return entry;
       };
-      const group = (requests, width, project, limit = 64) => {
+      const group = (requests, width, project, limit = readFilePathLimit) => {
         check(Array.isArray(requests) && requests.length > 0 && requests.length <= limit,
           "expected 1–" + limit + " requests" + (Array.isArray(requests) ? "; got " + requests.length : ""));
         return Array.from(requests, tuple => {
@@ -223,14 +226,12 @@ function installSourceBatch({fail, integer, bytes, isLineWindow}, exactLineSpan)
         async refresh() {
           const hashes = [];
           for (const path of entries.keys()) {
-            const { info } = available(path);
-            check(info.state === SourceState.Full && !info.commit, "refresh requires full live sources: " + path);
+            const { info, git } = available(path);
+            check(info.state === SourceState.Full && (!git || git.path === path), SOURCE_REFRESH_INPUT + path);
             file(path);
             hashes.push([path, info.source_sha256]);
           }
-          const fresh = await read_sources([...entries.keys()], {
-            full: true, refresh_hashes: Object.fromEntries(hashes),
-          });
+          const fresh = source_batch(await refreshFiles(entries, hashes));
           return { rows: fresh.rows, delta: fresh.delta(manifest()) };
         },
         windows(requests) {
@@ -363,7 +364,7 @@ function installSourceBatch({fail, integer, bytes, isLineWindow}, exactLineSpan)
             } else {
               before.push(window(path, start, end));
             }
-            const body = replacementLines(replacement, "newLines");
+            const body = replacementLines(replacement, "newLines", start === "after");
             check(body.length || start !== "after", "[] deletes an inclusive range only");
             return [start, end, body];
           });
@@ -424,8 +425,6 @@ function installSourceBatch({fail, integer, bytes, isLineWindow}, exactLineSpan)
   });
   Object.defineProperty(globalThis, "read_sources", {
     value: async function read_sources(paths, options) {
-      // The batch index is narrower than read_files; refuse before reading.
-      if (paths?.length > 32) throw new TypeError("read_sources expects up to 32 paths; got " + paths.length);
       return source_batch(await read_files(paths, options));
     },
   });

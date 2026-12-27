@@ -31,7 +31,7 @@ pub(super) async fn run_selected_mode(
     }
     open.stop_for_input(parsed_cursor).await?;
     if args.mailbox_only {
-        return wait_for_mailbox(open, parsed_cursor).await;
+        return Err(wait_for_mailbox(open, parsed_cursor).await);
     }
     if let Some(targets) = &args.acceptance {
         return wait_for_acceptance(open, targets, args.acceptance_cursor.as_deref(), parsed_cursor).await;

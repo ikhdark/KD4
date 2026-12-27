@@ -35,6 +35,7 @@ fn cancelled_before_cell_start() -> FunctionCallError {
 }
 
 pub struct CodeModeExecuteHandler {
+    read_only_assignment: bool,
     spec: ToolSpec,
     /// Rendering every nested declaration is most of a router build, and only cells read
     /// it. It runs beside dispatch, so a first request never waits for it.
@@ -58,6 +59,10 @@ impl CodeModeExecuteHandler {
             .map(|timing| timing.execution_id().clone());
         let args =
             codex_code_mode::parse_exec_source(&code).map_err(FunctionCallError::RespondToModel)?;
+        // Reserve the normal pre-dispatch proof for a possible checked answer.
+        // A source occurrence is never permission to deliver any text.
+        let checked_candidate = args.allow_checked_answer && args.code.contains("final_answer");
+        let reserve_delivery = args.deliver || checked_candidate;
         // Apply the public ceiling before crossing either session transport.
         // The remote wire uses i32, while the pragma accepts safe integers.
         let context_token_limit = tokio::select! {
@@ -88,14 +93,7 @@ impl CodeModeExecuteHandler {
             .code_mode_service
             .execute_for_step(
                 codex_code_mode::ExecuteRequest {
-                    state_path: args.persist.then(|| {
-                        exec.turn
-                            .config
-                            .codex_home
-                            .join("code-mode-state")
-                            .join(format!("{}.json", exec.session.thread_id))
-                            .to_path_buf()
-                    }),
+                    state_path: None,
                     tool_call_id: call_id.clone(),
                     enabled_tools,
                     source: args.code.to_owned(),
@@ -106,6 +104,7 @@ impl CodeModeExecuteHandler {
                     max_output_tokens,
                     default_tool_timeout_ms: Some(codex_code_mode::DEFAULT_TOOL_TIMEOUT_MS),
                 },
+                if self.read_only_assignment { Some(false) } else { args.persist },
                 &step_context,
                 &exec.session,
                 &cancellation_token,
@@ -161,18 +160,20 @@ impl CodeModeExecuteHandler {
         code_mode_service
             .dispatch_broker
             .bind_cell_parent_timing(&cell_id, &exec.turn.turn_timing_state);
-        if !args.deliver && !cancellation_token.is_cancelled() {
+        if !reserve_delivery && !cancellation_token.is_cancelled() {
             code_mode_service.mark_cell_ready_for_dispatch(&cell_id);
         }
         // Early returns before observing the cell release both the dispatch
         // gate and outer-call ownership. Live or uncertain observations instead
         // transfer that lease to a later wait.
         let (turn_state, activity_rx, pending_activity) = exec.subscribe_cell_activity().await;
-        if args.deliver {
+        if reserve_delivery {
             // A first nested checked_status_v1 must see the delivery intent
             // before it checks plan closure, even if subscription had to wait.
             if pending_activity.is_none() {
-                code_mode_service.record_delivery_intent(&cell_id, &exec.turn, activity_rx.clone(), tracker);
+                code_mode_service.record_delivery_intent(
+                    &cell_id, &exec.turn, activity_rx.clone(), tracker, checked_candidate,
+                );
             }
             if !cancellation_token.is_cancelled() {
                 code_mode_service.mark_cell_ready_for_dispatch(&cell_id);

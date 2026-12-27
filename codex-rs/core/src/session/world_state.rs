@@ -65,8 +65,9 @@ impl Session {
                     .or(recovered_agents)
             }),
         );
-        if !step_context.nested_agents_md.model.is_empty() {
-            world_state.add_section(step_context.nested_agents_md.model.as_ref().clone());
+        let nested = &step_context.nested_agents_md;
+        if nested.needs_section(previous_world_state.as_ref().and_then(|state| state.section("nested_agents_md"))) {
+            world_state.add_section(nested.model.as_ref().clone());
         }
         if turn_context.config.include_environment_context {
             world_state.add_section(environment_state(turn_context, &step_context.environments));

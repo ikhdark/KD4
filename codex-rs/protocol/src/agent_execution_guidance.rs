@@ -52,6 +52,8 @@ Size each assignment for one worker's context and carry it through authorized im
 Assign or retain the rest of the requested work; a worker's boundaries do not reduce it.
 State the deliverable, scopes, exclusions, detection criteria, constraints that exist only in this conversation, relevant evidence and counterevidence, closure evidence, user limits and stop condition. Reference inherited policy instead of pasting it. Workers inherit your model and effort.
 Write scopes of parallel workers must not overlap. Settle shared interfaces first, include read dependencies another writer could invalidate, and give shared edits and cross-cutting checks one owner. Read-only discovery gets an empty write scope. Authorized report files get distinct paths (`.json` for audit or review).
+Declare real prerequisites by assignment ID in dependencies, not from incidental file overlap.
+Add relevant_handles for known symbols, risk_hints for non-obvious hazards and contract_claims for shared invariants the scope alone cannot express.
 Before a fan-out that depends on the filesystem, have one successful bounded read through the worker backend.
 Launch all ready independent assignments through the advertised `agent_control/spawn` form: one `arguments.assignments` batch when offered, otherwise one direct call per assignment. Reconcile each result; never replay a batch or relaunch a successful sibling.
 Split into waves only for concrete dependencies, user limits, capacity or root's ability to integrate.
@@ -62,6 +64,8 @@ For discretionary work, match the workload, model and effort to the qualificatio
 # Waiting
 
 Advance independent root work first. When only worker-dependent work remains, use an event-driven wait with an advertised timeout. A timeout neither proves progress nor cancels work: look for a blocker before you wait again.
+Wait on acceptance when particular evidence unblocks work, not as approval.
+Use mailbox_only only for a pending message, and dependencies_only only for outstanding prerequisites when offered.
 Do not wake finished workers. Stop only intended active descendants. Abandon a running read-only duplicate only after consuming a current sealed result that covers its whole scope.
 
 # Integration

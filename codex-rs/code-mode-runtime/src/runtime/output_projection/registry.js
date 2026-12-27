@@ -217,6 +217,47 @@
     if (compact.length < raw.length)
       set(windows, {original:parse(raw), projected:parse(compact), windowDisplay:true});
   };
+  // A structured selection may be printed without its receipt. Bind those
+  // views by identity only, without exposing a new extraction or storage owner.
+  const structuredParents = new WeakMap();
+  const structuredParent = structuredParents.get.bind(structuredParents);
+  const bindStructured = structuredParents.set.bind(structuredParents);
+  function registerStructuredViews(root, row) {
+    if (row.selector?.kind !== 'structured' || !selectorComplete(row) ||
+        !isArray(row.value?.rows) || !sourceOf(root)?.nativeOwner) return;
+    bindStructured(row.value, row);
+    bindStructured(row.value.rows, row);
+  }
+  const structuredDisplayOnly = 'script: rows remain an array of {row,value}; indexes and columns are display only';
+  function structuredView(value) {
+    const row = structuredParent(value);
+    if (!row) return;
+    const entry = get(row);
+    const page = entry?.original?.value;
+    const display = entry?.projected?.value;
+    if (!page || !isArray(display?.rows) || hasOwn(page, 'display_only')) return;
+    // Reuse precisely the layout chosen by the protocol. Carry every added
+    // header (including dictionaries and row numbering) before its data.
+    const headers = keys(display).filter(key => !hasOwn(page, key));
+    if (!headers.length) return;
+    const rowsOnly = isArray(value);
+    const original = rowsOnly ? page.rows : page;
+    if (!same(value, original) || !same(entry.root, entry.rootOriginal)) return;
+    const shown = {display_only: structuredDisplayOnly};
+    for (const key of headers) shown[key] = display[key];
+    if (page.rows_exhausted === false) {
+      shown.rows_exhausted = false;
+      if (entry.original.continuation && !hasOwn(page, 'continuation'))
+        shown.continuation = entry.original.continuation;
+    }
+    if (!rowsOnly) {
+      // Whole-receipt printing abbreviates defaults; a standalone page has
+      // no surrounding selector to supply its coverage or exhaustion state.
+      for (const key of keys(page)) if (key !== 'rows') shown[key] = page[key];
+    }
+    shown.rows = display.rows;
+    return displaySize(shown, true) < displaySize(original, true) ? shown : undefined;
+  }
   const preserveFragmentReceipts = entry => {
     if (entry.fragment && !entry.fragmentReceiptsRestored) {
       // Whole-envelope printing may abbreviate success and source bounds. A

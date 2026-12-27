@@ -2926,6 +2926,13 @@ class PluginListParams(BaseModel):
             description="Optional working directories used to discover repo marketplaces. When omitted, only home-scoped marketplaces and the official curated marketplace are considered."
         ),
     ] = None
+    force_refetch: Annotated[
+        bool | None,
+        Field(
+            alias="forceRefetch",
+            description="Refresh the global remote directory rather than serving a cached snapshot.",
+        ),
+    ] = None
     marketplace_kinds: Annotated[
         list[PluginListMarketplaceKind] | None,
         Field(
@@ -4582,6 +4589,13 @@ class ThreadQueueDeleteParams(BaseModel):
         ),
     ] = None
     queued_submission_id: Annotated[str, Field(alias="queuedSubmissionId", min_length=1)]
+    wake_next: Annotated[
+        bool | None,
+        Field(
+            alias="wakeNext",
+            description="For a standalone delete with expectedRevision, recheck automatic start of the newly exposed head. Omit for clear, edit, and transfer operations.",
+        ),
+    ] = None
     thread_id: Annotated[str, Field(alias="threadId", min_length=1)]
 
 
@@ -4730,14 +4744,35 @@ class ThreadQueueSnapshot(BaseModel):
             description="Bounded recent receipts. An absent ID is unknown/expired, never proof of rejection or permission to resubmit potentially accepted input.",
         ),
     ]
+    manual_only_submission_ids: Annotated[
+        list[str] | None,
+        Field(
+            alias="manualOnlySubmissionIds",
+            description="Entries without a subscribed automatic starter on this server. This can change without a revision change; it does not grant start authority.",
+        ),
+    ] = None
     paused: bool
     pending_start: Annotated[ThreadQueuePendingStart | None, Field(alias="pendingStart")] = None
     revision: Annotated[int, Field(ge=0, le=18446744073709551615)]
+    supports_additional_context: Annotated[
+        bool | None,
+        Field(
+            alias="supportsAdditionalContext",
+            description="True when add stores additionalContext for both start and guarded steer.",
+        ),
+    ] = None
     supports_expected_revision: Annotated[
         bool | None,
         Field(
             alias="supportsExpectedRevision",
             description="True when update, delete, reorder, and start enforce `expectedRevision`. Do not send guarded operations to a peer that did not advertise support.",
+        ),
+    ] = None
+    supports_queued_steer: Annotated[
+        bool | None,
+        Field(
+            alias="supportsQueuedSteer",
+            description="Only send turn/steer with queuedSubmissionId and expectedRevision to supporting peers.",
         ),
     ] = None
 
@@ -9187,6 +9222,13 @@ class QueuedSubmission(BaseModel):
     model_config = ConfigDict(
         populate_by_name=True,
     )
+    additional_context: Annotated[
+        dict[str, AdditionalContextEntry] | None,
+        Field(
+            alias="additionalContext",
+            description="Stored with the input; input-only edits preserve these fragments.",
+        ),
+    ] = None
     client_user_message_id: Annotated[str | None, Field(alias="clientUserMessageId")] = None
     id: str
     input: list[UserInput]
@@ -9920,6 +9962,13 @@ class ThreadQueueAddParams(BaseModel):
     model_config = ConfigDict(
         populate_by_name=True,
     )
+    additional_context: Annotated[
+        dict[str, AdditionalContextEntry] | None,
+        Field(
+            alias="additionalContext",
+            description="Same context limits as turn/start. Part of keyed retry identity.",
+        ),
+    ] = None
     client_user_message_id: Annotated[
         str | None,
         Field(
@@ -10541,6 +10590,15 @@ class TurnSteerParams(BaseModel):
             description="Optional retry identity scoped to this thread and `expectedTurnId`. While an acceptance receipt is retained, retrying the same steering contents returns the original turn ID without appending input again. Reusing the identity with different contents is rejected. Requests without an identity are not deduplicated.",
         ),
     ] = None
+    expected_revision: Annotated[
+        int | None,
+        Field(
+            alias="expectedRevision",
+            description="Revision of the selected queued submission. Not valid for direct steering.",
+            ge=0,
+            le=18446744073709551615,
+        ),
+    ] = None
     expected_turn_id: Annotated[
         str,
         Field(
@@ -10548,6 +10606,13 @@ class TurnSteerParams(BaseModel):
             description="Required turn ID. New steering requires this to match the active turn. A retry with a retained acceptance receipt can return that turn's ID even if it is no longer active.",
         ),
     ]
+    queued_submission_id: Annotated[
+        str | None,
+        Field(
+            alias="queuedSubmissionId",
+            description="Select a queued entry instead of directly steering. Requires the matching expectedRevision and a peer advertising supportsQueuedSteer. The stored input and additionalContext are authoritative. Supply the entry's clientUserMessageId (null for an unkeyed entry); success consumes the entry without a separate delete.",
+        ),
+    ] = None
     input: list[UserInput]
     responsesapi_client_metadata: Annotated[
         dict[str, str] | None,

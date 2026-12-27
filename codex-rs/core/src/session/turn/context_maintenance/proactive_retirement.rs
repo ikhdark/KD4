@@ -13,12 +13,13 @@ use crate::session::session::Session;
 use crate::session::turn_context::TurnContext;
 
 use super::CONTEXT_PRESSURE_KEPT_GENERATIONS;
-use super::LaterCut;
-use super::LaterCutSearch;
 use super::RetirementAttemptObservation;
 use super::RetirementOutcome;
-use super::RetirementRewriteCost;
-use super::project_retirement_checkpoint;
+use super::pressure_retirement::full_window;
+use super::relief_ledger::ReliefPrediction;
+use super::retirement_pricing::project_retirement_checkpoint;
+use super::retirement_pricing::retirement_target;
+use super::retirement_pricing::rewritten_history_reclaim;
 use crate::session::turn::context_maintenance::cached_input_price::cached_input_cost_ratio;
 
 /// Retires consumed tool results above the steady-state ceiling once
@@ -39,7 +40,7 @@ use crate::session::turn::context_maintenance::cached_input_price::cached_input_
 /// that re-sends them. Each check charges the request that just completed for
 /// what it re-sent, and retirement runs once those charges pay for the re-read:
 /// the break-even rule for a rent-or-buy decision. With steady growth it
-/// retires batches of about `sqrt(2 * (1 - c) * rewritten * growth / c)`
+/// retires once they reach about `sqrt(2 * (1 - c) * rewritten * growth / c)`
 /// tokens, so a session that would otherwise rewrite its whole history for a
 /// small saving every few requests leaves retirement to the limit instead.
 ///
@@ -72,7 +73,7 @@ pub(in crate::session::turn) async fn retire_consumed_tool_outputs_before_limit(
         observation.outcome = RetirementOutcome::NoLimit;
         return false;
     };
-    let target = super::retirement_target(limit);
+    let target = retirement_target(limit);
     let excess =
         u64::try_from(status.auto_compact_scope_tokens.saturating_sub(target)).unwrap_or(0);
     let (call_ids, saved, history) = {
@@ -105,7 +106,7 @@ pub(in crate::session::turn) async fn retire_consumed_tool_outputs_before_limit(
         .tool_history_state_ref()
         .pressure_retirement_rent(&call_ids, history.raw_items(), delivered);
     let charged_this_request = charged.values().copied().fold(0_u64, u64::saturating_add);
-    let mut carried = {
+    let carried = {
         let mut state = sess.state.lock().await;
         let rent = &mut state.proactive_retirement_rent_by_call;
         let selected: HashSet<&str> = call_ids.iter().map(String::as_str).collect();
@@ -129,7 +130,7 @@ pub(in crate::session::turn) async fn retire_consumed_tool_outputs_before_limit(
         observation.outcome = RetirementOutcome::EstimateUnavailable;
         return false;
     };
-    let mut rewritten = u64::try_from(history_tokens)
+    let rewritten = u64::try_from(history_tokens)
         .unwrap_or(0)
         .saturating_sub(saved);
     let scope_headroom =
@@ -176,73 +177,14 @@ pub(in crate::session::turn) async fn retire_consumed_tool_outputs_before_limit(
         observation.outcome = RetirementOutcome::NotCostEffective;
         return false;
     }
-    // Only try a later cut once the default batch is ready to publish.
-    // Compare the pin projections: evicted arguments and reasoning retirement
-    // can move the first divergent item earlier than the first replaced result.
-    let later_cuts = LaterCutSearch::new(&history, CONTEXT_PRESSURE_KEPT_GENERATIONS, &call_ids);
-    let mut call_ids = call_ids;
-    let mut selected_estimate = saved;
-    for cut in LaterCut::CANDIDATES {
-        if cancellation_token.is_cancelled() {
-            return false;
-        }
-        let target_tokens = match cut {
-            LaterCut::AfterFirstCall => excess,
-            LaterCut::LatestSuffix => selected_estimate.max(excess),
-        };
-        let Some((ids, estimate, decisions)) =
-            later_cuts.propose(cut, target_tokens, excess, &call_ids)
-        else {
-            continue;
-        };
-        let cost = |ids: &[String]| {
-            let checkpoint = crate::tool_history::pressure_retirement_checkpoint(
-                ids,
-                observation.trigger,
-                history.reasoning_retirement_evidence(serde_json::Value::Null),
-            );
-            let projected = project_retirement_checkpoint(&history, turn_context, &checkpoint);
-            RetirementRewriteCost::measure(&history, &projected, turn_context)
-        };
-        let baseline = cost(&call_ids);
-        let later = cost(&ids);
-        // A later cut cannot spend rent paid by the output it leaves inline.
-        let later_carried = {
-            let state = sess.state.lock().await;
-            ids.iter()
-                .filter_map(|id| state.proactive_retirement_rent_by_call.get(id))
-                .copied()
-                .fold(0_u64, u64::saturating_add)
-        };
-        if later.improves_prefix_and_suffix(&baseline)
-            && later.total_tokens <= baseline.total_tokens
-            && rent_covers_rewrite(later_carried, later.suffix_tokens)
-        {
-            observation.output_decisions = decisions;
-            observation.selected_outputs = ids.len();
-            // Pressure checkpoints are removed from the sampling projection;
-            // the winning suffix is priced from the actual retained pins.
-            observation.supporting_state["baseline_selection_saved_tokens_estimate"] = selected_estimate.into();
-            observation.supporting_state["baseline_carried_tokens"] = carried.into();
-            observation.supporting_state["baseline_rewritten_tokens"] = rewritten.into();
-            observation.supporting_state["selection_saved_tokens_estimate"] = estimate.into();
-            carried = later_carried;
-            rewritten = later.suffix_tokens;
-            observation.supporting_state["carried_tokens"] = carried.into();
-            observation.supporting_state["rewritten_tokens"] = rewritten.into();
-            observation.supporting_state["later_cut"] = serde_json::json!({
-                "baseline_shared_prefix_items":baseline.shared_prefix_items,
-                "shared_prefix_items":later.shared_prefix_items,
-                "baseline_prompt_tokens_estimate":baseline.total_tokens,
-                "prompt_tokens_estimate":later.total_tokens,
-                "carried_tokens":later_carried,
-                "rewritten_tokens_estimate":later.suffix_tokens,
-            });
-            selected_estimate = estimate;
-            call_ids = ids;
-        }
-    }
-    let checkpoint = crate::tool_history::pressure_retirement_checkpoint(
+    // The rewrite is billed in full whatever its size, so take every output
+    // that is eligible, not only those that paid for it.
+    let (call_ids, saved, decisions) =
+        history.pressure_retirement_decision(CONTEXT_PRESSURE_KEPT_GENERATIONS, u64::MAX);
+    observation.output_decisions = decisions;
+    observation.selected_outputs = call_ids.len();
+    observation.supporting_state["selection_saved_tokens_estimate"] = saved.into();
+    let checkpoint = history.pressure_retirement_checkpoint(
         &call_ids,
         observation.trigger,
         history.reasoning_retirement_evidence(observation.checkpoint_evidence()),
@@ -275,11 +217,21 @@ pub(in crate::session::turn) async fn retire_consumed_tool_outputs_before_limit(
         return false;
     }
     // A proactive cache rewrite must not itself force immediate compaction.
-    if super::rewritten_history_reclaim(turn_context, &status, after) > 0 {
+    if rewritten_history_reclaim(turn_context, &status, after) > 0 {
         observation.outcome = RetirementOutcome::RewriteExceedsLimit;
         return false;
     }
     drop(projected);
+    let window = full_window(sess, turn_context, &status, limit, status.active_context_tokens).await;
+    let prompt_tokens = window.total_tokens.saturating_sub(saved_tokens);
+    observation.prediction = Some(ReliefPrediction {
+        event_id: None,
+        relief: observation.trigger.as_str(),
+        prompt_tokens,
+        uncached_tokens: window.rewritten_tokens(prompt_tokens),
+        shared_tokens: 0,
+        prefix_credit: 0.0,
+    });
     let publication = sess
         .record_retirement_checkpoint(turn_context, checkpoint, history, saved_tokens, cancellation_token)
         .await;

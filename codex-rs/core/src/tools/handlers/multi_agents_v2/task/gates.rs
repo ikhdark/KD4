@@ -20,9 +20,12 @@ use super::super::*;
 use super::task_store_error;
 
 mod batch;
+mod standing;
 
+pub(super) use batch::MAX_BATCH_ATTEMPTS;
 pub(super) use batch::MAX_BATCH_VERDICTS;
 pub(super) use batch::is_batch_status;
+use standing::AttemptStanding;
 
 const WRONG_GATE_ATTEMPT: &str = "requested attempt is not the current attempt";
 const UNSEALED_GATE_ATTEMPT: &str = "requested attempt is current but not sealed; this batch requires a seal";
@@ -89,9 +92,13 @@ pub(super) async fn handle_set_agent_gate(
     if let Some(parsed) =
         crate::tools::handlers::ParsedFunctionArguments::from_payload(&invocation.payload)
         && let Ok(input) = parsed.checked_value()
-        && input.get("verdicts").is_some()
     {
-        return batch::handle_batch(&invocation, input).await;
+        if input.get("attempts").is_some() {
+            return batch::handle_attempts(&invocation, input).await;
+        }
+        if input.get("verdicts").is_some() {
+            return batch::handle_batch(&invocation, input).await;
+        }
     }
     let ToolInvocation {
         session,
@@ -123,10 +130,8 @@ pub(super) async fn handle_set_agent_gate(
         )
         .await
         .map_err(|error| gate_write_error(SET_AGENT_GATE_TOOL, assignment_id, expected_attempt_id, error))?;
-    coordinator
-        .maybe_emit_terminal_metrics(assignment_id, &turn.session_telemetry)
-        .await;
-    Ok(boxed_tool_output(SetAgentGateResult { gate }))
+    let attempt = AttemptStanding::read(coordinator, assignment_id, &turn.session_telemetry).await;
+    Ok(boxed_tool_output(SetAgentGateResult { gate, attempt }))
 }
 
 pub(super) async fn handle_waive_agent_gate(
@@ -158,10 +163,8 @@ pub(super) async fn handle_waive_agent_gate(
         )
         .await
         .map_err(|error| gate_write_error(WAIVE_AGENT_GATE_TOOL, assignment_id, expected_attempt_id, error))?;
-    coordinator
-        .maybe_emit_terminal_metrics(assignment_id, &turn.session_telemetry)
-        .await;
-    Ok(boxed_tool_output(WaiveAgentGateResult { gate }))
+    let attempt = AttemptStanding::read(coordinator, assignment_id, &turn.session_telemetry).await;
+    Ok(boxed_tool_output(WaiveAgentGateResult { gate, attempt }))
 }
 
 #[derive(Debug, Deserialize)]
@@ -202,11 +205,15 @@ struct WaiveAgentGateArgs {
 #[derive(Debug, Serialize)]
 struct SetAgentGateResult {
     gate: AgentGate,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    attempt: Option<AttemptStanding>,
 }
 
 #[derive(Debug, Serialize)]
 struct WaiveAgentGateResult {
     gate: AgentGate,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    attempt: Option<AttemptStanding>,
 }
 
 impl_json_output!(SetAgentGateResult, SET_AGENT_GATE_TOOL);

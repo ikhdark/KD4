@@ -34,6 +34,7 @@ pub use crate::responses_stream::is_service_tier_label;
 pub use crate::responses_stream::valid_receipt_identity;
 pub use crate::responses_stream::MAX_SCOPED_RECEIPT_OUTPUT_TOKENS;
 pub use crate::responses_stream::X_CODEX_TURN_STATE_HEADER;
+pub use codex_websocket_client::WebSocketConnection;
 pub use codex_http_client::RequestTelemetry;
 pub use codex_http_client::ReqwestTransport;
 pub use codex_http_client::TransportError;

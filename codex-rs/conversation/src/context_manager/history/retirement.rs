@@ -6,6 +6,7 @@ use codex_protocol::models::ResponseItem;
 use codex_protocol::protocol::ReasoningGenerationItem;
 use crate::context_manager::turn_advice::is_turn_local_advice;
 use crate::tool_history::ModelGenerationId;
+use crate::tool_history::PressureRetirementTrigger;
 use sha2::Digest;
 use sha2::Sha256;
 use std::collections::HashSet;
@@ -138,31 +139,32 @@ impl ContextManager {
         )
     }
 
-    /// Propose one later cut within the original batch size, preserving the oldest-first default.
-    pub fn pressure_retirement_later_cut(
-        &self,
-        keep_generations: usize,
-        target_tokens: u64,
-        first_call: &str,
-        max_calls: usize,
-    ) -> (Vec<String>, u64, serde_json::Value) {
-        self.tool_history.pressure_retirement_decision_excluding(
-            self.items.as_slice(), keep_generations, target_tokens, true, Some(first_call), max_calls, false,
-        )
-    }
-
-    /// A second candidate for pressure relief; the caller must still qualify
-    /// the exact checkpoint against both limits and the projected prefix.
+    /// A later cut that saves at least `target_tokens`; the caller must still
+    /// qualify the exact checkpoint against both limits and price it.
     pub fn pressure_retirement_suffix(
         &self,
         keep_generations: usize,
         target_tokens: u64,
-        first_call: &str,
-        max_calls: usize,
     ) -> (Vec<String>, u64, serde_json::Value) {
-        self.tool_history.pressure_retirement_decision_excluding(
-            self.items.as_slice(), keep_generations, target_tokens, true, Some(first_call), max_calls, true,
+        self.tool_history.pressure_retirement_suffix(
+            self.items.as_slice(), keep_generations, target_tokens,
         )
+    }
+
+    /// The checkpoint that retires these outputs, with the index of what they showed.
+    pub fn pressure_retirement_checkpoint(
+        &self,
+        call_ids: &[String],
+        trigger: PressureRetirementTrigger,
+        lifecycle: serde_json::Value,
+    ) -> ResponseItem {
+        let index = self.tool_history.retired_output_index(self.items.as_slice(), call_ids);
+        crate::tool_history::pressure_retirement_checkpoint(call_ids, trigger, lifecycle, Some(index))
+    }
+
+    /// See [`crate::tool_history::returned_output_share`].
+    pub fn returned_output_share(&self) -> Option<f64> {
+        crate::tool_history::returned_output_share(self.items.as_slice())
     }
 }
 

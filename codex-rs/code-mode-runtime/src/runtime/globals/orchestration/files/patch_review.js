@@ -1,9 +1,20 @@
 // Verify committed endpoints and select a bounded review from their actual snapshots.
+// The documented review shape for a publication that did not happen as planned. It covers
+// nothing, so every coverage flag is false; the receipt stays the authority on effects.
+function refusedReview(patch) {
+  const detail = patch.text ?? patch.tool_failure?.message ?? "apply_patch gave no reason";
+  const reason = String(detail).split("\n", 1)[0];
+  return registerCommandEvidence.reviewView({
+    operation_id:patch.operation_id, outcome:patch.outcome, environment_id:patch.environment_id,
+    reason:reason.length > 600 ? reason.slice(0, 600).toWellFormed() + "…" : reason,
+    complete:false, changes_complete:false, files:[],
+  }, "readbacks", []);
+}
+
 function installPatchReview({patchHash, publishedPathKey, originals}, reviewBudget, reviewSections) {
   const omittedChanges = "remaining_changes counts edits omitted from the change preview. For all edit bodies review_patch.sections(file) returns the array.";
   const missingContext = "Context headers omitted. Inspect before rows and review.readbacks.";
   const missingEdits = "No complete edit view. Inspect before rows and review.readbacks.";
-  const revisionKey = (env, uri, sha) => JSON.stringify([env, uri, sha]);
   let originalBytes = 0;
   // Display hint only. Acquisition/cache admission is not neighborhood coverage.
   const shown = new Map();
@@ -11,7 +22,7 @@ function installPatchReview({patchHash, publishedPathKey, originals}, reviewBudg
     const s = row.value.initial;
     if (!s.canonical_uri || s.git_source || s.module_resolution || !patchHash(s.source_sha256) ||
         snapshotBytes(full_read_text(row)) !== s.source_sha256) return;
-    const key = revisionKey(s.environment_id, s.canonical_uri, s.source_sha256);
+    const key = fileRevisionKey(s.environment_id, s.canonical_uri, s.source_sha256);
     if (!shown.has(key) && shown.size >= 32) shown.delete(shown.keys().next().value);
     shown.set(key, (shown.get(key) ?? []).concat(windows.slice(-128).map(({start,end}) => [start,end])).slice(-128));
   };
@@ -19,7 +30,7 @@ function installPatchReview({patchHash, publishedPathKey, originals}, reviewBudg
     const s = row.value.initial;
     if (s.git_source || s.module_resolution || !s.canonical_uri || !patchHash(s.source_sha256) ||
         !Number.isSafeInteger(s.canonical_bytes) || s.canonical_bytes < 0 || s.canonical_bytes > 8388608) return;
-    const key = revisionKey(s.environment_id, s.canonical_uri, s.source_sha256);
+    const key = fileRevisionKey(s.environment_id, s.canonical_uri, s.source_sha256);
     if (hasOriginalUtf8(s, s.source_sha256))
       snapshotBytes(full_read_text(row), key);
     const forget = k => {
@@ -40,6 +51,7 @@ function installPatchReview({patchHash, publishedPathKey, originals}, reviewBudg
       const native = registerCommandEvidence.nativeReceipt;
       try {
         native(patch, "apply_patch", "operation_id");
+        registerCommandEvidence.rememberOwnEdits(patch);
         if (patch.success !== true || patch.historical_receipt === true || patch.changes_exact !== true ||
             !Array.isArray(patch.changes) || patch.changes.length > patchReviewLimit ||
             patch.outcome !== (patch.changes.length ? PatchOutcome.Committed : PatchOutcome.Unchanged) ||
@@ -77,7 +89,7 @@ function installPatchReview({patchHash, publishedPathKey, originals}, reviewBudg
           const entry = patch.manifest.find(e => e.path === change.canonical_uri);
           if (!key || entry?.before?.state !== EndpointState.Present) throw new Error("missing source endpoint");
           const {sha256, bytes} = entry.before;
-          const id = revisionKey(patch.environment_id, entry.path, sha256);
+          const id = fileRevisionKey(patch.environment_id, entry.path, sha256);
           const found = originals.get(id);
           const content = found ? full_read_text(found.row) : snapshotBytes(id, sha256, true);
           if (typeof content !== "string" || !content.isWellFormed() || snapshotBytes(content) !== sha256)
@@ -162,28 +174,34 @@ function installPatchReview({patchHash, publishedPathKey, originals}, reviewBudg
           endpoints.delete(uri);
           if (moving) endpoints.delete(initial.canonical_uri);
           const original = source?.content ?? "";
+          const updating = change.kind === PatchChangeKind.Update;
+          const changed = reviewSections(!updating ? change : {
+            ...change, unified_diff:change.changed_headers, diff_complete:!!change.changed_headers,
+          }, original, current, changedBudget, true);
+          // An added or deleted file has no unchanged context: its context view is its change
+          // view. Building it twice let the context budget hide a body that was available.
+          const {complete, omitted, reason, sections} = changed;
+          const context = updating ? reviewSections(change, original, current, budget)
+            : {complete, omitted, ...(reason && {reason}), sections};
           const file = {path:change.path, kind:moving ? "move" : change.kind,
             ...(moving && {move_path:change.move_path}),
             before_sha256:source?.initial.source_sha256 ?? null,
             before_admission:source?.admission ?? null,
-            readback_sha256:initial?.source_sha256 ?? null, ...reviewSections(change, original, current, budget)};
-          const changed = reviewSections(change.kind !== PatchChangeKind.Update ? change : {
-            ...change, unified_diff:change.changed_headers, diff_complete:!!change.changed_headers,
-          }, original, current, changedBudget, true);
+            readback_sha256:initial?.source_sha256 ?? null, ...context, has_more:false};
           if (changed.remaining) file.remaining_changes = changed.remaining.length;
           if (initial?.cwd_relative_path) file.cwd_relative_path = initial.cwd_relative_path;
           file.preservation = changed.preservation ?? (changed.complete
             ? {relocated: []} : {unavailable: changed.reason ?? "incomplete change view"});
-          const ranges = shown.get(revisionKey(environment, uri, file.before_sha256));
+          const ranges = shown.get(fileRevisionKey(environment, uri, file.before_sha256));
           const covered = ranges && file.sections.every(({before}) => before.count > 0 &&
             ranges.some(([start,end]) => start <= before.start && end >= before.start + before.count - 1));
           const showContext = file.complete && (!covered || file.preservation.unavailable ||
             file.preservation.relocated?.length || !changed.complete);
           file.preferred_view = showContext ? ReviewView.Context : ReviewView.Changes;
-          if (!file.complete && file.omitted) file.context_recovery = missingContext;
+          if (updating && !file.complete && file.omitted) file.context_recovery = missingContext;
           if (!file.complete && changed.reason) file.recovery = missingEdits;
           else if (showContext && changed.remaining) file.recovery = omittedChanges;
-          return {file, changed, compact:change.kind === PatchChangeKind.Update && !showContext && changed.complete};
+          return {file, changed, compact:updating && !showContext && changed.complete};
         });
         if (endpoints.size) throw new Error("unmatched publication endpoints");
         // Only spend unused preview allowance after both raw views are final.

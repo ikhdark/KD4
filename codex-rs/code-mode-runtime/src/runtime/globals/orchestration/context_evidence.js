@@ -151,23 +151,6 @@
     },
   });
 
-  Object.defineProperty(globalThis, "search_context", {
-    value: async function search_context(pattern, { owners = [], consumers = [], ...options } = {}) {
-      if (!Array.isArray(owners) || !Array.isArray(consumers) || options.preferred_paths !== undefined)
-        throw new TypeError("search_context takes owners and consumers instead of preferred_paths");
-      const preferred_paths = [...new Set([...owners, ...consumers])];
-      if (preferred_paths.length > 32 || preferred_paths.some(path => typeof path !== "string" || !path))
-        throw new TypeError("search_context requires at most 32 distinct, nonempty result paths");
-      if (preferred_paths.length && (options.hydrate === false || options.count_only === true))
-        throw new TypeError("search_context preferences require hydration");
-      // Explicit results own hydration. Otherwise a continuation keeps its original choice.
-      if (options.result === undefined && options.hydrate === undefined)
-        options.hydrate = options.cursor === undefined ? options.count_only !== true : undefined;
-      return search_files(pattern, { ...options,
-        ...(preferred_paths.length && { preferred_paths }) });
-    },
-  });
-
   Object.defineProperty(globalThis, "restore_context", {
     value: async function restore_context({ artifact_id, sha256, bytes }, selectors) {
       if (!hash(sha256) || !Number.isSafeInteger(bytes) || bytes < 1)

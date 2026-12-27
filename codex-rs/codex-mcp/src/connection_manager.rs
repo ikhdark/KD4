@@ -566,6 +566,7 @@ impl McpConnectionManager {
         };
 
         tool.supports_parallel_tool_calls = metadata.supports_parallel_tool_calls;
+        tool.omit_tools_from.clone_from(&metadata.omit_tools_from);
         tool
     }
 

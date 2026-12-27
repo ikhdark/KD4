@@ -20,6 +20,27 @@ use compilation_retry::same_compilation_retry_inputs;
 
 const VALIDATION_ALREADY_ADMITTED: &str =
     "validation already admitted and no relevant input change or available owner-confirmed retry was established. Use the prior receipt or its owner-issued continuation if available. Unsupported or unavailable input evidence is not proof of unchanged source.";
+const RETRY_NOT_CHECKPOINTED: &str = "unable to checkpoint the interrupted compilation retry";
+
+/// Why a validation launch got no reservation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LaunchRefusal {
+    /// The call itself holds a reservation or may have started already.
+    Call(&'static str),
+    /// An earlier launch had the same relevant inputs.
+    AlreadyAdmitted,
+    RetryNotCheckpointed,
+}
+
+impl LaunchRefusal {
+    pub fn reason(self) -> &'static str {
+        match self {
+            Self::Call(reason) => reason,
+            Self::AlreadyAdmitted => VALIDATION_ALREADY_ADMITTED,
+            Self::RetryNotCheckpointed => RETRY_NOT_CHECKPOINTED,
+        }
+    }
+}
 
 /// Shared launch ownership and duplicate suppression for one root turn.
 #[derive(Debug, Default)]
@@ -362,7 +383,7 @@ impl FullSuiteBudget {
         source_revision: String,
         compilation_only: bool,
         retry_command: Option<&[String]>,
-    ) -> Result<FullSuitePermit, String> {
+    ) -> Result<FullSuitePermit, LaunchRefusal> {
         let compilation_inputs = if compilation_only {
             serde_json::from_str(&source_revision).ok()
         } else {
@@ -370,7 +391,7 @@ impl FullSuiteBudget {
         };
         let mut state = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(existing) = state.get(&owner) {
-            return Err(existing.duplicate_refusal().into());
+            return Err(LaunchRefusal::Call(existing.duplicate_refusal()));
         }
         let mut unchanged = state.values()
             .filter(|entry| entry.compilation_only == compilation_only)
@@ -402,10 +423,10 @@ impl FullSuiteBudget {
             // started second attempt therefore blocks all other retries.
             let revision = revision_with_retry_checkpoint(
                 &source_revision, &CompilationRetryCheckpoint::RetryAdmitted,
-            ).ok_or("unable to checkpoint the interrupted compilation retry")?;
+            ).ok_or(LaunchRefusal::RetryNotCheckpointed)?;
             (revision, CompilationRetry::Ineligible)
         } else if previous.is_some() {
-            return Err(VALIDATION_ALREADY_ADMITTED.into());
+            return Err(LaunchRefusal::AlreadyAdmitted);
         } else {
             let retry = match (compilation_inputs.as_ref(), retry_command) {
                 (Some(_), Some(command)) => CompilationRetry::Original(command.to_vec()),

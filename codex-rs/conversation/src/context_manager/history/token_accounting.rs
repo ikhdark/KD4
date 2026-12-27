@@ -134,14 +134,13 @@ impl ContextManager {
         (Arc::clone(items), &[])
     }
 
-    /// Estimate (shared prefix items, total tokens, divergent suffix tokens)
-    /// in the same sampling projection used for context-window estimates.
+    /// Estimate (total tokens, divergent suffix tokens) in the same sampling projection used for context-window estimates.
     /// This is a local comparison, not evidence of a provider cache hit.
     pub fn retirement_sampling_rewrite(
         &self,
         revised: &Self,
         input_modalities: &[InputModality],
-    ) -> (usize, u64, u64) {
+    ) -> (u64, u64) {
         let before = self
             .prepare_for_sampling_estimate(input_modalities)
             .0;
@@ -164,7 +163,7 @@ impl ContextManager {
                 suffix = suffix.saturating_add(tokens);
             }
         }
-        (shared, total, suffix)
+        (total, suffix)
     }
 
     /// Sums the projected prompt from the per-position cache of its source
@@ -210,7 +209,7 @@ impl ContextManager {
                 let replaced_in_place = matches!(
                     (item_call_id(source), item_call_id(item)),
                     (Some(source_call_id), Some(call_id)) if source_call_id == call_id
-                );
+                ) || crate::tool_history::is_index_of_checkpoint(source, item);
                 source_index = source_index.saturating_add(1);
                 if replaced_in_place {
                     break None;

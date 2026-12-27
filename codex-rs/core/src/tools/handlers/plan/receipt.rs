@@ -61,6 +61,8 @@ pub struct PlanToolOutput {
     pub(super) resolve_skipped: Vec<String>,
     pub(super) delegations: crate::plan_store::PlanDelegationObservations,
     pub(super) verification_gap: Option<String>,
+    /// The gap still keeps a tool-owned answer from being delivered.
+    pub(super) gap_holds_answer: bool,
 }
 
 const PLAN_UPDATED_MESSAGE: &str = "Plan updated";
@@ -213,7 +215,7 @@ impl ToolOutput for PlanToolOutput {
             "effect": self.effect.as_str(),
             "revision": self.revision,
             "no_progress": self.effect.is_no_progress(),
-            "verification_gap": self.verification_gap.is_some(),
+            "verification_gap": self.gap_holds_answer,
         }))
     }
 

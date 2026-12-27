@@ -6,6 +6,7 @@ use codex_code_mode::RuntimeResponse;
 use codex_protocol::models::FunctionCallOutputContentItem;
 
 use crate::tools::code_mode::ExecContext;
+use crate::tools::code_mode::command_state::command_owns_work;
 use crate::tools::code_mode::nested_results::bounded_serialized_json;
 use crate::tools::code_mode::nested_results::compact_emitted_native_read;
 use crate::tools::code_mode::packet::CodeModeNestedResultEvidence;
@@ -27,6 +28,31 @@ pub(in crate::tools::code_mode) struct RetainedResults {
     pub(super) directory_identity: Option<DirectoryIdentity>,
     pub(in crate::tools::code_mode) covered_commands: Vec<usize>,
     pub(in crate::tools::code_mode) preserve_emitted_prefix_offsets: bool,
+    /// When only the script's own check failed: the calls before it that may have changed something.
+    pub(in crate::tools::code_mode) finished_before_check: Option<Vec<String>>,
+}
+
+/// The calls that may have changed something before the cell's `require_checks`
+/// threw. None for any other end, and when a call failed, still runs or was not
+/// observed: then the results themselves must reach the model.
+pub(super) fn finished_before_check(
+    response: &RuntimeResponse,
+    packet: &CodeModePacketReceipt,
+    observation_failed: bool,
+) -> Option<Vec<String>> {
+    let RuntimeResponse::Result { error_text: Some(error), output_loss: None, .. } = response else {
+        return None;
+    };
+    (!observation_failed
+        && codex_code_mode::is_failed_check(error)
+        && packet.owner_observed
+        && !packet.settled_calls.any_failed
+        && packet.settled_calls.count() == packet.nested_calls_admitted
+        && packet.process_handles.is_empty()
+        && !packet.command_states.iter().any(command_owns_work)
+        && packet.unobserved_settlements.is_empty()
+        && packet.omitted_unobserved_settlement_count == 0)
+        .then(|| packet.settled_calls.with_possible_effects.clone())
 }
 
 pub(super) async fn collect_retained_results(

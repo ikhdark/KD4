@@ -11,10 +11,15 @@ use crate::workload::Pin;
 use crate::workload::Session;
 use crate::workload::build::Build;
 use crate::workload::build::BuildBinding;
+use crate::workload::build::ChangedFiles;
 use crate::workload::build::UnarmedReason;
+use crate::workload::identity::endpoint;
+use crate::workload::installed;
+use crate::workload::installed::receipt_beside;
 use serde::Deserialize;
 use serde_json::Value;
 use serde_json::json;
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::path::PathBuf;
 use tokio_util::sync::CancellationToken;
@@ -57,8 +62,50 @@ pub struct Begin {
     input_pins: Option<Vec<Pin>>,
 }
 
+/// Changed and deleted runnable files. The host knows them, so a caller does not
+/// have to list each one to have it counted.
+#[derive(Clone, Debug, Default)]
+pub struct FileChanges {
+    pub changed: BTreeSet<PathBuf>,
+    pub removed: BTreeSet<PathBuf>,
+}
+
+impl FileChanges {
+    pub fn is_empty(&self) -> bool {
+        self.changed.is_empty() && self.removed.is_empty()
+    }
+
+    /// Declared files keep the stricter checks of the recipe that names them.
+    async fn pin(self, inv: &impl EvidenceSource, recipe: &Binding) -> ChangedFiles {
+        let declared = recipe
+            .inputs
+            .iter()
+            .chain(&recipe.absent)
+            .map(endpoint)
+            .collect::<BTreeSet<_>>();
+        let undeclared = |path: PathBuf| {
+            let name = path.to_str()?.to_owned();
+            (!declared.contains(&endpoint(&path))).then_some(name)
+        };
+        let mut pins = Vec::new();
+        for path in self.changed.into_iter().filter_map(undeclared) {
+            // An unreadable file stays open. It is no reason to refuse the build.
+            if let Ok(sha256) = inv.checksum(&path).await {
+                pins.push(Pin { path, sha256 });
+            }
+        }
+        ChangedFiles {
+            pins,
+            removed: self.removed.into_iter().filter_map(undeclared).collect(),
+        }
+    }
+}
+
 pub trait EvidenceSource: Sync {
     fn checksum(&self, path: &str) -> impl Future<Output = Result<String, String>> + Send;
+    /// Every changed file that has to run, including those that an earlier run covered.
+    /// A new build replaces the program of that run and with it what the run proved.
+    fn changed_files(&self) -> impl Future<Output = FileChanges> + Send;
     fn retained_stdout(
         &self,
         observation: &Observation,
@@ -128,9 +175,15 @@ pub async fn observe<E: EvidenceSource>(
         Action::Preflight(Preflight { recipe, build }) => {
             recipe.preflight()?;
             let files = pins(inv, recipe.files().into_iter().skip(1)).await?;
+            let changes = match build {
+                Some(_) => inv.changed_files().await,
+                None => FileChanges::default(),
+            };
             let build_binding = match build {
                 None => None,
-                Some(_) if !recipe.inputs.iter().any(|s| s.ends_with(".rs")) => {
+                Some(_)
+                    if changes.is_empty() && !recipe.inputs.iter().any(|s| s.ends_with(".rs")) =>
+                {
                     Some(BuildBinding::Ordinary)
                 }
                 Some(build) if !Path::new(&build.program).is_absolute() => {
@@ -153,7 +206,12 @@ pub async fn observe<E: EvidenceSource>(
                             path: build.program.clone(),
                             sha256,
                         };
-                        match build.prepare(&recipe, files.clone(), compiler) {
+                        let changed = changes.pin(inv, &recipe).await;
+                        let pins = files.clone();
+                        let prepared = tokio::task::spawn_blocking(move || {
+                            build.prepare(&recipe, pins, changed, compiler, || cancel.is_cancelled())
+                        });
+                        match prepared.await.map_err(|e| e.to_string())? {
                             Ok(job) => {
                                 ledger.arm_job(cell_id, Job::Build(job))?;
                                 BuildBinding::Armed
@@ -176,7 +234,7 @@ pub async fn observe<E: EvidenceSource>(
         }) => {
             let build = if ledger.building(cell_id) {
                 let transfer = ledger.claim(cell_id)?;
-                let (Job::Build(job), receipt) = transfer.collect(&cancel).await? else {
+                let (Job::Build(mut job), receipt) = transfer.collect(&cancel).await? else {
                     return Err(NOT_PREREQUISITE.into());
                 };
                 let mut observed = receipt?;
@@ -186,11 +244,25 @@ pub async fn observe<E: EvidenceSource>(
                 if observed.stdout.is_none() {
                     observed.stdout = inv.retained_stdout(&observed).await;
                 }
+                // A file that moved on during the build stays open. The program
+                // may hold either revision of it.
+                for pin in std::mem::take(&mut job.changed.pins) {
+                    if inv.checksum(&pin.path).await.as_ref() == Ok(&pin.sha256) {
+                        job.changed.pins.push(pin);
+                    }
+                }
                 Some((transfer, (job, observed)))
             } else {
                 None
             };
             let (transfer, build) = build.unzip();
+            // A program that the publisher installed needs no build to be known.
+            let has_receipt = build.is_none() && receipt_beside(Path::new(&recipe.target)).is_some();
+            let changed = if has_receipt {
+                inv.changed_files().await.pin(inv, &recipe).await
+            } else {
+                ChangedFiles::default()
+            };
             let mut files = pins(inv, recipe.files()).await?;
             if input_pins.is_some_and(|before| before != files[1..]) {
                 return Err("input revision changed during prerequisite build".into());
@@ -232,10 +304,12 @@ pub async fn observe<E: EvidenceSource>(
                     }
                 }
                 let mut session = recipe.begin(files, cwd, scan)?;
-                if let Some((build, observed)) = build {
-                    let binding = build.link(&mut session, observed, || cancel.is_cancelled());
-                    session.build_binding = Some(binding);
-                }
+                let cancelled = || cancel.is_cancelled();
+                session.build_binding = match build {
+                    Some((build, observed)) => Some(build.link(&mut session, observed, cancelled)),
+                    None if has_receipt => installed::link(&mut session, changed, cancelled),
+                    None => None,
+                };
                 Ok::<_, String>(session)
             })
             .await

@@ -153,6 +153,9 @@ pub struct TurnContext {
     pub(crate) agent_task_binding: Arc<OnceLock<Option<codex_agent_task_store::AgentTaskBinding>>>,
     pub(crate) server_model_warning_emitted: AtomicBool,
     pub(crate) model_verification_emitted: AtomicBool,
+    /// What a worker took from its root when the turn began, `None` in the root.
+    /// Only recorded: every request asks the root again.
+    pub(crate) inherited_service_tier: Option<Option<String>>,
     /// Last tier rejection for this turn; shared with temporary model variants
     /// so repeated sampling does not repeat the same warning.
     pub(crate) service_tier_warning: Arc<std::sync::Mutex<Option<String>>>,
@@ -304,7 +307,8 @@ impl TurnContext {
             permission_profile: Some(self.permission_profile()),
             network: self.turn_context_network_item(),
             model: self.model_info.slug.clone(),
-            service_tier: self.config.service_tier.as_deref()
+            service_tier: self.inherited_service_tier.as_ref()
+                .unwrap_or(&self.config.service_tier).as_deref()
                 .filter(|tier| codex_model_client::client::is_service_tier_label(tier))
                 .map(str::to_owned),
             comp_hash: self.model_info.comp_hash.clone(),

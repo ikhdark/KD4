@@ -20,6 +20,30 @@ fn read_tool_output_arguments_invalid(detail: impl std::fmt::Display) -> String 
     )
 }
 
+const AUDIT_EXCLUDES_CONTENT: &str = concat!(
+    "audit_only:true reports on the handle and reads no content, so it cannot be combined with selectors, max_bytes or cell_recovery. ",
+    "Omit audit_only to read those selections, or omit them to audit the handle; no content was read",
+);
+
+/// The schema can only say that one of these fields must be null.
+fn audit_with_content(arguments: &str) -> bool {
+    serde_json::from_str::<Value>(arguments).is_ok_and(|arguments| {
+        arguments["audit_only"] == true
+            && (!arguments["selectors"].is_null()
+                || !arguments["max_bytes"].is_null()
+                || arguments["cell_recovery"] == true)
+    })
+}
+
+/// Shared by the handler and code-mode argument preflight: a mistake the
+/// advertised schema cannot explain in words.
+pub(crate) fn argument_hint(arguments: &str) -> Option<String> {
+    if audit_with_content(arguments) {
+        return Some(AUDIT_EXCLUDES_CONTENT.into());
+    }
+    file_only_selector_hint(arguments)
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct ReadToolOutputArgs {
@@ -36,6 +60,9 @@ pub(super) struct ReadToolOutputArgs {
 }
 
 pub(super) fn parse_read_tool_output_args(arguments: &str) -> Result<ReadToolOutputArgs, FunctionCallError> {
+    if audit_with_content(arguments) {
+        return Err(FunctionCallError::RespondToModel(AUDIT_EXCLUDES_CONTENT.into()));
+    }
     parse_arguments(arguments).map_err(|err| match err {
         FunctionCallError::Structured(mut failure) => {
             let detail = failure
@@ -50,9 +77,8 @@ pub(super) fn parse_read_tool_output_args(arguments: &str) -> Result<ReadToolOut
     })
 }
 
-/// Shared by the handler and code-mode argument preflight, which otherwise
-/// reports only the schema's accepted selector kinds.
-pub(crate) fn file_only_selector_hint(arguments: &str) -> Option<String> {
+/// The schema otherwise reports only its accepted selector kinds.
+fn file_only_selector_hint(arguments: &str) -> Option<String> {
     file_only_selector_kind(arguments).map(|kind| format!(
         concat!(
             "`{kind}` selectors are read_file-only; ",

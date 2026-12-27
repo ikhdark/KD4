@@ -3,9 +3,6 @@
 use crate::FunctionCallError;
 use crate::unified_exec::UnifiedExecError;
 
-const REPORT_CHECK_UNPERFORMED: &str =
-    "Report this check as unperformed. Only the active root can reconcile the missing validation against current inputs.";
-
 pub(in crate::tools::handlers::unified_exec::exec_command) fn analysis_failure(stage: &str, error: impl std::fmt::Display) -> FunctionCallError {
     crate::tools::handlers::unified_exec::exec_command::command_not_started(format!("command {stage} worker failed: {error}"))
 }
@@ -34,20 +31,6 @@ pub(in crate::tools::handlers::unified_exec::exec_command) fn exec_command_error
     use codex_protocol::tool_failure::ToolFailureCode;
     let failure = match error {
         UnifiedExecError::ApprovalRefused(failure) => failure.as_ref().clone(),
-        UnifiedExecError::StaleValidationRoot(_) if no_process_registered => {
-            // The command never reached spawn. Budget/checkpoint housekeeping
-            // has its own effects; do not promise rollback or authorize replay.
-            use codex_protocol::tool_failure::ToolDispatchState;
-            use codex_protocol::tool_failure::ToolExecutionState;
-            let mut failure = ToolFailure::new(ToolFailureCode::StaleInput, message);
-            failure.execution_state = ToolExecutionState::NotStarted;
-            failure.dispatch_state = Some(ToolDispatchState::NotAdmitted);
-            failure.details = Some(serde_json::json!({"handler_refusal": "stale_validation_root"}));
-            failure.safe_next_actions = vec![
-                REPORT_CHECK_UNPERFORMED.into(),
-            ];
-            failure
-        }
         UnifiedExecError::LaunchInputRefused { kind, .. } if no_process_registered => {
             ToolFailure::handler_refusal(ToolFailureCode::InvalidInput, message, kind)
         }

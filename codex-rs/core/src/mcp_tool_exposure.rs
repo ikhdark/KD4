@@ -1,4 +1,5 @@
 
+use codex_config::McpToolSurface;
 use codex_mcp::ToolInfo as McpToolInfo;
 use codex_mcp::tool_is_model_visible;
 use tracing::instrument;
@@ -13,21 +14,16 @@ pub(crate) fn build_mcp_tool_exposure(
     all_mcp_tools: &[McpToolInfo],
     search_tool_enabled: bool,
 ) -> McpToolExposure {
-    let deferred_tools: Vec<_> = all_mcp_tools
+    let (direct_tools, deferred_tools): (Vec<_>, Vec<_>) = all_mcp_tools
         .iter()
         .filter(|tool| tool_is_model_visible(tool))
         .cloned()
-        .collect();
-
-    if !search_tool_enabled {
-        return McpToolExposure {
-            direct_tools: deferred_tools,
-            deferred_tools: None,
-        };
-    }
+        .partition(|tool| {
+            !search_tool_enabled || tool.omit_tools_from.contains(&McpToolSurface::Deferred)
+        });
 
     McpToolExposure {
-        direct_tools: Vec::new(),
+        direct_tools,
         deferred_tools: (!deferred_tools.is_empty()).then_some(deferred_tools),
     }
 }

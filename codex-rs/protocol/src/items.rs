@@ -238,6 +238,14 @@ pub struct CommandExecutionOutputMetadata {
     pub raw_output_artifact_id: Option<String>,
 }
 
+impl CommandExecutionOutputMetadata {
+    /// The command ended because its termination was requested, so its exit
+    /// code describes that stop and not a failure of the program.
+    pub fn stopped_on_request(&self) -> bool {
+        self.shutdown == Some(ExecShutdownStatus::ShutdownConfirmed) && self.failure_cause.is_none()
+    }
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize, TS, JsonSchema, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct EnvironmentProvenance {

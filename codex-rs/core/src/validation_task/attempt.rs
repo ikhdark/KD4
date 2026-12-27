@@ -28,24 +28,8 @@ pub(crate) async fn acquire_execution_resources(
     crate::validation_resources::acquire_python_test_resource(command, cwd, prepared_launch).await
 }
 
-#[derive(Debug, thiserror::Error)]
-pub(crate) enum ValidationAdmissionError {
-    #[error("validation root turn is no longer active")]
-    InactiveRoot,
-    #[error("validation belongs to a different root turn")]
-    DifferentRoot,
-    #[error("{0}")]
-    Other(String),
-}
-
-impl From<String> for ValidationAdmissionError {
-    fn from(message: String) -> Self {
-        Self::Other(message)
-    }
-}
-
 /// Checkpoint consumption before launch. Only proven nonexecution permits retry.
-pub(crate) async fn begin_policy_attempt(ctx: &ToolCtx) -> Result<(), ValidationAdmissionError> {
+pub(crate) async fn begin_policy_attempt(ctx: &ToolCtx) -> Result<(), String> {
     let Some(owner) = policy_attempt_owner(ctx) else { return Ok(()); };
     let budget = &ctx.turn.full_suite_budget;
     let checkpoint = budget.owned_checkpoint_guard().await;
@@ -53,9 +37,7 @@ pub(crate) async fn begin_policy_attempt(ctx: &ToolCtx) -> Result<(), Validation
         let lookup = crate::session::resume_inventory::inspection(serde_json::json!({
             "call_id": ctx.call_id,
         }));
-        return Err(ValidationAdmissionError::Other(
-            format!("{VALIDATION_MAY_HAVE_STARTED}\n{lookup}"),
-        ));
+        return Err(format!("{VALIDATION_MAY_HAVE_STARTED}\n{lookup}"));
     }
     if !budget.reserved_for(&owner) {
         return Ok(());
@@ -143,8 +125,7 @@ async fn persist_policy_settlement(
     call_id: &str,
     failure: &'static str,
 ) {
-    let root_result = session.services.agent_control.persist_root_validation_checkpoint(turn).await
-        .map_err(|error| error.to_string());
+    let root_result = session.services.agent_control.persist_root_validation_checkpoint(turn).await;
     let local_result = persist_local_policy_checkpoint(session, turn).await;
     for error in [root_result, local_result].into_iter().filter_map(Result::err) {
         tracing::warn!(target: super::LOG_TARGET, %error, %call_id, "{failure}");
@@ -154,9 +135,9 @@ async fn persist_policy_settlement(
 async fn persist_policy_checkpoint(
     session: &Session,
     turn: &std::sync::Arc<TurnContext>,
-) -> Result<(), ValidationAdmissionError> {
+) -> Result<(), String> {
     session.services.agent_control.persist_root_validation_checkpoint(turn).await?;
-    persist_local_policy_checkpoint(session, turn).await.map_err(Into::into)
+    persist_local_policy_checkpoint(session, turn).await
 }
 
 async fn persist_local_policy_checkpoint(

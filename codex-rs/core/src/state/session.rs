@@ -8,6 +8,7 @@ use super::AdditionalContextStore;
 use super::auto_compact_window::AutoCompactWindow;
 use super::auto_compact_window::AutoCompactWindowIds;
 use super::auto_compact_window::AutoCompactWindowSnapshot;
+use super::auto_compact_window::FirstRequestInput;
 use super::permission_grants::PermissionGrants;
 use crate::context_manager::ContextManager;
 use crate::session::PreviousTurnSettings;
@@ -267,8 +268,8 @@ impl SessionState {
             .ensure_server_observed_prefill_from_usage(usage);
     }
 
-    pub(crate) fn restore_auto_compact_window_prefill(&mut self, tokens: i64) {
-        self.auto_compact_window.restore_server_observed_prefill(tokens);
+    pub(crate) fn restore_auto_compact_window_prefill(&mut self, first: FirstRequestInput) {
+        self.auto_compact_window.restore_server_observed_prefill(first);
     }
 
     pub(crate) fn set_auto_compact_window_estimated_prefill(&mut self, tokens: i64) {

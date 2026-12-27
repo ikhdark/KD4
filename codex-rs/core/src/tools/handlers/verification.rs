@@ -1,3 +1,6 @@
+//! Gives the verification owner its native inputs: file digests, retained output and
+//! the changed files that still need a run.
+
 use std::collections::BTreeMap;
 
 use codex_tools::JsonSchema;
@@ -5,10 +8,13 @@ use codex_tools::JsonToolOutput;
 use codex_tools::ResponsesApiTool;
 use codex_tools::ToolName;
 use codex_tools::ToolSpec;
+use codex_verification::FeatureStatus;
 use codex_verification::adapter::Action;
 use codex_verification::adapter::EvidenceSource;
+use codex_verification::adapter::FileChanges;
 
 use crate::FunctionCallError;
+use crate::session::candidate::Uncovered;
 use crate::tools::context::ToolCallSource;
 use crate::tools::context::ToolInvocation;
 use crate::tools::context::ToolPayload;
@@ -98,7 +104,8 @@ async fn observe(inv: &ToolInvocation, action: Action) -> Result<Value, String> 
     };
     let ledger = turn.extension_data.get_or_init(Ledger::default);
     let begin = matches!(&action, Action::Preflight(_) | Action::Begin(_));
-    let result = codex_verification::adapter::observe(
+    let ran = matches!(&action, Action::Begin(_) | Action::Advance(_));
+    let mut result = codex_verification::adapter::observe(
         &Native(inv),
         action,
         &ledger,
@@ -114,7 +121,18 @@ async fn observe(inv: &ToolInvocation, action: Action) -> Result<Value, String> 
             .code_mode_service
             .bind_cell_verification(cell_id, &ledger);
     }
+    // Say now what this run left open, not when the answer is finished.
+    if ran
+        && result["status"] == FeatureStatus::Verified.as_str()
+        && let Some(files) = uncovered(inv).await
+    {
+        result["uncovered"] = files.inventory(&inv.session).await;
+    }
     Ok(result)
+}
+
+async fn uncovered(inv: &ToolInvocation) -> Option<Uncovered> {
+    crate::session::candidate::uncovered(&inv.session, &inv.step_context.turn, &inv.tracker).await
 }
 
 struct Native<'a>(&'a ToolInvocation);
@@ -124,6 +142,9 @@ impl EvidenceSource for Native<'_> {
             .await
             .map(|v| v.sha256)
             .map_err(|e| e.message)
+    }
+    async fn changed_files(&self) -> FileChanges {
+        crate::session::candidate::changed_files(&self.0.session, &self.0.step_context.turn, &self.0.tracker).await
     }
     async fn retained_stdout(
         &self,

@@ -90,6 +90,8 @@ pub(crate) struct SessionServices {
     pub(crate) thread_store: Arc<LocalThreadStore>,
     /// Session-scoped model client shared across turns.
     pub(crate) model_client: ModelClient,
+    /// Set only in an offline run, where it may answer a tool call in place of its handler.
+    pub(crate) offline_tools: Option<Arc<dyn crate::offline_driver::OfflineTools>>,
     pub(crate) code_mode_service: CodeModeService,
     pub(crate) tool_search_handler_cache: Arc<ToolSearchHandlerCache>,
     pub(crate) turn_environments: Arc<ThreadEnvironments>,

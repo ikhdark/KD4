@@ -96,8 +96,15 @@ enum ToolAnalyticsKind {
 pub(crate) fn analytics_tool_item(item: &ThreadItem) -> Option<AnalyticsToolItem> {
     let id = tracked_tool_item_id(item)?.to_string();
     let (terminal_status, duration_ms, kind) = match item {
-        ThreadItem::CommandExecution { source, status, command_actions, exit_code, duration_ms, .. } => (
-            command_execution_status(status), *duration_ms,
+        ThreadItem::CommandExecution { source, status, command_actions, exit_code, duration_ms, output_metadata, .. } => (
+            if *status == CommandExecutionStatus::Failed
+                && output_metadata.as_ref().is_some_and(codex_protocol::items::CommandExecutionOutputMetadata::stopped_on_request)
+            {
+                Some(ToolItemTerminalStatus::Interrupted)
+            } else {
+                command_execution_status(status)
+            },
+            *duration_ms,
             ToolAnalyticsKind::Command { source: *source, exit_code: *exit_code, actions: command_action_counts(command_actions) },
         ),
         ThreadItem::FileChange { changes, status, .. } => (

@@ -1,3 +1,4 @@
+// Normalize and serialize patch plans and guarded literal edits.
 const EndpointState = Object.freeze({Present: "present", Absent: "absent"});
 const patchChangeKinds = Object.freeze(Object.values(PatchChangeKind));
 const EditStatus = Object.freeze({Unchanged: "unchanged", Verified: "verified", Compensated: "compensated"});
@@ -207,7 +208,7 @@ function installPatchPlans({
         if (!patchHash(hash) || !Number.isSafeInteger(end) ||
             (start === "after" ? end < 0 : !Number.isSafeInteger(start) || start < 1 || end < start))
           throw new TypeError("expected a full source hash and an inclusive range or 'after' position");
-        const lines = replacementLines(text, `update[${index}][4]`);
+        const lines = replacementLines(text, `update[${index}][4]`, start === "after");
         if (start === "after" && !lines.length)
           throw new TypeError("update[" + index + "][4] needs a line to insert; [] deletes an inclusive range only");
         addRange(path, hash, start, end, lines);
@@ -360,7 +361,7 @@ function installPatchPlans({
       // as a publishable body, even to the private reviewed-plan path.
       if (preview && deletions.size) return {draft};
       const body = [...guards, ...updates.map(parts => parts.join("")), ...additions, ...removals].join("");
-      return {body, draft, updateOrdinals};
+      return {body, draft, updateOrdinals, fresh:acquire.size > 0};
     },
   };
   return planBuilder;

@@ -12,6 +12,7 @@ use sha2::Digest;
 use sha2::Sha256;
 
 use crate::agent::attempt_result::AgentAttemptResult;
+use crate::agent::attempt_result::stored_attempt_arguments;
 use crate::agent::control::completion::{COMPLETE_ATTEMPT, PARTIAL_ATTEMPT};
 use crate::agent::status::AgentHandoff;
 use crate::context::InterAgentCompletionMessage;
@@ -40,6 +41,7 @@ const COMPLETE_REPORT: &str = "Complete report below.";
 const RECEIPT_NOT_INLINE: &str =
     " Receipt not inline. Use the pinned agent_task/get for criteria; /receipt in the report is only its text locator.";
 const REPORT_IN_RECEIPT: &str = "Report in sealed receipt.";
+const REPORT_IN_VERDICT: &str = "The worker's report only restates this verdict.";
 const NEEDS_MAIN_HEADING: &str = "Agent handback — needs main action.";
 const BLOCKED_HEADING: &str = "Agent handback — blocked.";
 const ERROR_REPORT_OMITTED: &str =
@@ -88,8 +90,8 @@ pub(crate) async fn inter_agent_completion_communication_with_diagnostics(
     }
     let receipt = binding.map(|binding| {
         format!(
-            "{TYPED_RECEIPT_LABEL}{{\"operation\":\"get\",\"arguments\":{{\"assignment_id\":\"{}\",\"attempt_id\":\"{}\"}}}})\nProducer attempt: {}",
-            binding.assignment_id, binding.attempt_id, binding.attempt_id,
+            "{TYPED_RECEIPT_LABEL}{})\nProducer attempt: {}",
+            stored_attempt_arguments(binding.assignment_id, binding.attempt_id), binding.attempt_id,
         )
     });
     let receipt = receipt.as_deref();
@@ -207,8 +209,13 @@ pub(crate) async fn inter_agent_completion_communication_with_diagnostics(
         && let (Some(binding), Some(snapshot)) = (binding, inline_attempt)
         && let Some(verdict) = snapshot.bound_verdict(binding)
     {
-        let candidate = format!("{recovery}\n{PARTIAL_ATTEMPT}\n{verdict}\n{report}");
-        let (message, coverage) = render(&candidate, status)?;
+        // A report rendered from this receipt repeats only what the verdict states.
+        let (message, coverage) = if !surface_omitted && displaced.is_none() && snapshot.is_generated_report(status) {
+            let candidate = format!("{recovery}\n{PARTIAL_ATTEMPT}\n{verdict}\n{REPORT_IN_VERDICT}");
+            render(&candidate, &AgentStatus::Completed(Some(String::new())))?
+        } else {
+            render(&format!("{recovery}\n{PARTIAL_ATTEMPT}\n{verdict}\n{report}"), status)?
+        };
         (coverage == ReportCoverage::FullInline
             && approx_token_count(&message) < COMPLETION_MESSAGE_MAX_TOKENS)
             .then_some(message)

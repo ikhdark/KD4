@@ -3,7 +3,9 @@ function compareEngineeringValues(left, right, options = {}) {
     if (options.names !== undefined && (!Array.isArray(options.names) || options.names.length > 4096))
         throw new TypeError("expected a bounded array of selected variable names");
     const allowed = options.names === undefined ? null : new Set(options.names);
-    const fold = (key) => options.windows && /^[\x00-\x7f]*$/.test(key) ? key.toUpperCase() : key;
+    const windows = options.windows ?? (allowed !== null && [...allowed].every(name =>
+        typeof name === "string" && /^[\x00-\x7f]*$/.test(name)));
+    const fold = (key) => windows && /^[\x00-\x7f]*$/.test(key) ? key.toUpperCase() : key;
     const normalized = allowed && new Set([...allowed].map(fold));
     const isRecord = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
     const absent = Symbol();
@@ -39,7 +41,7 @@ function compareEngineeringValues(left, right, options = {}) {
     if (normalized) {
         if (!Array.isArray(options.names) || !options.names.length || !isRecord(left) || !isRecord(right)
             || options.names.some((k) => typeof k !== "string" || !k || /[=\0]/.test(k)
-                || (options.windows && !k.match(/^[\x00-\x7f]*$/)))) throw new TypeError("expected selected variable names");
+                || (windows && !k.match(/^[\x00-\x7f]*$/)))) throw new TypeError("expected selected variable names");
         const project = (object) => {
             const result = new Map();
             for (const key of Object.keys(object)) {

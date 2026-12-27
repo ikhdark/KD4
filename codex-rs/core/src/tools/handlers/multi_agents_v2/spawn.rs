@@ -189,6 +189,7 @@ async fn spawn_agent_with_coverage(
 
     let reservation = reserve_spawn(&session, &turn, call_id, &spawn_source, assignment_kind).await?;
     let task_name = args.task_name.clone();
+    let requested_criteria = args.assignment.criterion_count();
     let AdmittedSpawn {
         reservation_metric: mut typed_reservation_metric,
         consumed: consumed_typed_spawn,
@@ -210,6 +211,7 @@ async fn spawn_agent_with_coverage(
         reservation,
         &cancellation_token,
     ).await?;
+    let launch_payload = capsule::with_overlap_warnings(launch_payload, &overlap_warnings);
     append_worker_instructions(
         config.developer_instructions.get_or_insert_default(),
         &assignment,
@@ -298,6 +300,11 @@ async fn spawn_agent_with_coverage(
         "acceptance": Acceptance::UnverifiedUntilEvidenceAssessed,
         "source_identity": "see_saved_task_capsule",
     });
+    if let Some(generated) = assignment.acceptance_criteria.get(requested_criteria..)
+        && !generated.is_empty()
+    {
+        effective_capabilities["task_contract"]["generated_criteria"] = serde_json::json!(generated);
+    }
 
     let hide_agent_metadata = turn.config.multi_agent_v2.hide_spawn_agent_metadata;
     Ok(SpawnAgentResult {

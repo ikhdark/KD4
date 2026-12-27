@@ -22,11 +22,31 @@ impl AutoCompactWindowIds {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct AutoCompactWindowSnapshot {
     pub(crate) prefill_input_tokens: Option<i64>,
+    /// The part of a prompt that stays cached when the history behind it changes.
+    pub(crate) fixed_prefix_tokens: Option<i64>,
+    /// Input of the first request after the summary that opened this window.
+    pub(crate) after_summary_tokens: Option<i64>,
+}
+
+/// What the provider measured for the first request of a window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct FirstRequestInput {
+    pub(crate) tokens: i64,
+    pub(crate) cached_tokens: i64,
+}
+
+impl FirstRequestInput {
+    pub(crate) fn from_usage(usage: &TokenUsage) -> Self {
+        Self {
+            tokens: usage.input_tokens.max(0),
+            cached_tokens: usage.known_cached_input().unwrap_or(0),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AutoCompactWindowPrefill {
-    ServerObserved(i64),
+    ServerObserved(FirstRequestInput),
     Estimated(i64),
 }
 
@@ -88,15 +108,14 @@ impl AutoCompactWindow {
         }
 
         self.prefill_input_tokens = Some(AutoCompactWindowPrefill::ServerObserved(
-            usage.input_tokens.max(0),
+            FirstRequestInput::from_usage(usage),
         ));
     }
 
     /// Reinstates the window's own first usage sample after its history was
     /// rebuilt from the rollout. A later request must not replace it.
-    pub(super) fn restore_server_observed_prefill(&mut self, tokens: i64) {
-        self.prefill_input_tokens =
-            Some(AutoCompactWindowPrefill::ServerObserved(tokens.max(0)));
+    pub(super) fn restore_server_observed_prefill(&mut self, first: FirstRequestInput) {
+        self.prefill_input_tokens = Some(AutoCompactWindowPrefill::ServerObserved(first));
     }
 
     pub(super) fn set_estimated_prefill(&mut self, tokens: i64) {
@@ -108,13 +127,23 @@ impl AutoCompactWindow {
     }
 
     pub(super) fn snapshot(&self) -> AutoCompactWindowSnapshot {
-        let prefill_input_tokens = match self.prefill_input_tokens {
-            Some(AutoCompactWindowPrefill::ServerObserved(tokens))
-            | Some(AutoCompactWindowPrefill::Estimated(tokens)) => Some(tokens),
-            None => None,
+        let measured = match self.prefill_input_tokens {
+            Some(AutoCompactWindowPrefill::ServerObserved(first)) => Some(first),
+            Some(AutoCompactWindowPrefill::Estimated(_)) | None => None,
         };
+        let follows_summary = self.window_number > 0;
         AutoCompactWindowSnapshot {
-            prefill_input_tokens,
+            prefill_input_tokens: match self.prefill_input_tokens {
+                Some(AutoCompactWindowPrefill::Estimated(tokens)) => Some(tokens),
+                _ => measured.map(|first| first.tokens),
+            },
+            // A session's first request is little more than the fixed prefix. One that
+            // follows a summary is mostly summary: only the prefix was cached of it.
+            fixed_prefix_tokens: measured.map(|first| match follows_summary {
+                true => first.cached_tokens,
+                false => first.tokens,
+            }),
+            after_summary_tokens: measured.filter(|_| follows_summary).map(|first| first.tokens),
         }
     }
 
@@ -122,7 +151,7 @@ impl AutoCompactWindow {
     /// resume/recompute baseline covers history only, not a full prepared request.
     pub(super) fn server_observed_prefill_input_tokens(&self) -> Option<i64> {
         match self.prefill_input_tokens {
-            Some(AutoCompactWindowPrefill::ServerObserved(tokens)) => Some(tokens),
+            Some(AutoCompactWindowPrefill::ServerObserved(first)) => Some(first.tokens),
             Some(AutoCompactWindowPrefill::Estimated(_)) | None => None,
         }
     }

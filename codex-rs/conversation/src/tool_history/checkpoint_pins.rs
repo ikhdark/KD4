@@ -21,17 +21,9 @@ const MINIMUM_RAW_TOKENS: u64 = 256;
 const MINIMUM_SAVED_TOKENS: u64 = 64;
 const MINIMUM_RELATIVE_SAVINGS_PERCENT: u64 = 25;
 
-/// S16/AT03: only arguments larger than this are evicted with their retired output.
-const ARGUMENT_STUB_MIN_BYTES: usize = 1024;
-
-#[derive(Clone, Copy, PartialEq, Eq, serde::Serialize)]
-#[serde(rename_all = "snake_case")]
-enum NestedReadCoverage {
-    IdentityOnly,
-    FullFile,
-    SelectionOnly,
-    IncompleteOrUnknown,
-}
+/// Only arguments larger than this are evicted with their retired output. The
+/// scripts under it are too short to repay a stub.
+const ARGUMENT_STUB_MIN_BYTES: usize = 256;
 
 #[derive(Default)]
 pub(super) struct FailureResolutionIndex<'a> {
@@ -75,12 +67,8 @@ impl CheckpointPin {
 #[derive(Clone, Debug)]
 pub(super) struct CheckpointPins {
     original_model_tokens: usize,
-    base: CheckpointPin,
-    enriched: Option<CheckpointPin>,
-    qualified: Option<CheckpointPin>,
-    stale_qualified: Option<CheckpointPin>,
-    stale_base: CheckpointPin,
-    stale_enriched: Option<CheckpointPin>,
+    current: CheckpointPin,
+    stale: CheckpointPin,
 }
 
 struct CheckpointArgument<'a> {
@@ -216,101 +204,21 @@ impl ToolHistoryState {
         None
     }
 
-    /// Prepare the final base and nested-read variants once. The nested data
-    /// is derived only from the exact retained output, not observation state.
+    /// Prepare the current and the stale form of a pin once. Which source a cell
+    /// showed belongs to the index of the trim, not to every pin.
     fn checkpoint_pins<'a>(&self, candidate: &'a ToolHistoryCandidate) -> Option<&'a CheckpointPins> {
         if !candidate.artifact_pin_available() || candidate.consumed_by_generation.is_none() {
             return None;
         }
         candidate.derived.checkpoint_pin.get_or_init(|| {
-            let mut pin = candidate.artifact_pin_value()?;
-            let base = CheckpointPin::new(serde_json::to_string(&pin).ok()?);
-            const MAX_NESTED_READS: usize = 4;
-            let mut reads = Vec::new();
-            let mut coverage = Vec::new();
-            let mut omitted = 0usize;
-            for result in self.code_mode_nested_evidence.get(&candidate.call_id)
-                .into_iter().flat_map(|nested| nested.values())
-            {
-                let Ok(output) = serde_json::from_str::<serde_json::Value>(&result.output) else {
-                    continue;
-                };
-                let (Some(path), Some(hash)) = (
-                    output.get("path").and_then(serde_json::Value::as_str),
-                    output.get("source_sha256").and_then(serde_json::Value::as_str),
-                ) else {
-                    continue;
-                };
-                if !is_sha256_hex(hash) {
-                    continue;
-                }
-                if reads.len() == MAX_NESTED_READS {
-                    omitted += 1;
-                    continue;
-                }
-                let mut read = serde_json::json!({"path": path, "source_sha256": hash});
-                if let Some(bytes) = output.get("canonical_bytes") {
-                    read["canonical_bytes"] = bytes.clone();
-                }
-                // A matching source hash need not have delivered any content.
-                // Describe this observation, not freshness or cumulative coverage.
-                coverage.push(if output["unchanged"] == true
-                    || output["selection_status"] == codex_tool_artifacts::source::UNCHANGED_SELECTION_STATUS
-                {
-                    NestedReadCoverage::IdentityOnly
-                } else if output["file_complete"] == true && output["complete"] == true {
-                    NestedReadCoverage::FullFile
-                } else if output["file_complete"] == false && output["complete"] == true {
-                    NestedReadCoverage::SelectionOnly
-                } else {
-                    NestedReadCoverage::IncompleteOrUnknown
-                });
-                reads.push(read);
-            }
+            let mut pin = candidate.checkpoint_pin_value()?;
+            let current = CheckpointPin::new(serde_json::to_string(&pin).ok()?);
             pin["source_dependencies_current"] = false.into();
-            let stale_base = CheckpointPin::new(serde_json::to_string(&pin).ok()?);
-            if let Some(object) = pin.as_object_mut() {
-                object.remove("source_dependencies_current");
-            }
-            let variants = |pin: &mut serde_json::Value| {
-                let current = serde_json::to_string(&*pin).ok().map(CheckpointPin::new);
-                pin["source_dependencies_current"] = false.into();
-                let stale = serde_json::to_string(&*pin).ok().map(CheckpointPin::new);
-                if let Some(object) = pin.as_object_mut() {
-                    object.remove("source_dependencies_current");
-                }
-                (current, stale)
-            };
-            let (enriched, stale_enriched) = if reads.is_empty() {
-                (None, None)
-            } else {
-                pin["nested_reads"] = reads.into();
-                if omitted > 0 {
-                    pin["nested_reads_omitted"] = omitted.into();
-                }
-                variants(&mut pin)
-            };
-            // Preserve the existing bytes for full-file batches. For mixed
-            // batches qualify each entry, keeping the compact variant if the
-            // alternative would drop source identities at the savings floor.
-            let (qualified, stale_qualified) = if coverage.iter().any(|scope| *scope != NestedReadCoverage::FullFile)
-                && let Some(entries) = pin.get_mut("nested_reads").and_then(serde_json::Value::as_array_mut)
-            {
-                for (entry, scope) in entries.iter_mut().zip(coverage) {
-                    entry["coverage"] = serde_json::json!(scope);
-                }
-                variants(&mut pin)
-            } else {
-                (None, None)
-            };
+            let stale = CheckpointPin::new(serde_json::to_string(&pin).ok()?);
             Some(Arc::new(CheckpointPins {
                 original_model_tokens: codex_utils_output_truncation::model_token_count(candidate.bounded_model_output.as_str()),
-                base,
-                enriched,
-                qualified,
-                stale_qualified,
-                stale_base,
-                stale_enriched,
+                current,
+                stale,
             }))
         }).as_deref()
     }
@@ -331,16 +239,16 @@ impl ToolHistoryState {
                 && saved.saturating_mul(100)
                     >= original.saturating_mul(MINIMUM_RELATIVE_SAVINGS_PERCENT as usize)
         };
-        let (base, enriched, qualified) = if self.artifact_pin_source_invalidated(candidate) {
-            (&pins.stale_base, &pins.stale_enriched, &pins.stale_qualified)
+        let pin = if self.artifact_pin_source_invalidated(candidate) {
+            &pins.stale
         } else {
-            (&pins.base, &pins.enriched, &pins.qualified)
+            &pins.current
         };
-        if !meets_savings(pins.original_model_tokens, base.model_tokens) {
+        if !meets_savings(pins.original_model_tokens, pin.model_tokens) {
             return None;
         }
         let argument = call.and_then(|(index, item)| checkpoint_argument(index, item));
-        let score = |pin: &CheckpointPin, argument: Option<&CheckpointArgument<'_>>| {
+        let score = |argument: Option<&CheckpointArgument<'_>>| {
             let raw = pins.original_model_tokens
                 .saturating_add(argument.map_or(0, |argument| argument.original_tokens));
             let replacement = pin.model_tokens
@@ -350,21 +258,13 @@ impl ToolHistoryState {
                 .saturating_sub(pin.estimated_tokens as u64);
             (meets_savings(raw, replacement) && estimate > 0).then_some((raw, replacement, estimate))
         };
-        let enriched = qualified.iter().chain(enriched).filter(|pin| {
-            meets_savings(pins.original_model_tokens, pin.model_tokens)
-        });
-        for pin in enriched.chain(std::iter::once(base)) {
-            if let Some((original_tokens, replacement_tokens, saved_tokens_estimate)) = score(pin, argument.as_ref()) {
-                return Some(CheckpointRewrite { pin, argument, original_tokens, replacement_tokens, saved_tokens_estimate });
-            }
-            // Omitting a low-ratio stub may preserve a previously valid pin.
-            if argument.is_some()
-                && let Some((original_tokens, replacement_tokens, saved_tokens_estimate)) = score(pin, None)
-            {
-                return Some(CheckpointRewrite { pin, argument: None, original_tokens, replacement_tokens, saved_tokens_estimate });
-            }
+        if let Some((original_tokens, replacement_tokens, saved_tokens_estimate)) = score(argument.as_ref()) {
+            return Some(CheckpointRewrite { pin, argument, original_tokens, replacement_tokens, saved_tokens_estimate });
         }
-        None
+        // Omitting a low-ratio stub may preserve a previously valid pin.
+        argument.as_ref()?;
+        let (original_tokens, replacement_tokens, saved_tokens_estimate) = score(None)?;
+        Some(CheckpointRewrite { pin, argument: None, original_tokens, replacement_tokens, saved_tokens_estimate })
     }
 }
 
@@ -379,7 +279,7 @@ fn action_bound_supersession_identity(identity: &str) -> bool {
     parts.next().is_some() && is_sha256_hex(invocation_sha256) && is_sha256_hex(result_sha256)
 }
 
-fn tool_argument_text(item: &ResponseItem) -> Option<&str> {
+pub(super) fn tool_argument_text(item: &ResponseItem) -> Option<&str> {
     match item {
         ResponseItem::FunctionCall { arguments, .. } => Some(arguments),
         ResponseItem::CustomToolCall { input, .. } => Some(input),
@@ -396,18 +296,15 @@ fn checkpoint_argument(index: usize, item: &ResponseItem) -> Option<CheckpointAr
     if original.len() <= ARGUMENT_STUB_MIN_BYTES {
         return None;
     }
-    // Exact original arguments remain in the durable rollout, recoverable via
-    // context:resume-state, rather than being rewritten in canonical history.
+    // Exact original arguments remain in the durable rollout. The index of the
+    // trim says once how to read them. That takes the call ID, and only what is
+    // written as text is known to reach the model.
     let sha256 = sha256(original.as_bytes());
     let bytes = original.len();
-    const RESTORE: &str = "read_file path=context:resume-state with resume_filter.call_id";
     let stub = if function {
-        serde_json::json!({"evicted_arguments": {
-            "call_id": call_id, "bytes": bytes, "sha256": sha256,
-            "restore": RESTORE,
-        }}).to_string()
+        serde_json::json!({"retired_arguments_bytes": bytes, "call_id": call_id}).to_string()
     } else {
-        format!("/* evicted_arguments call_id={call_id} bytes={bytes} sha256={sha256} restore: {RESTORE} */")
+        format!("/* retired script, {bytes} bytes, call_id={call_id} */")
     };
     let estimated_savings = approx_token_count(original).checked_sub(approx_token_count(&stub))?;
     let original_tokens = codex_utils_output_truncation::model_token_count(original);

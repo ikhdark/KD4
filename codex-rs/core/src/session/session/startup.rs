@@ -104,6 +104,7 @@ impl Session {
         analytics_events_client: Option<AnalyticsEventsClient>,
         thread_store: Arc<LocalThreadStore>,
         attestation_provider: Option<Arc<dyn AttestationProvider>>,
+        offline_driver: Option<crate::offline_driver::OfflineDriver>,
     ) -> anyhow::Result<Arc<Self>> {
         debug!(
             target: super::LOG_TARGET, "Configuring session: model={}; provider={} (responses)",
@@ -445,7 +446,9 @@ impl Session {
                     config.http_client_factory(),
                 )
                 .with_models_manager(Arc::clone(&models_manager))
-                .with_startup_timing(Arc::clone(&startup_timing)),
+                .with_startup_timing(Arc::clone(&startup_timing))
+                .with_scripted_model(offline_driver.as_ref().map(|driver| Arc::clone(&driver.model))),
+                offline_tools: offline_driver.map(|driver| driver.tools),
                 code_mode_service: crate::tools::code_mode::CodeModeService::new(Arc::clone(
                     &code_mode_session_provider,
                 ))

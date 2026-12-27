@@ -77,35 +77,44 @@ pub async fn inspect_status_with_ownership_candidates(
     max_files: usize,
 ) -> Result<(GitStatus, Vec<ObservedFile>), String> {
     let mut status = crate::status::inspect_status(cwd, paths, max_files).await?;
-    let mut names = displayed_paths(&status)
-        .into_iter()
-        // Do not traverse embedded repository directory records for hints.
-        .filter(|name| !name.ends_with('/'))
-        .map(str::to_owned)
-        .collect::<BTreeSet<_>>();
-    let before_validation = names.len();
-    names.retain(|name| validate_observed_name(name).is_ok());
-    let invalid = before_validation - names.len();
-    let root = status.repository_root.clone();
-    let (files, unavailable) = if names.is_empty() {
-        (Vec::new(), invalid)
-    } else {
-        let count = names.len() + invalid;
-        match spawn_git_read(move |control| {
-            observe_ownership_candidates(&root, &names, invalid, control)
-        })
-        .await
-        {
-            Ok(hints) => hints,
-            // Without trustworthy path classification, no identities from
-            // this enrichment pass can be attributed. Keep the status.
-            Err(_) => (Vec::new(), count),
-        }
-    };
-    if unavailable != 0 {
-        status.push_warning(&ownership_hints_unavailable(unavailable));
-    }
+    let files = status.ownership_candidates(|_| true).await;
     Ok((status, files))
+}
+
+impl GitStatus {
+    /// Narrow displayed paths before any optional content or gitlink reads.
+    pub async fn ownership_candidates(&mut self, mut include: impl FnMut(&Path) -> bool) -> Vec<ObservedFile> {
+        let mut names = displayed_paths(self)
+            .into_iter()
+            // Do not traverse embedded repository directory records for hints.
+            .filter(|name| !name.ends_with('/'))
+            .map(str::to_owned)
+            .collect::<BTreeSet<_>>();
+        let before_validation = names.len();
+        names.retain(|name| validate_observed_name(name).is_ok());
+        let invalid = before_validation - names.len();
+        names.retain(|name| include(&self.repository_root.join(name)));
+        let root = self.repository_root.clone();
+        let (files, unavailable) = if names.is_empty() {
+            (Vec::new(), invalid)
+        } else {
+            let count = names.len() + invalid;
+            match spawn_git_read(move |control| {
+                observe_ownership_candidates(&root, &names, invalid, control)
+            })
+            .await
+            {
+                Ok(hints) => hints,
+                // Without trustworthy path classification, no identities from
+                // this enrichment pass can be attributed. Keep the status.
+                Err(_) => (Vec::new(), count),
+            }
+        };
+        if unavailable != 0 {
+            self.push_warning(&ownership_hints_unavailable(unavailable));
+        }
+        files
+    }
 }
 
 fn observe_ownership_candidates(

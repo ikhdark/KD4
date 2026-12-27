@@ -19,7 +19,7 @@ pub fn required_command_argv(requirement: &str) -> Option<Vec<String>> {
 pub(crate) const INSPECTION_PREFIX: &str = "inspect:";
 
 /// A source inspection must identify a file, never the repository root.
-pub(crate) fn inspection_path(requirement: &str) -> Option<&str> {
+pub fn inspection_path(requirement: &str) -> Option<&str> {
     requirement
         .strip_prefix(INSPECTION_PREFIX)
         .filter(|path| *path != "." && is_normalized_repository_relative_scope(path))

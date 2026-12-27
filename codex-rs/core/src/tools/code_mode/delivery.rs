@@ -65,6 +65,7 @@ pub(super) struct CodeModeDeliveryIntent {
     schema: Option<Arc<crate::session::turn_context::PreparedOutputSchema>>,
     limit: usize,
     tracker: crate::tools::context::SharedTurnDiffTracker,
+    checked_candidate: bool,
 }
 
 impl super::CodeModePacketAdmission {
@@ -121,6 +122,7 @@ impl CodeModeService {
         turn: &TurnContext,
         input_activity: tokio::sync::watch::Receiver<crate::session::InputQueueActivity>,
         tracker: crate::tools::context::SharedTurnDiffTracker,
+        checked_candidate: bool,
     ) {
         if let Some(metrics) = self.lock_packets()
             .metrics_mut(cell_id.as_str())
@@ -133,6 +135,7 @@ impl CodeModeService {
                 input_activity,
                 schema: turn.final_output_json_schema.clone(),
                 tracker,
+                checked_candidate,
                 limit: metrics
                     .output_budget
                     .unwrap_or(codex_code_mode::DEFAULT_MAX_OUTPUT_TOKENS_PER_EXEC_CALL),
@@ -173,7 +176,10 @@ impl CodeModeService {
         let admission = self.lock_packets();
         let Some(cell) = admission.cells.get(cell_id) else { return false };
         cell.delivery_intent.as_ref().is_some_and(|intent| {
-            intent.turn_id == turn.sub_id
+            // A lexical candidate can be a comment or source search. It cannot
+            // attest plan closure before the checked emitter actually runs.
+            !intent.checked_candidate
+                && intent.turn_id == turn.sub_id
                 && intent.schema == turn.final_output_json_schema
                 && !intent.input_activity.has_changed().unwrap_or(true)
         }) && !cell.delivery_retired && !cell.delivery_blocked
@@ -236,6 +242,16 @@ impl CodeModeService {
         let Some(intent) = metrics.delivery_intent.as_ref() else {
             return Ok(None);
         };
+        if intent.checked_candidate {
+            use codex_code_mode::FunctionCallOutputContentItem::AttributedText;
+            let mut items = response.script_items();
+            if !matches!(items.next(), Some(AttributedText { attribution, .. }) if attribution.checked_answer)
+                || items.next().is_some()
+            {
+                metrics.delivery_intent = None;
+                return Ok(None);
+            }
+        }
         let limit = intent.limit.min(metrics.output_budget.unwrap_or(intent.limit));
         let schema = intent.schema.clone();
         drop(admission);

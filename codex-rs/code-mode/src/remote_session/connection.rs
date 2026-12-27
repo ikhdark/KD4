@@ -63,6 +63,7 @@ const SHUTDOWN_SESSION_TIMEOUT: Duration = Duration::from_secs(15);
 
 pub(super) struct Connection {
     observation: ObservedProcess,
+    pub(super) named_state_snapshots: bool,
     command_tx: mpsc::Sender<DriverCommand>,
     execute_claims: Arc<ExecuteClaims>,
     lifecycle: Arc<ConnectionLifecycle>,
@@ -212,6 +213,7 @@ impl Connection {
                 async move { drive_reader(reader, reader_events, reader_cancellation).await },
             );
 
+        let named_state_snapshots = capabilities.named_state_snapshots;
         let (driver, execute_claims) = ConnectionDriver::new(
             command_rx,
             event_rx,
@@ -234,6 +236,7 @@ impl Connection {
         );
 
         Ok(Self {
+            named_state_snapshots,
             observation,
             command_tx,
             execute_claims,

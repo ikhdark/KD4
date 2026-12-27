@@ -14,6 +14,7 @@ mod acceptance;
 mod activity;
 mod arguments;
 mod authority;
+mod automatic;
 mod backlog;
 mod consumer;
 mod continuation;

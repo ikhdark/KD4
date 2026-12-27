@@ -21,7 +21,8 @@ pub(in crate::runtime) fn snapshot_bytes(
     let Ok(path) = v8::Local::<v8::String>::try_from(args.get(1)) else { return };
     let Ok(path) = super::super::value::bounded_string(scope, path, 128 * 1024) else { return };
     let Some(state) = scope.get_slot::<RuntimeState>() else { return };
-    let mut cache = state.preimages.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut evidence = state.preimages.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let cache = &mut evidence.revisions;
     if args.length() == 2 {
         // The key includes the expected SHA-256; recheck on retrieval.
         let Ok((_, _, hash)) = serde_json::from_str::<(String, String, String)>(&path) else { return };
@@ -39,6 +40,6 @@ pub(in crate::runtime) fn snapshot_bytes(
     let Some(entry) = cache.remove(index) else { return };
     let content = std::sync::Arc::clone(&entry.2);
     cache.push_back(entry);
-    drop(cache);
+    drop(evidence);
     if let Some(text) = v8::String::new(scope, &content) { retval.set(text.into()); }
 }

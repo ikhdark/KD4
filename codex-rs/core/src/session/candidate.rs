@@ -2,14 +2,24 @@
 
 mod behavior;
 mod harness;
+mod route;
 mod runtime_gap;
+mod unfinished_work;
 
+pub(super) use route::first_run_route;
 pub(crate) use runtime_gap::RuntimeGap;
+pub(crate) use runtime_gap::Uncovered;
+pub(crate) use runtime_gap::ask_again;
+pub(super) use unfinished_work::restore_unfinished_work;
+pub(crate) use unfinished_work::save_unfinished_work;
+use unfinished_work::UnfinishedWork;
 use super::Session;
 use super::TurnContext;
 use crate::plan_store::{PlanExecutionSnapshot, PlanLineage};
 use crate::tools::context::SharedTurnDiffTracker;
 use codex_agent_task_store::{AssignmentId, AttemptId, RepoScope, SourceManifest, capture_source_manifest};
+use codex_verification::adapter::FileChanges;
+use codex_verification::ledger::Ledger;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -42,17 +52,6 @@ struct Inherited {
     work: Arc<UnfinishedWork>,
 }
 
-#[derive(Default)]
-struct UnfinishedWork {
-    previous_tasks: BTreeSet<String>,
-    endpoints: crate::turn_diff_tracker::PlanEndpoints,
-    missing_baseline: bool,
-}
-
-pub(super) fn forget_reconstructed_work(session: &Session) {
-    session.services.session_extension_data.remove::<UnfinishedWork>();
-}
-
 pub(super) fn remember_inherited(
     session: &Session, turn: &TurnContext, plan: Option<&PlanExecutionSnapshot>,
     tracker: &mut crate::turn_diff_tracker::TurnDiffTracker,
@@ -69,14 +68,11 @@ pub(super) fn remember_inherited(
             .cloned().collect::<BTreeSet<_>>();
         let history = &session.services.session_extension_data;
         let work = if let Some(open) = plan.filter(|p| !p.obligations.unresolved.is_empty()) {
-            // A cold restore has durable dispatches but no complete root edit ledger.
-            // Do not certify just the edits observed after restart.
-            history.get_or_init(|| UnfinishedWork {
-                missing_baseline: true, previous_tasks: open.completed_requirement_ids.as_ref().clone(),
-                ..Default::default()
-            })
+            // A restart without a saved inventory has durable dispatches but no complete
+            // root edit ledger. Do not certify just the edits observed after it.
+            history.get_or_init(|| UnfinishedWork::unknown(open.completed_requirement_ids.as_ref().clone()))
         } else {
-            history.insert(UnfinishedWork { previous_tasks: ids, ..Default::default() });
+            history.insert(UnfinishedWork::new(ids));
             history.get_or_init(UnfinishedWork::default)
         };
         Inherited {
@@ -85,6 +81,12 @@ pub(super) fn remember_inherited(
         }
     });
     tracker.inherit_plan_endpoints(&inherited.work.endpoints);
+    turn.extension_data.get_or_init(Ledger::default).inherit(inherited.work.proofs());
+}
+
+/// The unfinished work that this turn continues, or its own.
+fn work(turn: &TurnContext) -> Arc<UnfinishedWork> {
+    Arc::clone(&turn.extension_data.get_or_init(Inherited::default).work)
 }
 
 async fn active_lineage(session: &Session, turn: &TurnContext) -> Option<Arc<PlanLineage>> {
@@ -188,7 +190,7 @@ async fn worker_paths(session: &Session, turn: &TurnContext, delivery: Delivery)
             && after.matches_source_scope(&before.repository_id, &before.workspace_id, &before.scopes)
             && after.verify().is_ok()
         {
-            scopes = before.changes_to(after).into_iter()
+            scopes = before.content_changes_to(after).into_iter()
                 .map(|(path, _)| RepoScope { path: path.to_owned(), recursive: false }).collect();
         } else if owns_runtime {
             // Failed or corrected attempts need a live comparison against
@@ -313,7 +315,8 @@ impl DeliveryScope {
     pub(crate) async fn is_current(
         &self, session: &Session, turn: &TurnContext, tracker: &SharedTurnDiffTracker,
     ) -> bool {
-        delivery_scope(session, turn, tracker).await.is_ok_and(|now| self.matches(&now))
+        let (now, coverage) = current(session, turn, tracker).await;
+        !coverage.holds_answer(turn) && self.matches(&now)
     }
 
     pub(crate) async fn unchanged_after_hook(&self, session: &Session, turn: &TurnContext) -> bool {
@@ -350,9 +353,21 @@ impl Coverage {
         self.runtime_gap.is_none() && self.endpoint_gap.is_none()
     }
 
-    pub(crate) fn message(&self) -> Option<String> {
-        self.runtime_gap.as_ref().map(RuntimeGap::message)
-            .or_else(|| self.endpoint_gap.map(str::to_owned))
+    /// Whether a tool-owned answer has to wait. Unknown effects always hold it. A
+    /// missing run holds one answer, so that the model can still close the gap.
+    pub(crate) fn holds_answer(&self, turn: &TurnContext) -> bool {
+        self.endpoint_gap.is_some()
+            || self.runtime_gap.as_ref().is_some_and(|gap| gap.holds_answer(turn))
+    }
+
+    /// What is missing, for a receipt that does not hold anything back.
+    pub(crate) async fn notice(&self, session: &Session, turn: &TurnContext) -> Option<String> {
+        match (&self.runtime_gap, self.endpoint_gap) {
+            (Some(gap), _) if gap.holds_answer(turn) => Some(gap.request(session).await),
+            (Some(gap), Some(endpoints)) => Some(format!("{} {endpoints}", gap.record())),
+            (Some(gap), None) => Some(gap.record()),
+            (None, endpoints) => endpoints.map(str::to_owned),
+        }
     }
 }
 
@@ -427,12 +442,45 @@ pub(crate) async fn current(
     observe(session, turn, tracker, epoch, lineage, &[]).await
 }
 
+/// Admit the answer of a finished delivery cell, or say what holds it. The caller
+/// shows that reason to the model, so asking for a run here is this turn's one request.
 pub(crate) async fn delivery_scope(
     session: &Session, turn: &TurnContext, tracker: &SharedTurnDiffTracker,
 ) -> Result<DeliveryScope, String> {
     let (scope, coverage) = current(session, turn, tracker).await;
-    match coverage.message() {
-        Some(gap) => Err(gap),
+    if let Some(gap) = coverage.runtime_gap.as_ref().filter(|gap| gap.holds_answer(turn)) {
+        return Err(gap.ask(session, turn).await);
+    }
+    match coverage.endpoint_gap {
+        Some(gap) => Err(gap.into()),
         None => Ok(scope),
+    }
+}
+
+/// Every changed KD4 file that can run, whether or not an earlier run covers it.
+pub(crate) async fn changed_files(
+    session: &Session, turn: &TurnContext, tracker: &SharedTurnDiffTracker,
+) -> FileChanges {
+    if !requires_runtime(turn) {
+        return FileChanges::default();
+    }
+    let _publication = session.services.plan_store.publication_guard().await;
+    let mut required = behavior::Required::observe(&*tracker.lock().await, turn);
+    if let Some(lineage) = active_lineage(session, turn).await {
+        required.include_workers(&mut delivered_paths(session, turn, &lineage, &[]).await.0);
+    }
+    required.into_files()
+}
+
+/// The changed KD4 files that no run covers yet, if they can be named.
+pub(crate) async fn uncovered(
+    session: &Session, turn: &TurnContext, tracker: &SharedTurnDiffTracker,
+) -> Option<Uncovered> {
+    if !requires_runtime(turn) {
+        return None;
+    }
+    match current(session, turn, tracker).await.1.runtime_gap {
+        Some(RuntimeGap::Uncovered(files)) => Some(files),
+        _ => None,
     }
 }

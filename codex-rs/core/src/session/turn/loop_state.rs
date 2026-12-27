@@ -50,7 +50,6 @@ pub(super) struct TurnLoopState {
     pub(super) accepted_no_prose: bool,
     pub(super) completion_assessment: Option<TurnCompletionAssessment>,
     pub(super) runtime_gap: Option<RuntimeGap>,
-    pub(super) seen_runtime_repairs: Vec<RuntimeGap>,
     pub(super) stop_hook_active: bool,
     pub(super) pending_continuation_cause: Option<ContinuationCause>,
     pub(super) pending_generation_request: Option<GenerationRequestDisposition>,
@@ -88,7 +87,6 @@ impl TurnLoopState {
             accepted_no_prose: false,
             completion_assessment: None,
             runtime_gap: None,
-            seen_runtime_repairs: Vec::new(),
             stop_hook_active: false,
             pending_continuation_cause: None,
             pending_generation_request: None,
@@ -146,7 +144,7 @@ pub(super) async fn apply_accepted_input(
     }
     if recorded_input.instructions_changed {
         state.open_work_repair = OpenWorkRepair::default();
-        state.seen_runtime_repairs.clear();
+        crate::session::candidate::ask_again(turn_context);
         logical_generation_budget.accepted_user_input();
         // A queued disposition describes the previous instructions.
         // Do not apply its delivery-only fence or failure identity to

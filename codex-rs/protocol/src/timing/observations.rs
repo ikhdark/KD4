@@ -17,6 +17,7 @@ use serde_json::{Value, json};
 
 mod async_lanes;
 mod journal_selection;
+mod retention;
 mod row_encoding;
 pub mod structural;
 
@@ -107,6 +108,10 @@ fn journal() -> Option<&'static Journal> {
                 Lane::open(&directory, LANE_SUFFIXES[2]),
                 Lane::open(&directory, LANE_SUFFIXES[3]),
             ];
+            // An explicit directory belongs to whoever named it.
+            if selection().create_at_home {
+                retention::start(directory.clone(), super::process_clock_domain_id());
+            }
             let unavailable_lanes = LANES
                 .into_iter()
                 .zip(&lanes)

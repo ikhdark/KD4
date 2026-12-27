@@ -4,6 +4,7 @@ pub(crate) mod build;
 pub(crate) mod coverage;
 mod gap_discovery;
 pub(crate) mod identity;
+pub(crate) mod installed;
 mod receipt;
 mod recording;
 mod sources;
@@ -21,6 +22,7 @@ use std::collections::VecDeque;
 pub(crate) use receipt::CaseFailure;
 pub(crate) use receipt::IncompleteKind;
 pub(crate) use receipt::WorkloadSettlement;
+pub use installed::Installed;
 pub use sources::VerifiedBinding;
 
 const MISSING_ABSENCE: &str = "absent paths must be absolute and confirmed missing";
@@ -279,8 +281,7 @@ impl Binding {
 }
 
 pub(crate) fn same_path(a: &str, b: &str) -> bool {
-    a.replace('/', "\\")
-        .eq_ignore_ascii_case(&b.replace('/', "\\"))
+    identity::path_key(a) == identity::path_key(b)
 }
 
 impl Session {
@@ -338,10 +339,6 @@ impl Session {
 
     pub(super) fn outstanding(&self) -> usize {
         self.queue.len() + self.remaining.len()
-    }
-
-    pub(crate) fn absences_hold(&self) -> bool {
-        self.binding.absences_hold()
     }
 
     pub(crate) fn feature(&self) -> &str {
@@ -418,7 +415,7 @@ impl Session {
         }
         if row["matched"] == true && row.get("missed").is_none() && row["unstable"] != true {
             if row["consumer_observed"] == true {
-                self.sources.record_entry(&self.binding, c, launch.run);
+                self.sources.record_result(&self.binding, c, launch.run);
             }
             if let Some(values) = row["observed"].as_object() {
                 for (key, v) in values {

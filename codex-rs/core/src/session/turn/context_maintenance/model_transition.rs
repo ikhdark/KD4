@@ -17,7 +17,7 @@ use crate::session::session::Session;
 use crate::session::turn_context::TurnContext;
 
 use super::ConsumedOutputRetirement;
-use crate::session::turn::context_maintenance::model_switch_retirement::retire_consumed_tool_outputs_for_model_switch;
+use crate::session::turn::context_maintenance::cold_start_retirement::retire_consumed_tool_outputs_before_cold_start;
 use super::run_auto_compact;
 use crate::session::turn::pending_plan::MAINTENANCE_OBSERVATION;
 
@@ -43,7 +43,7 @@ pub(in crate::session::turn) async fn run_history_pre_sampling_compact(
         return Ok(Some(PreSamplingCompactionReason::ModelTransition));
     }
     if check_previous_model && turn_context.config.completed_tool_history_projection {
-        retire_consumed_tool_outputs_for_model_switch(sess, turn_context, cancellation_token).await;
+        retire_consumed_tool_outputs_before_cold_start(sess, turn_context, cancellation_token).await;
     }
     Ok(None)
 }

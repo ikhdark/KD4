@@ -85,6 +85,17 @@ impl GlobalRemotePluginCatalogObservation {
     pub(super) fn take_plugins(&mut self) -> Option<Vec<RemotePluginDirectoryItem>> {
         self.plugins.take()
     }
+
+    // A syntactically valid older snapshot can still be unusable for listing.
+    // Only directory errors invalidate it, never errors in live installed data.
+    pub(super) fn prepare_listing(&mut self) {
+        if let Some(plugins) = &mut self.plugins {
+            dedup_cached_directory_plugins(plugins);
+            if plugins.iter().any(|plugin| super::plugin_summary::summary_id(plugin).is_err()) {
+                self.require_refresh();
+            }
+        }
+    }
 }
 
 pub(crate) async fn load_cached_global_directory_plugins_async(
@@ -259,6 +270,9 @@ pub async fn fetch_and_cache_global_remote_plugin_catalog(
         RemotePluginScope::Global,
     )
     .await?;
+    for plugin in &plugins {
+        super::plugin_summary::summary_id(plugin)?;
+    }
     catalog_cache::write_cached_global_directory_plugins(codex_home, config, auth, plugins).await;
     Ok(())
 }

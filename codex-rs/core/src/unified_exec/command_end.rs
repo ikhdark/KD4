@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use codex_code_mode::command_outcome::CommandExit;
 use codex_code_mode::command_outcome::CommandOutcome;
+use codex_command_analysis::command_preflight::cargo_operation;
 use codex_protocol::error::Result as CodexResult;
 use codex_protocol::exec_output::ExecToolCallOutput;
 use codex_protocol::exec_output::StreamOutput;
@@ -11,7 +12,11 @@ use codex_protocol::protocol::CodexErrorInfo;
 use codex_protocol::protocol::ErrorEvent;
 use codex_protocol::protocol::EventMsg;
 use codex_protocol::protocol::ExecCommandSource;
+use codex_shell_command::bash::extract_bash_command;
+use codex_shell_command::powershell::UTF8_OUTPUT_PREFIX;
+use codex_shell_command::powershell::extract_powershell_command;
 use codex_utils_path_uri::PathUri;
+use codex_verification::intervention::TimedCommand;
 use tokio::time::Duration;
 
 use crate::session::BackgroundCommandAppendReceipt;
@@ -136,7 +141,12 @@ pub(crate) async fn emit_exec_end_for_unified_exec(
     // One producer for direct and yielded commands. Polls, cached receipts and
     // unconfirmed termination must not create additional slow-command signals.
     if !tty && process_exited && shutdown.is_none() && let Some(elapsed) = lifetime {
-        turn_ref.interventions.observe_command(process.launch_observed_at, elapsed);
+        let script = extract_bash_command(&command).or_else(|| extract_powershell_command(&command))
+            .map(|(_, script)| script.strip_prefix(UTF8_OUTPUT_PREFIX).unwrap_or(script));
+        let wrote_program = exit_code == Some(0) && cargo_operation(&command) == Some("build");
+        turn_ref.interventions.observe_command(TimedCommand::new(
+            process.launch_observed_at, elapsed, &command, script, wrote_program,
+        ));
     }
     let failure = failure_cause.is_some() || timed_out;
     let eligible = process_exited && output_drained && !tty && !failure && shutdown.is_none();

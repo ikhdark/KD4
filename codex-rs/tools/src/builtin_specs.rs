@@ -26,6 +26,7 @@ pub use multi_agents_spec::create_send_message_tool;
 pub use multi_agents_spec::create_spawn_agent_tool_v2;
 pub use multi_agents_spec::create_wait_agent_tool_v2;
 pub use multi_agents_spec::criterion_evidence_policy_schema;
+pub use plan_spec::PLAN_CLOSING_EXAMPLE;
 pub use plan_spec::create_update_plan_tool;
 pub use plan_spec::create_update_plan_tool_for_role;
 pub use request_user_input_spec::ArtifactHandoffStatus;

@@ -35,7 +35,7 @@ mod host_pool;
 mod lifecycle;
 
 use codex_code_mode_protocol::SESSION_SHUTTING_DOWN;
-const LOST_CELL_WAIT_NOTICE: &str = "The Code Mode host process exited and was replaced. The requested cell belongs to the lost runtime, so a live-cell wait cannot establish its final outcome. It may have completed nested effects; do not replay the cell. Recover supported terminal receipts and reconcile uncertain effects. If durability was enabled, request `// @exec: {\"persist\":true}` in the first replacement cell before storing anything. Check notices and listKeys(); rebuild only missing state.";
+const LOST_CELL_WAIT_NOTICE: &str = "The Code Mode host process exited and was replaced. The requested cell belongs to the lost runtime, so a live-cell wait cannot establish its final outcome. It may have completed nested effects; do not replay the cell. Recover supported terminal receipts and reconcile uncertain effects. Eligible snapshots restore automatically. Check notices and listKeys(); rebuild only missing state.";
 
 type ShutdownResultReceiver = watch::Receiver<Option<Result<(), String>>>;
 type PendingWait = Arc<tokio::sync::Mutex<Option<RetainedWait>>>;
@@ -205,10 +205,21 @@ impl ProcessOwnedCodeModeSession {
     }
 
     pub async fn execute(&self, request: ExecuteRequest) -> Result<StartedCell, String> {
+        self.execute_bound(request, None).await
+    }
+
+    async fn execute_bound(
+        &self,
+        mut request: ExecuteRequest,
+        default_path: Option<PathBuf>,
+    ) -> Result<StartedCell, String> {
         let attempt = self.inner.begin_execute_attempt()?;
         let binding = self.connection().await?;
         if self.inner.acknowledge_runtime_loss(Some(attempt)) {
             return Err(RUNTIME_REPLACED_NOTICE.to_string());
+        }
+        if binding.connection.named_state_snapshots && request.state_path.is_none() {
+            request.state_path = default_path;
         }
         let admission = Arc::new(ExecuteAdmission {
             inner: Arc::downgrade(&self.inner),
@@ -420,6 +431,14 @@ impl CodeModeSession for ProcessOwnedCodeModeSession {
         request: ExecuteRequest,
     ) -> CodeModeSessionResultFuture<'a, StartedCell> {
         Box::pin(ProcessOwnedCodeModeSession::execute(self, request))
+    }
+
+    fn execute_with_default_state(
+        &self,
+        request: ExecuteRequest,
+        path: Option<PathBuf>,
+    ) -> CodeModeSessionResultFuture<'_, StartedCell> {
+        Box::pin(self.execute_bound(request, path))
     }
 
     fn wait<'a>(&'a self, request: WaitRequest) -> CodeModeSessionResultFuture<'a, WaitOutcome> {

@@ -9,6 +9,7 @@ use codex_code_mode_protocol::EVIDENCE_SEQUENCE_VALUES;
 use codex_code_mode_protocol::PatchChangeKind;
 use codex_code_mode_protocol::PatchOutcome;
 use codex_code_mode_protocol::RetrievalAvailability;
+use codex_code_mode_protocol::SOURCE_CHANGES_NOTICE;
 use codex_code_mode_protocol::command_outcome::{
     DependencyCoverage, ENVIRONMENT_CRASH_PREFIX, ExecObservationReason, ExecShutdownStatus, ExecutionState, GroupWaitMode,
     GroupWaitStatus, NESTED_POLL_MARGIN, OUTPUT_FINALIZATION_RESERVE, ValidationReceiptStatus,
@@ -24,8 +25,10 @@ use codex_protocol::tool_failure::ToolEffectsState;
 use codex_protocol::tool_failure::ToolExecutionState;
 use codex_protocol::tool_failure::ToolFailureCode;
 
+// The one batch limit of read_files and of every helper over its rows. Calls queue behind
+// a small concurrency, so this bounds bookkeeping, not parallel work.
 // Every admitted read_files branch must participate in graph acceptance and causal joins.
-pub(super) const READ_FILE_PATH_LIMIT: u32 = 64;
+pub(super) const READ_FILE_PATH_LIMIT: u32 = 256;
 
 // Graphs extend Promise.allSettled's vocabulary with dependency skips.
 #[derive(serde::Deserialize, serde::Serialize)]
@@ -81,9 +84,11 @@ static VALUES: LazyLock<String> = LazyLock::new(|| {
         ValidationReceiptStatus { Reused },
     );
     values["ReadFilePathLimit"] = serde_json::json!(READ_FILE_PATH_LIMIT);
+    values["SourceChangesNotice"] = serde_json::json!(SOURCE_CHANGES_NOTICE);
     values["GroupWaitStatuses"] = serde_json::json!(GroupWaitStatus::ALL);
     values["StructuralExtensions"] = serde_json::json!(StructuralExtension::ALL);
     values["EnvironmentCrashPrefix"] = serde_json::json!(ENVIRONMENT_CRASH_PREFIX);
+    values["VerificationChecks"] = serde_json::json!(codex_code_mode_protocol::VERIFICATION_CHECKS);
     values["CommandReturnMarginMs"] =
         serde_json::json!((OUTPUT_FINALIZATION_RESERVE + NESTED_POLL_MARGIN).as_millis());
     values["EvidenceSequenceLimits"] = serde_json::json!({

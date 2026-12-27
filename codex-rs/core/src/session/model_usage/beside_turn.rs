@@ -13,6 +13,8 @@ use super::Session;
 use super::TurnContext;
 use crate::turn_timing::TurnTimingState;
 
+const DIAGNOSTIC: &str = "request_beside_turn";
+
 #[derive(Default)]
 struct RequestsBesideTurn(Mutex<Vec<Arc<TurnTimingState>>>);
 
@@ -60,6 +62,19 @@ impl Session {
     ) {
         if self.settle_request_usage(turn_context, timing).await {
             self.persist_unpublished_sampling_receipts(timing).await;
+        }
+    }
+
+    /// The turn's own timing never names these requests. Say what each one was,
+    /// when it ran and how it ended, so that a reader charges neither its time
+    /// nor its usage to the turn's neighbouring request.
+    pub(crate) async fn record_requests_beside_turn(&self, turn_context: &TurnContext) {
+        for timing in turn_context.request_timings().iter().skip(1) {
+            for evidence in timing.request_evidence() {
+                self.record_diagnostic(DIAGNOSTIC, serde_json::json!({
+                    "turn_id": turn_context.sub_id, "evidence": evidence,
+                })).await;
+            }
         }
     }
 }

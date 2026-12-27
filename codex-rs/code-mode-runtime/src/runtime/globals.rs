@@ -178,13 +178,16 @@ pub(super) fn install_globals<'s>(
     let expired_search_keys = helper_function(scope, "expiredSearchKeys",
         super::storage_callbacks::expired_search_keys_callback)?;
     let snapshot_bytes = helper_function(scope, "snapshotBytes", super::storage_callbacks::snapshot_bytes)?;
+    let session_fact = helper_function(scope, "sessionFact", super::storage_callbacks::session_fact)?;
     let undoubled_regex = helper_function(scope, "undoubledRegex", super::regex_escapes::undoubled_regex_callback)?;
     let resolve_native = helper_function(scope, "resolveNativeTool",
         tool_bindings::resolve_native_tool_callback)?;
+    let emit_answer = helper_function(scope, "emitAnswer", super::output_callbacks::checked_answer_callback)?;
     factory.call(scope, receiver, &[
         register.into(), register_command, observe_graph.into(), read_file_full_snapshot.into(),
         callback_capacity.into(), expired_search_keys.into(),
-        snapshot_bytes.into(), undoubled_regex.into(), resolve_native.into(), command_facts, prepared.statuses,
+        snapshot_bytes.into(), session_fact.into(), undoubled_regex.into(), resolve_native.into(), command_facts, prepared.statuses,
+        emit_answer.into(),
     ])
         .ok_or_else(|| "failed to initialize orchestration helpers".to_string())?;
     Ok(())

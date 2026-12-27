@@ -47,6 +47,7 @@ from .generated.v2_all import (
     TurnSteerResponse,
 )
 from .models import InitializeResponse, JsonObject, Notification
+from .retry import _DEFAULT_ATTEMPTS, _DEFAULT_INITIAL_DELAY_S, _DEFAULT_MAX_DELAY_S
 
 ModelT = TypeVar("ModelT", bound=BaseModel)
 ParamsT = ParamSpec("ParamsT")
@@ -471,9 +472,9 @@ class AsyncCodexClient:
         params: JsonObject | None,
         *,
         response_model: type[ModelT],
-        max_attempts: int = 3,
-        initial_delay_s: float = 0.25,
-        max_delay_s: float = 2.0,
+        max_attempts: int = _DEFAULT_ATTEMPTS,
+        initial_delay_s: float = _DEFAULT_INITIAL_DELAY_S,
+        max_delay_s: float = _DEFAULT_MAX_DELAY_S,
     ) -> ModelT:
         """Retry explicit replayable overloads for a raw request.
 

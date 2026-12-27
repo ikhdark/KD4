@@ -81,8 +81,8 @@ impl Session {
     /// Workers always read the tree's root preference at each request boundary.
     /// A tier saved on a worker, including a pin from an older build, is ignored.
     pub(crate) async fn configured_service_tier(&self) -> Option<String> {
-        if self.session_id() != SessionId::from(self.thread_id) {
-            return self.services.agent_control.root_service_tier();
+        if let Some(root) = self.root_service_tier_for_worker() {
+            return root;
         }
         self.state
             .lock()
@@ -90,6 +90,12 @@ impl Session {
             .session_configuration
             .service_tier
             .clone()
+    }
+
+    /// The root's current preference, or `None` when this session is the root.
+    pub(super) fn root_service_tier_for_worker(&self) -> Option<Option<String>> {
+        (self.session_id() != SessionId::from(self.thread_id))
+            .then(|| self.services.agent_control.root_service_tier())
     }
 }
 

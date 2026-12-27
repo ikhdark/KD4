@@ -33,16 +33,31 @@ pub(super) fn patch_review_notice(result: &JsonValue) -> Option<String> {
     }
     // The full record stays in /diagnostics of the retained patch result.
     let mut reedits = Vec::new();
-    for row in diagnostics.iter().filter(|row| row["kind"] == "reedit_preflight")
+    let mut preimages = Vec::new();
+    for file in diagnostics.iter().filter(|row| row["kind"] == "reedit_preflight")
         .flat_map(|row| row["files"].as_array().into_iter().flatten())
         .filter(|row| ProposedEndpoint::deserialize(&row["proposed_endpoint"])
             .is_ok_and(ProposedEndpoint::may_be_unintended))
     {
-        let row = serde_json::json!({"path": row["path"], "proposed_endpoint": row["proposed_endpoint"]});
+        let row = serde_json::json!({"path": file["path"], "proposed_endpoint": file["proposed_endpoint"]});
         let size = row.to_string().len();
         if size <= remaining {
+            if let Some(preimage) = file.get("prepared_preimage") {
+                preimages.push((reedits.len(), size, preimage));
+            }
             reedits.push(row);
             remaining -= size;
+        }
+    }
+    // Preserve the path/state notices first, then spend only spare bytes on
+    // prepared revisions. The full diagnostic remains available separately.
+    for (index, size, preimage) in preimages {
+        let mut detailed = reedits[index].clone();
+        detailed["prepared_preimage"] = preimage.clone();
+        let extra = detailed.to_string().len() - size;
+        if extra <= remaining {
+            reedits[index] = detailed;
+            remaining -= extra;
         }
     }
     if count == 0 && reedits.is_empty() {

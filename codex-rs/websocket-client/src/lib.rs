@@ -20,6 +20,7 @@ use futures::Stream;
 use rustls::ClientConfig;
 use tokio::io::AsyncRead;
 use tokio::io::AsyncWrite;
+use tokio::io::DuplexStream;
 use tokio::net::TcpStream;
 use tokio::time::Instant;
 use tokio_rustls::client::TlsStream;
@@ -29,6 +30,7 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::uri_port;
 use tokio_tungstenite::tungstenite::handshake::client::Request;
 use tokio_tungstenite::tungstenite::handshake::client::Response;
+use tokio_tungstenite::tungstenite::protocol::Role;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 
 /// Connects WebSockets through the mandatory outbound resolver.
@@ -135,15 +137,25 @@ pub struct WebSocketConnection {
 }
 
 impl WebSocketConnection {
+    /// The client end of a connection whose server runs in this process. No socket is opened.
+    pub async fn in_process(stream: DuplexStream) -> Self {
+        let stream: Box<dyn AsyncIo> = Box::new(stream);
+        Self {
+            inner: TungsteniteStream::from_raw_socket(stream, Role::Client, None).await,
+            proxied: false,
+        }
+    }
     /// The kernel's current view of the underlying TCP connection, where the platform offers one.
     pub fn tcp_path_state(&self) -> Option<TcpPathState> {
-        tcp_path::read(self.inner.get_ref().tcp_stream(), self.proxied)
+        tcp_path::read(self.inner.get_ref().tcp_stream()?, self.proxied)
     }
 
     /// Sets how long unacknowledged data may wait before the system fails the connection. None
     /// restores the system default.
     pub fn set_tcp_resend_limit(&self, limit: Option<Duration>) {
-        tcp_path::set_resend_limit(self.inner.get_ref().tcp_stream(), limit);
+        if let Some(stream) = self.inner.get_ref().tcp_stream() {
+            tcp_path::set_resend_limit(stream, limit);
+        }
     }
 }
 
@@ -188,24 +200,30 @@ pub(crate) type ConnectionInner = TungsteniteStream<Box<dyn AsyncIo>>;
 
 /// Async network I/O carried through optional proxy and target TLS handshakes.
 pub(crate) trait AsyncIo: AsyncRead + AsyncWrite + Send + Unpin {
-    /// The TCP connection under any TLS and proxy layers.
-    fn tcp_stream(&self) -> &TcpStream;
+    /// The TCP connection under any TLS and proxy layers. None for an in-process peer.
+    fn tcp_stream(&self) -> Option<&TcpStream>;
 }
 
 impl AsyncIo for TcpStream {
-    fn tcp_stream(&self) -> &TcpStream {
-        self
+    fn tcp_stream(&self) -> Option<&TcpStream> {
+        Some(self)
     }
 }
 
 impl<S: AsyncIo> AsyncIo for TlsStream<S> {
-    fn tcp_stream(&self) -> &TcpStream {
+    fn tcp_stream(&self) -> Option<&TcpStream> {
         self.get_ref().0.tcp_stream()
     }
 }
 
+impl AsyncIo for DuplexStream {
+    fn tcp_stream(&self) -> Option<&TcpStream> {
+        None
+    }
+}
+
 impl AsyncIo for Box<dyn AsyncIo> {
-    fn tcp_stream(&self) -> &TcpStream {
+    fn tcp_stream(&self) -> Option<&TcpStream> {
         (**self).tcp_stream()
     }
 }

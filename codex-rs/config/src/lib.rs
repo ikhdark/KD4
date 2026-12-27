@@ -124,6 +124,7 @@ pub use mcp_types::McpServerConfig;
 pub use mcp_types::McpServerDisabledReason;
 pub use mcp_types::McpServerEnvVar;
 pub use mcp_types::McpServerToolConfig;
+pub use mcp_types::McpToolSurface;
 pub use mcp_types::RawMcpServerConfig;
 pub use merge::is_multi_agent_v2_feature_path;
 pub use merge::merge_owned_config_values;

@@ -6,6 +6,7 @@
         if (row === null || typeof row !== 'object') return;
         const rowPath = [...path, i];
         set(row, {recipeRoot: root, path: rowPath, fragment: 'row', root: value, trustedFrame});
+        registerStructuredViews(value, row);
         if (row.selector?.kind === 'search' && isArray(row.value?.hydrated_ranges))
           rows(row.value.hydrated_ranges, [...rowPath, 'value', 'hydrated_ranges']);
       });

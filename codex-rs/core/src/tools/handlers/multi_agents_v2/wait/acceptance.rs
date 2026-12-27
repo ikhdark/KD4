@@ -1,6 +1,9 @@
 //! Owns waiting for the acceptance criteria a caller selects.
 
+use codex_agent_task_store::AcceptanceReadiness;
 use codex_agent_task_store::AcceptanceTarget;
+use codex_agent_task_store::AssignmentId;
+use codex_agent_task_store::LocalAgentTaskStore;
 use codex_agent_task_store::StoreError;
 use codex_agent_task_store::WakeEventId;
 use codex_protocol::AgentPath;
@@ -44,6 +47,26 @@ fn acceptance_observation_error(error: StoreError) -> FunctionCallError {
     task_store_context_error("wait_agent", "acceptance status unavailable", error)
 }
 
+/// Resolve each selection from durable authority, never the process cache:
+/// a correction may have replaced an attempt or removed its binding.
+pub(super) async fn authorize_target(
+    store: &LocalAgentTaskStore,
+    root: &str,
+    caller: &str,
+    dependencies: &[AssignmentId],
+    target: &AcceptanceTarget,
+) -> Result<(), FunctionCallError> {
+    match store.get_agent_task_binding(target.assignment_id).await {
+        Ok(Some(binding)) if binding.attempt_id == target.attempt_id
+            && binding.root_session_id == root
+            && (is_self_or_descendant(&binding.agent_path, caller)
+                || dependencies.contains(&binding.assignment_id)) => Ok(()),
+        Ok(_) | Err(StoreError::AssignmentNotFound(_)) => {
+            Err(FunctionCallError::RespondToModel(UNRELATED_ACCEPTANCE_TARGET.into()))
+        }
+        Err(error) => Err(acceptance_observation_error(error)),
+    }
+}
 pub(super) async fn wait_for_acceptance(
     open: &mut OpenWait<'_>,
     targets: &[AcceptanceTarget],
@@ -68,20 +91,10 @@ pub(super) async fn wait_for_acceptance(
         None => Vec::new(),
     };
     for target in targets {
-        // A retained process cache can still name the prior attempt after a
-        // correction, or retain a removed binding. Observe current authority.
-        let binding = open.before_delivery(
-            store.get_agent_task_binding(target.assignment_id), parsed_cursor,
-        ).await?;
-        match binding {
-            Ok(Some(binding)) if binding.attempt_id == target.attempt_id && binding.root_session_id == root
-                && (is_self_or_descendant(&binding.agent_path, caller.as_str())
-                    || dependencies.contains(&binding.assignment_id)) => {}
-            Ok(_) | Err(StoreError::AssignmentNotFound(_)) => {
-                return Err(FunctionCallError::RespondToModel(UNRELATED_ACCEPTANCE_TARGET.into()).into());
-            }
-            Err(error) => return Err(acceptance_observation_error(error).into()),
-        }
+        open.before_delivery(
+            authorize_target(&store, &root, caller.as_str(), &dependencies, target),
+            parsed_cursor,
+        ).await??;
     }
     let mut subscription = open.before_delivery(store.subscribe_acceptance(
         root, caller_binding.map(|binding| (binding.assignment_id, binding.attempt_id)),
@@ -89,6 +102,10 @@ pub(super) async fn wait_for_acceptance(
         .map_err(|error| task_store_context_error("wait_agent", "acceptance subscription failed", error))?;
     let readiness = open.before_delivery(subscription.next(acceptance_cursor), parsed_cursor).await?
         .map_err(acceptance_observation_error)?;
+    Ok(acceptance_result(readiness))
+}
+
+pub(super) fn acceptance_result(readiness: AcceptanceReadiness) -> WaitAgentResult {
     let message = if readiness.satisfied {
         CRITERIA_SATISFIED
     } else if readiness.has_fixed_terminal_gap() {
@@ -96,9 +113,9 @@ pub(super) async fn wait_for_acceptance(
     } else {
         CRITERIA_WAITING
     };
-    Ok(WaitAgentResult {
+    WaitAgentResult {
         message: message.into(),
         typed_deltas: vec![WaitDelta::new(json!({"acceptance_readiness": readiness}), None)],
         ..Default::default()
-    })
+    }
 }

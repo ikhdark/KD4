@@ -274,6 +274,7 @@ impl ThreadManagerState {
             analytics_events_client: self.analytics_events_client.clone(),
             thread_store: Arc::clone(&self.thread_store),
             attestation_provider: self.attestation_provider.clone(),
+            offline_driver: self.offline_driver.clone(),
         }, fork_origins))
         .await?;
         self.finalize_thread_spawn(

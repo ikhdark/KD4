@@ -41,6 +41,10 @@ const RECEIPT_VERSION: u8 = 2;
 const LEGACY_RECEIPT_VERSION: u8 = 1;
 const RECEIPT_MAX_TOKENS: usize = 256;
 const RECEIPT_DIGEST_TARGET_TOKENS: usize = 96;
+/// A checkpoint pin stays in every later request, so it quotes only enough to
+/// tell which output it stands for.
+const CHECKPOINT_PIN_DIGEST_BYTES: usize = 160;
+const ARTIFACT_PIN_KIND: &str = "tool_history_artifact_pin";
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub(crate) struct ToolHistoryReceiptV1 {
@@ -155,13 +159,15 @@ struct ReceiptRetrieval {
     instruction: String,
 }
 
+/// Checkpoint pins name only the artifact and its size. The fuller pins of the
+/// compaction sidecar and of older builds also carry a version and a hash.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-struct ToolHistoryArtifactPinV1 {
-    version: u8,
+struct ToolHistoryArtifactPin {
+    version: Option<u8>,
     kind: String,
     artifact_id: String,
     bytes: u64,
-    sha256: String,
+    sha256: Option<String>,
 }
 
 impl ToolHistoryCandidate {
@@ -172,7 +178,7 @@ impl ToolHistoryCandidate {
         let value = serde_json::from_str::<serde_json::Value>(self.bounded_model_output.as_str()).ok();
         Some(serde_json::json!({
             "version": 1,
-            "kind": "tool_history_artifact_pin",
+            "kind": ARTIFACT_PIN_KIND,
             "call_id": self.call_id,
             "tool_identity": self.tool_identity,
             "semantic_class": self.semantic_class,
@@ -188,6 +194,31 @@ impl ToolHistoryCandidate {
                 "instruction": SELECTOR_HELP
             }
         }))
+    }
+
+    /// What a retired output leaves in the prompt. The artifact ID alone recovers
+    /// it, the artifact store holds the hash, and the index of the trim says once
+    /// how to read it.
+    pub(super) fn checkpoint_pin_value(&self) -> Option<serde_json::Value> {
+        if !self.artifact_pin_available() {
+            return None;
+        }
+        let value = serde_json::from_str::<serde_json::Value>(self.bounded_model_output.as_str()).ok();
+        let digest = self.receipt_digest_input(value.as_ref());
+        let end = digest.floor_char_boundary(CHECKPOINT_PIN_DIGEST_BYTES);
+        let mut pin = serde_json::json!({
+            "kind": ARTIFACT_PIN_KIND,
+            "artifact_id": self.artifact_id,
+            "bytes": self.artifact_bytes,
+            "digest": digest[..end].trim_end(),
+        });
+        if !self.successful {
+            pin["successful"] = false.into();
+        }
+        if let Some(evidence) = self.receipt_evidence(value.as_ref()) {
+            pin["evidence"] = evidence;
+        }
+        Some(pin)
     }
 
     pub(super) fn artifact_pin_available(&self) -> bool {
@@ -542,12 +573,12 @@ pub(super) fn json_object_matches_artifact_reference(
     values
         .get("kind")
         .and_then(serde_json::Value::as_str)
-        .is_some_and(|kind| kind == "tool_history_artifact_pin")
-        && ToolHistoryArtifactPinV1::deserialize(value).is_ok_and(|pin| {
-            pin.version == 1
+        .is_some_and(|kind| kind == ARTIFACT_PIN_KIND)
+        && ToolHistoryArtifactPin::deserialize(value).is_ok_and(|pin| {
+            pin.version.is_none_or(|version| version == 1)
                 && pin.artifact_id == candidate.artifact_id
                 && pin.bytes == candidate.artifact_bytes
-                && pin.sha256 == candidate.artifact_sha256
+                && pin.sha256.is_none_or(|sha256| sha256 == candidate.artifact_sha256)
         })
 }
 

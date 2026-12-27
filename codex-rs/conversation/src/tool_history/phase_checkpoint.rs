@@ -2,6 +2,8 @@
 
 use codex_protocol::models::ResponseItem;
 
+use super::retired_index::RETIRED_OUTPUT_HELP;
+
 pub(crate) const CHECKPOINT_TAG: &str = "<completed_phase_checkpoint>";
 const CHECKPOINT_START: &str = "<completed_phase_checkpoint>\n";
 const CHECKPOINT_END: &str = "\n</completed_phase_checkpoint>";
@@ -41,6 +43,8 @@ pub enum PressureRetirementTrigger {
     ContextLimit,
     /// At a large model switch, before replaying history to the new model.
     ModelSwitch,
+    /// Before the first request of a turn whose cached prompt has expired.
+    ExpiredCache,
 }
 
 impl PressureRetirementTrigger {
@@ -49,6 +53,7 @@ impl PressureRetirementTrigger {
             Self::Proactive => "proactive",
             Self::ContextLimit => "context_limit",
             Self::ModelSwitch => "model_switch",
+            Self::ExpiredCache => "expired_cache",
         }
     }
 }
@@ -57,12 +62,13 @@ pub fn pressure_retirement_checkpoint(
     call_ids: &[String],
     trigger: PressureRetirementTrigger,
     lifecycle: serde_json::Value,
+    index: Option<String>,
 ) -> ResponseItem {
     let receipts = call_ids
         .iter()
         .map(|call_id| (call_id.clone(), serde_json::json!({"via": "call_id_lookup"})))
         .collect::<serde_json::Map<_, _>>();
-    let payload = serde_json::json!({
+    let mut payload = serde_json::json!({
         "source": PRESSURE_RETIREMENT_SOURCE,
         "trigger": trigger.as_str(),
         "lifecycle": lifecycle,
@@ -70,12 +76,36 @@ pub fn pressure_retirement_checkpoint(
             "filter_field": "resume_filter.call_id", "key_source": "receipts object key"},
         "receipts": receipts,
     });
+    if let Some(index) = index {
+        payload[INDEX_FIELD] = index.into();
+    }
+    developer_message(phase_checkpoint_text(&payload))
+}
+
+/// The index a trim was recorded with. Older checkpoints have none.
+const INDEX_FIELD: &str = "index";
+
+/// What the model sees in place of the newest runtime checkpoint. The pins themselves
+/// do not say how to read them, so one without an index still leaves that.
+pub(super) fn retired_index_message(payload: &serde_json::Value) -> Option<ResponseItem> {
+    let retired = payload["receipts"].as_object().is_some_and(|receipts| !receipts.is_empty());
+    let index = payload[INDEX_FIELD].as_str().or(retired.then_some(RETIRED_OUTPUT_HELP));
+    index.map(|index| developer_message(index.to_owned()))
+}
+
+/// Whether a projected item is the index shown in place of this checkpoint.
+pub(crate) fn is_index_of_checkpoint(checkpoint: &ResponseItem, item: &ResponseItem) -> bool {
+    matches!(item, ResponseItem::Message { role, .. } if role == "developer")
+        && phase_checkpoint_payload(checkpoint)
+            .and_then(|payload| retired_index_message(&payload))
+            .is_some_and(|index| &index == item)
+}
+
+fn developer_message(text: String) -> ResponseItem {
     ResponseItem::Message {
         id: None,
         role: "developer".to_string(),
-        content: vec![codex_protocol::models::ContentItem::InputText {
-            text: phase_checkpoint_text(&payload),
-        }],
+        content: vec![codex_protocol::models::ContentItem::InputText { text }],
         phase: None,
         internal_chat_message_metadata_passthrough: None,
     }

@@ -22,10 +22,12 @@ use crate::tools::registry::CoreToolRuntime;
 use crate::tools::registry::ToolExecutor;
 
 mod fixture;
+mod linked_root;
 mod response_bound;
 mod spec;
 
 use fixture::FixtureListing;
+use linked_root::LinkedRoot;
 use crate::tools::handlers::missing_path::absence_is_settled;
 use crate::tools::handlers::missing_path::nearest_existing_paths;
 use crate::tools::handlers::missing_path::suggestion_note;
@@ -147,7 +149,7 @@ impl ToolExecutor<ToolInvocation> for ListFilesHandler {
                 )));
             }
             let fixture = codex_sandboxing::retrieval_fixture();
-            let (cwd_uri, path, environment_id, filesystem) = if let Some(fixture) = fixture {
+            let (cwd_uri, mut path, environment_id, filesystem) = if let Some(fixture) = fixture {
                 let scope = fixture.scope(&args.path)
                     .filter(|scope| !fixture.files().contains_key(scope))
                     .ok_or_else(|| FunctionCallError::RespondToModel(
@@ -188,13 +190,37 @@ impl ToolExecutor<ToolInvocation> for ListFilesHandler {
                 apply_gitignore: fixture.is_none() && !args.include_ignored.unwrap_or(false),
                 filters,
             };
+            // The walk refuses a root behind a directory link. A link that stays
+            // in the workspace names an ordinary directory of it, so list that
+            // directory by its real path, under the same no-follow walk.
+            let mut linked_root = None;
+            let walk = async {
+                let refused = match filesystem.walk(&path, options.clone()).await {
+                    Err(error) if fixture.is_none() && error.kind() != std::io::ErrorKind::NotFound => error,
+                    outcome => return outcome,
+                };
+                linked_root = LinkedRoot::resolve(filesystem.as_ref(), &path, &cwd_uri).await;
+                match &linked_root {
+                    Some(linked) if linked.inside_workspace => {
+                        filesystem.walk(&linked.target, options.clone()).await
+                    }
+                    _ => Err(refused),
+                }
+            };
             let outcome = tokio::select! {
                 biased;
                 _ = invocation.cancellation_token.cancelled() => {
                     return Err(FunctionCallError::RespondToModel("inspect_files/list cancelled".into()));
                 }
-                result = filesystem.walk(&path, options.clone()) => result,
+                result = walk => result,
             };
+            match &linked_root {
+                Some(linked) if linked.inside_workspace => path = linked.target.clone(),
+                Some(linked) => {
+                    return Ok(boxed_tool_output(JsonToolOutput::new(linked.not_followed(&environment_id))));
+                }
+                None => {}
+            }
             let outcome = match outcome {
                 Ok(outcome) => outcome,
                 Err(error) => {
@@ -348,6 +374,9 @@ impl ToolExecutor<ToolInvocation> for ListFilesHandler {
                 || (outcome.unexplored_omitted.is_none() && outcome.truncated)
             {
                 value["unexplored_omitted"] = json!(outcome.unexplored_omitted);
+            }
+            if let Some(linked) = &linked_root {
+                value["linked_root"] = linked.report();
             }
             if args.path_style == PathStyle::RootRelative {
                 value["path_style"] = json!("root_relative");

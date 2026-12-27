@@ -177,6 +177,14 @@ impl ToolRouter {
         self.registry.registered_tool(name)?.native_name()
     }
 
+    /// The handler registered under this exact name, without its dispatch.
+    pub(crate) fn registered_runtime(
+        &self,
+        name: &ToolName,
+    ) -> Option<&Arc<dyn crate::tools::registry::CoreToolRuntime>> {
+        Some(self.registry.registered_tool(name)?.runtime())
+    }
+
     pub(crate) fn tool_search_sources(&self) -> &str {
         &self.tool_search_sources
     }

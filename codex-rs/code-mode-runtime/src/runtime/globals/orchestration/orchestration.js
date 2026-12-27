@@ -81,11 +81,12 @@ function reparsedJson(value) {
   installSourceView(common);
 
   // A checked final status attests completion of the checklist's own input.
-  // Explicit resolutions and the native revision and evidence gates take precedence.
+  // Omission and undefined use this private default. Even [] is an explicit choice.
+  const omittedResolveIds = Object.freeze([]);
   let checked = false;
   const stepStatuses = Object.freeze(Object.values(StepStatus));
   Object.defineProperty(globalThis, "set_plan_status", {
-    value: async function set_plan_status(prior, updates, resolve = [], { compact = true } = {}) {
+    value: async function set_plan_status(prior, updates, resolve = omittedResolveIds, { compact = true } = {}) {
       if (typeof prior?.revision !== "string" || !/^[a-f0-9]{64}$/.test(prior.revision) ||
           !Array.isArray(updates) || !Array.isArray(resolve) || (!updates.length && !resolve.length))
         throw new TypeError("expected a prior plan receipt and status pairs or explicit resolution IDs");
@@ -97,7 +98,7 @@ function reparsedJson(value) {
       });
       const armed = checked;
       checked = false;
-      const closing = armed && arguments.length < 3 && set.every(row => row.status === StepStatus.Completed);
+      const closing = armed && resolve === omittedResolveIds && set.every(row => row.status === StepStatus.Completed);
       return capability("update_plan")({expected_revision: prior.revision,
         ...(set.length && {set}),
         ...(resolve.length && {resolve}),
@@ -116,6 +117,13 @@ function reparsedJson(value) {
 
   installSearchFiles(common);
 
+  const checkedValue = value => {
+    if (value === null || value === undefined || value === false) return String(value);
+    if (nativeIsArray(value)) return `array(${value.length})`;
+    if (typeof value === "number" || typeof value === "bigint") return `${typeof value} ${value}`;
+    if (typeof value !== "string") return typeof value;
+    return value.length <= 40 ? `string ${nativeStringify(value)}` : `string of ${value.length} characters`;
+  };
   // Use before closing a plan or printing a deliverable. A failed guard is
   // a script error for the next cell, never text eligible for final delivery.
   Object.defineProperty(globalThis, "require_checks", {
@@ -126,14 +134,22 @@ function reparsedJson(value) {
       if (!rows.length) throw new TypeError("expected named verification checks");
       const failed = rows.filter(([, value]) => value !== true);
       if (failed.length) {
-        // Report evaluated outcomes, not an edit draft or the values behind the checks.
-        fail("Verification not established: " + nativeStringify(failed.map(([name]) => name)), {
-          kind: "verification_checks",
-          passed: rows.length - failed.length,
-          failed: failed.map(([name, value]) => ({name, outcome: value === false ? "false" : "non_boolean"})),
+        // Show what each check received, never the text or structure behind it.
+        fail("Verification not established: " + failed.map(([name, value]) => `${name} is ${checkedValue(value)}`).join(", "), {
+          kind: VerificationChecks, passed: rows.length - failed.length,
         });
       }
       checked = true;
+    },
+  });
+
+  const missingAnswer = "final_answer needs a nonempty answer string and successful require_checks in this cell";
+  Object.defineProperty(globalThis, "final_answer", {
+    value: function final_answer(answer, checks) {
+      if (checks !== undefined) globalThis.require_checks(checks);
+      if (!checked || typeof answer !== "string" || !answer.trim()) throw new TypeError(missingAnswer);
+      checked = false;
+      emitAnswer(answer);
     },
   });
 

@@ -7,9 +7,10 @@ mod failure_excerpt;
 mod policy_refusal;
 pub(crate) use compilation_inputs::compilation_input_fingerprints;
 
+use codex_command_analysis::command_preflight::LaunchRefusal;
+
 use crate::session::session::Session;
 use crate::session::turn_context::TurnContext;
-pub(crate) use attempt::ValidationAdmissionError;
 pub(crate) use attempt::acquire_execution_resources;
 pub(crate) use attempt::begin_policy_attempt;
 pub(crate) use attempt::policy_attempt_interrupted;
@@ -44,6 +45,8 @@ pub(crate) async fn reserve_policy(
     cwd: &codex_utils_path_uri::PathUri,
     command: &[String],
     allow_interruption_retry: bool,
+    // The build of a program that is already up to date.
+    names_current_program: bool,
     environment: &std::collections::HashMap<String, String>,
     allow_native_analysis: bool,
     fs: &dyn codex_exec_server::ExecutorFileSystem,
@@ -169,12 +172,17 @@ pub(crate) async fn reserve_policy(
             .observe_repository_revision(&turn.sub_id, 0).await;
         serde_json::json!([source_revision, epoch]).to_string()
     };
-    let permit = turn.full_suite_budget.reserve_policy(
+    let permit = match turn.full_suite_budget.reserve_policy(
         reservation_owner(session, turn, call_id),
         serde_json::json!([execution_scope, selection]).to_string(), revision,
         classification == Class::TargetedCompilation,
         allow_interruption_retry.then_some(command),
-    ).map_err(|reason| crate::tools::context::boxed_tool_output(policy_refusal(turn, reason)))?;
+    ) {
+        Ok(permit) => permit,
+        // It compiles nothing, so it repeats no earlier check.
+        Err(LaunchRefusal::AlreadyAdmitted) if names_current_program => return Ok(None),
+        Err(refusal) => return Err(Box::new(policy_refusal(turn, refusal.reason()))),
+    };
     if classification == Class::TargetedCompilation
         && allow_native_analysis && environment_id == codex_exec_server::LOCAL_ENVIRONMENT_ID
     {

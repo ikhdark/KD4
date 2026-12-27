@@ -8,6 +8,7 @@ pub(crate) use crate::tools::parallel::required_terminal::required_tool_error_te
 pub(crate) use crate::tools::parallel::required_terminal::required_tool_terminal_cause;
 pub(crate) use completion::ToolCallCompletion;
 pub(in crate::tools) use crate::tools::parallel::input_fence::input_change_refusal;
+pub(in crate::tools) use crate::tools::parallel::input_fence::is_input_change_refusal;
 pub(crate) use workspace_hooks::run_workspace_hook_with_receipt;
 pub(crate) use workspace_hooks::run_workspace_hook;
 pub(crate) use workspace_hooks::WorkspaceHookMutationReceipt;

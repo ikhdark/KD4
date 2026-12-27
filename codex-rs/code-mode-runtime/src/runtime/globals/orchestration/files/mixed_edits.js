@@ -12,7 +12,7 @@ function literalSites(path, text, literals) {
     }
     if (sites.length - first !== count)
       throw new Error(`replace[${index}] literal count mismatch for ${path}: expected ${count}, ` +
-        `found ${sites.length - first}`);
+        `found ${sites.length - first}` + (sites.length === first ? nearestLines(text, from) : ""));
   }
   sites.sort((a, b) => a.at - b.at);
   for (const [i, site] of sites.entries())

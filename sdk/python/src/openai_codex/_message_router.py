@@ -524,7 +524,12 @@ class MessageRouter:
                 err = msg["error"]
                 code = err.get("code") if isinstance(err, dict) else None
                 message = err.get("message") if isinstance(err, dict) else None
-                if isinstance(err, dict) and type(code) is int and isinstance(message, str):
+                if (
+                    "result" not in msg
+                    and isinstance(err, dict)
+                    and type(code) is int
+                    and isinstance(message, str)
+                ):
                     result = map_jsonrpc_error(code, message, err.get("data"))
                 else:
                     result = CodexError("Malformed JSON-RPC error response")

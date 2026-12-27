@@ -12,6 +12,8 @@ use crate::CellId;
 use crate::CellState;
 use crate::CodeModeToolKind;
 use crate::FunctionCallOutputContentItem;
+use crate::REGEX_ESCAPES_CORRECTED_NOTICE;
+use crate::SOURCE_CHANGES_NOTICE;
 use crate::ToolDefinition;
 pub use output_budgets::DEFAULT_MAX_OUTPUT_TOKENS_PER_EXEC_CALL;
 pub use output_budgets::MAX_NESTED_COMMAND_OUTPUT_TOKENS;
@@ -54,7 +56,7 @@ pub struct ExecuteRequest {
 pub struct WaitRequest {
     pub cell_id: CellId,
     pub yield_time_ms: u64,
-    /// Host-selected recovery of an already opted-in thread snapshot.
+    /// Host-selected recovery of an existing thread snapshot.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recovery: Option<ReceiptRecovery>,
 }
@@ -164,6 +166,14 @@ impl RuntimeResponse {
 
     pub fn content_items_mut(&mut self) -> &mut Vec<FunctionCallOutputContentItem> {
         self.parts_mut().1
+    }
+
+    /// What the script itself printed, without the notes that the runtime adds for its author.
+    pub fn script_items(&self) -> impl Iterator<Item = &FunctionCallOutputContentItem> {
+        self.content_items().iter().filter(|item| {
+            !matches!(item, FunctionCallOutputContentItem::InputText { text }
+                if text.starts_with(REGEX_ESCAPES_CORRECTED_NOTICE) || text.starts_with(SOURCE_CHANGES_NOTICE))
+        })
     }
 }
 

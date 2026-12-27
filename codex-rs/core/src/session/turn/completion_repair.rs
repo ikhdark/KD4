@@ -223,7 +223,7 @@ async fn reject_unfinished(
     state.surfaced_result = None;
     emit_status_affecting_turn_error(sess, turn, code, reason).await;
     let mut result = rejected_completion_result(state.defer_pending_input);
-    result.completion_assessment = state.completion_assessment.take();
+    result.completion_assessment.clone_from(&state.completion_assessment);
     StopHookRepair::Rejected(result)
 }
 
@@ -479,24 +479,20 @@ pub(super) async fn repair_after_stop_hook(
         .await;
         return Ok(StopHookRepair::EndTurn);
     }
-    if let Some(gap) = state.runtime_gap.take() {
-        if !state.seen_runtime_repairs.iter().any(|seen| gap.same_debt(seen))
-            && state.seen_runtime_repairs.last().is_none_or(|last| gap.progresses_from(last))
-            && !authored_receipt_sealed()
-            && logical_generation_budget.has_regular_generation_capacity()
-            && turn_context.post_tool_stop_reason.get().is_none()
-        {
-            record_developer_steering(sess, turn_context, "runtime_verification", gap.message()).await?;
-            state.output_state.discard_held_answer(turn_context, &mut state.last_agent_message);
-            state.surfaced_result = None;
-            state.seen_runtime_repairs.push(gap);
-            request_repair_generation(state, None);
-            return Ok(StopHookRepair::Repair);
-        }
-        // A changed display or a reshuffled set of gaps is not verification.
-        return Ok(reject_unfinished(
-            state, sess, turn_context, "runtime_verification", gap.message(),
-        ).await);
+    // Ask for the missing run once. An answer after that is delivered. Its gap is
+    // already on record, and losing finished work would not close it.
+    if let Some(gap) = state.runtime_gap.take()
+        && gap.holds_answer(turn_context)
+        && !authored_receipt_sealed()
+        && logical_generation_budget.has_regular_generation_capacity()
+        && turn_context.post_tool_stop_reason.get().is_none()
+    {
+        let request = gap.ask(sess, turn_context).await;
+        record_developer_steering(sess, turn_context, "runtime_verification", request).await?;
+        state.output_state.discard_held_answer(turn_context, &mut state.last_agent_message);
+        state.surfaced_result = None;
+        request_repair_generation(state, None);
+        return Ok(StopHookRepair::Repair);
     }
     if ordinary_root && !authored_receipt_sealed()
         && (turn_execution.has_pending_validation_for_stop() || turn_execution.unresolved_plan().is_some())

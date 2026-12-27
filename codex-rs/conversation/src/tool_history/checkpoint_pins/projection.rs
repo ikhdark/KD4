@@ -19,6 +19,7 @@ use crate::tool_history::has_non_text_output;
 use crate::tool_history::output_call_id;
 use crate::tool_history::phase_checkpoint::PRESSURE_RETIREMENT_SOURCE;
 use crate::tool_history::phase_checkpoint::phase_checkpoint_payload;
+use crate::tool_history::phase_checkpoint::retired_index_message;
 use crate::tool_history::phase_checkpoint_ids;
 use crate::tool_history::receipts::ToolHistoryReceipt;
 use crate::tool_history::replace_model_visible_output_text;
@@ -117,18 +118,7 @@ impl ToolHistoryState {
             let Some(pins) = self.checkpoint_pins(candidate) else { continue };
             // Freshness may have changed since dispatch. Match the exact
             // delivered variant, not the one a new projection would choose.
-            if ![
-                Some(&pins.base),
-                pins.enriched.as_ref(),
-                pins.qualified.as_ref(),
-                Some(&pins.stale_base),
-                pins.stale_enriched.as_ref(),
-                pins.stale_qualified.as_ref(),
-            ]
-            .into_iter()
-            .flatten()
-            .any(|pin| output == pin.text.as_str())
-            {
+            if ![&pins.current, &pins.stale].into_iter().any(|pin| output == pin.text.as_str()) {
                 continue;
             }
             let (retired, reused, raw_pairs, provider_pairs) = bindings.get_or_insert_with(|| {
@@ -211,23 +201,25 @@ impl ToolHistoryState {
     pub fn apply_checkpoint_pins(&self, items: &Arc<[ResponseItem]>) -> Arc<[ResponseItem]> {
         // Explicit phase checkpoints can also retire current-task evidence.
         let mut retired = BTreeSet::new();
-        let mut pressure_cleanup = false;
-        for item in items.iter() {
+        // Runtime retirement records remain in canonical history, not in every
+        // subsequent model request. Only the newest one leaves its index.
+        let mut pressure_checkpoints = BTreeSet::new();
+        let mut newest_index = None;
+        for (index, item) in items.iter().enumerate() {
             if let Some(payload) = phase_checkpoint_payload(item) {
-                pressure_cleanup |= payload["source"] == PRESSURE_RETIREMENT_SOURCE;
+                if payload["source"] == PRESSURE_RETIREMENT_SOURCE {
+                    pressure_checkpoints.insert(index);
+                    if let Some(shown) = retired_index_message(&payload) {
+                        newest_index = Some((index, shown));
+                    }
+                }
                 if let Some(receipts) = payload["receipts"].as_object() {
                     retired.extend(receipts.keys().cloned());
                 }
             }
         }
-        if retired.is_empty() {
-            return if pressure_cleanup {
-                items.iter().filter(|item| !phase_checkpoint_payload(item)
-                    .is_some_and(|payload| payload["source"] == PRESSURE_RETIREMENT_SOURCE))
-                    .cloned().collect::<Vec<_>>().into()
-            } else {
-                Arc::clone(items)
-            };
+        if retired.is_empty() && pressure_checkpoints.is_empty() {
+            return Arc::clone(items);
         }
         let reused = crate::tool_occurrence::reused_call_ids(items);
         let mut checkpointed = ProjectedResponseItems::Shared(Arc::clone(items));
@@ -255,17 +247,15 @@ impl ToolHistoryState {
             let (pin_text, argument) = if let Some(pin) = self.retired_failure_pins.get(call_id)
                 .filter(|pin| pin.matches(candidate))
             {
-                let argument = pin.argument_stub.as_ref().and_then(|stub| {
-                    let (index, item) = call?;
-                    checkpoint_argument(index, item).filter(|argument| &argument.stub == stub)
-                });
+                // Repeat what was sent, also in the wording of an older build.
+                let argument = call.zip(pin.argument_stub.clone()).map(|((index, _), stub)| (index, stub));
                 (&pin.output, argument)
             } else {
                 if !candidate.successful && self.failure_resolution(candidate, &resolutions).is_none() {
                     continue;
                 }
                 let Some(rewrite) = self.checkpoint_rewrite(candidate, call) else { continue };
-                (&rewrite.pin.text, rewrite.argument)
+                (&rewrite.pin.text, rewrite.argument.map(|argument| (argument.index, argument.stub)))
             };
             let pin_text = if self.artifact_pin_source_invalidated(candidate) {
                 qualify_stale_pin(pin_text).unwrap_or_else(|| pin_text.clone())
@@ -275,21 +265,26 @@ impl ToolHistoryState {
             let updated = checkpointed.make_owned();
             if let Some((_, body)) = textual_output_body_mut(&mut updated[index]) {
                 replace_model_visible_output_text(body, pin_text);
-                if let Some(argument) = argument {
-                    match &mut updated[argument.index] {
-                        ResponseItem::FunctionCall { arguments, .. } => *arguments = argument.stub,
-                        ResponseItem::CustomToolCall { input, .. } => *input = argument.stub,
+                if let Some((call, stub)) = argument {
+                    match &mut updated[call] {
+                        ResponseItem::FunctionCall { arguments, .. } => *arguments = stub,
+                        ResponseItem::CustomToolCall { input, .. } => *input = stub,
                         _ => unreachable!("checkpoint argument was derived from this call"),
                     }
                 }
             }
         }
-        // Recovery pins carry the needed addresses. Runtime retirement records
-        // remain in canonical history, not in every subsequent model request.
-        if pressure_cleanup {
-            checkpointed.make_owned().retain(|item| {
-                !phase_checkpoint_payload(item)
-                    .is_some_and(|payload| payload["source"] == PRESSURE_RETIREMENT_SOURCE)
+        if !pressure_checkpoints.is_empty() {
+            let updated = checkpointed.make_owned();
+            if let Some((index, shown)) = newest_index {
+                pressure_checkpoints.remove(&index);
+                updated[index] = shown;
+            }
+            let mut position = 0usize;
+            updated.retain(|_| {
+                let keep = !pressure_checkpoints.contains(&position);
+                position += 1;
+                keep
             });
         }
         checkpointed.into_shared()

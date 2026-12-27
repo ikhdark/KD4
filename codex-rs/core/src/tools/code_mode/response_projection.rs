@@ -42,6 +42,10 @@ use repeated_results::append_nested_results;
 use store_commit::store_commit_receipt;
 use truncation_marker::mark_truncation;
 
+/// Opens the status line of a finished cell. The model sees that line only when
+/// a tool call the script required failed.
+pub(crate) const SCRIPT_COMPLETED: &str = "Script completed with cell ID";
+
 pub(super) fn merge_code_mode_signal(mut output: FunctionToolOutput, signal: JsonValue) -> FunctionToolOutput {
     if let (Some(existing), Some(additional)) = (
         output
@@ -119,6 +123,7 @@ pub(super) fn format_runtime_response(
         nested_recovery_preview,
         covered_commands,
         preserve_emitted_prefix_offsets,
+        finished_before_check,
         ..
     } = retained;
     let continuation_owner_key = response.cell_id().to_string();
@@ -198,6 +203,7 @@ pub(super) fn format_runtime_response(
             store_commit_failed: store_commit_failure.is_some(),
             no_nested_calls,
             all_nested_calls_without_effects,
+            finished_before_check,
         },
         &continuation_owner_key,
         command_states,
@@ -386,7 +392,7 @@ fn format_script_status(response: &RuntimeResponse, execution_unknown: bool) -> 
             ..
         } => {
             if error_text.is_none() {
-                format!("Script completed with cell ID {cell_id}")
+                format!("{SCRIPT_COMPLETED} {cell_id}")
             } else {
                 format!("Script failed with cell ID {cell_id}")
             }

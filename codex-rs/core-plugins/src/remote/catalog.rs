@@ -29,7 +29,6 @@ use std::collections::BTreeSet;
 use std::future::Future;
 use std::path::Path;
 use std::sync::Arc;
-use crate::remote::catalog_cache::dedup_cached_directory_plugins;
 
 const OPENAI_CURATED_REMOTE_COLLECTION_KEY: &str = "vertical";
 
@@ -184,15 +183,15 @@ async fn fetch_global_remote_marketplace(
                     .await;
             &mut owned_observation
         };
+        observed.prepare_listing();
         if observed.is_cached_for(codex_home, config, Some(auth)) {
             let installed_plugins =
                 fetch_installed_plugins_for_scope_with_client(client, config, auth, scope).await?;
             // Auth storage may refresh across either await. Never combine a previous
             // partition's directory with the current account.
             if observed.matches(codex_home, config, auth)
-                && let Some(mut directory_plugins) = observed.take_plugins()
+                && let Some(directory_plugins) = observed.take_plugins()
             {
-                dedup_cached_directory_plugins(&mut directory_plugins);
                 return build_remote_marketplace(
                     scope.marketplace_name(),
                     scope.marketplace_display_name(),

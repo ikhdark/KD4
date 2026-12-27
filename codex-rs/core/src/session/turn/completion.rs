@@ -176,7 +176,7 @@ async fn assess_completion_state(
             stale_delivery = if hook_may_have_changed_state {
                 !scope.unchanged_after_hook(sess, turn_context).await
             } else {
-                !coverage.is_complete() || !scope.matches(&current)
+                coverage.holds_answer(turn_context) || !scope.matches(&current)
             };
         }
         runtime_gap = coverage.runtime_gap;
@@ -184,7 +184,7 @@ async fn assess_completion_state(
             crate::task_disposition::TaskSettlement::HandoffWithGaps.record(
                 &mut assessment.task_disposition, "required runtime evidence",
             );
-            assessment.verification_gaps.push(gap.message());
+            assessment.verification_gaps.push(gap.record());
         }
         if let Some(gap) = coverage.endpoint_gap {
             crate::task_disposition::TaskSettlement::HandoffWithGaps.record(
@@ -193,7 +193,7 @@ async fn assess_completion_state(
             assessment.verification_gaps.push(gap.into());
         }
     }
-    // A hook's own effects are already named above. Runtime gaps still block delivery.
+    // A hook's own effects are already named above.
     if stale_delivery || (work_moved && !hook_may_have_changed_state) {
         crate::task_disposition::TaskSettlement::HandoffWithGaps.record(
             &mut assessment.task_disposition, "work changed before publication",
@@ -230,7 +230,18 @@ async fn assess_completion_state(
     if let Some(advisory) = uncertain_content_advisory(&uncertain_contents) {
         assessment.advisories.push(advisory);
     }
-    if let Some(message) = completion_verification_warning(sess, execution, &assessment) {
+    (assessment, runtime_gap)
+}
+
+/// Tell the client what is not established about the answer it is about to get.
+/// Nothing is said about an answer that goes back to the model instead.
+pub(super) async fn report_completion(
+    sess: &Session,
+    turn_context: &TurnContext,
+    execution: &TurnExecutionControl,
+    assessment: &codex_protocol::protocol::TurnCompletionAssessment,
+) {
+    if let Some(message) = completion_verification_warning(sess, execution, assessment) {
         // A truthful limitation is allowed, but must not silently look like
         // verified task completion. Do not auto-loop on a genuine blocker.
         warn_unverified_completion(sess, turn_context, message).await;
@@ -245,7 +256,6 @@ async fn assess_completion_state(
         .await;
         sess.note_steering(turn_context, "warning", "completion_advisory").await;
     }
-    (assessment, runtime_gap)
 }
 
 pub(super) struct CompletionChecks {

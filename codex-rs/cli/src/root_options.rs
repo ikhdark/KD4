@@ -99,6 +99,7 @@ impl Subcommand {
                 let (name, supports_profile) = match subcommand {
                     DebugSubcommand::Models => ("debug models", false),
                     DebugSubcommand::PromptInput(_) => ("debug prompt-input", true),
+                    DebugSubcommand::RunTurn(_) => ("debug run-turn", false),
                 };
                 SubcommandRoutingPolicy::new(name, supports_profile, false)
                     .with_strict_config_name("debug")

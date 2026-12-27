@@ -147,10 +147,17 @@ impl NestedObservation {
 
     pub(crate) fn unobserved(scope: Arc<NestedScope>, previous: Option<&Self>) -> Self {
         let retained = previous.filter(|previous| previous.applies_to(&scope));
-        Self {
-            scope: Some(scope),
-            ..retained.map_or_else(Self::default, Self::without_coverage)
+        let mut observation = retained.map_or_else(Self::default, Self::without_coverage);
+        observation.scope = Some(scope);
+        if !observation.model.refresh_timed_out {
+            Arc::make_mut(&mut observation.model).refresh_timed_out = true;
         }
+        observation
+    }
+
+    pub(crate) fn needs_section(&self, previous: Option<&serde_json::Value>) -> bool {
+        !self.model.is_empty()
+            || (self.scope.is_some() && previous.is_some_and(NestedAgentsMdState::pending_timeout))
     }
 }
 
@@ -176,6 +183,8 @@ struct State {
     known: Arc<HashSet<AbsolutePathBuf>>,
     /// Directories noted since the last lookup.
     noted: BTreeMap<AbsolutePathBuf, Noted>,
+    /// Reads delivered before this session's workspace generation had a nested scope.
+    pending_reads: HashMap<u64, BTreeSet<AbsolutePathBuf>>,
     pending_patches: HashMap<NestedOwner, BTreeSet<AbsolutePathBuf>>,
     /// Oldest first. Reread before every model request.
     batches: Vec<Arc<Batch>>,
@@ -246,16 +255,24 @@ impl NestedGuidance {
         self.state().pending_patches.entry(owner).or_default().extend(directories);
     }
 
-    pub(crate) fn note_read(&self, environment: &TurnEnvironment, file: &AbsolutePathBuf) {
+    pub(crate) fn note_read(
+        &self,
+        generation: u64,
+        environment: Option<&TurnEnvironment>,
+        file: &AbsolutePathBuf,
+    ) {
         let Some(directory) = file.parent() else {
             return;
         };
         let mut state = self.state();
-        if state.scope.as_ref().is_some_and(|scope| scope.owner != NestedOwner::capture(environment)) {
-            return;
-        }
-        if !state.known.contains(&directory) {
-            state.noted.entry(directory).or_default();
+        if let (Some(scope), Some(environment)) = (&state.scope, environment)
+            && scope.owner == NestedOwner::capture(environment)
+        {
+            if !state.known.contains(&directory) {
+                state.noted.entry(directory).or_default();
+            }
+        } else {
+            state.pending_reads.entry(generation).or_default().insert(directory);
         }
     }
 
@@ -304,6 +321,7 @@ impl NestedGuidance {
         config: &Config,
         scope: Arc<NestedScope>,
         same_scope: bool,
+        generation: u64,
     ) -> NestedObservation {
         let (noted, mut known, batches, mut let_go) = {
             let mut state = self.state();
@@ -317,14 +335,23 @@ impl NestedGuidance {
             }
             state.pending_patches.clear();
             state.scope = Some(Arc::clone(&scope));
-            if state.noted.is_empty() && state.batches.is_empty() {
+            // A changed workspace gets a new generation. Keep deferred reads
+            // scoped until this refresh commits, including across a timeout.
+            state.pending_reads.retain(|key, _| *key >= generation);
+            let mut noted = state.noted.clone();
+            if let Some(pending) = state.pending_reads.get(&generation) {
+                for directory in pending {
+                    noted.entry(directory.clone()).or_default();
+                }
+            }
+            if noted.is_empty() && state.batches.is_empty() {
                 return NestedObservation {
                     model: Arc::default(),
                     scope: Some(scope),
                     known: Arc::default(),
                 };
             }
-            (state.noted.clone(), state.known.as_ref().clone(), state.batches.clone(), state.let_go.clone())
+            (noted, state.known.as_ref().clone(), state.batches.clone(), state.let_go.clone())
         };
         let names = owned_candidate_filenames(config);
         let filesystem = scope.filesystem.as_ref();
@@ -420,9 +447,13 @@ impl NestedGuidance {
                 .collect(),
             edited,
             omission_notice,
+            refresh_timed_out: false,
         };
         let mut state = self.state();
         state.noted.retain(|directory, _| !noted.contains_key(directory));
+        if let Some(pending) = state.pending_reads.get_mut(&generation) {
+            pending.retain(|directory| !noted.contains_key(directory));
+        }
         let updated = Arc::make_mut(&mut state.known);
         updated.extend(next.iter().flat_map(|batch| batch.directories.iter().cloned()));
         updated.extend(settled);

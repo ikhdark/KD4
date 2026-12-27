@@ -1,3 +1,4 @@
+//! Owns Git status arguments, observation selection and model-facing views.
 use std::collections::BTreeMap;
 
 use codex_git_utils::MAX_INSPECTION_ENTRIES;
@@ -36,8 +37,9 @@ const GIT_STATUS_DESCRIPTION: &str = concat!(
     "Where suppressed conversion matters, the worktree column can differ from ordinary Git status; see warnings. ",
     "No fetching or repository writes. ",
     "Local full-disk-read environments only; failures, non-UTF-8 paths, timeouts and capture above 8 MiB fail explicitly, never as a clean view. ",
-    "Opt in with wait_ms/baseline for deduplicated working-tree/index/ref notifications and with include_ownership for advisory operation/agent lineage. ",
-    "Add ownership_only for bounded displayed-path hints without a baseline; events alone prove no change and hints authorize no overwrite. ",
+    "Use wait_ms/baseline for deduplicated working-tree/index/ref notifications. ",
+    "Status automatically includes bounded advisory hints for displayed changes matching another agent's patch lineage. ",
+    "Events alone prove no change and hints authorize no overwrite. ",
     "Use inspect_git/diff for patch contents of one comparison. ",
     "No source-read credit.",
 );
@@ -46,11 +48,27 @@ const GIT_STATUS_WAIT_MS_DESCRIPTION: &str =
 const GIT_STATUS_BASELINE_DESCRIPTION: &str =
     "Optional previous state_sha256 for the same repository/path selection. Compared immediately after subscription; detects changes between calls. Requires wait_ms or include_ownership. Omit to wait for a change from a newly captured baseline.";
 const GIT_STATUS_INCLUDE_OWNERSHIP_DESCRIPTION: &str =
-    "Include process-local advisory producing-operation/agent hints for displayed changed paths, preserving overlapping patch lineage. By default this also returns the established whole-scope state_sha256, even without waiting. Unrecorded/ambiguous changes are unknown. Hints are not locks, exclusive ownership or authority to overwrite; a byte match is not exclusive attribution.";
+    concat!(
+        "True requests advisory operation/agent lineage for all displayed changed paths and a whole-scope state_sha256 unless ownership_only is true. ",
+        "False disables hints. ",
+        "By default only matching process-local lineage involving another agent is shown, without adding a baseline. ",
+        "Unrecorded or ambiguous changes are unknown; a byte match implies neither exclusive attribution nor overwrite authority.",
+    );
 const GIT_STATUS_OWNERSHIP_ONLY_DESCRIPTION: &str =
-    "Requires include_ownership and no wait_ms or baseline. Hash only regular displayed files (including rename/copy sources), with 8 MiB/file and 64 MiB total limits. Directories, symlinks, path aliases, Git links and paths through unvalidated parents are omitted from hints. If optional capture fails, valid status still returns; warnings note unavailable hints. Returns no state_sha256 or wait flags: omitted paths are not observed for state identity. Omit this option or use wait_ms:0 to capture a reusable whole-scope baseline.";
+    concat!(
+        "True implies include_ownership and excludes wait_ms and baseline. ",
+        "Hash only regular displayed files (including rename/copy sources), with 8 MiB/file and 64 MiB total limits. ",
+        "Directories, symlinks, path aliases, Git links and paths through unvalidated parents are omitted from hints. ",
+        "If optional capture fails, valid status still returns; warnings note unavailable hints. ",
+        "Returns no state_sha256 or wait flags: omitted paths are not observed for state identity. ",
+        "Use wait_ms:0 to capture a reusable whole-scope baseline.",
+    );
 const GIT_STATUS_OWNERSHIP_BEFORE_SEQUENCE_DESCRIPTION: &str =
-    "Previous ownership_hints.next_before_sequence with the same paths and include_ownership for older retained lineage. Fresh observations may differ; a cursor does not pin provenance.";
+    concat!(
+        "Previous ownership_hints.next_before_sequence with the same paths for older retained lineage. ",
+        "Implies include_ownership; use ownership_only:true to avoid whole-scope capture. ",
+        "Fresh observations may differ; a cursor does not pin provenance.",
+    );
 const GIT_STATUS_PATHS_DESCRIPTION: &str =
     "Literal, case-sensitive repository-root-relative file/directory paths; omitted means the whole repository.";
 const GIT_STATUS_MAX_FILES_DESCRIPTION: &str =
@@ -68,6 +86,27 @@ pub(crate) struct GitStatusHandler;
 const MAX_WAIT_MS: u64 = 300_000;
 const STATUS_VIEWS: [&str; 4] = ["staged", "unstaged", "untracked", "conflicted"];
 
+const INVALID_WAIT: &str = "wait_ms must be 0..300000; baseline requires wait_ms or include_ownership";
+const INVALID_OWNERSHIP_ONLY: &str =
+    "ownership_only cannot be combined with include_ownership:false, wait_ms or baseline";
+const INVALID_OWNERSHIP_CURSOR: &str =
+    "ownership_before_sequence cannot be combined with include_ownership:false";
+
+#[derive(Clone, Copy, Default, Deserialize, PartialEq, Eq)]
+#[serde(from = "bool")]
+enum Ownership {
+    #[default]
+    Automatic,
+    Requested,
+    Disabled,
+}
+
+impl From<bool> for Ownership {
+    fn from(include: bool) -> Self {
+        if include { Self::Requested } else { Self::Disabled }
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Arguments {
@@ -79,10 +118,35 @@ struct Arguments {
     wait_ms: Option<u64>,
     baseline: Option<String>,
     #[serde(default)]
-    include_ownership: bool,
+    include_ownership: Ownership,
     #[serde(default)]
     ownership_only: bool,
     ownership_before_sequence: Option<u64>,
+}
+
+impl Arguments {
+    fn ownership(&self) -> Result<Ownership, FunctionCallError> {
+        let mode = match self.include_ownership {
+            Ownership::Automatic if self.ownership_only || self.ownership_before_sequence.is_some() => {
+                Ownership::Requested
+            }
+            mode => mode,
+        };
+        if self.wait_ms.is_some_and(|wait| wait > MAX_WAIT_MS)
+            || (self.baseline.is_some() && self.wait_ms.is_none() && mode != Ownership::Requested)
+        {
+            return Err(FunctionCallError::RespondToModel(INVALID_WAIT.into()));
+        }
+        if self.ownership_only
+            && (mode == Ownership::Disabled || self.wait_ms.is_some() || self.baseline.is_some())
+        {
+            return Err(FunctionCallError::RespondToModel(INVALID_OWNERSHIP_ONLY.into()));
+        }
+        if self.ownership_before_sequence.is_some() && mode == Ownership::Disabled {
+            return Err(FunctionCallError::RespondToModel(INVALID_OWNERSHIP_CURSOR.into()));
+        }
+        Ok(mode)
+    }
 }
 
 impl ToolExecutor<ToolInvocation> for GitStatusHandler {
@@ -137,44 +201,53 @@ impl ToolExecutor<ToolInvocation> for GitStatusHandler {
                 return Err(FunctionCallError::RespondToModel(function_arguments_required("git_status")));
             };
             let args: Arguments = parse_arguments(arguments)?;
-            if args.wait_ms.is_some_and(|wait| wait > MAX_WAIT_MS)
-                || (args.baseline.is_some() && args.wait_ms.is_none() && !args.include_ownership)
-            {
-                return Err(FunctionCallError::RespondToModel("wait_ms must be 0..300000; baseline requires wait_ms or include_ownership".into()));
-            }
-            if args.ownership_only
-                && (!args.include_ownership || args.wait_ms.is_some() || args.baseline.is_some())
-            {
-                return Err(FunctionCallError::RespondToModel(
-                    "ownership_only requires include_ownership and cannot be combined with wait_ms or baseline".into(),
-                ));
-            }
-            if args.ownership_before_sequence.is_some() && !args.include_ownership {
-                return Err(FunctionCallError::RespondToModel("ownership_before_sequence requires include_ownership".into()));
-            }
+            let ownership = args.ownership()?;
+            let requested = ownership == Ownership::Requested;
             let (environment, cwd) = prepare_git_read(&invocation, GitRead::Status).await?;
             let max_files = args.max_files.unwrap_or(50);
             let mut result = tokio::select! {
                 _ = invocation.cancellation_token.cancelled() => return Err(FunctionCallError::RespondToModel(git_read_cancelled("git_status"))),
                 result = async {
-                    if args.ownership_only {
-                        let (status, files) = codex_git_utils::inspect_status_with_ownership_candidates(cwd, args.paths, max_files).await?;
-                        let files = files.into_iter().map(|file| (file.path, file.sha256)).collect::<Vec<_>>();
-                        let mut value = serde_json::to_value(status).map_err(|error| error.to_string())?;
-                        value["ownership_hints"] = codex_apply_patch::compact_change_ownership_hints(&files, args.ownership_before_sequence);
-                        Ok::<_, String>(value)
-                    } else if args.wait_ms.is_some() || args.include_ownership {
+                    let competing = || codex_apply_patch::CompetingChanges::for_agent(
+                        &invocation.session.thread_id().to_string(),
+                    );
+                    let (value, hints) = if args.wait_ms.is_some() || (requested && !args.ownership_only) {
                         let observed = codex_git_utils::observe_working_tree(cwd, args.paths, max_files, args.baseline,
                             std::time::Duration::from_millis(args.wait_ms.unwrap_or(0))).await?;
-                        let mut value = serde_json::to_value(&observed).map_err(|error| error.to_string())?;
-                        if args.include_ownership {
-                            value["ownership_hints"] = codex_apply_patch::compact_change_ownership_hints(&observed.ownership_files(), args.ownership_before_sequence);
-                        }
-                        Ok(value)
+                        let hints = match ownership {
+                            Ownership::Requested => Some(codex_apply_patch::compact_change_ownership_hints(
+                                &observed.ownership_files(), args.ownership_before_sequence,
+                            )),
+                            Ownership::Automatic => competing().and_then(|changes| changes.hints(&observed.ownership_files())),
+                            Ownership::Disabled => None,
+                        };
+                        (serde_json::to_value(&observed), hints)
                     } else {
-                        serde_json::to_value(codex_git_utils::inspect_status(cwd, args.paths, max_files).await?)
-                            .map_err(|error| error.to_string())
+                        let mut status = codex_git_utils::inspect_status(cwd, args.paths, max_files).await?;
+                        let candidates = match ownership {
+                            Ownership::Automatic if status.total_files != 0 => competing(),
+                            _ => None,
+                        };
+                        let hints = if requested || candidates.is_some() {
+                            let files = status.ownership_candidates(|path| {
+                                candidates.as_ref().is_none_or(|changes| changes.includes(path))
+                            }).await.into_iter().map(|file| (file.path, file.sha256)).collect::<Vec<_>>();
+                            match candidates {
+                                Some(changes) => changes.hints(&files),
+                                None => Some(codex_apply_patch::compact_change_ownership_hints(
+                                    &files, args.ownership_before_sequence,
+                                )),
+                            }
+                        } else {
+                            None
+                        };
+                        (serde_json::to_value(status), hints)
+                    };
+                    let mut value = value.map_err(|error| error.to_string())?;
+                    if let Some(hints) = hints {
+                        value["ownership_hints"] = hints;
                     }
+                    Ok::<_, String>(value)
                 } => result.map_err(FunctionCallError::RespondToModel)?,
             };
             if STATUS_VIEWS.into_iter().any(|view| result[view]["truncated"] == true) {
@@ -183,7 +256,7 @@ impl ToolExecutor<ToolInvocation> for GitStatusHandler {
                     .max();
                 let retry = native_limit_retry("max_files", max_files, MAX_INSPECTION_ENTRIES, required);
                 result["capture_limit_guidance"] = json!(retry.unwrap_or_else(|| {
-                    if args.wait_ms.is_none() && !args.include_ownership {
+                    if args.wait_ms.is_none() && !requested {
                         STATUS_INVENTORY_CAPPED.into()
                     } else {
                         STATUS_ENRICHED_INVENTORY_CAPPED.into()

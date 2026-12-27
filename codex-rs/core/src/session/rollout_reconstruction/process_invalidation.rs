@@ -108,10 +108,15 @@ pub(crate) fn is_unified_exec_resume_invalidation(item: &ResponseItem) -> bool {
                 if text.starts_with(UNIFIED_EXEC_RESUME_INVALIDATION_START)))
 }
 
-pub(in crate::session) fn append_unified_exec_resume_invalidation_with_rollout(
-    history: &mut Vec<ResponseItem>,
+/// The notice that covers every process and cell from before this resume or
+/// fork: the last recorded one while nothing newer needs one, else a new one to
+/// append. Earlier notices and inventories stay: the provider holds them, and
+/// removing one would bill everything after it again.
+pub(in crate::session) fn unified_exec_resume_invalidation(
+    history: &[ResponseItem],
     rollout: &[RolloutItem],
-) {
+) -> Option<ResponseItem> {
+    let recorded = history.iter().rposition(is_unified_exec_resume_invalidation);
     let unified_exec_call_ids = history
         .iter()
         .filter_map(|item| match item {
@@ -212,18 +217,12 @@ pub(in crate::session) fn append_unified_exec_resume_invalidation_with_rollout(
                     if code_mode_call_ids.contains(call_id.as_str()) => output.body.to_text().is_some(),
                 _ => false,
             };
-            found || current
+            // Receipts before the recorded notice are covered by it. Historical
+            // process IDs are excluded at admission.
+            found || (current && recorded.is_none_or(|notice| position > notice))
         });
-    // Replace earlier runtime notices so this notice scopes invalidation to the
-    // current resume boundary. Historical process IDs are excluded at admission.
-    let mut had_notice = false;
-    history.retain(|item| {
-        let is_notice = is_unified_exec_resume_invalidation(item);
-        had_notice |= is_notice;
-        !is_notice && !crate::unified_exec::process_inventory::is_process_inventory(item)
-    });
-    if !has_old_sessions && !had_notice && handles.is_empty() {
-        return;
+    if !has_old_sessions && recorded.is_none() && handles.is_empty() {
+        return None;
     }
     // Process IDs are random, so ID order is not recency. Keep the most
     // recently observed handles and list them chronologically.
@@ -244,13 +243,20 @@ pub(in crate::session) fn append_unified_exec_resume_invalidation_with_rollout(
     let text = format!(
         "{UNIFIED_EXEC_RESUME_INVALIDATION_START}\n{PROCESSES_NOT_CARRIED_OVER}\n{evidence}\n{UNIFIED_EXEC_RESUME_INVALIDATION_END}"
     );
-    history.push(ResponseItem::Message {
+    if !has_old_sessions
+        && let Some(notice) = recorded.map(|notice| &history[notice])
+        && let ResponseItem::Message { content, .. } = notice
+        && matches!(content.as_slice(), [ContentItem::InputText { text: recorded }] if *recorded == text)
+    {
+        return Some(notice.clone());
+    }
+    Some(ResponseItem::Message {
         id: None,
         role: "developer".to_string(),
         content: vec![ContentItem::InputText { text }],
         phase: None,
         internal_chat_message_metadata_passthrough: None,
-    });
+    })
 }
 /// Saved-output reference and latest observation of each recorded process
 /// handle. Prefer the order of canonical lifecycle records

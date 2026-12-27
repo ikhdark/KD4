@@ -6,20 +6,24 @@ use std::path::Path;
 use std::path::PathBuf;
 
 use codex_utils_absolute_path::AbsolutePathBuf;
+use codex_verification::adapter::FileChanges;
 use codex_verification::changes::eligible_code;
+use serde::Deserialize;
+use serde::Serialize;
 
 use super::TrackedContent;
 use super::TrackedPath;
 use super::TurnDiffTracker;
+use super::render::git_blob_oid;
 
 /// Keep only endpoint identities across turns, never file bodies or an execution verdict.
-#[derive(Default)]
+#[derive(Default, Deserialize, Serialize)]
 pub(super) struct BehaviorEdits {
     changes: BTreeMap<PathBuf, Change>,
     incomplete: bool,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Deserialize, Serialize)]
 struct Change {
     original: Option<String>,
     current: Option<String>,
@@ -27,6 +31,17 @@ struct Change {
 }
 
 impl BehaviorEdits {
+    /// Identify every file by its content on disk instead of the last recorded edit.
+    pub(super) fn read_current(&mut self) {
+        for (path, change) in &mut self.changes {
+            match std::fs::read(path) {
+                Ok(content) => change.current = Some(git_blob_oid(&content)),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => change.current = None,
+                Err(_) => self.incomplete = true,
+            }
+        }
+    }
+
     pub(super) fn inherit_early(&mut self, early: &Self) {
         self.incomplete |= early.incomplete;
         for (path, next) in &early.changes {
@@ -40,23 +55,37 @@ impl BehaviorEdits {
         }
     }
 
-    fn surviving_move<'a>(&'a self, mut change: &'a Change) -> bool {
-        // The tracker collapses move chains within a turn. A continuation may
-        // move that destination again, or move a file back to its original name.
+    /// The file that a moved file ended up as. The tracker collapses move chains
+    /// within a turn. A continuation may move that destination again, or move a
+    /// file back to its original name.
+    fn destination<'a>(&'a self, mut change: &'a Change) -> Option<(&'a Path, &'a Change)> {
         for _ in 0..self.changes.len() {
-            let Some(next) = change
-                .moved_to
-                .as_ref()
-                .and_then(|path| self.changes.get(path))
-            else {
-                return false;
-            };
+            let path = change.moved_to.as_ref()?;
+            let next = self.changes.get(path)?;
             if next.current.is_some() {
-                return next.original != next.current;
+                return Some((path, next));
             }
             change = next;
         }
-        false
+        None
+    }
+
+    fn surviving_move(&self, change: &Change) -> bool {
+        self.destination(change)
+            .is_some_and(|(_, next)| next.original != next.current)
+    }
+
+    /// New names of files whose content did not change. Whatever refers to them
+    /// by name changed in its own file.
+    fn renamed(&self) -> BTreeSet<&Path> {
+        self.changes
+            .values()
+            .filter(|change| change.original.is_some() && change.current.is_none())
+            .filter_map(|change| {
+                let (path, next) = self.destination(change)?;
+                (next.original.is_none() && next.current == change.original).then_some(path)
+            })
+            .collect()
     }
 }
 
@@ -129,13 +158,14 @@ impl TurnDiffTracker {
         if edits.incomplete {
             return None;
         }
+        let renamed = edits.renamed();
         let mut result = BTreeSet::new();
         for (path, change) in &edits.changes {
             if change.original != change.current {
                 if !self.valid {
                     return None;
                 }
-                if select(edits, change) {
+                if select(edits, change) && !renamed.contains(path.as_path()) {
                     result.insert(path.clone());
                 }
             }
@@ -146,6 +176,16 @@ impl TurnDiffTracker {
     /// Only surviving net edits need a run of the new source.
     pub(crate) fn behavior_endpoints(&self) -> Option<BTreeSet<PathBuf>> {
         self.behavior_paths(|_, change| change.current.is_some())
+    }
+
+    /// Whether this turn itself edited one of these files. The endpoints also hold what
+    /// earlier turns of an unfinished plan changed.
+    pub(crate) fn edited_any(&self, files: &FileChanges) -> bool {
+        self.baseline_by_path
+            .keys()
+            .chain(self.current_by_path.keys())
+            .filter_map(|key| self.native_patch_paths.get(key)?.as_ref())
+            .any(|path| files.changed.contains(path.as_path()) || files.removed.contains(path.as_path()))
     }
 
     /// Check the affected consumer of a removal, never execute an obsolete path.

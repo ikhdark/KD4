@@ -65,7 +65,7 @@ const CODE_MODE_RECOVERY_TOKEN_CEILING: usize =
 
 pub(crate) use codex_tool_artifacts::recovery::DrainedRecoveryTransaction;
 use codex_tool_artifacts::recovery::recovery_call_succeeded;
-pub(crate) use arguments::file_only_selector_hint;
+pub(crate) use arguments::argument_hint;
 pub(super) use arguments::max_bytes_out_of_range;
 pub(super) use crate::tools::handlers::refusals::settled_recovery_failure;
 use arguments::ReadToolOutputArgs;
@@ -166,12 +166,6 @@ async fn select_and_deliver(
     attempt.phase = RecoveryPhase::Authorization;
     let foreign_source = authorize_owner(invocation, source_thread_id).await?;
     if args.audit_only {
-        if args.selectors.is_some() || args.max_bytes.is_some() || args.cell_recovery
-        {
-            return Err(FunctionCallError::RespondToModel(
-                "audit_only cannot be combined with content selectors or delivery controls; no content was read".into(),
-            ));
-        }
         attempt.phase = RecoveryPhase::MetadataAudit;
         return audit_evidence_handle(invocation, &args.artifact_id, source_thread_id).await;
     }

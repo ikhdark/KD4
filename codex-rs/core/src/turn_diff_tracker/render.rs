@@ -215,7 +215,7 @@ fn git_hunk_range(range: std::ops::Range<usize>) -> String {
     }
 }
 
-fn git_blob_oid(data: &[u8]) -> String {
+pub(super) fn git_blob_oid(data: &[u8]) -> String {
     hex::encode(git_blob_sha1_hex_bytes(data))
 }
 

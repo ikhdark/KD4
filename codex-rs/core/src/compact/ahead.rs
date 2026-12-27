@@ -1,8 +1,8 @@
 //! Prepare a compaction checkpoint beside the turn, before the window is full.
 //!
 //! The provider writes a checkpoint for about a minute, and the turn used to
-//! stand still for all of it. When little room is left and retiring old tool
-//! results cannot free enough, the request starts early, from a settled snapshot
+//! stand still for all of it. When little room is left and a summary will cost
+//! less than retiring old tool results, the request starts early, from a settled snapshot
 //! and on its own connection, while the turn goes on. The checkpoint replaces
 //! exactly that snapshot; everything recorded since follows it unchanged.
 //!
@@ -221,6 +221,10 @@ impl AheadCompaction {
             })),
             None => State::Spent { window_id },
         };
+    }
+
+    pub(crate) fn is_running(&self) -> bool {
+        matches!(self.0, State::Running(_))
     }
 
     /// Stop and forget the attempt. The window's next compaction asks anew.

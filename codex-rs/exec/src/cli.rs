@@ -10,9 +10,10 @@ use std::path::PathBuf;
 #[command(
     version = codex_utils_build_info::CODEX_VERSION,
     after_long_help = "Prompt cache routing:\n\
-        The built-in ChatGPT Codex route shares the default cache key for GPT-5.6 and later \
-        across eligible requests from the same verified user, workspace and installation. \
-        Other default requests use their session key.\n\
+        Eligible GPT-5.6 and later ChatGPT requests automatically share routing across \
+        sessions for the same managed account, user, route, credential epoch, model and \
+        policy/tool prefix. A valid installation ID is required but does not partition \
+        default keys. Other default requests use their session key.\n\
         CODEX_EXEC_CACHE_GROUP, when nonblank, selects an opaque installation-scoped routing \
         key for root exec jobs; blank or unset uses default routing. Interactive clients, \
         spawned agents and auxiliary requests do not use named groups. On OpenAI Responses \

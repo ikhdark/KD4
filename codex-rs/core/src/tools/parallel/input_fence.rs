@@ -8,6 +8,16 @@ use crate::tools::parallel::workspace_hooks::TOOL_HOOK_ENTERED;
 const INPUT_CHANGED: &str =
     "Input changed before dispatch. Preserve completed results and incorporate the new input before continuing in a new cell. Do not replay prior effects.";
 
+const INPUT_CHANGED_KIND: &str = "input_changed_decision_required";
+
+/// Whether the envelope a script failed with is this refusal: new input
+/// stopped the script, no call failed.
+pub(in crate::tools) fn is_input_change_refusal(error_body: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(error_body.lines().next().unwrap_or_default())
+        .is_ok_and(|error| error.pointer("/tool_failure/details/type")
+            .is_some_and(|kind| kind == INPUT_CHANGED_KIND))
+}
+
 // Steering can win before packet admission, while waiting on a pre-hook,
 // or at the final handler fence. Never certify earlier hook effects as absent.
 pub(in crate::tools) fn input_change_refusal(
@@ -29,7 +39,7 @@ pub(in crate::tools) fn input_change_refusal(
     };
     failure.dispatch_state = Some(ToolDispatchState::NotAdmitted);
     let mut details = serde_json::json!({
-        "type": "input_changed_decision_required", "started": false,
+        "type": INPUT_CHANGED_KIND, "started": false,
         "cell_id": cell_id, "authoring_epoch": authoring_epoch, "current_epoch": current_epoch,
     });
     if let Some(call_id) = runtime_call_id {

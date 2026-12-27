@@ -1,19 +1,26 @@
+//! Owns legacy plugin suggestion eligibility and ordered metadata resolution.
+
 mod remote_candidates;
 
 use anyhow::Context;
 use codex_login::CodexAuth;
 use codex_plugin::PluginId;
 use std::collections::HashSet;
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use tracing::warn;
 
+use crate::ConfiguredMarketplaceListOutcome;
 use crate::OPENAI_API_CURATED_MARKETPLACE_NAME;
+use crate::OPENAI_BUNDLED_MARKETPLACE_NAME;
 use crate::OPENAI_CURATED_MARKETPLACE_NAME;
 use crate::PluginsConfigInput;
 use crate::PluginsManager;
 use crate::marketplace::MarketplacePluginInstallPolicy;
+use crate::marketplace::marketplace_root_dir;
+use crate::marketplace_policy::managed_marketplace_name;
 use crate::remote::REMOTE_GLOBAL_MARKETPLACE_NAME;
 
 const TOOL_SUGGEST_DISCOVERABLE_PLUGIN_ALLOWLIST: &[&str] = &[
@@ -57,6 +64,57 @@ pub struct ToolSuggestPluginDiscoveryInput {
     pub loaded_plugin_app_connector_ids: HashSet<String>,
 }
 
+impl ToolSuggestPluginDiscoveryInput {
+    /// Filter on the blocking catalog worker, before scheduling any detail reads.
+    pub(crate) fn retain_local_candidates(
+        &self,
+        codex_home: &Path,
+        config: &toml::Value,
+        outcome: &mut ConfiguredMarketplaceListOutcome,
+    ) {
+        // The normalized IDs alone cannot distinguish an absent list from
+        // an explicit empty list (or a list containing only connectors).
+        let automatic = self.configured_plugin_ids.is_empty()
+            && config.get("tool_suggest").and_then(|table| table.get("discoverables")).is_none();
+        let settings = config.get("plugins").and_then(toml::Value::as_table);
+        for marketplace in &mut outcome.marketplaces {
+            // A home manifest can claim any name. Require an admitted configured
+            // source or the actual managed location, not just a matching label.
+            let managed = automatic && marketplace_root_dir(&marketplace.path).is_ok_and(|root| {
+                managed_marketplace_name(codex_home, &marketplace.path, &root)
+                    == Some(marketplace.name.as_str())
+            });
+            let configured = config
+                .get("marketplaces")
+                .and_then(|entries| entries.get(&marketplace.name))
+                .is_some();
+            let automatic = automatic
+                && (managed || configured)
+                && !crate::remote::is_remote_marketplace(&marketplace.name);
+            let bundled = managed && marketplace.name == OPENAI_BUNDLED_MARKETPLACE_NAME;
+            marketplace.plugins.retain(|plugin| {
+                if plugin.installed
+                    || plugin.policy.installation == MarketplacePluginInstallPolicy::NotAvailable
+                    || self.disabled_plugin_ids.contains(&plugin.id)
+                {
+                    return false;
+                }
+                // The stable host bundle is already selected by the client.
+                // Elsewhere require an enabled plugin missing its installation:
+                // indexing a marketplace alone must not nominate its contents.
+                if self.configured_plugin_ids.contains(&plugin.id)
+                    || is_tool_suggest_fallback_plugin(&plugin.id)
+                {
+                    return true;
+                }
+                let selected_bundle = bundled
+                    && !settings.is_some_and(|entries| entries.contains_key(&plugin.id));
+                automatic && (plugin.enabled || selected_bundle)
+            });
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ToolSuggestDiscoverablePlugin {
     pub id: String,
@@ -79,7 +137,7 @@ impl PluginsManager {
         let use_remote_global_catalog = auth.is_some();
         let (outcome, curated_snapshot) = self
             .list_tool_suggest_marketplaces(
-                &input.plugins,
+                input,
                 /*include_openai_curated*/ !use_remote_global_catalog,
             )
             .await
@@ -89,16 +147,6 @@ impl PluginsManager {
         let mut other = Vec::new();
         for marketplace in outcome.marketplaces {
             for plugin in marketplace.plugins {
-                let is_configured_plugin = input.configured_plugin_ids.contains(plugin.id.as_str());
-                let is_fallback_plugin = is_tool_suggest_fallback_plugin(&plugin.id);
-                if plugin.installed
-                    || plugin.policy.installation == MarketplacePluginInstallPolicy::NotAvailable
-                    || input.disabled_plugin_ids.contains(plugin.id.as_str())
-                    || (!is_configured_plugin && !is_fallback_plugin)
-                {
-                    continue;
-                }
-
                 let candidates = if curated_snapshot
                     .as_ref()
                     .is_some_and(|snapshot| snapshot.contains_plugin(&plugin.id))

@@ -49,11 +49,14 @@ impl CacheForecast {
     }
 }
 
+/// Recorded prompts were cold after this much idleness.
+pub const CACHE_COLD_AFTER_SECS: u64 = 65 * 60;
+
 impl CacheReceipt {
     // Observational bands, not a provider TTL or proof of a hit.
     pub(super) fn forecast(&self, incremental: bool) -> CacheForecast {
         let idle = self.completed.elapsed().as_secs();
-        if idle > 65 * 60 {
+        if idle > CACHE_COLD_AFTER_SECS {
             CacheForecast::Cold
         } else if !incremental {
             CacheForecast::Replay

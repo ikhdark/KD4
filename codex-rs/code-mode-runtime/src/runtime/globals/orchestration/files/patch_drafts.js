@@ -1,3 +1,4 @@
+// Stage guarded drafts, publish once, and preserve the native receipt for raw callers.
 const draftKeyExpected = "expected a new draft key";
 const draftKeyTaken = "draft key already taken";
 const pendingAddGuidance = "If absence must be checked, await verify_paths_absent(paths) for 1–32 local draft.add paths at a time; do not infer absence from a failed read. This does not refresh guards or authorize a retry.";
@@ -106,14 +107,31 @@ function installPatchDrafts({fileOptions, patchHash, apply, originals}, planBuil
     }
   };
 
+  const publish = async ({body, draft, updateOrdinals}) => {
+    const patch = retainRefusal(await apply(body), draft, updateOrdinals);
+    registerCommandEvidence.rememberOwnEdits(patch);
+    return patch;
+  };
+  // Even hidden properties would invalidate native receipt comparison. Keep the
+  // completed observation tied to that exact object, never to a later read.
+  const automaticReviews = new WeakMap();
   Object.defineProperty(globalThis, "apply_patch_plan", {
     value: async function apply_patch_plan(options, before = undefined) {
-      const reviewed = arguments.length === 1 ? undefined : await prepareReview(options, before);
-      const {body, draft, updateOrdinals} = reviewed?.publication ?? await planBuilder.prepare(options);
-      const patch = retainRefusal(await apply(body), draft, updateOrdinals);
-      if (!reviewed) return patch;
-      if (patch.success !== true) return {patch};
-      return {patch, ...await reviewed.verify(patch)};
+      const automatic = arguments.length === 1;
+      const {publication, verify} = await prepareReview(options, before, automatic);
+      const patch = await publish(publication);
+      if (!verify || (automatic && patch.success !== true)) return patch;
+      if (patch.success !== true) return {patch, review:refusedReview(patch), exact_postimages:false};
+      const result = await verify(patch);
+      if (!automatic) return {patch, ...result};
+      automaticReviews.set(patch, result);
+      return patch;
     },
   });
+  Object.defineProperty(globalThis.apply_patch_plan, "review", {
+    value:patch => automaticReviews.get(patch),
+  });
+  // Scratch ownership and compensation bind their own write receipts before
+  // any fallible follow-up. Do not interpose a full text read on those paths.
+  return async options => publish(await planBuilder.prepare(options));
 }

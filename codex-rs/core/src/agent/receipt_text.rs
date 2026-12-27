@@ -4,6 +4,9 @@ use codex_agent_task_store::AgentReceipt;
 use codex_agent_task_store::CriterionStatus;
 use codex_protocol::protocol::AgentStatus;
 
+/// How many items of one receipt list the text shows.
+pub(super) const DISPLAYED_ITEMS: usize = 8;
+
 /// The parent-facing result of a sealed receipt. The receipt is the hand-off:
 /// every audited worker spent one more request only restating it in prose.
 pub(crate) fn receipt_handoff(receipt: &AgentReceipt) -> String {
@@ -35,15 +38,14 @@ pub(in crate::agent) fn append_receipt_list<'a>(
     heading: &str,
     items: impl ExactSizeIterator<Item = &'a str>,
 ) {
-    const DISPLAYED: usize = 8;
     let count = items.len();
     if count == 0 {
         return;
     }
     text.push_str(heading);
-    text.push_str(&items.take(DISPLAYED).collect::<Vec<_>>().join("; "));
-    if count > DISPLAYED {
-        text.push_str(&format!("; and {} more", count - DISPLAYED));
+    text.push_str(&items.take(DISPLAYED_ITEMS).collect::<Vec<_>>().join("; "));
+    if count > DISPLAYED_ITEMS {
+        text.push_str(&format!("; and {} more", count - DISPLAYED_ITEMS));
     }
 }
 

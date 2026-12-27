@@ -70,6 +70,7 @@ impl Session {
         // Execution and its durable record are separate outcomes, so a record
         // that could not be saved is reported to the client, not only logged.
         let mut unsaved_records = self.save_outstanding_records(finalization, &turn_context).await;
+        crate::session::candidate::save_unfinished_work(self, &turn_context).await;
         turn_context.turn_timing_state.begin_finalization();
 
         let abort_reason = finalization.abort_reason.clone();
@@ -333,6 +334,7 @@ impl Session {
             self.persist_unpublished_sampling_receipts(&timing).await;
             self.record_unreported_model_usage(turn_context, &timing).await;
         }
+        self.record_requests_beside_turn(turn_context).await;
     }
 
     async fn settle_paired_lifecycle(&self, finalization: &mut TerminalFinalization) {

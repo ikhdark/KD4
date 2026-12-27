@@ -269,9 +269,10 @@ impl OperationAttempt {
                 && failure.execution_state == codex_protocol::tool_failure::ToolExecutionState::Completed
                 && failure.code == ToolFailureCode::Failed
                 && failure.live_operations.is_empty();
-            // A stale validation root refused before launch. Checkpoint
-            // housekeeping may be uncertain but there is no command owner
-            // to recover. A later submission still needs fresh admission.
+            // Earlier builds refused a stale validation root before launch, and
+            // a resumed session can carry that record. Checkpoint housekeeping
+            // may be uncertain but there is no command owner to recover. A
+            // later submission still needs fresh admission.
             let validation_refused = self.strategy.namespace.is_none()
                 && self.strategy.name == "exec_command"
                 && failure.code == ToolFailureCode::StaleInput

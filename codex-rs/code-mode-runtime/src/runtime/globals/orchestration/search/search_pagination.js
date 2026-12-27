@@ -28,6 +28,30 @@ function __codex_search_failure(cause, operation, options, evidence = {}) {
   return wrap(`${operation} could not run rg (ripgrep): ${cause?.message ?? cause}`);
 }
 const {FreshnessStatus, FreshnessReason} = statuses;
+// rg already accepts literal path operands and directly matched dotfiles.
+// A glob like .github/** does not match the directory itself, so traversal
+// stops before reaching its files. Never whitelist the directory: that would
+// also override ignore rules. --hidden is global, so require every inclusion
+// to name the same number of dot components, including a literal dot directory.
+function __codex_search_visibility(globs, hidden) {
+  const standard = { glob: globs, hidden: hidden ?? false };
+  if (hidden !== undefined) return standard;
+  let depth = 0;
+  for (const glob of globs) {
+    if (glob.startsWith("!")) continue;
+    if (glob.startsWith("#") || /[\\{}\[\]]/.test(glob)) return standard;
+    const parts = glob.split("/");
+    const dots = parts.filter(part => part.startsWith(".") && part !== "." && part !== "..");
+    if (!dots.length || dots.some(part => /[*?]/.test(part) || /^\.git$/i.test(part)) ||
+        (dots.length === 1 && dots[0] === parts.at(-1)) ||
+        (depth && dots.length !== depth)) return standard;
+    depth = dots.length;
+  }
+  if (!depth) return standard;
+  // Keep unrequested dot ancestors, nested dotfiles and repository metadata
+  // out of wildcard matches. Bind the effective filters to scope and cursors.
+  return { hidden: true, glob: [...globs, "!.git", "!" + "**/.*/".repeat(depth) + "**/.*"] };
+}
 // Intended scope comes from the existing launch/path owner, never match paths.
 // Missing old-host provenance remains unknown, including on empty searches.
 const __codex_search_scope = (options, result) => {
@@ -245,9 +269,10 @@ const __codex_paginate_search = (search, {integer, capped}) => {
   const booleanOptions = ["hidden", "no_ignore", "lines", "force_fresh", "hydrate", "enclosing", "count_only"];
   // Translate a single requested shape before hydration defaults or cursor
   // comparison. Keep the legacy request representation, including stored pages.
-  const normalize = input => {
+  const normalize = (input, context = false) => {
     if (!input || typeof input !== "object" || Array.isArray(input) ||
-        Reflect.ownKeys(input).some(key => key !== "result" && !fields.includes(key)))
+        Reflect.ownKeys(input).some(key => key !== "result" && !fields.includes(key) &&
+          !(context && (key === "owners" || key === "consumers"))))
       throw new TypeError("search_files expects local search options; specify the root as { path: ... }");
     const { result } = input;
     // Copy by field so a non-enumerable scope cannot turn into a wider search.
@@ -259,10 +284,32 @@ const __codex_paginate_search = (search, {integer, capped}) => {
     if (options.max_per_file !== undefined) integer(options.max_per_file, 1, 1000, "max_per_file");
     if (options.context_lines !== undefined) integer(capped(options.context_lines, 20), 0, 20, "context_lines");
     if (options.max_hydrated_files !== undefined) integer(options.max_hydrated_files, 1, 32, "max_hydrated_files");
-    if (result === undefined) return options;
+    if (context) {
+      const { owners = [], consumers = [] } = input;
+      if (!Array.isArray(owners) || !Array.isArray(consumers) || options.preferred_paths !== undefined)
+        throw new TypeError("search_context takes owners and consumers instead of preferred_paths");
+      const preferred = [...new Set([...owners, ...consumers])];
+      if (preferred.length > 32 || preferred.some(path => typeof path !== "string" || !path))
+        throw new TypeError("search_context requires at most 32 distinct, nonempty result paths");
+      if (preferred.length && (options.hydrate === false || options.count_only === true))
+        throw new TypeError("search_context preferences require hydration");
+      if (preferred.length) options.preferred_paths = preferred;
+    }
+    const paged = options.page_size !== undefined || options.cursor !== undefined;
+    if (result === undefined) {
+      // A legacy limit names its only applicable output. Never infer a new
+      // shape for totals or a continuation, or override an explicit opt-out.
+      if (!options.count_only && options.cursor === undefined) {
+        if (!paged && options.max_per_file !== undefined) options.lines ??= true;
+        const priority = Array.isArray(options.preferred_paths) && options.preferred_paths.length > 0;
+        const source = options.lines !== false &&
+          (options.context_lines !== undefined || options.max_hydrated_files !== undefined);
+        if (priority || (!options.match_context && (context || source))) options.hydrate ??= true;
+      }
+      return options;
+    }
     for (const key of ["lines", "hydrate", "enclosing", "count_only"])
       if (options[key] !== undefined) throw new TypeError(`use result instead of ${key}, not both`);
-    const paged = options.page_size !== undefined || options.cursor !== undefined;
     switch (result) {
       case SearchResult.Files:
         if (paged) throw new TypeError("paged searches require matching lines");
@@ -295,20 +342,27 @@ const __codex_paginate_search = (search, {integer, capped}) => {
       throw new TypeError("max_per_file requires unpaged matching lines");
     return options;
   };
+  Object.defineProperty(globalThis, "search_context", {
+    value: async function search_context(pattern, input = {}) {
+      return dispatch(pattern, normalize(input, true));
+    },
+  });
   async function search_files(pattern, input = {}) {
-    const options = normalize(input);
-    // Preferred paths only affect hydration. Keep an explicit false (and
-    // count-only searches), but do not silently drop an unqualified preference.
-    const defaultHydration = options.count_only !== true &&
-      Array.isArray(options.preferred_paths) && options.preferred_paths.length > 0;
-    if (options.page_size === undefined && options.cursor === undefined) {
-      const effective = options.hydrate === undefined && defaultHydration
-        ? { ...options, hydrate: true } : options;
-      return present(await search(pattern, effective));
-    }
+    return dispatch(pattern, normalize(input));
+  }
+  async function dispatch(pattern, options) {
+    const paged = options.page_size !== undefined || options.cursor !== undefined;
     const invalidScope = "invalid paged search paths or globs";
-    if (options.path === null || options.glob === null)
-      throw new TypeError(invalidScope);
+    const invalidGlob = paged ? invalidScope : "glob must be a nonempty string or at most 64 nonempty strings";
+    const { glob = [] } = options;
+    const input = typeof glob === "string" ? [glob] : glob;
+    if (!Array.isArray(input) || input.length > 64) throw new TypeError(invalidGlob);
+    // Inspect and dispatch the same bounded copy, even for accessor-backed globs.
+    const globs = Array.from({ length: input.length }, (_, index) => input[index]);
+    if (globs.some(value => typeof value !== "string" || !value)) throw new TypeError(invalidGlob);
+    Object.assign(options, __codex_search_visibility(globs, options.hidden));
+    if (!paged) return present(await search(pattern, options));
+    if (options.path === null) throw new TypeError(invalidScope);
     const validPageSize = size => Number.isInteger(size) && size >= 1 && size <= 1000;
     if (options.page_size !== undefined && !validPageSize(options.page_size))
       throw new TypeError("page_size must be from 1 through 1000");
@@ -336,12 +390,12 @@ const __codex_paginate_search = (search, {integer, capped}) => {
     // pattern identities and ordered globs. Later caller mutation cannot rebind it.
     const request = JSON.parse(reparsedJson({ pattern, options: {
       path: typeof (options.path ?? ".") === "string" ? [options.path ?? "."] : options.path,
-      glob: typeof (options.glob ?? []) === "string" ? [options.glob] : options.glob ?? [],
+      glob: options.glob,
       ignore_case: !semantics.case_sensitive, fixed: semantics.fixed,
-      hidden: options.hidden ?? false, no_ignore: options.no_ignore ?? false,
+      hidden: options.hidden, no_ignore: options.no_ignore ?? false,
       lines: true, max_per_file: options.max_per_file ?? 10,
       force_fresh: true,
-      hydrate: options.hydrate === undefined ? defaultHydration : options.hydrate ?? false,
+      hydrate: options.hydrate ?? false,
       enclosing: options.enclosing ?? false,
       context_lines: options.context_lines ?? 3, max_hydrated_files: options.max_hydrated_files ?? 8,
       preferred_paths: options.preferred_paths,
@@ -355,9 +409,7 @@ const __codex_paginate_search = (search, {integer, capped}) => {
         ? { ...request, options: { ...options, fixed: true } } : request;
     };
     if (!Array.isArray(opts.path) || opts.path.length < 1 || opts.path.length > 32 ||
-        opts.path.some(path => typeof path !== "string" || !path.trim()) ||
-        !Array.isArray(opts.glob) || opts.glob.length > 64 ||
-        opts.glob.some(glob => typeof glob !== "string" || !glob))
+        opts.path.some(path => typeof path !== "string" || !path.trim()))
       throw new TypeError(invalidScope);
     currentScope = __codex_search_scope({ ...opts, page_size: request.page_size });
     let state, key, index = 0, storageError;

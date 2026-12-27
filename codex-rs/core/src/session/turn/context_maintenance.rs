@@ -1,4 +1,4 @@
-//! run_auto_compact with its relief types: retire first, else hand back, else compact.
+//! run_auto_compact with its relief types: retire if that is worth it, else hand back, else compact.
 
 use std::sync::Arc;
 
@@ -23,18 +23,21 @@ use crate::session::step_context::StepContext;
 use crate::session::turn_context::TurnContext;
 
 mod cached_input_price;
-mod model_switch_retirement;
+mod cold_start_retirement;
 mod model_transition;
 pub(super) mod overflow_relief;
 mod pending_input_relief;
 pub(super) mod post_sampling_relief;
 mod pressure_retirement;
 mod proactive_retirement;
+mod relief_economics;
+mod relief_ledger;
 mod retirement_observation;
 mod retirement_pricing;
 mod soft_limit_deferral;
 
 pub(super) use model_transition::run_history_pre_sampling_compact;
+use pressure_retirement::PressureTrim;
 use pressure_retirement::retire_consumed_tool_outputs_for_context_pressure;
 pub(in crate::session) use pressure_retirement::summary_is_coming;
 pub(super) use proactive_retirement::retire_consumed_tool_outputs_before_limit;
@@ -42,14 +45,10 @@ pub(super) use pending_input_relief::PendingInputMaintenance;
 pub(super) use pending_input_relief::run_pending_input_pre_sampling_compact;
 pub(super) use soft_limit_deferral::SoftLimitWaiver;
 pub(super) use soft_limit_deferral::can_defer_compaction_once;
+pub(crate) use relief_ledger::ReliefLedger;
+use relief_economics::SummaryProspect;
 use retirement_observation::RetirementAttemptObservation;
 use retirement_observation::RetirementOutcome;
-use retirement_pricing::LaterCut;
-use retirement_pricing::LaterCutSearch;
-use retirement_pricing::RetirementRewriteCost;
-use retirement_pricing::project_retirement_checkpoint;
-use retirement_pricing::retirement_target;
-use retirement_pricing::rewritten_history_reclaim;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) struct ProjectedPromptPressure {
@@ -79,8 +78,8 @@ pub(super) enum ConsumedOutputRetirement {
 /// What the checkpoint prepared beside the turn can contribute to a relief.
 pub(in crate::session) enum EarlyCheckpoint<'a> {
     None,
-    /// Still being written, if there is one. Retirement goes first, and a
-    /// summary waits for what is left of it instead of starting over.
+    /// Still being written, if there is one. A summary waits for what is left
+    /// of it instead of starting over.
     Pending(&'a mut AheadCompaction),
     /// It goes in at once. If it cannot, relief is due only at the limit.
     Ready {
@@ -203,25 +202,38 @@ pub(super) fn run_auto_compact<'a>(
                 CheckpointSource::Provider
             }
         };
-        // Consumed results already have exact recovery pins. Retiring them
-        // costs no model request; summarize only when that cannot bring the
-        // window under its limit.
-        if let ConsumedOutputRetirement::Eligible { projected_pressure } = retire_consumed_outputs
-            && retire_consumed_tool_outputs_for_context_pressure(
+        // Consumed results already have exact recovery pins, so retiring them
+        // needs no model request. Summarize when that cannot bring the window
+        // under its limit or would cost more in the requests that follow.
+        let mut fallback_trim = None;
+        if let ConsumedOutputRetirement::Eligible { projected_pressure } = retire_consumed_outputs {
+            let prospect = if allow_remote {
+                SummaryProspect::Possible {
+                    started: matches!(&source, CheckpointSource::Ahead(ahead) if ahead.is_running()),
+                }
+            } else {
+                SummaryProspect::Impossible
+            };
+            match retire_consumed_tool_outputs_for_context_pressure(
                 sess,
                 turn_context,
-                CONTEXT_PRESSURE_KEPT_GENERATIONS,
                 projected_pressure,
+                prospect,
                 cancellation_token,
             )
             .await
-        {
-            return if cancellation_token.is_cancelled() {
-                Err(CodexErr::TurnAborted)
-            } else {
-                sess.record_diagnostic("context_pressure_relief", relief_row(None)).await;
-                Ok(ContextPressureRelief::RoutineRetirement)
-            };
+            {
+                PressureTrim::Relieved => {
+                    return if cancellation_token.is_cancelled() {
+                        Err(CodexErr::TurnAborted)
+                    } else {
+                        sess.record_diagnostic("context_pressure_relief", relief_row(None)).await;
+                        Ok(ContextPressureRelief::RoutineRetirement)
+                    };
+                }
+                PressureTrim::DearerThanSummary => fallback_trim = Some(projected_pressure),
+                PressureTrim::NotEnough => {}
+            }
         }
         if cancellation_token.is_cancelled() {
             return Err(CodexErr::TurnAborted);
@@ -239,7 +251,7 @@ pub(super) fn run_auto_compact<'a>(
                 phase = ?phase,
                 retirement_eligible = matches!(retire_consumed_outputs, ConsumedOutputRetirement::Eligible { .. })
             },
-            "retirement did not clear pressure or was unavailable; invoking compaction"
+            "retirement did not clear pressure, was unavailable or costs more; invoking compaction"
         );
         // Automatic compaction restores initial context. Reuse a snapshot already
         // captured by the caller, or capture one before dispatching compaction.
@@ -247,6 +259,7 @@ pub(super) fn run_auto_compact<'a>(
             Some(world_state) => world_state,
             None => Arc::new(sess.build_world_state_for_step(step_context.as_ref()).await),
         };
+        let window_id = sess.current_window_id().await;
         let installed = compact_window(
             sess,
             &step_context,
@@ -257,7 +270,37 @@ pub(super) fn run_auto_compact<'a>(
             source,
             cancellation_token,
         )
-        .await?;
+        .await;
+        let installed = match installed {
+            Ok(installed) => installed,
+            // The turn could have gone on with the trim that a summary was
+            // preferred to. A failed one must not end it.
+            Err(error)
+                if fallback_trim.is_some()
+                    && !matches!(error, CodexErr::TurnAborted | CodexErr::Interrupted)
+                    && sess.current_window_id().await == window_id =>
+            {
+                let trim = retire_consumed_tool_outputs_for_context_pressure(
+                    sess,
+                    turn_context,
+                    fallback_trim.flatten(),
+                    SummaryProspect::Impossible,
+                    cancellation_token,
+                )
+                .await;
+                if cancellation_token.is_cancelled() {
+                    return Err(CodexErr::TurnAborted);
+                }
+                if trim != PressureTrim::Relieved {
+                    return Err(error);
+                }
+                tracing::warn!(target: "codex_core::session::turn", %error,
+                    "the summary failed; retired consumed tool outputs instead");
+                sess.record_diagnostic("context_pressure_relief", relief_row(None)).await;
+                return Ok(ContextPressureRelief::RoutineRetirement);
+            }
+            Err(error) => return Err(error),
+        };
         debug_assert!(installed.is_some(), "only a finished checkpoint can be left out");
         sess.record_diagnostic("context_pressure_relief", relief_row(installed)).await;
         Ok(ContextPressureRelief::Compaction)

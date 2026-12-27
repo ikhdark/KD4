@@ -400,7 +400,12 @@ impl AgentsMdManager {
         };
         let nested = if let Some(scope) = discovery.nested_scope.take() {
             let scope = Arc::new(scope);
-            let refresh = self.nested.refresh(config.as_ref(), Arc::clone(&scope), previous_nested.is_some());
+            let refresh = self.nested.refresh(
+                config.as_ref(),
+                Arc::clone(&scope),
+                previous_nested.is_some(),
+                environments.generation,
+            );
             match tokio::time::timeout(NESTED_REFRESH_TIMEOUT, refresh).await {
                 Ok(observation) => observation,
                 Err(_) => {
@@ -555,11 +560,19 @@ impl AgentsMdManager {
         environment_id: &str,
         path: &str,
     ) {
-        if config.project_doc_max_bytes > 0
-            && let Some(primary) = environments.primary().filter(|primary| primary.environment_id == environment_id)
-            && let Ok(path) = AbsolutePathBuf::from_absolute_path_checked(path)
-        {
-            self.nested.note_read(primary, &path);
+        if config.project_doc_max_bytes == 0 {
+            return;
+        }
+        // A read-only tool can finish startup without changing its frozen
+        // sampling snapshot. Do not wait again or consult a newer workspace.
+        let primary = environments.primary();
+        let local_read = match primary {
+            Some(environment) => environment.environment_id == environment_id,
+            None => environments.starting().is_some()
+                && environment_id == codex_exec_server::LOCAL_ENVIRONMENT_ID,
+        };
+        if local_read && let Ok(path) = AbsolutePathBuf::from_absolute_path_checked(path) {
+            self.nested.note_read(environments.generation, primary, &path);
         }
     }
 

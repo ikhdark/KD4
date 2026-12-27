@@ -88,6 +88,13 @@ pub fn serialize_mcp_server(config: &McpServerConfig) -> TomlItem {
     if let Some(disabled_tools) = &config.disabled_tools {
         entry["disabled_tools"] = array_from_strings(disabled_tools);
     }
+    if !config.omit_tools_from.is_empty() {
+        let mut surfaces = toml_edit::Array::new();
+        for surface in &config.omit_tools_from {
+            surfaces.push(surface.as_str());
+        }
+        entry["omit_tools_from"] = TomlItem::Value(surfaces.into());
+    }
     if !config.tools.is_empty() {
         let mut tools = TomlTable::new();
         tools.set_implicit(false);

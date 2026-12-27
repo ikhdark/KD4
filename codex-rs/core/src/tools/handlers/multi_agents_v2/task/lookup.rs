@@ -9,6 +9,7 @@ use codex_agent_task_store::MAX_OBSERVATION_LIMIT;
 use serde_json::json;
 
 use crate::agent::attempt_result::AgentAttemptResult;
+use crate::agent::attempt_result::stored_attempt_locator;
 use super::GET_AGENT_TASK_TOOL;
 use super::assignment_refusal;
 use super::parse_assignment_id;
@@ -134,14 +135,7 @@ pub(in crate::tools::handlers::multi_agents_v2) fn task_recovery(
     assignment_id: codex_agent_task_store::AssignmentId,
     attempt_id: Option<AttemptId>,
 ) -> JsonValue {
-    let mut arguments = json!({"assignment_id": assignment_id});
-    if let Some(attempt_id) = attempt_id {
-        arguments["attempt_id"] = json!(attempt_id);
-    }
-    json!({
-        "tool": "agent_task",
-        "arguments": {"operation": "get", "arguments": arguments},
-    })
+    stored_attempt_locator(assignment_id, attempt_id)
 }
 
 pub(in crate::tools::handlers::multi_agents_v2) fn current_action_recovery(

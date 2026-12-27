@@ -398,7 +398,7 @@ fn validate_expected_marketplace_name(
         })
 }
 
-fn managed_marketplace_name(
+pub(crate) fn managed_marketplace_name(
     codex_home: &Path,
     marketplace_path: &AbsolutePathBuf,
     root: &AbsolutePathBuf,

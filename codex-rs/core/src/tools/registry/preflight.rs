@@ -108,13 +108,12 @@ impl CodeModeArgumentPreflight {
             Some(Err(message)) => Some(message),
             None => None,
         };
-        // The schema can only list snapshot selector kinds; name the section
-        // selector that replaces a read_file-only one.
+        // Mistakes the schema can reject but not explain.
         if native_compatibility
             && tool_name.namespace.is_none()
             && tool_name.name == "read_tool_output"
             && let Some(hint) =
-                crate::tools::handlers::read_tool_output_file_only_selector_hint(arguments)
+                crate::tools::handlers::read_tool_output_argument_hint(arguments)
         {
             return Err(reject(rejection_message(tool_name, hint)));
         }
@@ -264,6 +263,9 @@ impl CodeModeArgumentPreflight {
                         "field_errors_complete": focused.complete,
                         "selector_branches": details,
                     }));
+                }
+                if tool_name.namespace.is_none() && tool_name.name == "update_plan" {
+                    failure.safe_next_actions.push(codex_tools::builtin_specs::PLAN_CLOSING_EXAMPLE.into());
                 }
                 failure.message = rejection_message(tool_name, &failure.message);
                 Err(failure)

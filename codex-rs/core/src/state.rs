@@ -15,6 +15,7 @@ pub(crate) use additional_context::AdditionalContextStore;
 pub(crate) use service::MCP_PROJECTION_GATE_OPEN;
 pub(crate) use auto_compact_window::AutoCompactWindowIds;
 pub(crate) use auto_compact_window::AutoCompactWindowSnapshot;
+pub(crate) use auto_compact_window::FirstRequestInput;
 pub(crate) use service::SessionServices;
 pub(crate) use crate::state::context_baseline::ContextBaselineCandidate;
 pub(crate) use crate::state::prompt_token_calibration::PromptTokenCalibration;

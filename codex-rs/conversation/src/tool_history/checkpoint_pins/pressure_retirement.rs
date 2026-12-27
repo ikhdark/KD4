@@ -33,8 +33,6 @@ pub enum PressureRetirementReason {
     UnresolvedFailure,
     RepresentationChanged,
     BeforeCandidateCut,
-    SelectionLimit,
-    InsufficientReclaimForLastSlot,
     Selected,
     NoSmallerRecoveryPin,
     UntrackedOutput,
@@ -85,8 +83,21 @@ impl ToolHistoryState {
         target_tokens: u64,
         capture: bool,
     ) -> (Vec<String>, u64, serde_json::Value) {
-        self.pressure_retirement_decision_excluding(
-            items, keep_generations, target_tokens, capture, None, usize::MAX, false,
+        self.pressure_retirement_decision_with_hashes(
+            items, keep_generations, target_tokens, capture, false, None,
+        )
+    }
+
+    /// The latest cut that saves `target_tokens`, with the same eligibility
+    /// checks. Selects nothing if no cut can.
+    pub fn pressure_retirement_suffix(
+        &self,
+        items: &[ResponseItem],
+        keep_generations: usize,
+        target_tokens: u64,
+    ) -> (Vec<String>, u64, serde_json::Value) {
+        self.pressure_retirement_decision_with_hashes(
+            items, keep_generations, target_tokens, true, true, None,
         )
     }
 
@@ -101,7 +112,7 @@ impl ToolHistoryState {
         let mut hashes = RetirementCaptureHashes::default();
         kept_generations.into_iter().map(|keep| {
             let (_, _, decision) = self.pressure_retirement_decision_with_hashes(
-                items, keep, u64::MAX, true, None, usize::MAX, false, Some(&mut hashes),
+                items, keep, u64::MAX, true, false, Some(&mut hashes),
             );
             (keep.to_string(), decision)
         }).collect()
@@ -148,32 +159,12 @@ impl ToolHistoryState {
         }).collect()
     }
 
-    /// Evaluate a bounded later cut with the same eligibility checks.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn pressure_retirement_decision_excluding(
-        &self,
-        items: &[ResponseItem],
-        keep_generations: usize,
-        target_tokens: u64,
-        capture: bool,
-        exclude: Option<&str>,
-        max_calls: usize,
-        latest_suffix: bool,
-    ) -> (Vec<String>, u64, serde_json::Value) {
-        self.pressure_retirement_decision_with_hashes(
-            items, keep_generations, target_tokens, capture, exclude, max_calls, latest_suffix, None,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
     fn pressure_retirement_decision_with_hashes(
         &self,
         items: &[ResponseItem],
         keep_generations: usize,
         target_tokens: u64,
         capture: bool,
-        exclude: Option<&str>,
-        max_calls: usize,
         latest_suffix: bool,
         mut hashes: Option<&mut RetirementCaptureHashes>,
     ) -> (Vec<String>, u64, serde_json::Value) {
@@ -205,7 +196,6 @@ impl ToolHistoryState {
         }
         let resolutions = FailureResolutionIndex::default();
         let pairs = crate::tool_occurrence::pairs(items);
-        let bounded = max_calls != usize::MAX;
         let mut selected = Vec::new();
         let mut saved = 0u64;
         let mut observed = 0usize;
@@ -240,15 +230,12 @@ impl ToolHistoryState {
                         resolution_call_id.is_none()
                     } { Reason::UnresolvedFailure }
                     else if representation_changed() { Reason::RepresentationChanged }
-                    else if exclude == Some(call_id) { Reason::BeforeCandidateCut }
                     else if let Some(replacement) = self.checkpoint_rewrite(candidate, pairs[index].map(|call| (call, &items[call]))) {
                         let reclaim = replacement.saved_tokens_estimate;
                         rewrite = Some(replacement);
                         // Collect every eligible pair before choosing a suffix.
-                        if latest_suffix || selected.len() >= max_calls {
-                            Reason::SelectionLimit
-                        } else if selected.len() == max_calls - 1 && reclaim < target_tokens - saved {
-                            Reason::InsufficientReclaimForLastSlot
+                        if latest_suffix {
+                            Reason::BeforeCandidateCut
                         } else {
                             saved = saved.saturating_add(reclaim);
                             selected.push(call_id.to_owned());
@@ -257,67 +244,29 @@ impl ToolHistoryState {
                     } else { Reason::NoSmallerRecoveryPin }
                 } else { Reason::UntrackedOutput };
             if (capture && (observed < 1024 || reason == Reason::Selected))
-                || (bounded && rewrite.is_some())
+                || (latest_suffix && rewrite.is_some())
             {
                 rows.push((item, call_id, output.len(), candidate, rewrite, resolution_call_id, reason, index));
             }
             observed += 1;
         }
-        // In a suffix trial the first feasible suffix from the right is
-        // the latest possible cut under the original batch-size ceiling.
-        if latest_suffix && max_calls > 0 && target_tokens > 0 {
-            let mut best = BTreeSet::new();
-            let mut total = 0u128;
+        if latest_suffix && target_tokens > 0 {
+            let mut suffix = Vec::new();
             for (index, row) in rows.iter().enumerate().rev() {
                 let Some(rewrite) = &row.4 else { continue };
-                let reclaim = u128::from(rewrite.saved_tokens_estimate);
-                best.insert((reclaim, index));
-                total += reclaim;
-                if best.len() > max_calls && let Some((removed, _)) = best.pop_first() {
-                    total -= removed;
-                }
-                if total >= u128::from(target_tokens) {
+                suffix.push(index);
+                saved = saved.saturating_add(rewrite.saved_tokens_estimate);
+                if saved >= target_tokens {
                     break;
                 }
             }
-            if total >= u128::from(target_tokens) {
-                saved = u64::try_from(total).unwrap_or(u64::MAX);
-                let mut indices = best.into_iter().map(|(_, index)| index).collect::<Vec<_>>();
-                indices.sort_unstable();
-                for index in indices {
+            if saved >= target_tokens {
+                for index in suffix.into_iter().rev() {
                     rows[index].6 = Reason::Selected;
                     selected.push(rows[index].1.to_owned());
                 }
-            }
-        }
-        // Keep the original oldest-first choice when it works. If a weak old
-        // output made the bounded alternative infeasible, the largest savings
-        // under the same limit determine whether any valid cut can meet it.
-        if !latest_suffix && bounded && saved < target_tokens && max_calls > 0 {
-            let mut ranked = rows.iter().enumerate().filter_map(|(index, row)| {
-                row.4.as_ref().map(|rewrite| (std::cmp::Reverse(rewrite.saved_tokens_estimate), index))
-            }).collect::<Vec<_>>();
-            ranked.sort_unstable();
-            let mut alternative_saved = 0u64;
-            let mut alternative_rows = BTreeSet::new();
-            for (std::cmp::Reverse(reclaim), index) in ranked.into_iter().take(max_calls) {
-                alternative_saved = alternative_saved.saturating_add(reclaim);
-                alternative_rows.insert(index);
-                if alternative_saved >= target_tokens {
-                    break;
-                }
-            }
-            if alternative_saved >= target_tokens {
-                saved = alternative_saved;
-                selected.clear();
-                for (index, row) in rows.iter_mut().enumerate() {
-                    if alternative_rows.contains(&index) {
-                        row.6 = Reason::Selected;
-                        selected.push(row.1.to_owned());
-                    } else if row.6 == Reason::Selected {
-                        row.6 = Reason::SelectionLimit;
-                    }
-                }
+            } else {
+                saved = 0;
             }
         }
         let decisions = if capture {

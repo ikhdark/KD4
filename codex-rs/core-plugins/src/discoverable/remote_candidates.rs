@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use codex_app_server_protocol_types::PluginAvailability;
 use codex_app_server_protocol_types::PluginInstallPolicy;
+use codex_connectors::canonical_connector_id;
 use codex_login::CodexAuth;
 
 use crate::PluginsManager;
@@ -20,16 +21,15 @@ impl PluginsManager {
         discoverable_plugins: &mut Vec<ToolSuggestDiscoverablePlugin>,
         remote_installed_marketplaces: Vec<crate::remote::RemoteMarketplace>,
     ) {
-        let mut installed_app_connector_ids = self
-            .plugins_for_config(&input.plugins)
-            .await
+        let loaded = self.plugins_for_config(&input.plugins).await;
+        let installed_app_connector_ids = loaded
             .capability_summaries()
             .iter()
             .flat_map(|plugin| plugin.app_connector_ids.iter())
-            .map(|connector_id| connector_id.0.clone())
+            .map(|connector_id| connector_id.0.as_str())
+            .chain(input.loaded_plugin_app_connector_ids.iter().map(String::as_str))
+            .filter_map(canonical_connector_id)
             .collect::<HashSet<_>>();
-        installed_app_connector_ids
-            .extend(input.loaded_plugin_app_connector_ids.iter().cloned());
         let installed_remote_plugin_ids = remote_installed_marketplaces
             .iter()
             .flat_map(|marketplace| marketplace.plugins.iter())
@@ -49,7 +49,8 @@ impl PluginsManager {
             let matches_installed_app = plugin
                 .app_ids
                 .iter()
-                .any(|app_id| installed_app_connector_ids.contains(app_id.as_str()));
+                .filter_map(|app_id| canonical_connector_id(app_id))
+                .any(|app_id| installed_app_connector_ids.contains(app_id));
             let is_disabled = input
                 .disabled_plugin_ids
                 .contains(plugin.config_id.as_str())

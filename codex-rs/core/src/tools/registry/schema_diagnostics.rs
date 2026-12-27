@@ -1,3 +1,7 @@
+//! Explains an argument that its tool's schema rejected.
+
+mod example;
+
 use serde_json::Value;
 use std::time::Instant;
 
@@ -269,6 +273,63 @@ fn snapshot_tail_errors(
     (!indices.is_empty()).then_some(indices)
 }
 
+const MAX_REPEATED_PATHS: usize = 8;
+
+/// An error without its position: what must match for two list items to have
+/// made the same mistake.
+fn mistake(error: &jsonschema::ValidationError<'_>, base: &str) -> String {
+    use jsonschema::error::ValidationErrorKind;
+    let path = error.instance_path().as_str();
+    let mut mistake = format!("{}|{}|{}", path.strip_prefix(base).unwrap_or(path),
+        error.schema_path(), bounded_preflight_diagnostic(error.masked()));
+    if let ValidationErrorKind::AnyOf { context }
+    | ValidationErrorKind::OneOfNotValid { context } = error.kind()
+    {
+        for error in context.iter().flatten() {
+            mistake.push('\n');
+            mistake.push_str(&self::mistake(error, base));
+        }
+    }
+    mistake
+}
+
+/// Whether two instance paths differ only in list positions.
+fn same_place_in_list(left: &str, right: &str) -> bool {
+    let number = |segment: &str| !segment.is_empty() && segment.bytes().all(|byte| byte.is_ascii_digit());
+    left != right
+        && left.split('/').count() == right.split('/').count()
+        && left.split('/').zip(right.split('/'))
+            .all(|(left, right)| left == right || (number(left) && number(right)))
+}
+
+/// Which earlier error each error repeats on another item of the same list.
+fn repeated_mistakes(errors: &[jsonschema::ValidationError<'_>]) -> Vec<Option<usize>> {
+    let mistakes = errors.iter()
+        .map(|error| mistake(error, error.instance_path().as_str()))
+        .collect::<Vec<_>>();
+    (0..errors.len()).map(|index| (0..index).find(|&first| {
+        mistakes[first] == mistakes[index]
+            && same_place_in_list(errors[first].instance_path().as_str(), errors[index].instance_path().as_str())
+    })).collect()
+}
+
+fn repeated_paths<'a>(
+    index: usize,
+    errors: &'a [jsonschema::ValidationError<'_>],
+    repeats: &[Option<usize>],
+) -> Vec<&'a str> {
+    errors.iter().zip(repeats)
+        .filter(|(_, first)| **first == Some(index))
+        .map(|(error, _)| error.instance_path().as_str())
+        .collect()
+}
+
+fn also_at(paths: &[&str]) -> String {
+    let shown = paths.iter().take(MAX_REPEATED_PATHS).copied().collect::<Vec<_>>().join(", ");
+    let more = paths.len().saturating_sub(MAX_REPEATED_PATHS);
+    if more > 0 { format!("Same at {shown} and {more} more") } else { format!("Same at {shown}") }
+}
+
 /// Reuse validator facts, never rejected values. Shared by registry preflight
 /// and MCP's canonical-schema check after hooks; neither path repairs arguments.
 pub(crate) fn argument_schema_diagnostic(
@@ -475,7 +536,12 @@ pub(super) fn argument_schema_diagnostic_with_focus(
         let path = bounded_preflight_diagnostic(format_args!("${pointer}"));
         let constraint = bounded_preflight_diagnostic(error.schema_path());
         let mut description = format!("{path}: {message} (schema {constraint})");
-        if let Some(shape) = accepted_shape(error, schema) {
+        // These kinds already state the shape as the field error's `expected`.
+        let shape_in_field = matches!(error.kind(),
+            ValidationErrorKind::AdditionalProperties { .. } | ValidationErrorKind::UnevaluatedProperties { .. }
+            | ValidationErrorKind::AnyOf { .. } | ValidationErrorKind::OneOfNotValid { .. }
+            | ValidationErrorKind::OneOfMultipleValid { .. });
+        if !shape_in_field && let Some(shape) = accepted_shape(error, schema) {
             description.push_str(&format!(" ({})", bounded_preflight_diagnostic(shape)));
         }
         description
@@ -502,8 +568,9 @@ pub(super) fn argument_schema_diagnostic_with_focus(
         // forms not in use would otherwise fill the bounded message first.
         if let Some(form) = fitting_form(error, forms) {
             let mut omitted = false;
-            for error in form {
-                omitted |= append(error, schema, messages, fields, remaining);
+            let repeats = repeated_mistakes(form);
+            for index in (0..form.len()).filter(|&index| repeats[index].is_none()) {
+                omitted |= append_with_repeats(index, form, &repeats, schema, messages, fields, remaining);
             }
             return omitted;
         }
@@ -512,6 +579,13 @@ pub(super) fn argument_schema_diagnostic_with_focus(
         let (rejected_fields, incomplete_paths) = field_errors(error, schema);
         let mut omitted = incomplete_paths || fields.len() + rejected_fields.len() > MAX_FIELD_ERRORS;
         fields.extend(rejected_fields.into_iter().take(MAX_FIELD_ERRORS.saturating_sub(fields.len())));
+        // The union's own `expected` lists what each form requires. Forms that
+        // only miss required fields add nothing to it.
+        if forms.iter().flatten().all(|branch| matches!(branch.kind(), ValidationErrorKind::Required { .. })
+            && branch.instance_path().as_str() == error.instance_path().as_str())
+        {
+            return omitted;
+        }
         // Branch errors are supplied by this validation, not another pass
         // or a guessed choice of the caller's intended branch.
         for branch in forms {
@@ -520,6 +594,31 @@ pub(super) fn argument_schema_diagnostic_with_focus(
                     return true;
                 }
                 omitted |= append(error, schema, messages, fields, remaining);
+            }
+        }
+        omitted
+    }
+
+    /// Appends one mistake and names the other list items that repeat it.
+    fn append_with_repeats(
+        index: usize,
+        errors: &[jsonschema::ValidationError<'_>],
+        repeats: &[Option<usize>],
+        schema: &Value,
+        messages: &mut Vec<String>,
+        fields: &mut Vec<ToolFieldError>,
+        remaining: &mut usize,
+    ) -> bool {
+        let (first_message, first_field) = (messages.len(), fields.len());
+        let omitted = append(&errors[index], schema, messages, fields, remaining);
+        let paths = repeated_paths(index, errors, repeats);
+        if !paths.is_empty() {
+            let also_at = bounded_preflight_diagnostic(also_at(&paths));
+            if let Some(message) = messages.get_mut(first_message) {
+                message.push_str(&format!(" ({also_at})"));
+            }
+            if let Some(field) = fields.get_mut(first_field) {
+                field.correction.push_str(&format!(" {also_at}."));
             }
         }
         omitted
@@ -563,17 +662,24 @@ pub(super) fn argument_schema_diagnostic_with_focus(
         complete: true,
         ..Default::default()
     });
-    for (index, error) in errors.into_iter().enumerate() {
+    // One entry per distinct mistake: a list whose items all repeat it would
+    // otherwise spend the whole budget on copies.
+    let considered = &errors[..errors.len().min(MAX_FIELD_ERRORS + 1)];
+    omitted |= considered.len() < errors.len();
+    let repeats = repeated_mistakes(considered);
+    let mut shown = 0;
+    let mut example = None;
+    for (index, error) in considered.iter().enumerate() {
         // Keep the evaluator failure distinct from a proved violation. It
         // names no accepted shape to correct towards, so it carries no field
         // errors and never asks the caller to satisfy the constraint.
-        if let Some(reason) = validator_indeterminate_reason(&error) {
+        if let Some(reason) = validator_indeterminate_reason(error) {
             let pointer = error.instance_path().as_str();
             let schema_pointer = error.schema_path().as_str();
             tracing::warn!(target: "codex_core::tools::registry", reason, schema_pointer, "argument validator indeterminate; not classified as invalid input");
             let mut failure = ToolFailure::no_effects(ToolFailureCode::Failed, format!(
                 "{}; the argument validator could not evaluate this schema pattern for the supplied value, so the call was neither accepted nor proved invalid",
-                describe(&error, schema),
+                describe(error, schema),
             ));
             failure.safe_next_actions = vec![
                 VALIDATOR_LIMITATION.into(),
@@ -587,8 +693,31 @@ pub(super) fn argument_schema_diagnostic_with_focus(
             }}));
             return Some((failure, None));
         }
-        if index < 4 {
-            omitted |= append(&error, schema, &mut messages, &mut fields, &mut remaining);
+        if repeats[index].is_some() {
+            // Named with the first occurrence; only the focus below needs it.
+        } else if shown < 4 {
+            shown += 1;
+            omitted |= append_with_repeats(
+                index, considered, &repeats, schema, &mut messages, &mut fields, &mut remaining,
+            );
+            if index == 0 && !focus_selectors && !focus_read_file_selectors {
+                let forms = match error.kind() {
+                    jsonschema::error::ValidationErrorKind::AnyOf { context }
+                    | jsonschema::error::ValidationErrorKind::OneOfNotValid { context } => context.as_slice(),
+                    _ => &[],
+                };
+                let (siblings, sibling_repeats) = match fitting_form(error, forms) {
+                    Some(form) => (form, repeated_mistakes(form)),
+                    None => (considered, repeats.clone()),
+                };
+                let mistake = &siblings[0];
+                let pointer = mistake.instance_path().as_str();
+                let mut places = repeated_paths(0, siblings, &sibling_repeats);
+                places.push(pointer);
+                example = validation_schema(mistake, schema)
+                    .and_then(|node| example::accepted_example(validator, schema, node, value, &places))
+                    .map(|example| format!("; an accepted value for ${pointer}: {example}"));
+            }
         } else {
             // Keep the existing four-error budget and lookahead. A focus
             // that would need to inspect more top-level errors is incomplete.
@@ -597,7 +726,7 @@ pub(super) fn argument_schema_diagnostic_with_focus(
             break;
         }
         if let Some(summary) = &mut focused {
-            if let Some(selected) = selected_branch_errors(&error, schema, value) {
+            if let Some(selected) = selected_branch_errors(error, schema, value) {
                 for child in selected {
                     if summary.fields.len() == MAX_FIELD_ERRORS {
                         summary.complete = false;
@@ -635,7 +764,10 @@ pub(super) fn argument_schema_diagnostic_with_focus(
     if omitted {
         messages.push("additional errors omitted".to_string());
     }
-    let message = bounded_preflight_diagnostic(messages.join("; "));
+    let mut message = bounded_preflight_diagnostic(messages.join("; "));
+    if let Some(example) = example.filter(|example| example.len() <= 1_024) {
+        message.push_str(&example);
+    }
     let mut failure = ToolFailure::no_effects(ToolFailureCode::InvalidInput, message);
     failure.field_errors = fields;
     failure.details = Some(serde_json::json!({"field_errors_complete": !omitted}));

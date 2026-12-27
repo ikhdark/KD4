@@ -8,6 +8,6 @@ pub mod client_common;
 pub mod image_preparation;
 pub mod responses_metadata;
 pub use attestation::{AttestationContext, AttestationProvider, GenerateAttestationFuture};
-pub use client::{ModelClient, ModelClientSession};
+pub use client::{ModelClient, ModelClientSession, ScriptedModel, ScriptedReply, ScriptedReplyFuture, ScriptedRequest};
 pub use client_common::{Prompt, ResponseEvent, ResponseStream};
 pub use responses_metadata::CodexResponsesMetadata;

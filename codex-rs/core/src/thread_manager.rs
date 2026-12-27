@@ -1,6 +1,7 @@
 //! The shared thread manager: construction, thread map access, live operations.
 
 mod agent_tree;
+mod offline;
 mod registry;
 mod retirement;
 mod settings;
@@ -196,6 +197,7 @@ pub(crate) struct ThreadManagerState {
     session_source: SessionSource,
     installation_id: String,
     analytics_events_client: Option<AnalyticsEventsClient>,
+    offline_driver: Option<crate::offline_driver::OfflineDriver>,
 }
 
 pub fn build_models_manager(
@@ -283,6 +285,7 @@ impl ThreadManager {
                 session_source,
                 installation_id,
                 analytics_events_client,
+                offline_driver: None,
             }),
         }
     }

@@ -202,8 +202,15 @@ pub(crate) fn task_compaction_items(items: &[ResponseItem]) -> Vec<ResponseItem>
     let tail_start = compaction_tail_start(items);
     let tail_dependencies = compaction_tail_dependencies(items, tail_start);
     let latest_assistant = latest_assistant_index(items);
+    // Each resume appends its own notice, and the newest lists the latest handles.
+    let latest_invalidation = items.iter()
+        .rposition(crate::session::is_unified_exec_resume_invalidation);
     let mut retained = strip_compaction_startup_envelopes(
         crate::context_manager::current_turn_advice_items(items)
+            .filter(|(index, item)| {
+                Some(*index) == latest_invalidation
+                    || !crate::session::is_unified_exec_resume_invalidation(item)
+            })
             .filter(|(index, item)| {
                 (*index >= tail_start && !matches!(item, ResponseItem::Compaction { .. }))
                     // Bring only prerequisite calls across the consumed boundary.

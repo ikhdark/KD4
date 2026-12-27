@@ -1,3 +1,4 @@
+//! Owns managed root admission, bounded custody observations and reclamation.
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::io;
@@ -96,26 +97,26 @@ struct AdmissionObserver {
     rejections: usize,
 }
 
-fn admission_observer() -> Option<&'static Mutex<AdmissionObserver>> {
-    static OBSERVER: OnceLock<Option<Mutex<AdmissionObserver>>> = OnceLock::new();
+fn admission_observer() -> std::sync::MutexGuard<'static, AdmissionObserver> {
+    static OBSERVER: OnceLock<Mutex<AdmissionObserver>> = OnceLock::new();
     OBSERVER
         .get_or_init(|| {
-            // Only changes the diagnostic sampling threshold, never admission.
+            // The override tunes the census threshold, never admission or log filtering.
             let sample_at = std::env::var("CODEX_MANAGED_ROOT_OBSERVE_AT")
-                .ok()?
-                .parse()
-                .ok()?;
-            (1..=MANAGED_ROOT_LIMIT).contains(&sample_at).then(|| {
-                Mutex::new(AdmissionObserver {
-                    sample_at,
-                    roots: BTreeMap::new(),
-                    sequence: 0,
-                    samples: 0,
-                    rejections: 0,
-                })
+                .ok()
+                .and_then(|value| value.parse().ok())
+                .filter(|sample_at| (1..=MANAGED_ROOT_LIMIT).contains(sample_at))
+                .unwrap_or(MANAGED_ROOT_WARNING_THRESHOLD);
+            Mutex::new(AdmissionObserver {
+                sample_at,
+                roots: BTreeMap::new(),
+                sequence: 0,
+                samples: 0,
+                rejections: 0,
             })
         })
-        .as_ref()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 struct AdmissionObservation {
@@ -191,27 +192,22 @@ impl AdmissionReservation {
     }
 
     fn acquire(reclaim_id: Option<u64>, deadline: Option<Instant>) -> io::Result<Self> {
-        // When observing, serialize the count mutation and census bookkeeping
-        // together. The unobserved hot path keeps the existing atomic gate.
-        let mut observer = admission_observer()
-            .map(|observer| observer.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+        // Track every charge from the start so a later census includes roots
+        // admitted before the threshold was reached or logging was initialized.
+        let mut observer = admission_observer();
         let mut current = MANAGED_ROOT_COUNT.load(Ordering::Acquire);
         loop {
             // Check after taking the observer lock and again on each failed CAS.
             // Dropping the async waiter does not cancel a queued Windows worker.
             check_reservation_deadline(deadline)?;
             if current >= MANAGED_ROOT_LIMIT {
-                let observation = observer.as_mut().map(|observer| {
-                    let census = observer.rejections < ADMISSION_CENSUS_LIMIT;
-                    if census {
-                        observer.rejections += 1;
-                    }
-                    observer.record(AdmissionEvent::AtLimit, None, reclaim_id, census)
-                });
-                drop(observer);
-                if let Some(observation) = observation {
-                    observation.emit();
+                let census = observer.rejections < ADMISSION_CENSUS_LIMIT;
+                if census {
+                    observer.rejections += 1;
                 }
+                let observation = observer.record(AdmissionEvent::AtLimit, None, reclaim_id, census);
+                drop(observer);
+                observation.emit();
                 return Err(io::Error::other(AdmissionCapacityExhausted));
             }
             match MANAGED_ROOT_COUNT.compare_exchange_weak(
@@ -227,19 +223,15 @@ impl AdmissionReservation {
 
         let id = NEXT_MANAGED_ROOT_ID.fetch_add(1, Ordering::Relaxed);
         let count = current + 1;
-        let observation = observer.as_mut().map(|observer| {
-            let stage = RootCustody::Preparing;
-            observer.roots.insert(id, stage);
-            let census = count >= observer.sample_at && observer.samples < ADMISSION_CENSUS_LIMIT;
-            if census {
-                observer.samples += 1;
-            }
-            observer.record(AdmissionEvent::Custody(stage), Some(id), reclaim_id, census)
-        });
-        drop(observer);
-        if let Some(observation) = observation {
-            observation.emit();
+        let stage = RootCustody::Preparing;
+        observer.roots.insert(id, stage);
+        let census = count >= observer.sample_at && observer.samples < ADMISSION_CENSUS_LIMIT;
+        if census {
+            observer.samples += 1;
         }
+        let observation = observer.record(AdmissionEvent::Custody(stage), Some(id), reclaim_id, census);
+        drop(observer);
+        observation.emit();
         if count == MANAGED_ROOT_WARNING_THRESHOLD {
             log::warn!(
                 target: super::MANAGED_PROCESS_LOG_TARGET,
@@ -253,14 +245,12 @@ impl AdmissionReservation {
         if !self.charged {
             return;
         }
-        if let Some(observer) = admission_observer() {
-            let mut observer = observer.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            if observer.roots.insert(self.id, stage) != Some(stage) {
-                let observation =
-                    observer.record(AdmissionEvent::Custody(stage), Some(self.id), None, false);
-                drop(observer);
-                observation.emit();
-            }
+        let mut observer = admission_observer();
+        if observer.roots.insert(self.id, stage) != Some(stage) {
+            let observation =
+                observer.record(AdmissionEvent::Custody(stage), Some(self.id), None, false);
+            drop(observer);
+            observation.emit();
         }
     }
 }
@@ -270,20 +260,15 @@ impl Drop for AdmissionReservation {
         if !self.charged {
             return;
         }
-        let mut observer = admission_observer()
-            .map(|observer| observer.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+        let mut observer = admission_observer();
         let remaining = MANAGED_ROOT_COUNT.fetch_sub(1, Ordering::AcqRel) - 1;
-        let observation = observer.as_mut().map(|observer| {
-            observer.roots.remove(&self.id);
-            observer.record(AdmissionEvent::Released, Some(self.id), None, false)
-        });
+        observer.roots.remove(&self.id);
+        let observation = observer.record(AdmissionEvent::Released, Some(self.id), None, false);
         drop(observer);
         if remaining == MANAGED_ROOT_LIMIT - 1 {
             MANAGED_ROOT_RELEASED.notify_waiters();
         }
-        if let Some(observation) = observation {
-            observation.emit();
-        }
+        observation.emit();
         log::debug!(
             target: super::MANAGED_PROCESS_LOG_TARGET,
             "released managed root process lifecycle_id={} remaining={remaining}",
@@ -467,20 +452,14 @@ impl ManagedRootProcess {
         deadline: Option<Instant>,
     ) -> io::Result<Self> {
         static NEXT_RECLAIM_REQUEST: AtomicU64 = AtomicU64::new(1);
-        let reclaim_id = admission_observer()
-            .map(|_| NEXT_RECLAIM_REQUEST.fetch_add(1, Ordering::Relaxed));
+        let reclaim_id = Some(NEXT_RECLAIM_REQUEST.fetch_add(1, Ordering::Relaxed));
         if let Some(root) = reclaimable_reservation(Self::reserve_on_worker(reclaim_id, deadline).await)? {
             return Ok(root);
         }
 
         let observe_reclaim = |event| {
-            if let Some(observer) = admission_observer() {
-                let observation = observer
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .record(event, None, reclaim_id, false);
-                observation.emit();
-            }
+            let observation = admission_observer().record(event, None, reclaim_id, false);
+            observation.emit();
         };
         check_reservation_deadline(deadline)?;
         observe_reclaim(AdmissionEvent::ReclaimStarted);

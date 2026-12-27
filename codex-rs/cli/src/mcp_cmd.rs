@@ -171,6 +171,7 @@ async fn run_add(config: &Config, add_args: AddArgs) -> Result<()> {
         default_tools_approval_mode: None,
         enabled_tools: None,
         disabled_tools: None,
+        omit_tools_from: Vec::new(),
         tools: HashMap::new(),
     };
 
@@ -240,6 +241,7 @@ fn inspection_json(name: &str, server: &McpServerConfig, show_secrets: bool) -> 
         "cwd": server.cwd,
         "enabled_tools": server.enabled_tools,
         "disabled_tools": server.disabled_tools,
+        "omit_tools_from": server.omit_tools_from,
         "startup_timeout_sec": server
             .startup_timeout_sec
             .map(|timeout| timeout.as_secs_f64()),
@@ -403,6 +405,10 @@ async fn run_get(config: &Config, get_args: GetArgs) -> Result<()> {
     if server.disabled_tools.is_some() {
         let disabled_tools_display = format_tool_list(&server.disabled_tools);
         out_println!("  disabled_tools: {disabled_tools_display}")?;
+    }
+    if !server.omit_tools_from.is_empty() {
+        let surfaces = server.omit_tools_from.iter().map(|s| s.as_str()).collect::<Vec<_>>();
+        out_println!("  omit_tools_from: {}", surfaces.join(", "))?;
     }
     out_println!("  command: {}", server.command)?;
     let args_display = if server.args.is_empty() {

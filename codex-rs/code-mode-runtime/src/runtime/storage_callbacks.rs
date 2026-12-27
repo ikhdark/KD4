@@ -2,6 +2,7 @@
 
 mod expired_search_keys;
 mod list_keys;
+mod session_fact;
 mod snapshot_bytes;
 
 use super::MAX_SESSION_STORED_VALUE_BYTES;
@@ -14,6 +15,7 @@ use super::stored_values::STORAGE_LIMIT_ADVICE;
 use super::value::throw_type_error;
 pub(super) use expired_search_keys::expired_search_keys_callback;
 pub(super) use list_keys::list_keys_callback;
+pub(super) use session_fact::session_fact;
 pub(super) use snapshot_bytes::snapshot_bytes;
 
 const REQUIRED_EVIDENCE_TOO_LARGE: &str =

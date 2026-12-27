@@ -142,6 +142,7 @@ impl HttpClientFactory {
         request_url: &str,
         deadline: Option<Instant>,
     ) -> io::Result<OutboundProxyRoute> {
+        crate::offline::check_network_allowed()?;
         let expired = || deadline.is_some_and(|deadline| Instant::now() >= deadline);
         if expired() {
             return Err(proxy_resolution_timeout());
@@ -177,6 +178,7 @@ impl HttpClientFactory {
         request_url: String,
         deadline: Option<tokio::time::Instant>,
     ) -> io::Result<OutboundProxyRoute> {
+        crate::offline::check_network_allowed()?;
         check_resolution_deadline(deadline)?;
         let request_url = proxy_resolution_url(&request_url);
         let origin = RequestOrigin::parse(&request_url)

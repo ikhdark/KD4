@@ -6,10 +6,10 @@ function installSearchFiles({fail, integer, capped, bytes, capability}) {
       pattern,
       {
         path = ".",
-        glob = [],
+        glob: globs,
         ignore_case = false,
         fixed = Array.isArray(pattern),
-        hidden = false,
+        hidden,
         no_ignore = false,
         lines = false,
         max_per_file = 10,
@@ -59,16 +59,6 @@ function installSearchFiles({fail, integer, capped, bytes, capability}) {
       ) {
         throw new TypeError(
           "path must be a nonempty string or 1–32 nonempty strings",
-        );
-      }
-      const globs = typeof glob === "string" ? [glob] : glob;
-      if (
-        !Array.isArray(globs) ||
-        globs.length > 64 ||
-        globs.some((g) => typeof g !== "string" || !g)
-      ) {
-        throw new TypeError(
-          "glob must be a nonempty string or at most 64 nonempty strings",
         );
       }
       context_lines = capped(context_lines, 20);

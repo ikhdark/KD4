@@ -280,6 +280,7 @@ function project(value, original, projected, sourceFragments) {
           values.forEach((row, i) => {
             if (row === null || typeof row !== 'object' || !displays[i]) return;
             set(row, {original: originals[i], projected: displays[i], fragment: 'row', root: value, rootOriginal: original});
+            registerStructuredViews(value, row);
             if (row.selector?.kind === 'search' && Array.isArray(row.value?.hydrated_ranges)) {
               rows(row.value.hydrated_ranges, originals[i].value.hydrated_ranges, displays[i].value.hydrated_ranges);
             }
@@ -304,6 +305,10 @@ function project(value, original, projected, sourceFragments) {
     };
     try {
     const stableRealm = wantAttribution && attributionRealmIntact();
+    // Only a directly printed native page or rows array gets this layout.
+    // Nested user packets (including explicit codecs) keep their own schema.
+    const structured = stableRealm && structuredView(value);
+    if (structured) return render(structured);
     // A small unchanged command has no source body to frame or share.
     const direct = value !== null && typeof value === 'object' ? get(value) : undefined;
     if (direct && !direct.root && typeof direct.projected?.output === 'string' &&

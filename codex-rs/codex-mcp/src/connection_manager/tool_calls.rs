@@ -242,6 +242,7 @@ impl McpConnectionManager {
 pub fn mcp_tool_contract_matches(sampled: &ToolInfo, live: &ToolInfo) -> bool {
     sampled.server_name == live.server_name
         && sampled.supports_parallel_tool_calls == live.supports_parallel_tool_calls
+        && sampled.omit_tools_from == live.omit_tools_from
         && sampled.tool == live.tool
 }
 

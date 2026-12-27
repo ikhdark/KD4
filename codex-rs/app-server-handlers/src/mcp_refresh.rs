@@ -1,7 +1,9 @@
+//! Plans and atomically queues strict and lifecycle MCP refresh batches.
 use crate::config_manager::ConfigManager;
 use codex_core::CodexThread;
 use codex_core::ThreadManager;
 use codex_core::config::Config;
+use codex_protocol::timing::observations;
 use futures::StreamExt;
 use std::io;
 use std::sync::Arc;
@@ -32,6 +34,35 @@ fn refresh_trace_id() -> u64 {
     }
 }
 
+#[derive(serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+enum RefreshKind {
+    Strict,
+    Lifecycle,
+}
+
+// One local span per batch, not per thread. Keep identity-bearing tracing
+// separate: its spans can be exported and its core events contain pointers.
+fn observe_batch(kind: RefreshKind) -> observations::Span {
+    observations::Span::start_queued(
+        "plugin_refresh_batch",
+        "",
+        "",
+        &observations::next_instance().to_string(),
+        serde_json::json!({ "kind": kind }),
+    )
+}
+
+// Early returns and cancellation use the journal's abandoned outcome. A
+// queued batch need not include every target and does not imply application.
+fn observe_queued(batch: observations::Span, wait_us: u64, targets: usize, queued: usize) {
+    batch.finish("queued", serde_json::json!({
+        "lock_wait_us": wait_us,
+        "target_count": targets,
+        "queued_count": queued,
+    }));
+}
+
 const REFRESH_PLAN_CONCURRENCY: usize = 4;
 
 fn refresh_not_queued(err: &impl std::fmt::Display) -> String {
@@ -46,10 +77,13 @@ pub(crate) async fn queue_strict_refresh(
     thread_manager: &Arc<ThreadManager>,
     config_manager: &ConfigManager,
 ) -> io::Result<String> {
+    let batch = observe_batch(RefreshKind::Strict);
     let refresh_id = refresh_trace_id();
     let started = std::time::Instant::now();
     if refresh_trace_enabled() { tracing::info!(target: "codex_plugin_refresh", phase = "requested", refresh_id, config_generation = config_manager.policy_generation(), kind = "strict"); }
+    let lock_started = std::time::Instant::now();
     let _refresh_guard = config_manager.lock_runtime_refresh().await;
+    let wait_us = lock_started.elapsed().as_micros() as u64;
     // Explicit reload admits external edits. Fence both ready entries and reads
     // that started before the request, unlike a plugin-only cache discard.
     config_manager.invalidate_load_cache();
@@ -60,6 +94,7 @@ pub(crate) async fn queue_strict_refresh(
         .load_latest_config(/*fallback_cwd*/ None)
         .await?;
     let mut threads = thread_manager.list_thread_ids().await.into_iter().enumerate();
+    let targets = threads.len();
     let plan = |index, thread_id| async move {
         let result = async {
             let thread = thread_manager
@@ -117,12 +152,14 @@ pub(crate) async fn queue_strict_refresh(
     for (_, _, config) in &mut refreshes {
         config.0 = Some(request_id.clone());
     }
+    let queued = refreshes.len();
     thread_manager
         .queue_mcp_server_refreshes_atomically(refreshes)
         .instrument(refresh_trace_span(refresh_id, None))
         .await
         .map_err(|err| io::Error::other(refresh_not_queued(&err)))?;
     if refresh_trace_enabled() { tracing::info!(target: "codex_plugin_refresh", phase = "queued", refresh_id, config_generation = config_manager.policy_generation(), elapsed_us = started.elapsed().as_micros() as u64); }
+    observe_queued(batch, wait_us, targets, queued);
     Ok(request_id)
 }
 
@@ -134,15 +171,19 @@ async fn queue_best_effort_refresh_owned(
     thread_manager: &Arc<ThreadManager>,
     config_manager: &ConfigManager,
 ) {
+    let batch = observe_batch(RefreshKind::Lifecycle);
     let refresh_id = refresh_trace_id();
     let started = std::time::Instant::now();
     if refresh_trace_enabled() { tracing::info!(target: "codex_plugin_refresh", phase = "requested", refresh_id, config_generation = config_manager.policy_generation(), kind = "lifecycle"); }
     // Capture and publish under the same owner as strict/config refreshes. An
     // older invocation that starts late rebuilds from current accepted state;
     // a slow earlier plan cannot overwrite a newer completed batch.
+    let lock_started = std::time::Instant::now();
     let _refresh_guard = config_manager.lock_runtime_refresh().await;
+    let wait_us = lock_started.elapsed().as_micros() as u64;
     if refresh_trace_enabled() { tracing::info!(target: "codex_plugin_refresh", phase = "planning", refresh_id, config_generation = config_manager.policy_generation(), wait_us = started.elapsed().as_micros() as u64); }
     let thread_ids = thread_manager.list_thread_ids().await;
+    let targets = thread_ids.len();
     let mut plans = futures::stream::iter(thread_ids.into_iter().enumerate().map(|(index, thread_id)| async move {
         let result = async {
         let thread = thread_manager.get_thread(thread_id).await
@@ -162,7 +203,8 @@ async fn queue_best_effort_refresh_owned(
     let refreshes = plans.into_iter().filter_map(|(_, plan)| match plan {
         Ok(plan) => Some(plan),
         Err(err) => { warn!("{err}"); None }
-    }).collect();
+    }).collect::<Vec<_>>();
+    let queued = refreshes.len();
     if let Err(err) = thread_manager
         .queue_mcp_server_refreshes_atomically(refreshes)
         .instrument(refresh_trace_span(refresh_id, None))
@@ -172,6 +214,7 @@ async fn queue_best_effort_refresh_owned(
         return;
     }
     if refresh_trace_enabled() { tracing::info!(target: "codex_plugin_refresh", phase = "queued", refresh_id, config_generation = config_manager.policy_generation(), elapsed_us = started.elapsed().as_micros() as u64); }
+    observe_queued(batch, wait_us, targets, queued);
 }
 
 pub(crate) async fn queue_best_effort_refresh(

@@ -23,6 +23,7 @@ mod discovery;
 mod nested;
 mod nested_patch;
 mod omission_recovery;
+mod retained_text;
 
 pub(crate) use crate::agents_md::discovery::discover_project_instructions_with_markers;
 pub(crate) use loading::load_project_instructions_with_fallback;
@@ -96,6 +97,7 @@ struct LoadedProjectDoc {
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 struct ProjectDocRead {
+    #[serde(with = "retained_text")]
     retained_data: Vec<u8>,
     original_bytes: u64,
     utf8_boundary_truncation: Option<usize>,

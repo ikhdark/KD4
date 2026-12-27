@@ -67,6 +67,11 @@ impl TypedAssignmentArgs {
         }
     }
 
+    /// Admission appends native obligations without changing the caller's criteria.
+    pub(super) fn criterion_count(&self) -> usize {
+        self.acceptance_criteria.len()
+    }
+
     pub(super) fn into_draft(
         self,
         root_session_id: String,

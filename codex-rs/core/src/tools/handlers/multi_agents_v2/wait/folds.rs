@@ -12,16 +12,15 @@ use crate::agent::control::agent_parent;
 
 use super::WAIT_TRACE_TARGET;
 use super::activity::WaitOutcome;
-use super::activity::wait_until_deadline;
 use super::authority::HydratedAssignments;
 use super::authority::has_pending_required_gates;
 use super::consumer::WaitConsumer;
 use super::cursor::ProgressScan;
+use super::mailbox::wait_for_mailbox;
 use super::open_wait::EndedWait;
 use super::open_wait::OpenWait;
 use super::progress::Progress;
 use super::progress_metrics::record_folded;
-use super::result::wait_cancelled;
 
 /// Returns whether every event was folded, so the wait goes on from the
 /// advanced scan cursor.
@@ -105,15 +104,10 @@ pub(super) async fn fold_known_events(
     {
         tokio::select! {
             biased;
-            _ = open.cancellation_token.cancelled() => {
+            end = wait_for_mailbox(open, cursor) => {
                 scan.record_drained_pages(open.turn);
-                return Err(wait_cancelled().into());
+                return Err(end);
             }
-            outcome = open.input.next() => {
-                scan.record_drained_pages(open.turn);
-                return Err(open.input_only(outcome, cursor));
-            }
-            _ = wait_until_deadline(open.deadline) => return Err(open.timed_out(cursor)),
             _ = tokio::time::sleep(COMPLETION_MAIL_GRACE) => {}
         }
     }

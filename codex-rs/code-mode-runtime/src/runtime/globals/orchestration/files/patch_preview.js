@@ -80,7 +80,7 @@ function installPatchPreview({patchPath, patchHash, publishedPathKey, originals}
           ? "; the source uses CRLF here and from would match with its LF converted to CRLF" : "";
         throw new Error(where + "literal count mismatch: expected " + count + ", found " + found +
           lineEndings + (found ? "; original UTF-16 offsets: " + offsets.join(", ") + (found > offsets.length ? ", ..." : "") : "") +
-          locations(before, path, offsets));
+          locations(before, path, offsets) + (found || lineEndings ? "" : nearestLines(original, from)));
       }
       return [path, file.hash, from, to, count];
     });
@@ -119,7 +119,7 @@ function installPatchPreview({patchPath, patchHash, publishedPathKey, originals}
   // Validate the same tuples as publication. No fresh guards, reads or
   // filesystem assertions: creates and dependencies still require admission.
   const preview = {
-    async prepare(plan, before) {
+    async prepare(plan, before, publication) {
       const pathKey = path => publishedPathKey(path) ?? path.replaceAll("\\", "/");
       const cached = before === undefined;
       const retained = cached ? Array.from(originals.values(), v => v.row) : before;
@@ -139,7 +139,7 @@ function installPatchPreview({patchPath, patchHash, publishedPathKey, originals}
       };
       const missingOriginal = path =>
         new Error("missing live original: " + path + "; pass the complete read_files row for this path");
-      const prepared = await planBuilder.prepare(plan, (path, hash) => {
+      const prepared = publication ?? await planBuilder.prepare(plan, (path, hash) => {
         const row = retained.find(row => row.value?.initial?.source_sha256 === hash && rowKeys(row).has(pathKey(path)));
         if (!row) throw missingOriginal(path);
         return full_read_text(row);
@@ -152,7 +152,9 @@ function installPatchPreview({patchPath, patchHash, publishedPathKey, originals}
         for (const [path, hash] of draft[kind])
           if (hash !== null && !sources.has(path)) sources.set(path, hash);
       const aliases = new Map(Array.from(sources, ([path, hash]) => [pathKey(path), hash]));
-      const creates = new Set(draft.add.map(([path]) => pathKey(path)));
+      // A retained revision can predate a delete. Only native create-only
+      // admission proves vacancy; automatic review needs no row for an add.
+      const creates = new Set(publication ? [] : draft.add.map(([path]) => pathKey(path)));
       const rows = new Map(), endpoints = new Map(), kinds = new Map();
       const bindings = new Map(draft.guard.filter(row => row.length === 3).map(
         ([path,,endpoint]) => [path, endpoint]));
@@ -284,11 +286,9 @@ function installPatchPreview({patchPath, patchHash, publishedPathKey, originals}
     },
   });
 
-  // Only explicit apply_patch_plan(plan, before) uses this private preview.
-  // Keep its normalized tuples and intended bytes out of caller-owned objects.
-  return async (options, before) => {
-    if (!Array.isArray(before) || before.length > patchReviewLimit) throw new TypeError(reviewPlanRequired);
-    const {result:{plan, expected}, rows, prepared} = await preview.prepare(options, before);
+  // Keep normalized tuples and intended bytes out of caller-owned objects.
+  const prepareReview = async (options, before, publication) => {
+    const {result:{plan, expected}, rows, prepared} = await preview.prepare(options, before, publication);
     if (expected.length > patchReviewLimit ||
         plan.update.some(([path, hash]) => hash !== rows.get(path).value.initial.source_sha256))
       throw new TypeError(reviewPlanRequired);
@@ -323,7 +323,25 @@ function installPatchPreview({patchPath, patchHash, publishedPathKey, originals}
       sources.push(row);
     }
     // Only range deletions still need the builder's guarded preimage reads.
-    const publication = prepared.body === undefined ? await planBuilder.prepare(plan) : prepared;
+    publication = prepared.body === undefined ? await planBuilder.prepare(plan) : prepared;
     return {publication, verify:patch => preview.verify(patch, sources, () => expected)};
+  };
+  return async (options, before, automatic) => {
+    if (!automatic) {
+      if (!Array.isArray(before) || before.length > patchReviewLimit) throw new TypeError(reviewPlanRequired);
+      return prepareReview(options, before);
+    }
+    // Capture the guarded wire body once, including mixed edits and deletion
+    // preimages. Never retry preparation against mutable caller input.
+    const publication = await planBuilder.prepare(options);
+    if (!publication.fresh) {
+      try {
+        return await prepareReview(publication.draft, undefined, publication);
+      } catch {
+        // Only the read-free preview is optional: missing retained originals,
+        // no-ops and unsupported forms keep native guards and refusal receipts.
+      }
+    }
+    return {publication};
   };
 }

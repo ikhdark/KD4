@@ -20,8 +20,10 @@ helper against its build-time digest. Normal builds and publishes invoke Cargo;
 only an explicit -SkipBuild may select previously built artifacts.
 .PARAMETER SourceBundleManifest
 Requires -SkipBuild. Use the external package's verified target, version and
-digests instead of the local Cargo stamp. An authenticated inventory receipt
-follows a replaced bundle. An already-current pair and its receipt stay put.
+digests instead of the local Cargo stamp. Keep its trusted search layout under
+InstallDir\kd4-package; the CLI is kd4-package\bin\codex.exe. Use
+-ConfigureDesktopLocalCli to route Desktop there. Flat builds stay in place.
+An already-current runtime and its authenticated receipt stay put.
 .PARAMETER RustyV8Archive
 Use an existing archive. The publisher also checks the Cargo cache and
 RUSTY_V8_ARCHIVE; it does not download a missing archive by default.
@@ -98,6 +100,7 @@ $script:CodexDesktopPackageCacheResolved = $false
 $script:CodexDesktopPackageCache = $null
 . (Join-Path $PSScriptRoot "../build/common-rust-env.ps1")
 . (Join-Path $PSScriptRoot "install.ps1") -ImportSharedHelpersOnly
+. (Join-Path $PSScriptRoot "local-publish-layout.ps1")
 
 # Hashing helpers.
 function Get-FileSha256 {
@@ -140,6 +143,7 @@ $script:LocalPublishContentHashCache = @{}
 $script:LocalPublishBuildInputPathspec = @(
     "codex-rs", "third_party", "scripts/build", "scripts/common", ".cargo", "rust-toolchain", "rust-toolchain.toml",
     "scripts/install/install.ps1", "scripts/install/publish-local-codex.ps1", "scripts/install/publish-local-codex-pgo.ps1", "justfile",
+    "scripts/install/local-publish-layout.ps1",
     ":(exclude)codex-rs/target", ":(exclude)codex-rs/codex-rs/target", ":(glob,exclude)third_party/*/target/**"
 )
 $script:LocalPublishBuildTargetCache = @{}
@@ -568,7 +572,8 @@ function Resolve-ManifestBuildReceipt {
     param(
         [object]$Entry,
         [hashtable]$RoleDigests,
-        [hashtable]$RoleSizes
+        [hashtable]$RoleSizes,
+        [switch]$Package
     )
 
     # Keep the managed producer's receipt unchanged. An inventory digest binds
@@ -601,11 +606,19 @@ function Resolve-ManifestBuildReceipt {
     $installedNames = @{
         "entrypoint" = "codex.exe"
         "code-mode-host" = "codex-code-mode-host.exe"
+        "ripgrep" = "codex-rg.exe"
     }
-    if ($RoleDigests.ContainsKey("ripgrep")) { $installedNames["ripgrep"] = "codex-rg.exe" }
     foreach ($role in $installedNames.Keys) {
         $name = $installedNames[$role]
-        $matchesByName = @($receipt.binaries | Where-Object { $_.name -ieq $name })
+        if ($Package -and $role -eq "ripgrep") {
+            # A managed CLI/host build can predate the package's independent
+            # rg build. Bind any claimed output, without forging a third row.
+            $matchesByName = @($receipt.binaries | Where-Object { $_.name -in @($name, "rg.exe") })
+            if ($matchesByName.Count -eq 0) { continue }
+        }
+        else {
+            $matchesByName = @($receipt.binaries | Where-Object { $_.name -ieq $name })
+        }
         if ($matchesByName.Count -ne 1 -or
             [string]$matchesByName[0].sha256 -cne $RoleDigests[$role] -or
             [long]$matchesByName[0].bytes -ne $RoleSizes[$role]) {
@@ -623,7 +636,12 @@ function Resolve-SourceBundleManifest {
         throw "Source bundle manifest does not exist: $resolvedManifest"
     }
     $root = Split-Path -Parent $resolvedManifest
-    $metadata = Get-Content -LiteralPath $resolvedManifest -Raw | ConvertFrom-Json
+    # The same bytes we parse become the package discovery marker.
+    $bytes = [IO.File]::ReadAllBytes($resolvedManifest)
+    $sha256 = [Security.Cryptography.SHA256]::Create()
+    try { $manifestDigest = [BitConverter]::ToString($sha256.ComputeHash($bytes)).Replace("-", "").ToLowerInvariant() }
+    finally { $sha256.Dispose() }
+    $metadata = [Text.Encoding]::UTF8.GetString($bytes).TrimStart([char]0xFEFF) | ConvertFrom-Json
     if (
         ($metadata.layoutVersion -isnot [int] -and $metadata.layoutVersion -isnot [long]) -or
         $metadata.layoutVersion -ne 4 -or
@@ -650,17 +668,30 @@ function Resolve-SourceBundleManifest {
     $rolePaths = @{}
     $roleDigests = @{}
     $roleSizes = @{}
-    $receiptEntries = @{}
+    $sidecars = @{ "codex-package.json" = [pscustomobject]@{ Path = $resolvedManifest; Sha256 = $manifestDigest } }
+    $declared = @{}
     $canonicalInventory = @()
     foreach ($file in @($metadata.files)) {
         $relative = [string]$file.path
         $role = [string]$file.role
         if (
             [string]::IsNullOrWhiteSpace($relative) -or
-            $relative -match "(^|[\\/])\.\.([\\/]|$)" -or
+            [IO.Path]::IsPathRooted($relative) -or $relative.Contains(":") -or
+            $relative -match "(^|[\\/])\.\.?([\\/]|$)" -or
+            $declared.ContainsKey($relative) -or $file.path -isnot [string] -or
+            $file.role -isnot [string] -or $file.sha256 -isnot [string] -or
             [string]::IsNullOrWhiteSpace($role)
         ) {
             throw "Source bundle manifest contains an unsafe file entry."
+        }
+        $declared[$relative] = $true
+        if ($script:PublishPackageRoles.ContainsKey($role)) {
+            if ($relative -cne $script:PublishPackageRoles[$role]) {
+                throw "Invalid source package path for ${role}: $relative"
+            }
+        }
+        elseif ($relative -cnotin @("LICENSE", "NOTICE", "bin/build-receipt.json")) {
+            throw "Cannot publish an unsupported package member as a trusted runtime file: $relative"
         }
         $path = Join-Path $root ($relative.Replace("/", [IO.Path]::DirectorySeparatorChar))
         if (-not (Test-Path -LiteralPath $path -PathType Leaf)) {
@@ -670,11 +701,11 @@ function Resolve-SourceBundleManifest {
         if ([long]$file.size -ne (Get-Item -LiteralPath $path).Length -or [string]$file.sha256 -cne $digest) {
             throw "Source bundle file digest mismatch: $relative"
         }
-        if (($role -in @("entrypoint", "code-mode-host") -or [IO.Path]::GetExtension($path) -ieq ".exe") -and
+        if (($script:PublishPackageRoles.ContainsKey($role) -or [IO.Path]::GetExtension($path) -ieq ".exe") -and
             (Get-PeMachine -Path $path) -ne $expectedMachine) {
             throw "Source bundle file is not a PE executable for ${hostTarget}: $relative"
         }
-        if ($role -in @("entrypoint", "code-mode-host")) {
+        if ($script:PublishPackageRoles.ContainsKey($role)) {
             if ($rolePaths.ContainsKey($role)) {
                 throw "Source bundle manifest contains duplicate role: $role"
             }
@@ -682,12 +713,8 @@ function Resolve-SourceBundleManifest {
             $roleDigests[$role] = [string]$file.sha256
             $roleSizes[$role] = [long]$file.size
         }
-        if ([IO.Path]::GetFileName($path) -ieq "build-receipt.json") {
-            $receiptPath = [IO.Path]::GetFullPath($path)
-            if ($receiptEntries.ContainsKey($receiptPath)) {
-                throw "Source bundle manifest contains a duplicate build receipt entry: $relative"
-            }
-            $receiptEntries[$receiptPath] = [pscustomobject]@{ Path = $receiptPath; Sha256 = $digest }
+        else {
+            $sidecars[$relative] = [pscustomobject]@{ Path = $path; Sha256 = $digest }
         }
         $canonicalInventory += ConvertTo-BundleInventoryEntry $relative $role $file.sha256 ([long]$file.size)
     }
@@ -695,15 +722,15 @@ function Resolve-SourceBundleManifest {
     if ([string]$metadata.bundleId -cne $expectedBundleId) {
         throw "Source bundle identity does not match its canonical file inventory."
     }
-    foreach ($role in @("entrypoint", "code-mode-host")) {
+    foreach ($role in $script:PublishPackageRoles.Keys) {
         if (-not $rolePaths.ContainsKey($role)) {
             throw "Source bundle manifest is missing required role: $role"
         }
     }
-    $receiptPath = Join-Path ([IO.Path]::GetDirectoryName([IO.Path]::GetFullPath($rolePaths["entrypoint"]))) "build-receipt.json"
-    $buildReceipt = if ($receiptEntries.ContainsKey($receiptPath)) {
-        Resolve-ManifestBuildReceipt -Entry $receiptEntries[$receiptPath] -RoleDigests $roleDigests -RoleSizes $roleSizes
+    $buildReceipt = if ($sidecars.ContainsKey("bin/build-receipt.json")) {
+        Resolve-ManifestBuildReceipt -Package -Entry $sidecars["bin/build-receipt.json"] -RoleDigests $roleDigests -RoleSizes $roleSizes
     }
+    $sidecars.Remove("bin/build-receipt.json")
     return [pscustomobject]@{
         Version = [string]$metadata.version
         Target = [string]$metadata.target
@@ -712,6 +739,8 @@ function Resolve-SourceBundleManifest {
         BuildReceipt = $buildReceipt
         Codex = $rolePaths["entrypoint"]
         CodeModeHost = $rolePaths["code-mode-host"]
+        Ripgrep = $rolePaths["ripgrep"]
+        Sidecars = $sidecars
     }
 }
 
@@ -748,6 +777,9 @@ function Get-DefaultLocalCodexSqliteHome {
 function Get-LocalPublishCommand {
     param([string]$Profile)
 
+    if (-not [string]::IsNullOrWhiteSpace($SourceBundleManifest)) {
+        return "the same -SkipBuild -SourceBundleManifest command"
+    }
     if ($Profile -eq "release" -and $PublishForkFrontend) {
         return "just publish-local-codex-final -ForkRoot `"$ForkRoot`""
     }
@@ -4371,7 +4403,10 @@ function New-CodexRuntimeBundleTransaction {
     if ([string]::IsNullOrWhiteSpace($installParent) -or [string]::IsNullOrWhiteSpace($installLeaf)) {
         throw "Runtime bundle install directory must not be a filesystem root: $InstallDir"
     }
-    $receiptTargetPath = Join-Path $installFullPath "build-receipt.json"
+    if (-not $RoutingOnly) {
+        $cliEntry = $Entries | Where-Object Name -eq "codex"
+        $receiptTargetPath = Join-Path (Split-Path -Parent $cliEntry.TargetPath) "build-receipt.json"
+    }
     if ($null -ne $BuildReceipt) {
         $Entries += [pscustomobject]@{
             Name = "buildReceipt"; SourcePath = $BuildReceipt.Path; ExpectedSha256 = $BuildReceipt.Sha256
@@ -4755,11 +4790,7 @@ function Recover-CodexRuntimeBundleTransaction {
         $script:RunningTargetProcessProbeWarnings = [System.Collections.Generic.List[string]]::new()
         $recoveryPaths = @(
             foreach ($root in $recoveryRoots) {
-                # Older journals can still contain sandbox helpers: retain their
-                # process-safety checks during recovery, never build or install them anew.
-                foreach ($relative in @("codex.exe", "codex-code-mode-host.exe", "codex-rg.exe", "codex-resources\codex-windows-sandbox-setup.exe", "codex-resources\codex-command-runner.exe")) {
-                    Join-Path $root $relative
-                }
+                Get-LocalPublishProcessPaths -InstallDir $root
             }
         )
         $recoveryProcesses = @(Get-RunningCodexBundleProcesses -BundlePaths $recoveryPaths)
@@ -5069,6 +5100,7 @@ if (-not [string]::IsNullOrWhiteSpace($SourceBundleManifest)) {
     }
     $SourceExe = Resolve-AbsolutePath $sourceBundle.Codex
     $SourceCodeModeHostExe = Resolve-AbsolutePath $sourceBundle.CodeModeHost
+    $sourceRipgrepExe = Resolve-AbsolutePath $sourceBundle.Ripgrep
     Write-ProofLine "sourceBundleId" $sourceBundle.BundleId
     Write-ProofLine "sourceBundleVersion" $sourceBundle.Version
     Write-ProofLine "sourceBundleTarget" $sourceBundle.Target
@@ -5090,15 +5122,11 @@ else {
     $BackupDir = Resolve-AbsolutePath $BackupDir
 }
 
-$targetPath = Join-Path $InstallDir "codex.exe"
-$codeModeHostTargetPath = Join-Path $InstallDir "codex-code-mode-host.exe"
-$ripgrepTargetPath = Join-Path $InstallDir "codex-rg.exe"
-# Legacy installed helpers are unmanaged carry-forward files, not build inputs.
-# Still protect running old-version children before swapping the install directory.
-$bundleTargetPaths = @($targetPath, $codeModeHostTargetPath,
-    $ripgrepTargetPath,
-    (Join-Path $InstallDir "codex-resources\codex-windows-sandbox-setup.exe"),
-    (Join-Path $InstallDir "codex-resources\codex-command-runner.exe"))
+$layout = Get-LocalPublishLayout -InstallDir $InstallDir -Package:($null -ne $sourceBundle)
+$targetPath = $layout.Codex
+$codeModeHostTargetPath = $layout.CodeModeHost
+$ripgrepTargetPath = $layout.Ripgrep
+$bundleTargetPaths = @(Get-LocalPublishProcessPaths -InstallDir $InstallDir)
 $backupStamp = (Get-Date).ToUniversalTime().ToString("yyyyMMddTHHmmssfffZ")
 $backupPath = Join-Path $BackupDir "codex-$backupStamp.exe"
 $codeModeHostBackupPath = Join-Path $BackupDir "codex-code-mode-host-$backupStamp.exe"
@@ -5284,6 +5312,19 @@ elseif ((Test-Path -LiteralPath $publishTransactionJournalPath -PathType Leaf) -
     throw "A pending runtime bundle or Desktop routing transaction requires recovery before dry-run proof."
 }
 
+Assert-LocalPublishLayout -InstallDir $InstallDir -Layout $layout
+$packageEntries = @(
+    if ($null -ne $sourceBundle) {
+        foreach ($name in $sourceBundle.Sidecars.Keys) {
+            $file = $sourceBundle.Sidecars[$name]
+            [pscustomobject]@{
+                Name = $name; SourcePath = $file.Path; ExpectedSha256 = $file.Sha256
+                TargetPath = Join-Path $layout.Root $name
+                BackupPath = $null; HadPreviousTarget = $false; Changed = $true
+            }
+        }
+    }
+)
 $targetBeforeSha256 = Get-FileSha256 $targetPath
 $codeModeHostTargetBeforeSha256 = Get-FileSha256 $codeModeHostTargetPath
 Write-ProofLine "targetBeforeSha256" $targetBeforeSha256
@@ -5291,27 +5332,26 @@ Write-ProofLine "codeModeHostTargetBeforeSha256" $codeModeHostTargetBeforeSha256
 $sourceSha256Mode = "hashed"
 $sourceSha256 = Get-CachedLocalPublishFileSha256 -Path $SourceExe -ForceRefresh
 $sourceCodeModeHostSha256 = Get-CachedLocalPublishFileSha256 -Path $SourceCodeModeHostExe -ForceRefresh
+$sourceRipgrepSha256 = Get-CachedLocalPublishFileSha256 -Path $sourceRipgrepExe -ForceRefresh
+if (-not $DryRun -and -not (Test-Sha256Text $sourceRipgrepSha256)) {
+    throw "Search helper is missing or unreadable: $sourceRipgrepExe"
+}
+$ripgrepTargetBeforeSha256 = Get-FileSha256 $ripgrepTargetPath
+Write-ProofLine "sourceRipgrepPath" $sourceRipgrepExe
+Write-ProofLine "sourceRipgrepSha256" $sourceRipgrepSha256
+Write-ProofLine "ripgrepTargetPath" $ripgrepTargetPath
+Write-ProofLine "ripgrepTargetBeforeSha256" $ripgrepTargetBeforeSha256
 if ($null -ne $sourceBundle) {
     $observedRoleDigests = @{
         "entrypoint" = $sourceSha256
         "code-mode-host" = $sourceCodeModeHostSha256
+        "ripgrep" = $sourceRipgrepSha256
     }
     foreach ($role in $observedRoleDigests.Keys) {
         if ($observedRoleDigests[$role] -cne $sourceBundle.RoleDigests[$role]) {
             throw "Source bundle file digest changed after manifest verification: $role"
         }
     }
-}
-else {
-    $sourceRipgrepSha256 = Get-CachedLocalPublishFileSha256 -Path $sourceRipgrepExe -ForceRefresh
-    if (-not $DryRun -and -not (Test-Sha256Text $sourceRipgrepSha256)) {
-        throw "Search helper is missing or unreadable: $sourceRipgrepExe"
-    }
-    $ripgrepTargetBeforeSha256 = Get-FileSha256 $ripgrepTargetPath
-    Write-ProofLine "sourceRipgrepPath" $sourceRipgrepExe
-    Write-ProofLine "sourceRipgrepSha256" $sourceRipgrepSha256
-    Write-ProofLine "ripgrepTargetPath" $ripgrepTargetPath
-    Write-ProofLine "ripgrepTargetBeforeSha256" $ripgrepTargetBeforeSha256
 }
 Write-ProofLine "sourceSha256Mode" $sourceSha256Mode
 Write-ProofLine "sourceSha256" $sourceSha256
@@ -5438,14 +5478,23 @@ $codeModeHostBinaryChanged = -not (
         [System.StringComparison]::OrdinalIgnoreCase
     )
 )
-$ripgrepBinaryChanged = $false
-if ($null -eq $sourceBundle) {
-    $ripgrepTargetExists = Test-Path -LiteralPath $ripgrepTargetPath -PathType Leaf
-    $ripgrepBinaryChanged = -not $ripgrepTargetExists -or $sourceRipgrepSha256 -cne $ripgrepTargetBeforeSha256
-    Write-ProofLine "ripgrepBinaryChanged" $ripgrepBinaryChanged
-    if ($ripgrepTargetExists) { Write-ProofLine "ripgrepBackupPath" $ripgrepBackupPath }
-}
+$ripgrepTargetExists = Test-Path -LiteralPath $ripgrepTargetPath -PathType Leaf
+$ripgrepBinaryChanged = -not $ripgrepTargetExists -or $sourceRipgrepSha256 -cne $ripgrepTargetBeforeSha256
+Write-ProofLine "ripgrepBinaryChanged" $ripgrepBinaryChanged
+if ($ripgrepTargetExists) { Write-ProofLine "ripgrepBackupPath" $ripgrepBackupPath }
 $binaryChanged = $codexBinaryChanged -or $codeModeHostBinaryChanged -or $ripgrepBinaryChanged
+if (-not $binaryChanged -and $null -ne $sourceBundle) {
+    # A valid, already-current package keeps its own producer receipt. Repair
+    # a broken inventory even if the three executables happen to match.
+    try {
+        $installedBundle = Resolve-SourceBundleManifest -ManifestPath $layout.Manifest
+        Write-ProofLine "installedBundleId" $installedBundle.BundleId
+    }
+    catch {
+        Write-ProofLine "packageRepair" $_.Exception.Message
+        $binaryChanged = $true
+    }
+}
 if (-not $binaryChanged -and $null -ne $buildLease) {
     # The equal installed bytes and source stamp have been checked. This
     # no-op path will not consume the build output again.
@@ -5508,16 +5557,20 @@ if ($binaryChanged) {
 if ($null -ne $turnHostProcess) {
     $turnHostProof = "Codex thread $env:CODEX_THREAD_ID runs under pid=$($turnHostProcess.Id) ($($turnHostProcess.Path))"
     if (-not $DryRun -and -not $sourceBuildStampInvalidated) {
-        # The build and its content-bound stamp are complete; stopping the host
-        # here would end the turn before it can report.
+        # Stopping the host here would end the turn before it can report.
         Write-ProofLine "activation" "deferred: $turnHostProof; replacing the bundle would end that turn"
-        Write-ProofLine "activationCommand" "$publishCommand (run outside this Codex session; Cargo checks build freshness before activation)"
+        if ($null -ne $sourceBundle) {
+            Write-ProofLine "activationCommand" "$publishCommand (run outside this Codex session; package digests will be checked again)"
+        }
+        else {
+            Write-ProofLine "activationCommand" "$publishCommand (run outside this Codex session; Cargo checks build freshness before activation)"
+        }
         Write-ProofLine "publishCommitted" "false"
-        Write-Output "Build ready; activation deferred. Run $publishCommand outside this Codex session to replace the bundle and restart Desktop."
+        Write-Output "Activation deferred. Run $publishCommand outside this Codex session."
         exit 0
     }
     if ($DryRun) {
-        Write-ProofLine "activation" "would defer: $turnHostProof; the real run builds and stamps, then leaves activation to a run outside this session"
+        Write-ProofLine "activation" "would defer: $turnHostProof; run outside this session to activate the bundle"
     }
 }
 
@@ -5680,7 +5733,7 @@ if (-not $binaryChanged) {
     Write-ProofLine "replace" "skipped: target already current"
     Write-ProofLine "targetSha256" $targetBeforeSha256
     Write-ProofLine "codeModeHostTargetSha256" $codeModeHostTargetBeforeSha256
-    if ($null -eq $sourceBundle) { Write-ProofLine "ripgrepTargetSha256" $ripgrepTargetBeforeSha256 }
+    Write-ProofLine "ripgrepTargetSha256" $ripgrepTargetBeforeSha256
     Write-ProofLine "backupSha256" "<none: target already current>"
     Write-ProofLine "codeModeHostBackupSha256" "<none: target already current>"
     Write-ProofLine "restartRequired" $(if ($frontendChanged -or $desktopRoutingResult.RestartRequired) { "true" } else { "false" })
@@ -5731,9 +5784,8 @@ try {
         -InstallDir $InstallDir `
         -Entries @(
             [pscustomobject]@{ Name = "codeModeHost"; SourcePath = $SourceCodeModeHostExe; ExpectedSha256 = $sourceCodeModeHostSha256; TargetPath = $codeModeHostTargetPath; BackupPath = $codeModeHostBackupPath; PreviousSha256 = $codeModeHostTargetBeforeSha256; HadPreviousTarget = $codeModeHostTargetExists; Changed = $codeModeHostBinaryChanged }
-            if ($null -eq $sourceBundle) {
-                [pscustomobject]@{ Name = "ripgrep"; SourcePath = $sourceRipgrepExe; ExpectedSha256 = $sourceRipgrepSha256; TargetPath = $ripgrepTargetPath; BackupPath = $ripgrepBackupPath; PreviousSha256 = $ripgrepTargetBeforeSha256; HadPreviousTarget = $ripgrepTargetExists; Changed = $ripgrepBinaryChanged }
-            }
+            [pscustomobject]@{ Name = "ripgrep"; SourcePath = $sourceRipgrepExe; ExpectedSha256 = $sourceRipgrepSha256; TargetPath = $ripgrepTargetPath; BackupPath = $ripgrepBackupPath; PreviousSha256 = $ripgrepTargetBeforeSha256; HadPreviousTarget = $ripgrepTargetExists; Changed = $ripgrepBinaryChanged }
+            $packageEntries
             [pscustomobject]@{ Name = "codex"; SourcePath = $SourceExe; ExpectedSha256 = $sourceSha256; TargetPath = $targetPath; BackupPath = $backupPath; PreviousSha256 = $targetBeforeSha256; HadPreviousTarget = $targetExists; Changed = $codexBinaryChanged }
         )
     Activate-CodexRuntimeBundleTransaction -Transaction $publishTransaction
@@ -5770,19 +5822,24 @@ try {
         throw "Published code-mode host failed SHA-256 verification."
     }
     Write-ProofLine "codeModeHostPostPublishVerify" "sha256 ok"
-    if ($null -eq $sourceBundle) {
-        $ripgrepTargetSha256 = Get-FileSha256 $ripgrepTargetPath
-        if ($ripgrepTargetSha256 -cne $sourceRipgrepSha256) {
-            throw "Published search helper failed SHA-256 verification."
-        }
-        Write-ProofLine "ripgrepTargetSha256" $ripgrepTargetSha256
-        if ($ripgrepBinaryChanged -and $ripgrepTargetExists) {
-            Write-ProofLine "ripgrepBackupSha256" ($publishTransaction.Entries | Where-Object Name -eq "ripgrep").BackupSha256
+    $ripgrepTargetSha256 = Get-FileSha256 $ripgrepTargetPath
+    if ($ripgrepTargetSha256 -cne $sourceRipgrepSha256) {
+        throw "Published search helper failed SHA-256 verification."
+    }
+    Write-ProofLine "ripgrepTargetSha256" $ripgrepTargetSha256
+    if ($ripgrepBinaryChanged -and $ripgrepTargetExists) {
+        Write-ProofLine "ripgrepBackupSha256" ($publishTransaction.Entries | Where-Object Name -eq "ripgrep").BackupSha256
+        if ($null -eq $sourceBundle) {
             Write-ProofLine "ripgrepRollbackCommand" "Copy-Item -LiteralPath `"$ripgrepBackupPath`" -Destination `"$ripgrepTargetPath`" -Force"
         }
     }
+    foreach ($entry in $packageEntries) {
+        if ((Get-FileSha256 $entry.TargetPath) -cne $entry.ExpectedSha256) {
+            throw "Published package metadata failed SHA-256 verification: $($entry.Name)"
+        }
+    }
     if ($null -ne $sourceBuildReceipt) {
-        $targetReceiptSha256 = Get-FileSha256 (Join-Path $InstallDir "build-receipt.json")
+        $targetReceiptSha256 = Get-FileSha256 $layout.Receipt
         if ($targetReceiptSha256 -cne $sourceBuildReceipt.Sha256) {
             throw "Published build receipt failed SHA-256 verification."
         }
@@ -5798,7 +5855,9 @@ try {
     }
     else {
         Write-ProofLine "backupSha256" ($publishTransaction.Entries | Where-Object Name -eq "codex").BackupSha256
-        Write-ProofLine "rollbackCommand" "Copy-Item -LiteralPath `"$backupPath`" -Destination `"$targetPath`" -Force"
+        if ($null -eq $sourceBundle) {
+            Write-ProofLine "rollbackCommand" "Copy-Item -LiteralPath `"$backupPath`" -Destination `"$targetPath`" -Force"
+        }
     }
     if (-not $codeModeHostBinaryChanged) {
         Write-ProofLine "codeModeHostBackupSha256" "<none: target already current>"
@@ -5808,7 +5867,12 @@ try {
     }
     else {
         Write-ProofLine "codeModeHostBackupSha256" ($publishTransaction.Entries | Where-Object Name -eq "codeModeHost").BackupSha256
-        Write-ProofLine "codeModeHostRollbackCommand" "Copy-Item -LiteralPath `"$codeModeHostBackupPath`" -Destination `"$codeModeHostTargetPath`" -Force"
+        if ($null -eq $sourceBundle) {
+            Write-ProofLine "codeModeHostRollbackCommand" "Copy-Item -LiteralPath `"$codeModeHostBackupPath`" -Destination `"$codeModeHostTargetPath`" -Force"
+        }
+    }
+    if ($null -ne $sourceBundle) {
+        Write-ProofLine "packageRollback" "Republish the previous verified -SourceBundleManifest; restoring individual files would invalidate the package inventory."
     }
     # The target passed native version and digest checks. Join any permanent
     # route change to the still-uncommitted bundle before Desktop can restart.
@@ -5863,7 +5927,7 @@ foreach ($backupPruneSpec in $backupPruneSpecs) {
 
 if (-not $Concise -or $VerbosePreference -eq "Continue") {
     Write-Output "Restart Codex Desktop from the Start menu or run: $(Get-CodexDesktopLaunchCommand)"
-    $publishedNames = if ($null -eq $sourceBundle) { "codex.exe, codex-code-mode-host.exe and codex-rg.exe" } else { "codex.exe and codex-code-mode-host.exe" }
+    $publishedNames = "codex.exe, codex-code-mode-host.exe and $([IO.Path]::GetFileName($ripgrepTargetPath))"
     Write-Output "Published $publishedNames as one local runtime bundle."
     Write-Output "Do not launch targetPath directly; it is the CLI/TUI payload and opens a terminal."
 }

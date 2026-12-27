@@ -20,6 +20,7 @@ use crate::responses_retry::ResponsesRecoveryWait;
 use crate::session::history_replacement::ReplacementBasis;
 use crate::session::session::Session;
 use crate::session::step_context::StepContext;
+use crate::session::turn::ReliefLedger;
 use crate::session::turn_context::TurnContext;
 use crate::turn_timing::TurnTimingState;
 use codex_analytics::CompactionPhase;
@@ -210,6 +211,7 @@ async fn run_remote_compact_task_inner(
         sess.emit_compaction_started(turn_context, &context_compaction_item)
             .await;
     }
+    let fixed_prefix = sess.auto_compact_window_snapshot().await.fixed_prefix_tokens;
     let result = run_remote_compact_task_inner_impl(
         sess,
         step_context,
@@ -222,6 +224,9 @@ async fn run_remote_compact_task_inner(
         cancellation_token,
     )
     .await;
+    if let Ok(Some(installed)) = &result {
+        ReliefLedger::expect_after_summary(sess, turn_context, installed.branch(), fixed_prefix.unwrap_or(0)).await;
+    }
     if already_there {
         if matches!(result, Ok(None)) {
             return Ok(None);

@@ -107,6 +107,20 @@ impl ModelClient {
         self
     }
 
+    /// Replace the provider with an in-process model. Attach before cloning.
+    pub fn with_scripted_model(
+        mut self,
+        model: Option<Arc<dyn super::ScriptedModel>>,
+    ) -> Self {
+        #[expect(
+            clippy::expect_used,
+            reason = "construction-only builder, before cloning"
+        )]
+        let state = Arc::get_mut(&mut self.state).expect("scripted model attached before cloning");
+        state.scripted_model = model;
+        self
+    }
+
     /// Creates a fresh turn-scoped streaming session.
     ///
     /// This constructor does not perform network I/O itself; the session opens a websocket lazily

@@ -78,7 +78,7 @@ pub(super) fn projections() -> serde_json::Value {
 pub(super) fn engineering() -> serde_json::Value {
     serde_json::json!({
         "helpers": ["engineering_diff", "schema_fixture", "minimize_diagnostic"],
-        "engineering_diff": "engineering_diff(left,right) compares bounded JSON values and returns changes with pointer path, operation and applicable before/after values. With {names,windows?} as third argument, compare only those string-valued variables, returning {changes,absent_from_both} without values; windows:true folds ASCII name case.",
+        "engineering_diff": "engineering_diff(left,right) compares bounded JSON values and returns changes with pointer path, operation and applicable before/after values. With {names,windows?} as third argument, compare only those string-valued variables, returning {changes,absent_from_both} without values; ASCII variable names use Windows case folding by default; windows:false preserves exact case.",
         "schema_fixture": "schema_fixture(schema,{string:''}) derives a bounded JSON value for simple primitive, const, required object, minItems array and acyclic local pointer schemas. Unsupported constraints reject; not validation or authority to create a workload.",
         "minimize_diagnostic": "Only for authorized repeatable observations: await minimize_diagnostic(groups,probe,{max_runs:64,seconds:30}) calls probe(subset,remainingMs) for a match (true), miss (false) or unknown (null). Returns {status,groups,runs}; incomplete is not a minimality result. Respect task limits; elapsed budget does not interrupt an active probe.",
         "boundary": "Supply explicit resolved values, a bounded schema, or a bounded probe; these helpers do not infer changes or grant authority."

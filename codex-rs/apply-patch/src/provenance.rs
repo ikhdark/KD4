@@ -9,6 +9,7 @@ use std::sync::{Arc, LazyLock, Mutex};
 use sha2::{Digest, Sha256};
 
 use crate::{AppliedPatchDelta, AppliedPatchEndpoint};
+pub use ownership_hints::CompetingChanges;
 pub use ownership_hints::compact_change_ownership_hints;
 
 const MAX_ENDPOINTS: usize = 2048;

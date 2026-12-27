@@ -96,8 +96,10 @@ impl Binding {
                 Some(Expected::ProfiledStdout(_)) if c.stages.is_some() => {
                     return Err("profiled_stdout requires the fixed stage envelope".into());
                 }
-                None if self.baseline.is_none() && self.recording.is_none() => {
-                    return Err("a full expected result or baseline is required".into());
+                None if self.recording.is_none() && !self.states_result(c) => {
+                    return Err(
+                        "state the full expected output, exact observe values or a baseline".into(),
+                    );
                 }
                 _ => {}
             }
@@ -116,6 +118,10 @@ impl Binding {
         let text = bytes.and_then(|b| std::str::from_utf8(b).ok());
         let mut misses = Vec::new();
         let mut matches = o.exit_code == c.exit_code;
+        // Without a stated result, only the exact recorded streams can decide.
+        let recorded = self.baseline.is_none()
+            && c.expected.is_none()
+            && (self.recording.is_some() || c.observe.is_empty());
         if let Some(expected) = &c.expected {
             row["expected"] = json!(expected);
             matches &= match expected {
@@ -132,11 +138,11 @@ impl Binding {
         if let Some(expected) = &c.expected_stderr {
             row["expected_stderr"] = json!(expected);
             matches &= o.stderr_sha256 == hex::encode(Sha256::digest(expected.as_bytes()));
-        } else if o.stderr_bytes != 0 && self.baseline.is_none() && c.expected.is_some() {
+        } else if o.stderr_bytes != 0 && self.baseline.is_none() && !recorded {
             // An old program or a recorded run covers this stream. Stated output does not.
             misses.push(json!({"reason":"unexamined_stderr","bytes":o.stderr_bytes}));
         }
-        if self.baseline.is_none() && c.expected.is_none() {
+        if recorded {
             matches &= !c.origin.is_empty()
                 && c.origin.iter().all(|r| {
                     r["recorded_stdout_sha256"] == o.stdout_sha256
@@ -165,9 +171,8 @@ impl Binding {
             }
         }
         row["observed"] = json!(observed);
-        if !self.inputs.is_empty()
-            && matches
-            && (self.baseline.is_some() || c.expected.as_ref().is_some_and(Expected::states_output))
+        if matches
+            && self.states_result(c)
             && self.has_consumer(c, report.as_ref(), text)
             && o.complete_stdout().is_some()
         {

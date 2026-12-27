@@ -348,9 +348,9 @@ pub struct ConfigToml {
     /// or placeholder replacement will occur for fast keypress bursts.
     pub disable_paste_burst: Option<bool>,
 
-    /// Built-in analytics settings. Set `enabled = false` under `[analytics]` to
-    /// disable built-in analytics (enabled by default). Explicitly configured OTLP
-    /// metrics exporters are controlled separately.
+    /// Built-in analytics settings. App-server event collection defaults off;
+    /// built-in metrics follow the launcher's default. Set `enabled = false` to
+    /// disable both. Explicit OTLP metrics exporters are controlled separately.
     pub analytics: Option<AnalyticsConfigToml>,
 
     // Accept legacy [feedback] settings without enabling collection or advertising them.

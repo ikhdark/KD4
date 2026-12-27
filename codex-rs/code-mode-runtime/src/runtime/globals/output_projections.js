@@ -258,8 +258,9 @@
       pending_deferred_completions};
   }
 
-  // Pack opt-in, string-or-null columns in a single projected page. Keep the
-  // owning selection and its continuation with the caller; this is presentation.
+  // Native page and rows displays use the read projector automatically. These
+  // helpers also expose reversible packets to scripts with their own fields.
+  // The caller keeps the owning selection and continuation, not just the packet.
   // Native structured JSON keeps wide integers as BigInt. Count their exact
   // JSON decimal bytes without altering the packet or rounding through Number.
   const structuredPacketBytes = packet => encode.encode(JSON.stringify(packet, (_key, value) =>
@@ -297,7 +298,7 @@
     return structuredPacketBytes(packed) < structuredPacketBytes(plain) ? packed : plain;
   }
 
-  // Opt-in: key positions follow the caller's field list; a missing key has
+  // Key positions follow the caller's field list; a missing key has
   // no pair, while a present null has a pair. Reuse any value dictionaries.
   function packSparseStructuredRows(page, fields) {
     const baseline = packStructuredRows(page, fields);

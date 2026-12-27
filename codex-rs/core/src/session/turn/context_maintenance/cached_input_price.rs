@@ -12,6 +12,12 @@ const CACHED_INPUT_COST_NUMERATOR: u128 = 1;
 
 const CACHED_INPUT_COST_DENOMINATOR: u128 = 10;
 
+/// The same ratio for a comparison that weighs it against other prices.
+pub(super) fn cached_input_price(turn_context: &TurnContext) -> f64 {
+    let (numerator, denominator) = cached_input_cost_ratio(turn_context);
+    numerator as f64 / denominator as f64
+}
+
 /// Astra Standard weights cached input at 1/20 on Pro and Pro Max.
 /// This is a rewrite-cost estimate, not a claim of observed account usage.
 /// The published Codex credit rate card (read 2026-12-10) bills cached input

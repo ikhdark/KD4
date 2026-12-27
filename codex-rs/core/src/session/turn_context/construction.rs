@@ -106,6 +106,7 @@ impl Session {
             agent_task_binding: Arc::new(OnceLock::new()),
             server_model_warning_emitted: AtomicBool::new(false),
             model_verification_emitted: AtomicBool::new(false),
+            inherited_service_tier: None,
             service_tier_warning: Arc::default(),
             dispatched_tool_names: Arc::new(std::sync::Mutex::new(Vec::new())),
             dispatched_mcp_servers: Arc::default(),
@@ -265,6 +266,9 @@ impl Session {
                 }
             }
         };
+        let inherited_service_tier = self.root_service_tier_for_worker().map(|tier| {
+            get_service_tier(tier, per_turn_config.features.enabled(Feature::FastMode), &model_info)
+        });
         let mut turn_context: TurnContext = Self::make_turn_context(
             self.thread_id(),
             self.session_id(),
@@ -279,6 +283,7 @@ impl Session {
             git_metadata_source,
             sub_id,
         );
+        turn_context.inherited_service_tier = inherited_service_tier;
         if let Some(final_schema) = final_output_json_schema {
             turn_context.final_output_json_schema = final_schema;
         }

@@ -28,9 +28,11 @@ pub struct ShellEnvironmentPolicyToml {
 
 impl From<ShellEnvironmentPolicyToml> for ShellEnvironmentPolicy {
     fn from(toml: ShellEnvironmentPolicyToml) -> Self {
-        // Default to inheriting the full environment when not specified.
-        let inherit = toml.inherit.unwrap_or(ShellEnvironmentPolicyInherit::All);
-        let ignore_default_excludes = toml.ignore_default_excludes.unwrap_or(true);
+        let defaults = Self::default();
+        let inherit = toml.inherit.unwrap_or(defaults.inherit);
+        let ignore_default_excludes = toml
+            .ignore_default_excludes
+            .unwrap_or(defaults.ignore_default_excludes);
         let exclude = toml
             .exclude
             .unwrap_or_default()

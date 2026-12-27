@@ -1,4 +1,4 @@
-//! Owns pricing a history rewrite caused by retirement, and proposing cheaper later cuts.
+//! Owns projecting a history rewrite caused by retirement and measuring what it changes.
 
 use codex_protocol::config_types::AutoCompactTokenLimitScope;
 use codex_protocol::models::ResponseItem;
@@ -26,84 +26,26 @@ pub(super) fn project_retirement_checkpoint(
     projected
 }
 
+/// Where a rewrite first differs from the history sent before it.
 pub(super) struct RetirementRewriteCost {
-    pub(super) shared_prefix_items: usize,
-    pub(super) total_tokens: u64,
-    pub(super) suffix_tokens: u64,
+    total_tokens: u64,
+    suffix_tokens: u64,
 }
 
 impl RetirementRewriteCost {
     pub(super) fn measure(history: &ContextManager, projected: &ContextManager, turn: &TurnContext) -> Self {
-        let (shared_prefix_items, total_tokens, suffix_tokens) =
+        let (total_tokens, suffix_tokens) =
             history.retirement_sampling_rewrite(projected, &turn.model_info.input_modalities);
-        Self {
-            shared_prefix_items,
-            total_tokens,
-            suffix_tokens,
+        Self { total_tokens, suffix_tokens }
+    }
+
+    /// Share of the rewritten history that still equals the previous one.
+    /// Whether the provider still has it cached is for the relief ledger.
+    pub(super) fn shared_fraction(&self) -> f64 {
+        if self.total_tokens == 0 {
+            return 0.0;
         }
-    }
-
-    // Admission, total cost and reclaim thresholds belong to each trigger.
-    pub(super) fn improves_prefix_and_suffix(&self, baseline: &Self) -> bool {
-        self.shared_prefix_items > baseline.shared_prefix_items
-            && self.suffix_tokens < baseline.suffix_tokens
-    }
-}
-
-/// Where a replacement for the default, oldest-first batch may start.
-#[derive(Clone, Copy)]
-pub(super) enum LaterCut {
-    AfterFirstCall,
-    LatestSuffix,
-}
-
-impl LaterCut {
-    /// In the order they are tried.
-    pub(super) const CANDIDATES: [Self; 2] = [Self::AfterFirstCall, Self::LatestSuffix];
-}
-
-/// Proposes later cuts than the default batch, within its size. Each trigger
-/// prices a proposal and decides whether to take it.
-pub(super) struct LaterCutSearch<'a> {
-    history: &'a ContextManager,
-    kept_generations: usize,
-    first_call: String,
-    max_calls: usize,
-}
-
-impl<'a> LaterCutSearch<'a> {
-    /// `batch` is the default selection and is not empty.
-    pub(super) fn new(history: &'a ContextManager, kept_generations: usize, batch: &[String]) -> Self {
-        Self {
-            history,
-            kept_generations,
-            first_call: batch[0].clone(),
-            max_calls: batch.len(),
-        }
-    }
-
-    /// The outputs, their estimated saving and the selection evidence of a cut
-    /// that differs from `current` and saves at least `minimum_tokens`.
-    pub(super) fn propose(
-        &self,
-        cut: LaterCut,
-        target_tokens: u64,
-        minimum_tokens: u64,
-        current: &[String],
-    ) -> Option<(Vec<String>, u64, serde_json::Value)> {
-        let (ids, estimate, decisions) = match cut {
-            LaterCut::AfterFirstCall => self.history.pressure_retirement_later_cut(
-                self.kept_generations, target_tokens, &self.first_call, self.max_calls,
-            ),
-            LaterCut::LatestSuffix => self.history.pressure_retirement_suffix(
-                self.kept_generations, target_tokens, &self.first_call, self.max_calls,
-            ),
-        };
-        (!ids.is_empty()
-            && ids != current
-            && estimate >= minimum_tokens
-            && ids.len() <= self.max_calls)
-            .then_some((ids, estimate, decisions))
+        1.0 - self.suffix_tokens as f64 / self.total_tokens as f64
     }
 }
 

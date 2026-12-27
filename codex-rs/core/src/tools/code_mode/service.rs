@@ -75,6 +75,7 @@ impl CodeModeService {
     pub(crate) async fn execute_for_step(
         &self,
         request: codex_code_mode::ExecuteRequest,
+        persist: Option<bool>,
         step_context: &Arc<StepContext>,
         owner: &Arc<Session>,
         cancellation: &tokio_util::sync::CancellationToken,
@@ -122,7 +123,21 @@ impl CodeModeService {
         let result = match session {
             Ok(_) if cancellation.is_cancelled() => Err(CANCELLED_BEFORE_CELL_START.into()),
             // Once execution is submitted, keep polling to acquire its handle.
-            Ok(session) => session.execute(request).await,
+            Ok(session) => {
+                let turn = &step_context.turn;
+                let path = self.recovery_path.as_ref().filter(|path| {
+                    turn.file_system_sandbox_policy().can_write_path_with_cwd(path.as_path(), turn.cwd().as_path())
+                });
+                match persist {
+                    None => session.execute_with_default_state(request, path.cloned()).await,
+                    Some(true) => {
+                        let mut request = request;
+                        request.state_path = path.cloned();
+                        session.execute(request).await
+                    }
+                    Some(false) => session.execute(request).await,
+                }
+            }
             Err(error) => Err(error),
         };
         if matches!(&result, Err(error) if error == codex_code_mode::RUNTIME_REPLACED_NOTICE) {

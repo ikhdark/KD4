@@ -217,8 +217,8 @@ pub struct ShellEnvironmentPolicy {
     /// Starting point when building the environment.
     pub inherit: ShellEnvironmentPolicyInherit,
 
-    /// True to skip the check to exclude default environment variables that
-    /// contain "KEY", "SECRET", or "TOKEN" in their name. Defaults to true.
+    /// Set to true to keep inherited names containing "KEY", "SECRET", or
+    /// "TOKEN" (case-insensitive). Defaults to false.
     pub ignore_default_excludes: bool,
 
     /// Environment variable names to exclude from the environment.
@@ -235,7 +235,7 @@ impl Default for ShellEnvironmentPolicy {
     fn default() -> Self {
         Self {
             inherit: ShellEnvironmentPolicyInherit::All,
-            ignore_default_excludes: true,
+            ignore_default_excludes: false,
             exclude: Vec::new(),
             r#set: HashMap::new(),
             include_only: Vec::new(),

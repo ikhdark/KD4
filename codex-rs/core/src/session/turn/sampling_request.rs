@@ -153,6 +153,11 @@ pub(super) async fn dispatch_logical_request(
             generation_request.terminal_completion_only,
             turn_execution,
         ).await?;
+        if !generation_request.terminal_completion_only
+            && let Some(route) = crate::session::candidate::first_run_route(turn_context, turn_diff_tracker).await
+        {
+            request_context::record_developer_steering(sess, turn_context, "run_route", route).await?;
+        }
         let history_snapshot_guard = turn_context
             .turn_timing_state
             .begin_local_phase(TurnLocalPhase::HistorySnapshot);

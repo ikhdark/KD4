@@ -19,6 +19,9 @@ pub const DEFAULT_IMAGE_DETAIL: ImageDetail = ImageDetail::High;
 pub struct OutputAttribution {
     pub source_frames: Vec<SourceFrame>,
     pub search_records: Vec<SearchRecord>,
+    /// Set only by the private checked-answer emitter, never by text or console.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub checked_answer: bool,
 }
 
 /// The source label covers `label_start..body_start`, including its ending

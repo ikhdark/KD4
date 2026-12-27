@@ -1,3 +1,4 @@
+// Wire the shared file workflow owners to admitted native tools.
 (() => {
   // Bounded workflows over the existing admitted dispatch and delivery paths.
   const owned = (implementation, name) => Object.defineProperty({
@@ -72,7 +73,7 @@
   };
   const planBuilder = installPatchPlans(common);
   const prepareReview = installPatchPreview(common, planBuilder);
-  installPatchDrafts(common, planBuilder, prepareReview);
+  common.publishPlan = installPatchDrafts(common, planBuilder, prepareReview);
   const raw = installFileBytes(common);
 
   Object.defineProperty(globalThis, "hash_files", {
@@ -82,23 +83,6 @@
         throw new TypeError("expected 1–64 file paths");
       const sources = await acquirePatchSources([...new Set(requested)]);
       return requested.map(path => ({ path, receipt: sources.get(path) }));
-    },
-  });
-
-  Object.defineProperty(globalThis, "compare_files", {
-    value: async function compare_files(pairs) {
-      if (!Array.isArray(pairs) || !pairs.length || pairs.length > 32)
-        throw new TypeError("expected 1–32 file pairs");
-      const paths = Array.from(pairs, pair => {
-        if (!Array.isArray(pair) || pair.length !== 2) throw new TypeError("expected two paths");
-        return [pair[0], pair[1]];
-      });
-      const files = await hash_files(paths.flat());
-      return paths.map((_, i) => {
-        const left = files[2 * i], right = files[2 * i + 1];
-        return { left, right, same_bytes: left.receipt.sha256 === right.receipt.sha256 &&
-          left.receipt.bytes_hashed === right.receipt.bytes_hashed };
-      });
     },
   });
 

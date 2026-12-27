@@ -14,6 +14,8 @@ pub(super) struct Native {
     recipe_gaps: BTreeMap<Identity, (u64, Option<RecipeGap>)>,
     incomplete: BTreeMap<Identity, (u64, Option<IncompleteRun>)>,
     proofs: BTreeMap<Identity, (u64, Option<VerifiedBinding>)>,
+    /// What earlier turns of the same work proved, newest first.
+    pub(super) inherited: Vec<VerifiedBinding>,
 }
 
 pub(super) struct Run {
@@ -129,6 +131,14 @@ impl Native {
         self.recipe_gaps.values().filter_map(|(_, gap)| gap.as_ref())
     }
 
+    /// Every proof, newest first. A newer run of a program replaces what an older one proved.
+    pub(super) fn proofs(&self) -> impl Iterator<Item = &VerifiedBinding> {
+        let mut proofs = self.proofs.values().filter_map(|(started, proof)| Some((started, proof.as_ref()?))).collect::<Vec<_>>();
+        proofs.sort_unstable_by_key(|(started, _)| std::cmp::Reverse(**started));
+        proofs.into_iter().map(|(_, proof)| proof).chain(&self.inherited)
+    }
+
+    /// Proofs whose files no failed, incomplete or running workload puts in doubt.
     pub(super) fn verified_bindings<'a>(
         &'a self,
         active: impl Iterator<Item = &'a Run>,
@@ -140,12 +150,11 @@ impl Native {
                 .map(|gap| gap.dependencies.as_ref()))
             .collect::<Vec<_>>();
         let available = |path: &Path| !blocked.iter().any(|paths| contains_path(paths, path));
-        self.proofs
-            .values()
-            .filter_map(|(_, proof)| {
-                let mut proof = proof.clone()?;
+        self.proofs()
+            .filter_map(|proof| {
+                let mut proof = proof.clone();
                 proof.sources.retain(|path, _| available(path));
-                proof.removed.retain(|path| available(Path::new(path)));
+                proof.removed.retain(|path| available(path));
                 (!proof.sources.is_empty() || !proof.removed.is_empty()).then_some(proof)
             })
             .collect()

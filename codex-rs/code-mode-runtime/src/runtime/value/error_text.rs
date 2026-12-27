@@ -22,7 +22,7 @@ pub(in crate::runtime) const HELPER_MARKER: &str = "\nHelper ";
 
 pub(in crate::runtime) const RESULTS_HEADER: &str = "\nHelper results:\n";
 
-pub(in crate::runtime) const EVIDENCE_HEADER: &str = "\nHelper evidence:\n";
+pub(in crate::runtime) use codex_code_mode_protocol::HELPER_EVIDENCE_HEADER as EVIDENCE_HEADER;
 
 pub(in crate::runtime) fn decode_helper_graph(json: &str) -> Option<JsonValue> {
     // The caller may supply the start of a larger diagnostic, so qualify the

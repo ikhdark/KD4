@@ -315,7 +315,8 @@ fn changed_code(patched: BTreeSet<PathBuf>) -> BTreeMap<PathBuf, SystemTime> {
 }
 
 /// What the finish says about runs. Compiling and checking are not runs. Silent
-/// about a change that a shell or another agent of this tree may have run.
+/// about a change that a shell or another agent of this tree may have run. A
+/// worker leaves this to the root agent.
 pub(crate) async fn completion_notes(
     session: &Session,
     turn: &TurnContext,
@@ -333,6 +334,11 @@ pub(crate) async fn completion_notes(
         );
         root.as_ref().unwrap_or(&own).retain_not_run(&mut open.edits);
     }
+    // The root agent runs what its workers changed. It reports what is left.
+    if let Some(root) = root {
+        root.hand_over(&turn.sub_id, open);
+        return Vec::new();
+    }
     let files = open.edits.keys().map(|path| path.to_string_lossy().replace('\\', "/"));
     let mut notes = Vec::new();
     if let Some(files) = shown(files) {
@@ -344,9 +350,6 @@ pub(crate) async fn completion_notes(
         notes.push(format!(
             "KD4 repeated earlier commands on the rebuilt program and got a different result, which can be intended: {commands}."
         ));
-    }
-    if let Some(root) = root {
-        root.hand_over(&turn.sub_id, open);
     }
     notes
 }

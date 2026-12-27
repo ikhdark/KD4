@@ -62,7 +62,11 @@ pub(super) fn attach_command_failure_advisory(
     }
 }
 
-const LINES_COUNT_AT_COMMIT: &str = "git log -L counts lines at the starting commit (default HEAD), not in the working tree. Map the range with git diff -U0 HEAD -- <path>; added lines have no history.";
+const LINES_COUNT_AT_COMMIT: &str = concat!(
+    "git log -L counts lines at the starting commit (default HEAD), not in the working tree. ",
+    "Map local edits to committed lines; newly written lines have no history of their own.",
+);
+const LINES_START_AT_ONE: &str = "git log -L counts lines from 1. Repeat the check with a start of 1 or more.";
 const PATH_ABSENT_AT_COMMIT: &str = "This path does not exist at the starting commit (default HEAD). Find moved or split code with git grep -n -F -e <symbol> HEAD.";
 const PATTERN_MATCHED_AT_COMMIT: &str = "The pattern is matched at the starting commit (default HEAD), not against local edits. Find the lines with git grep -n -F -e <literal> HEAD -- <path> and use their numbers.";
 const PATTERN_SEARCHED_BELOW_START: &str = "git searched only from the line in the error, so an earlier match does not count. A start pattern continues after the previous -L range of the same file: write ^/regex/ or ^:funcname to search from line 1. An end pattern must match below its start and takes no ^.";
@@ -84,6 +88,8 @@ fn git_line_history_advisory(line: &str) -> Option<&'static str> {
         } else {
             PATTERN_MATCHED_AT_COMMIT
         })
+    } else if reason.starts_with("-L invalid line number: ") {
+        Some(LINES_START_AT_ONE)
     } else if reason.starts_with("-L argument not 'start,end:file' or ':funcname:file':") {
         Some(
             NUMERIC_RANGE,

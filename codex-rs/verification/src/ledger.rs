@@ -5,6 +5,7 @@ mod native;
 
 use self::native::Native;
 use crate::FeatureStatus;
+use crate::adapter::FileChanges;
 use crate::workload::IncompleteKind;
 use crate::workload::Launch;
 use crate::workload::Observation;
@@ -12,17 +13,19 @@ use crate::workload::Session;
 use crate::workload::WorkloadSettlement;
 pub use crate::workload::VerifiedBinding;
 use crate::workload::build::Prerequisite;
+use crate::workload::identity::endpoint;
 use serde_json::Value;
 use serde_json::json;
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::Weak;
 use std::time::Instant;
 use tokio::sync::Notify;
 
+/// Proofs that a later turn of the same work starts with.
+const CARRIED_PROOFS: usize = 8;
 const COMMAND_ALREADY_OBSERVED: &str = "the original command already has an observer";
 const AMBIGUOUS_INVOCATION: &str = "ambiguous or modified workload invocation";
 const REPEATED_TERMINAL: &str = "ambiguous repeated launch";
@@ -425,12 +428,32 @@ impl Ledger {
         state.finished.insert(key, entry);
     }
 
+    /// Start with what earlier turns of the same work proved. Like any other proof it
+    /// counts only while every file it depends on is unchanged.
+    pub fn inherit(&self, proofs: Vec<VerifiedBinding>) {
+        self.lock().native.inherited = proofs;
+    }
+
+    /// What a later turn of the same work can start with, newest first. A proof that
+    /// adds no file to the newer ones is left out.
+    pub fn proofs(&self) -> Vec<VerifiedBinding> {
+        let mut covered = BTreeSet::new();
+        self.lock().native.proofs()
+            .filter(|proof| {
+                let before = covered.len();
+                covered.extend(proof.sources.keys().chain(&proof.removed).cloned());
+                covered.len() > before
+            })
+            .take(CARRIED_PROOFS)
+            .cloned()
+            .collect()
+    }
+
     /// Consume only current source bindings. Recheck every dependency, including the
     /// executable and harness, then fence retries or interruptions during those reads.
     pub async fn reconcile_sources<F: Future<Output = Option<String>>>(
         &self,
-        sources: &mut BTreeSet<PathBuf>,
-        removed: &mut BTreeSet<PathBuf>,
+        open: &mut FileChanges,
         accepts_workdir: impl Fn(&std::path::Path) -> bool,
         checksum: impl Fn(String) -> F,
     ) {
@@ -443,17 +466,17 @@ impl Ledger {
                     .verified_bindings(state.armed.values().filter_map(|run| run.native.as_ref())),
             )
         };
-        let mut current = Vec::new();
+        let mut left = open.clone();
         'binding: for binding in &bindings {
-            if !binding.sources.keys().any(|p| sources.contains(p))
-                && !binding
-                    .removed
-                    .iter()
-                    .any(|p| removed.contains(std::path::Path::new(p)))
-            {
-                continue;
+            let files = left.changed.len() + left.removed.len();
+            if files == 0 {
+                break;
             }
-            if !accepts_workdir(&binding.workdir) {
+            let mut rest = left.clone();
+            rest.changed.retain(|path| !binding.sources.contains_key(&endpoint(path)));
+            rest.removed.retain(|path| !binding.removed.contains(&endpoint(path)));
+            // Rechecking a program means reading all of it, so skip one that adds nothing.
+            if rest.changed.len() + rest.removed.len() == files || !accepts_workdir(&binding.workdir) {
                 continue;
             }
             for pin in &binding.pins {
@@ -462,19 +485,23 @@ impl Ledger {
                 }
             }
             if binding.absences_hold() {
-                current.push(binding);
+                left = rest;
             }
         }
-        let state = self.lock();
-        if revision != state.native.revision {
-            return;
+        if self.lock().native.revision == revision {
+            *open = left;
         }
-        for binding in current {
-            sources.retain(|path| !binding.sources.contains_key(path));
-            for path in &binding.removed {
-                removed.remove(std::path::Path::new(path));
-            }
-        }
+    }
+
+    /// Whether this is the build that this cell armed for a program that is already
+    /// up to date. Cargo compiles nothing then. It only names what it built, which
+    /// is not a repeat of an earlier check.
+    pub fn names_current_program(&self, cell: &str, command: &[String], cwd: &str) -> bool {
+        self.lock().armed.get(cell).is_some_and(|run| {
+            run.call.is_none()
+                && run.expected.matches(command, cwd)
+                && matches!(&run.job, Some(Job::Build(build)) if build.current)
+        })
     }
 
     pub fn completion_gap(&self, inspect_call: impl Fn(&str) -> Value) -> Option<String> {
@@ -634,6 +661,9 @@ impl Transfer<'_> {
             result["verified_removed"] = binding
                 .as_ref()
                 .map_or_else(|| json!([]), |b| json!(b.removed));
+            result["observed_sources"] = binding
+                .as_ref()
+                .map_or_else(|| json!([]), |b| json!(b.observed));
         }
         let mut state = self.owner.lock();
         self.check_transfer(&state)?;

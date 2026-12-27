@@ -15,31 +15,24 @@ fn direct_delivery_text(
     limit: usize,
 ) -> Result<ValidatedDelivery, serde_json::Value> {
     use codex_code_mode::FunctionCallOutputContentItem;
-    let content_items = match response {
+    match response {
         RuntimeResponse::Result { error_text: Some(_), .. } => {
             return Err(serde_json::json!({"category": DeliveryRefusal::RuntimeError}));
         }
         RuntimeResponse::Result { output_loss: Some(_), .. } => {
             return Err(serde_json::json!({"category": DeliveryRefusal::OutputLoss}));
         }
-        RuntimeResponse::Result { content_items, .. } => content_items,
+        RuntimeResponse::Result { .. } => {}
         RuntimeResponse::Terminated { .. } => {
             return Err(serde_json::json!({"category": DeliveryRefusal::Terminated}));
         }
         RuntimeResponse::Yielded { .. } | RuntimeResponse::ExplicitYield { .. } => {
             return Err(serde_json::json!({"category": DeliveryRefusal::CellRunning}));
         }
-    };
-    // The runtime's own note precedes every item the cell printed. It is for
-    // the author of the cell, not part of the answer.
-    let content_items = match content_items.split_first() {
-        Some((FunctionCallOutputContentItem::InputText { text }, answer))
-            if text.starts_with(codex_code_mode::REGEX_ESCAPES_CORRECTED_NOTICE) => answer,
-        _ => content_items.as_slice(),
-    };
-    let mut parts = Vec::with_capacity(content_items.len());
+    }
+    let mut parts = Vec::with_capacity(response.content_items().len());
     let mut text_parts = Vec::new();
-    for item in content_items {
+    for item in response.script_items() {
         match item {
             FunctionCallOutputContentItem::InputText { text }
             | FunctionCallOutputContentItem::AttributedText { text, .. } => {

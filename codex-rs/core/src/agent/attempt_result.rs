@@ -1,13 +1,16 @@
-//! Owns the exact-attempt snapshot shown to a parent agent.
+//! Owns the exact-attempt snapshot shown to a parent agent, and its one locator.
 
 use codex_agent_task_store::AgentReceipt;
 use codex_agent_task_store::AgentTaskBinding;
+use codex_agent_task_store::AssignmentId;
 use codex_agent_task_store::Attempt;
+use codex_agent_task_store::AttemptId;
 use codex_tools::builtin_specs::AgentAcceptance as Acceptance;
 use serde::Serialize;
 use serde_json::Value;
 use serde_json::json;
 
+use crate::agent::receipt_text::DISPLAYED_ITEMS;
 use crate::agent::receipt_text::receipt_handoff;
 use crate::session::turn_execution::WaitOwnerAdapter;
 
@@ -25,6 +28,24 @@ pub(crate) struct AgentAttemptResult {
     // the serialized, exact-attempt agent_task/get contract.
     #[serde(skip)]
     pub(crate) projected_from: Option<codex_protocol::protocol::AgentStatus>,
+}
+
+/// The one call that reads a stored task or, with `attempt_id`, an exact attempt and its
+/// receipt. Waits, gate receipts, mail and refusals all name this locator.
+pub(crate) fn stored_attempt_locator(assignment_id: AssignmentId, attempt_id: Option<AttemptId>) -> Value {
+    let mut arguments = json!({"assignment_id": assignment_id});
+    if let Some(attempt_id) = attempt_id {
+        arguments["attempt_id"] = json!(attempt_id);
+    }
+    json!({
+        "tool": "agent_task",
+        "arguments": {"operation": "get", "arguments": arguments},
+    })
+}
+
+/// The arguments of that locator as they are written in a call.
+pub(crate) fn stored_attempt_arguments(assignment_id: AssignmentId, attempt_id: AttemptId) -> String {
+    stored_attempt_locator(assignment_id, Some(attempt_id))["arguments"].to_string()
 }
 
 pub(super) fn receipt_matches_binding(receipt: &AgentReceipt, binding: &AgentTaskBinding) -> bool {
@@ -69,11 +90,21 @@ impl AgentAttemptResult {
         String::from_utf8(bytes).ok()
     }
 
+    /// The bound verdict with the changed paths, so that it covers everything the receipt's
+    /// own text says.
     pub(crate) fn bound_verdict(&self, binding: &AgentTaskBinding) -> Option<Value> {
-        if !receipt_matches_binding(self.sealed_receipt()?, binding) {
+        let receipt = self.sealed_receipt()?;
+        if !receipt_matches_binding(receipt, binding) {
             return None;
         }
-        self.verdict()
+        let mut verdict = self.verdict()?;
+        let changes = &receipt.declared_changes;
+        if !changes.is_empty() {
+            verdict["changed_paths"] = changes.iter().take(DISPLAYED_ITEMS)
+                .map(|change| change.path.as_str()).collect();
+            verdict["changed_path_count"] = changes.len().into();
+        }
+        Some(verdict)
     }
 
     /// A projection is never a receipt. Keep the verdict separate from the

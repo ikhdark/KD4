@@ -96,6 +96,7 @@ impl Codex {
             analytics_events_client,
             thread_store,
             attestation_provider,
+            offline_driver,
         } = args;
         let (tx_sub, rx_sub) = async_channel::bounded(SUBMISSION_CHANNEL_CAPACITY);
         let (tx_event, rx_event) = event_channel();
@@ -260,6 +261,7 @@ impl Codex {
             analytics_events_client,
             thread_store,
             attestation_provider,
+            offline_driver,
         ))
         .await
         .map_err(|e| {
@@ -344,4 +346,5 @@ pub(crate) struct CodexSpawnArgs {
     pub(crate) analytics_events_client: Option<AnalyticsEventsClient>,
     pub(crate) thread_store: Arc<LocalThreadStore>,
     pub(crate) attestation_provider: Option<Arc<dyn AttestationProvider>>,
+    pub(crate) offline_driver: Option<crate::offline_driver::OfflineDriver>,
 }

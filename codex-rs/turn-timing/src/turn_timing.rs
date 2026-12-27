@@ -51,6 +51,7 @@ mod performance;
 mod profile_types;
 mod protocol_snapshot;
 mod request_diagnostics;
+mod request_evidence;
 mod response_events;
 pub mod retries;
 mod sampling;
@@ -75,6 +76,8 @@ pub use profile_types::{
     TimingCounters, TimingMilestones, TimingUnions, TurnTimingProfile, TurnTimingSnapshot,
 };
 use request_diagnostics::CanonicalInputSection;
+pub use request_evidence::RequestEvidence;
+pub use request_evidence::RequestOutcome;
 pub use response_events::response_event_records_actionable_output;
 pub use response_events::response_event_records_model_content;
 pub use response_events::response_event_records_model_output;

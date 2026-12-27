@@ -8,13 +8,15 @@ wire_status!(CellState {
     Terminated => "terminated",
     Failed => "failed",
     Completed => "completed",
+    // New input stopped the script before its next call.
+    Interrupted => "interrupted",
 });
 
 impl CellState {
     pub const fn is_terminal(self) -> bool {
         match self {
             Self::InProgress | Self::Yielded => false,
-            Self::Terminated | Self::Failed | Self::Completed => true,
+            Self::Terminated | Self::Failed | Self::Completed | Self::Interrupted => true,
         }
     }
 }

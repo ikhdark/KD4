@@ -11,6 +11,7 @@ use std::collections::HashSet;
 
 use codex_config::McpServerConfig;
 use codex_protocol::ToolName;
+use codex_config::McpToolSurface;
 use rmcp::model::Tool;
 use serde::Serialize;
 use serde_json::Value as JsonValue;
@@ -30,6 +31,8 @@ pub struct ToolInfo {
     /// Whether calls routed to this server may run in parallel.
     #[serde(default)]
     pub supports_parallel_tool_calls: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub omit_tools_from: Vec<McpToolSurface>,
     /// Model-visible tool name used in Responses API tool declarations.
     #[serde(rename = "tool_name")]
     pub callable_name: String,
@@ -58,6 +61,11 @@ impl ToolInfo {
 ///
 /// <https://github.com/modelcontextprotocol/ext-apps/blob/main/specification/2026-01-26/apps.mdx#resource-discovery>
 pub fn tool_is_model_visible(tool: &ToolInfo) -> bool {
+    // KD4 admits external tools only through Code Mode. An omission must
+    // never promote a plugin to a core-owned top-level control.
+    if tool.omit_tools_from.contains(&McpToolSurface::CodeMode) {
+        return false;
+    }
     let Some(visibility) = tool
         .tool
         .meta

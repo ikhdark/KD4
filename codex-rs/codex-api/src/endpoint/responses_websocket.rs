@@ -68,6 +68,19 @@ impl std::fmt::Debug for ResponsesWebsocketConnection {
 }
 
 impl ResponsesWebsocketConnection {
+    /// A connection whose server runs in this process: no dial, account or handshake metadata.
+    pub fn in_process(
+        connection: codex_websocket_client::WebSocketConnection,
+        idle_timeout: Duration,
+        telemetry: Option<Arc<dyn WebsocketTelemetry>>,
+    ) -> Self {
+        Self::new(
+            WsStream::new(connection, /*compressed*/ false),
+            idle_timeout,
+            ResponsesStreamMetadata::from_headers(&HeaderMap::new(), None),
+            telemetry,
+        )
+    }
     fn new(
         stream: WsStream,
         idle_timeout: Duration,

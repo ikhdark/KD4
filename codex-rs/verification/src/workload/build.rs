@@ -1,13 +1,21 @@
-//! Authenticate a fresh Rust executable's source dependencies before exercising it.
+//! Authenticate a Rust program's source dependencies before exercising it.
+use super::identity::Identity;
+use super::identity::endpoint;
 use super::identity::identity;
 use super::identity::path_key;
-use super::sources::absent;
+use super::sources::Program;
 use super::*;
 use crate::assurance::CommandScope;
 use crate::assurance::command_scope;
 use crate::assurance::tool_name;
+use codex_file_system::file_change_time;
+use codex_file_system::open_regular_file_for_read;
 use std::path::Path;
 use std::path::PathBuf;
+use std::time::SystemTime;
+
+const CARGO_JSON: &str = "--message-format=json";
+const CRATE_ROOTS: [&str; 2] = ["src/lib.rs", "src/main.rs"];
 
 #[derive(Deserialize)]
 pub struct Build {
@@ -21,10 +29,18 @@ pub struct Build {
 #[serde(tag = "status", rename_all = "snake_case")]
 pub(crate) enum BuildBinding {
     Ordinary,
-    Unarmed { reason: UnarmedReason },
+    Unarmed {
+        reason: UnarmedReason,
+    },
     Armed,
-    Unlinked { reason: UnlinkedReason },
-    PartiallyLinked { unlinked_inputs: Vec<String> },
+    Unlinked {
+        reason: UnlinkedReason,
+    },
+    PartiallyLinked {
+        unlinked_inputs: Vec<String>,
+        /// Changed after the program was built, so it may contain older content.
+        outdated_inputs: Vec<String>,
+    },
     Linked,
 }
 
@@ -35,10 +51,8 @@ pub(crate) enum UnarmedReason {
     CompilerUnreadable,
     CompilerNotExe,
     TargetNotExe,
-    TargetNotAbsent,
     InvalidCompilerDigest,
     UnsupportedTarget,
-    DependencyFileNotAbsent,
     UnsupportedCommand,
     UnsupportedRustcFlags,
 }
@@ -50,8 +64,10 @@ pub(crate) enum UnlinkedReason {
     RecipeMismatch,
     CargoOutputUnavailable,
     CargoProductUnproven,
+    ProgramNotWritten,
     DependenciesUnproven,
-    NoDeclaredInputLinked,
+    ProgramOlderThanInputs,
+    NoInputLinked,
 }
 
 impl BuildBinding {
@@ -59,15 +75,27 @@ impl BuildBinding {
         matches!(self, Self::Armed)
     }
 
-    fn unlinked(reason: UnlinkedReason) -> Self {
+    pub(super) fn unlinked(reason: UnlinkedReason) -> Self {
         Self::Unlinked { reason }
     }
 }
 
 enum Link {
-    Entry(String),
-    Rustc(String, PathBuf),
-    Cargo(PathBuf),
+    Rustc { entry: String, dep: Option<PathBuf> },
+    Cargo { dep: PathBuf },
+}
+
+/// Changed files that the host has to see run. They need no declaration by the caller.
+#[derive(Default)]
+pub(crate) struct ChangedFiles {
+    pub(crate) pins: Vec<Pin>,
+    pub(crate) removed: Vec<String>,
+}
+
+impl ChangedFiles {
+    pub(super) fn is_empty(&self) -> bool {
+        self.pins.is_empty() && self.removed.is_empty()
+    }
 }
 
 pub(crate) struct Prerequisite {
@@ -75,10 +103,15 @@ pub(crate) struct Prerequisite {
     pub command: Build,
     target: String,
     pins: Vec<Pin>,
+    pub(crate) changed: ChangedFiles,
     inputs: BTreeSet<String>,
     absent: Vec<String>,
     compiler: Pin,
     link: Link,
+    armed: SystemTime,
+    /// The program on disk is newer than each of these files that it contains. Cargo
+    /// then compiles nothing and only names what it built before.
+    pub(crate) current: bool,
 }
 
 fn is_exe(path: &Path) -> bool {
@@ -87,12 +120,26 @@ fn is_exe(path: &Path) -> bool {
         .is_some_and(|extension| extension.eq_ignore_ascii_case("exe"))
 }
 
+pub(super) fn written(path: &Path) -> Option<SystemTime> {
+    std::fs::metadata(path).ok()?.modified().ok()
+}
+
+/// Cargo compares write times, and a copied file can keep an old one. Ask the
+/// file system when this file last changed in any way.
+fn unchanged_since(path: &str, program: SystemTime) -> bool {
+    open_regular_file_for_read(Path::new(path))
+        .and_then(|(file, _)| file_change_time(&file))
+        .is_ok_and(|changed| changed <= program)
+}
+
 impl Build {
     pub(crate) fn prepare(
         self,
         binding: &Binding,
         pins: Vec<Pin>,
+        changed: ChangedFiles,
         compiler: Pin,
+        cancelled: impl Fn() -> bool,
     ) -> Result<Prerequisite, UnarmedReason> {
         let target = Path::new(&binding.target);
         if !is_exe(Path::new(&self.program)) {
@@ -100,9 +147,6 @@ impl Build {
         }
         if !is_exe(target) {
             return Err(UnarmedReason::TargetNotExe);
-        }
-        if !absent(target) {
-            return Err(UnarmedReason::TargetNotAbsent);
         }
         if !valid_digest(&compiler.sha256) {
             return Err(UnarmedReason::InvalidCompilerDigest);
@@ -115,12 +159,9 @@ impl Build {
         let dep = target.with_extension("d");
         let link = match (tool_name(&self.program).as_str(), self.args.as_slice()) {
             ("cargo" | "cargo-real", [verb, flags @ ..])
-                if verb == "build" && flags.iter().any(|s| s == "--message-format=json") =>
+                if verb == "build" && flags.iter().any(|s| s == CARGO_JSON) =>
             {
-                if !absent(&dep) {
-                    return Err(UnarmedReason::DependencyFileNotAbsent);
-                }
-                Link::Cargo(dep)
+                Link::Cargo { dep }
             }
             ("rustc", [entry, flags @ .., output, path])
                 if Path::new(entry).is_absolute()
@@ -129,13 +170,10 @@ impl Build {
                     && path == &binding.target =>
             {
                 let emit = format!("--emit=link,dep-info={}", dep.display());
-                let mut link = Link::Entry(entry.clone());
+                let mut link_dep = None;
                 for flag in flags {
                     if flag == &emit {
-                        if !absent(&dep) {
-                            return Err(UnarmedReason::DependencyFileNotAbsent);
-                        }
-                        link = Link::Rustc(entry.clone(), dep.clone());
+                        link_dep = Some(dep.clone());
                     } else if !matches!(
                         flag.as_str(),
                         "--edition=2015" | "--edition=2018" | "--edition=2021" | "--edition=2024"
@@ -143,19 +181,37 @@ impl Build {
                         return Err(UnarmedReason::UnsupportedRustcFlags);
                     }
                 }
-                link
+                Link::Rustc {
+                    entry: entry.clone(),
+                    dep: link_dep,
+                }
             }
             _ => return Err(UnarmedReason::UnsupportedCommand),
+        };
+        // Only a file of this program can make Cargo compile it again.
+        let current = match &link {
+            Link::Cargo { dep } => written(target)
+                .zip(dependencies(dep, &binding.target, cancelled))
+                .is_some_and(|(program, (linked, _))| {
+                    let contained = |path: &str| linked.contains(&endpoint(path));
+                    let mut pins = pins.iter().chain(&changed.pins).filter(|pin| contained(&pin.path));
+                    pins.all(|pin| unchanged_since(&pin.path, program))
+                        && !changed.removed.iter().any(|path| contained(path))
+                }),
+            Link::Rustc { .. } => false,
         };
         Ok(Prerequisite {
             feature: binding.feature.clone(),
             command: self,
             target: binding.target.clone(),
             pins,
+            changed,
             inputs: binding.inputs.iter().cloned().collect(),
             absent: binding.absent.clone(),
             compiler,
             link,
+            armed: SystemTime::now(),
+            current,
         })
     }
 }
@@ -177,11 +233,15 @@ impl Prerequisite {
         {
             return BuildBinding::unlinked(UnlinkedReason::RecipeMismatch);
         }
+        let target = Path::new(&self.target);
+        let Some(program_written) = written(target) else {
+            return BuildBinding::unlinked(UnlinkedReason::ProgramNotWritten);
+        };
         // A repaired Rust workload may use a fresh disposable output path.
         // Compare the authenticated compiler, entry, flags and directory,
         // not rustc's transient output executable or dep-info path.
         let rustc_flags = match (&self.link, self.command.args.as_slice()) {
-            (Link::Entry(_) | Link::Rustc(_, _), [_, flags @ .., _, _]) => Some(
+            (Link::Rustc { .. }, [_, flags @ .., _, _]) => Some(
                 flags
                     .iter()
                     .filter(|flag| !flag.starts_with("--emit=link,dep-info="))
@@ -190,17 +250,22 @@ impl Prerequisite {
             _ => None,
         };
         let mut pins = vec![self.compiler];
-        let (entry, dep) = match self.link {
-            Link::Entry(path) => (path, None),
-            Link::Rustc(entry, path) => (entry, Some(path)),
-            Link::Cargo(path) => {
+        let (entry, dep, reused) = match self.link {
+            Link::Rustc { entry, dep } => {
+                // rustc reports no product. It replaces the program whenever it succeeds.
+                if program_written < self.armed {
+                    return BuildBinding::unlinked(UnlinkedReason::ProgramNotWritten);
+                }
+                (entry, dep, Reused::default())
+            }
+            Link::Cargo { dep } => {
                 let Some(bytes) = observed.complete_stdout() else {
                     return BuildBinding::unlinked(UnlinkedReason::CargoOutputUnavailable);
                 };
-                let Some(entry) = cargo_product(bytes, &self.target) else {
+                let Some(product) = cargo_product(bytes, &self.target) else {
                     return BuildBinding::unlinked(UnlinkedReason::CargoProductUnproven);
                 };
-                (entry, Some(path))
+                (product.entry, Some(dep), product.reused)
             }
         };
         let linked = if let Some(dep) = dep {
@@ -210,20 +275,9 @@ impl Prerequisite {
             pins.push(pin);
             paths
         } else {
-            BTreeSet::from([PathBuf::from(&entry)])
+            BTreeSet::from([endpoint(&entry)])
         };
-        let sources: BTreeSet<_> = self
-            .pins
-            .into_iter()
-            .map(|pin| pin.path)
-            .filter(|path| linked.contains(Path::new(path)))
-            .collect();
-        let input_count = self.inputs.len();
-        let unlinked_inputs: Vec<_> = self
-            .inputs
-            .into_iter()
-            .filter(|path| !sources.contains(path))
-            .collect();
+        let outdated = |path: &str| reused.predates(path, program_written);
         let build = identity(json!({
             "compiler": [path_key(&pins[0].path), pins[0].sha256],
             "workdir": self.command.workdir.as_deref().map(path_key),
@@ -231,18 +285,143 @@ impl Prerequisite {
             "rustc_flags": rustc_flags,
             "cargo_args": rustc_flags.is_none().then_some(&self.command.args),
         }));
-        session.link_build(entry, sources, pins, build);
-        match (unlinked_inputs.len() == input_count, unlinked_inputs.is_empty()) {
-            (true, _) => BuildBinding::unlinked(UnlinkedReason::NoDeclaredInputLinked),
-            (false, false) => BuildBinding::PartiallyLinked { unlinked_inputs },
-            (false, true) => BuildBinding::Linked,
+        let needed = Needed {
+            inputs: self.inputs,
+            absent: self.absent,
+            changed: self.changed,
+        };
+        let (program, binding) = needed.found_in(&linked, outdated, Some(entry), build);
+        session.link_program(program, pins);
+        binding
+    }
+}
+
+/// The files that a run has to cover, declared by its author or known to the host.
+pub(super) struct Needed {
+    pub(super) inputs: BTreeSet<String>,
+    pub(super) absent: Vec<String>,
+    pub(super) changed: ChangedFiles,
+}
+
+impl Needed {
+    pub(super) fn is_empty(&self) -> bool {
+        self.inputs.is_empty() && self.absent.is_empty() && self.changed.is_empty()
+    }
+
+    /// Sort them by what is known about one program: the sources it was compiled from,
+    /// and whether it may hold an older revision of one.
+    pub(super) fn found_in(
+        self,
+        linked: &BTreeSet<PathBuf>,
+        outdated: impl Fn(&str) -> bool,
+        entry: Option<String>,
+        identity: Identity,
+    ) -> (Program, BuildBinding) {
+        let contained = |path: &str| linked.contains(&endpoint(path));
+        let mut inputs = BTreeSet::new();
+        let mut unlinked_inputs = Vec::new();
+        let mut outdated_inputs = Vec::new();
+        for path in self.inputs {
+            if !contained(&path) {
+                unlinked_inputs.push(path);
+            } else if outdated(&path) {
+                outdated_inputs.push(path);
+            } else {
+                inputs.insert(path);
+            }
         }
+        let mut changed = Vec::new();
+        for pin in self.changed.pins {
+            if !contained(&pin.path) {
+                continue;
+            }
+            if outdated(&pin.path) {
+                outdated_inputs.push(pin.path);
+            } else {
+                changed.push(pin);
+            }
+        }
+        let removed = self
+            .absent
+            .into_iter()
+            .chain(self.changed.removed)
+            .filter(|path| package_contained(Path::new(path), linked))
+            .collect::<BTreeSet<_>>();
+        let nothing_linked = inputs.is_empty() && changed.is_empty() && removed.is_empty();
+        let binding = if unlinked_inputs.is_empty() && outdated_inputs.is_empty() && !nothing_linked {
+            BuildBinding::Linked
+        } else if !nothing_linked {
+            BuildBinding::PartiallyLinked {
+                unlinked_inputs,
+                outdated_inputs,
+            }
+        } else if !outdated_inputs.is_empty() {
+            BuildBinding::unlinked(UnlinkedReason::ProgramOlderThanInputs)
+        } else {
+            BuildBinding::unlinked(UnlinkedReason::NoInputLinked)
+        };
+        let program = Program {
+            entry,
+            identity,
+            inputs,
+            changed,
+            removed,
+        };
+        (program, binding)
+    }
+}
+
+/// Whether the program was built from the package that a deleted file belonged to.
+/// It then runs without that file. A deleted package leaves only its workspace.
+pub(super) fn package_contained(removed: &Path, linked: &BTreeSet<PathBuf>) -> bool {
+    let removed = endpoint(removed);
+    let Some(package) = removed
+        .ancestors()
+        .skip(1)
+        .find(|dir| dir.join("Cargo.toml").is_file())
+    else {
+        return false;
+    };
+    let roots = CRATE_ROOTS.map(|root| package.join(root));
+    if roots.iter().any(|root| root.is_file()) {
+        roots.iter().any(|root| linked.contains(root))
+    } else {
+        linked.iter().any(|path| path.starts_with(package))
+    }
+}
+
+struct CargoProduct {
+    entry: String,
+    reused: Reused,
+}
+
+/// What Cargo found up to date and did not compile again. It compares write times,
+/// and a copied file can keep an old one.
+#[derive(Default)]
+struct Reused {
+    program: bool,
+    /// One compiled file of each reused library, by the folder of its package.
+    libraries: BTreeMap<PathBuf, PathBuf>,
+}
+
+impl Reused {
+    /// Whether the compiled code may hold an older content of this file.
+    fn predates(&self, path: &str, program: SystemTime) -> bool {
+        if self.program {
+            return !unchanged_since(path, program);
+        }
+        let library = endpoint(path).ancestors().find_map(|dir| self.libraries.get(dir)).and_then(|file| written(file));
+        // A newer write time would have made Cargo compile every library that uses the file.
+        library.is_some_and(|built| {
+            written(Path::new(path)).is_some_and(|content| content <= built) && !unchanged_since(path, built)
+        })
     }
 }
 
 // A successful cargo process could have built an entirely different binary.
-fn cargo_product(bytes: &[u8], target: &str) -> Option<String> {
+fn cargo_product(bytes: &[u8], target: &str) -> Option<CargoProduct> {
     let mut product = None;
+    let mut libraries = BTreeMap::new();
     let mut finished = false;
     for line in bytes.trim_ascii_end().split(|b| *b == b'\n') {
         let Ok(item) = serde_json::from_slice::<Value>(line) else {
@@ -251,27 +430,29 @@ fn cargo_product(bytes: &[u8], target: &str) -> Option<String> {
         if finished {
             return None;
         }
-        if item["reason"] == "compiler-artifact"
-            && item["executable"]
-                .as_str()
-                .is_some_and(|s| same_path(s, target))
-        {
-            if product.is_some()
-                || item["fresh"] != false
-                || item["target"]["kind"] != json!(["bin"])
-            {
+        let artifact = item["reason"] == "compiler-artifact";
+        if artifact && item["executable"].as_str().is_some_and(|s| same_path(s, target)) {
+            if product.is_some() || item["target"]["kind"] != json!(["bin"]) {
                 return None;
             }
-            product = Some(item["target"]["src_path"].as_str()?.to_owned());
+            product = Some((item["target"]["src_path"].as_str()?.to_owned(), item["fresh"].as_bool()?));
+        } else if artifact
+            && item["fresh"] == true
+            && item["target"]["kind"] != json!(["custom-build"])
+            && let Some(package) = item["manifest_path"].as_str().and_then(|path| Path::new(path).parent())
+            && let Some(file) = item["filenames"][0].as_str()
+        {
+            libraries.insert(endpoint(package), PathBuf::from(file));
         }
         finished = item["reason"] == "build-finished" && item["success"] == true;
     }
-    product.filter(|_| finished)
+    let (entry, program) = product.filter(|_| finished)?;
+    Some(CargoProduct { entry, reused: Reused { program, libraries } })
 }
 
-// Read only the newly generated sibling .d. No path in this report is opened.
+// Read only the program's sibling .d. No path in this report is opened.
 // Accept absolute dependency tokens on the exact executable's makefile rule.
-fn dependencies(
+pub(super) fn dependencies(
     path: &Path,
     target: &str,
     cancelled: impl Fn() -> bool,
@@ -288,9 +469,9 @@ fn dependencies(
             linked = Some(
                 names
                     .split_ascii_whitespace()
-                    .map(|s| s.replace('\0', " "))
-                    .map(PathBuf::from)
+                    .map(|s| PathBuf::from(s.replace('\0', " ")))
                     .filter(|path| path.is_absolute())
+                    .map(endpoint)
                     .collect(),
             );
         }

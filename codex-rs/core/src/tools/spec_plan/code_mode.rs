@@ -21,6 +21,15 @@ use super::PlannedTools;
 use eager_contract::EagerBuiltin;
 use eager_contract::shorten_eager_contract;
 
+const NATIVE_LINE_HISTORY: &str = concat!(
+    "- For line history, use one `inspect_git` operation `blame` with `ranges: [{path,start,end}, ...]` per batch. ",
+    "Use repository-relative paths and one-based inclusive working-tree lines. ",
+    "Check history_complete and individual rows for gaps.",
+);
+const COMMAND_LINE_HISTORY: &str = concat!(
+    "- For line history, use `git log -L <start>,<end>:<path>`. ",
+    "Use line numbers at the starting commit, not local edits; repeat -L for additional ranges.",
+);
 const PATCH_TOOL_UNAVAILABLE: &str = "Native apply_patch is unavailable in this session.";
 const LIST_FILES_BRIEF: &str = r#"- List a folder: `await tools.inspect_files({operation:"list", arguments:{path:"src", max_entries:20}})`."#;
 const LIST_FILES: &str =
@@ -63,6 +72,7 @@ fn build_code_mode_executors(
     let mut has_native_apply_patch = false;
     let mut has_nested_list_files = false;
     let mut has_nested_file_search = false;
+    let mut has_line_history = false;
     let mut lazy_builtin_tool_names = Vec::new();
     let mut canonical_input_schemas = HashMap::new();
     let mut effective_contract_revisions = HashMap::new();
@@ -100,6 +110,10 @@ fn build_code_mode_executors(
             let routes = executor.runtime().operation_routes();
             has_nested_list_files |= routes.contains_key("list");
             has_nested_file_search |= routes.get("search") == Some(&ToolName::plain("file_search"));
+        }
+        if native_name == Some("inspect_git") {
+            has_line_history |= executor.runtime().operation_routes().get("blame")
+                == Some(&ToolName::plain("git_blame"));
         }
         if matches!(eager, Some(EagerBuiltin::ReadFile))
             && let ToolSpec::Function(tool) = &mut spec
@@ -155,6 +169,11 @@ fn build_code_mode_executors(
             &eager_nested_tool_definitions,
         )]
     };
+    if has_line_history {
+        eager_nested_tool_descriptions.push(NATIVE_LINE_HISTORY.to_owned());
+    } else if has_native_exec_command {
+        eager_nested_tool_descriptions.push(COMMAND_LINE_HISTORY.to_owned());
+    }
     if !has_native_apply_patch {
         eager_nested_tool_descriptions.push(PATCH_TOOL_UNAVAILABLE.to_string());
     }
@@ -206,6 +225,7 @@ fn build_code_mode_executors(
     phases.mark("exec_description");
     let mut result: Vec<Arc<dyn CoreToolRuntime>> = vec![Arc::new(CodeModeExecuteHandler::new_with_input_schemas(
         code_mode_tool,
+        scoped_read_only_assignment,
         code_mode_nested_tool_specs,
         deferred_code_mode_nested_tool_specs,
         canonical_input_schemas,

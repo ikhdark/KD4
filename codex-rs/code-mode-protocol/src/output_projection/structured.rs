@@ -1,3 +1,4 @@
+//! Lossless display layouts for native structured reads.
 use serde_json::Value;
 use std::collections::HashMap;
 
@@ -27,7 +28,7 @@ pub(super) fn compact_structured_row(row: &mut serde_json::Map<String, Value>) {
         return;
     };
     let compact_values = page.get("coverage_complete").is_some_and(|value| value == true)
-        && page.get("rows_exhausted").is_some_and(|value| value == true)
+        && page.get("rows_exhausted").is_some_and(Value::is_boolean)
         && page.get("malformed_rows").is_some_and(|value| value == 0)
         && page.get("errors").is_none_or(is_empty);
     let delivered = page["rows"].as_array().map(Vec::len);
@@ -43,8 +44,8 @@ pub(super) fn compact_structured_row(row: &mut serde_json::Map<String, Value>) {
     }
 }
 
-/// Only complete, exhausted typed pages arrive here. Every encoding keeps
-/// input row identities, field presence, and exact JSON values recoverable.
+/// A complete selection can still have a continuation. Leave that cursor and
+/// exhaustion flag intact along with row identities, missing fields and nulls.
 fn compact_clean_structured_page(page: &mut serde_json::Map<String, Value>) {
     if page.get("rows").and_then(Value::as_array).is_some_and(|rows| (8..=256).contains(&rows.len())) {
         // Genuinely sparse rows cannot also meet the uniform-column rule.
@@ -52,9 +53,9 @@ fn compact_clean_structured_page(page: &mut serde_json::Map<String, Value>) {
             pack_complete_page_columns(page);
             if page.get("value_columns").is_some() {
                 pack_shared_page_columns(page);
-                pack_page_string_dictionaries(page);
             }
         }
+        pack_page_string_dictionaries(page);
     }
     compact_consecutive_page_rows(page);
 }
@@ -183,13 +184,35 @@ fn exact_shared_value(left: &Value, right: &Value) -> bool {
 
 fn pack_page_string_dictionaries(page: &mut serde_json::Map<String, Value>) {
     if page.contains_key("value_string_dictionaries") { return; }
-    let Some(columns) = page.get("value_columns").and_then(Value::as_array) else { return; };
+    let sparse = page.contains_key("sparse_value_columns");
+    let header = if sparse { "sparse_value_columns" } else { "value_columns" };
+    let Some(columns) = page.get(header).and_then(Value::as_array) else { return; };
     let Some(rows) = page.get("rows").and_then(Value::as_array) else { return; };
+
+    if columns.len() > 64 { return; }
+    // Collect only present cells, retaining their addresses so a sparse field
+    // need not occupy the same pair position in each row.
+    let mut cells = vec![Vec::new(); columns.len()];
+    for (row, entry) in rows.iter().enumerate() {
+        let Some(values) = entry["value"].as_array() else { return; };
+        for (slot, value) in values.iter().enumerate() {
+            let (column, value) = if sparse {
+                let Some(index) = value[0].as_u64().and_then(|n| usize::try_from(n).ok()) else { return; };
+                (index, &value[1])
+            } else {
+                (slot, value)
+            };
+            let Some(target) = cells.get_mut(column) else { return; };
+            if !value.is_null() {
+                target.push((row, slot, value));
+            }
+        }
+    }
     let mut candidates = Vec::new();
     let mut saved = 0usize;
     for (column, field) in columns.iter().enumerate() {
         let Some(field) = field.as_str() else { return; };
-        let Some(strings) = rows.iter().map(|row| row["value"].get(column)?.as_str())
+        let Some(strings) = cells[column].iter().map(|(_, _, value)| value.as_str())
             .collect::<Option<Vec<_>>>() else { continue; };
         let mut lookup = HashMap::new();
         let mut dictionary = Vec::new();
@@ -209,7 +232,8 @@ fn pack_page_string_dictionaries(page: &mut serde_json::Map<String, Value>) {
         let delta = old_values.saturating_sub(new_values.saturating_add(entry_bytes));
         if delta <= 1 { continue; }
         saved = saved.saturating_add(delta);
-        candidates.push((column, field, dictionary, indices));
+        let locations = cells[column].iter().map(|&(row, slot, _)| (row, slot)).collect::<Vec<_>>();
+        candidates.push((locations, field, dictionary, indices));
     }
 
     // Page comma + field name + colon + braces + dictionary entry commas.
@@ -217,14 +241,15 @@ fn pack_page_string_dictionaries(page: &mut serde_json::Map<String, Value>) {
     if candidates.is_empty() || saved <= encoded_json_len(&header).saturating_add(3 + candidates.len()) {
         return;
     }
-    let candidates: Vec<_> = candidates.into_iter().map(|(column, field, values, indices)| {
-        (column, field.to_owned(), serde_json::json!(values), indices)
+    let candidates: Vec<_> = candidates.into_iter().map(|(locations, field, values, indices)| {
+        (locations, field.to_owned(), serde_json::json!(values), indices)
     }).collect();
     let Some(rows) = page.get_mut("rows").and_then(Value::as_array_mut) else { return; };
     let mut dictionaries = serde_json::Map::new();
-    for (column, field, dictionary, indices) in candidates {
-        for (row, index) in rows.iter_mut().zip(indices) {
-            row["value"][column] = Value::from(index);
+    for (locations, field, dictionary, indices) in candidates {
+        for ((row, slot), index) in locations.into_iter().zip(indices) {
+            let target = &mut rows[row]["value"][slot];
+            if sparse { target[1] = Value::from(index); } else { *target = Value::from(index); }
         }
         dictionaries.insert(field, dictionary);
     }

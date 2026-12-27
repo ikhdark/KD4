@@ -27,17 +27,17 @@ pub const MAX_BLAME_LINES: usize = 200;
 const MAX_FILE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_BLAME_BYTES: usize = 1024 * 1024;
 
-const NOT_A_REGULAR_FILE: &str = "blame requires a regular file, not a tree, symlink or submodule";
+pub(crate) const NOT_A_REGULAR_FILE: &str = "blame requires a regular file, not a tree, symlink or submodule";
 const NOT_A_WORKING_TREE_FILE: &str = "working-tree blame requires a regular file inside the repository";
 const SNAPSHOT_PATH_NOT_UTF8: &str = "snapshot path is not UTF-8";
 const INVALID_INDEX_ENTRY: &str = "invalid Git index entry";
 const MERGE_IN_PROGRESS: &str = "working-tree attribution is unavailable while a merge is in progress (MERGE_HEAD exists); committed attribution is a separate view";
 const PATH_NOT_ATTRIBUTABLE: &str = "path is neither tracked at the baseline commit or in the index nor exactly an untracked file of this repository (check case, symlinked directories and submodules)";
 const HISTORY_INCOMPLETE: &str = "history stops at a boundary with unavailable parents; boundary commit IDs are observations, not definitive origins";
-const ATTRIBUTES_PREVENT_ATTRIBUTION: &str = "working-tree attribution is unavailable for files with filter, working-tree-encoding or ident attributes; committed attribution is a separate view";
+pub(crate) const ATTRIBUTES_PREVENT_ATTRIBUTION: &str = "working-tree attribution is unavailable for files with filter, working-tree-encoding or ident attributes; committed attribution is a separate view";
 const NORMALIZATION_CHANGED: &str = "working-tree blame normalization inputs changed during capture; take a fresh working-tree observation of the same selection";
 
-#[derive(Clone, Copy, serde::Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, serde::Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum BlameSource {
     Revision,
@@ -51,7 +51,7 @@ impl BlameSource {
     ];
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Copy, Serialize)]
 pub struct BlameRange {
     pub start: usize,
     pub end: usize,
@@ -206,44 +206,11 @@ fn capture_blame(
     // Even working-tree attribution uses the single resolved commit as baseline.
     let mut snapshot = None;
     let contents = if let Some(normalization) = &normalization {
-        let path = root.join(&result.path);
-        let canonical_root = root.canonicalize().map_err(|error| error.to_string())?;
-        let canonical_path = path.canonicalize().map_err(|error| error.to_string())?;
-        let Ok(inside) = canonical_path.strip_prefix(&canonical_root) else {
-            return Err(NOT_A_WORKING_TREE_FILE.into());
-        };
-        if !std::fs::symlink_metadata(&path)
-            .map_err(|error| error.to_string())?
-            .is_file()
-        {
-            return Err(NOT_A_WORKING_TREE_FILE.into());
-        }
         if !tracked {
-            // Untracked bytes have no history to follow. Require the exact
-            // on-disk name and this repository as owner, so case aliases,
-            // symlinked directories, submodules and nested repositories never
-            // pose as new uncommitted files.
-            let exact = inside
-                .iter()
-                .eq(result.path.split('/').map(std::ffi::OsStr::new));
-            let parent = path.parent().ok_or(INVALID_WORKING_TREE_PATH)?;
-            let owner = read_git(parent, &["rev-parse", "--show-toplevel"], 32 * 1024, control)?;
-            let owner = PathBuf::from(strip_git_line_ending(&owner))
-                .canonicalize()
-                .map_err(|error| error.to_string())?;
-            if !exact || owner != canonical_root {
-                return Err(PATH_NOT_ATTRIBUTABLE.into());
-            }
+            require_owned_untracked_path(&root, &result.path, control)?;
         }
-        let file = codex_file_system::open_regular_file_no_follow(&canonical_root.join(&result.path))
-            .map_err(|error| error.to_string())?;
-        let mut bytes = Vec::new();
-        file.take(MAX_FILE_BYTES as u64 + 1)
-            .read_to_end(&mut bytes)
-            .map_err(|error| error.to_string())?;
-        if bytes.len() > MAX_FILE_BYTES {
-            return Err("working-tree blame exceeds the 8 MiB file limit".into());
-        }
+        let bytes = read_working_file(&root, &result.path, MAX_FILE_BYTES)?
+            .ok_or("working-tree blame exceeds the 8 MiB file limit")?;
         let mut temp = tempfile::NamedTempFile::new().map_err(|error| error.to_string())?;
         temp.write_all(&bytes).map_err(|error| error.to_string())?;
         let name = temp.path().to_str().ok_or(SNAPSHOT_PATH_NOT_UTF8)?;
@@ -378,6 +345,57 @@ fn capture_blame(
         .any(|group| matches!(group.attribution, BlameAttribution::UnavailableHistory));
     if !result.history_complete {
         result.unavailable_reason = Some(HISTORY_INCOMPLETE.into());
+    }
+    Ok(())
+}
+
+/// Bytes of a regular file inside the repository, or None when it is larger than `limit`.
+pub(crate) fn read_working_file(
+    root: &Path,
+    path: &str,
+    limit: usize,
+) -> Result<Option<Vec<u8>>, String> {
+    let live = root.join(path);
+    let canonical_root = root.canonicalize().map_err(|error| error.to_string())?;
+    let canonical_path = live.canonicalize().map_err(|error| error.to_string())?;
+    if !canonical_path.starts_with(&canonical_root)
+        || !std::fs::symlink_metadata(&live)
+            .map_err(|error| error.to_string())?
+            .is_file()
+    {
+        return Err(NOT_A_WORKING_TREE_FILE.into());
+    }
+    let file = codex_file_system::open_regular_file_no_follow(&canonical_root.join(path))
+        .map_err(|error| error.to_string())?;
+    let mut bytes = Vec::new();
+    file.take(limit as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| error.to_string())?;
+    Ok((bytes.len() <= limit).then_some(bytes))
+}
+
+/// Untracked bytes have no history to follow. Require the exact on-disk name and this
+/// repository as owner, so case aliases, symlinked directories, submodules and nested
+/// repositories never pose as new uncommitted files.
+pub(crate) fn require_owned_untracked_path(
+    root: &Path,
+    path: &str,
+    control: &GitCommandControl,
+) -> Result<(), String> {
+    let live = root.join(path);
+    let canonical_root = root.canonicalize().map_err(|error| error.to_string())?;
+    let canonical_path = live.canonicalize().map_err(|error| error.to_string())?;
+    let Ok(inside) = canonical_path.strip_prefix(&canonical_root) else {
+        return Err(NOT_A_WORKING_TREE_FILE.into());
+    };
+    let exact = inside.iter().eq(path.split('/').map(std::ffi::OsStr::new));
+    let parent = live.parent().ok_or(INVALID_WORKING_TREE_PATH)?;
+    let owner = read_git(parent, &["rev-parse", "--show-toplevel"], 32 * 1024, control)?;
+    let owner = PathBuf::from(strip_git_line_ending(&owner))
+        .canonicalize()
+        .map_err(|error| error.to_string())?;
+    if !exact || owner != canonical_root {
+        return Err(PATH_NOT_ATTRIBUTABLE.into());
     }
     Ok(())
 }

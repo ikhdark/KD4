@@ -62,7 +62,8 @@ pub(in crate::runtime) fn tool_callback(
                         .filter(|ms| (1..=300_000).contains(ms))
                         .map(codex_code_mode_protocol::tool_owned_timeout_with_grace),
                     (None, "git_status") => arguments["wait_ms"].as_u64()
-                        .or_else(|| (arguments["include_ownership"] == true).then_some(0))
+                        // Even ordinary status can acquire bounded competing-writer hints.
+                        .or_else(|| (arguments["include_ownership"] != false).then_some(0))
                         .filter(|ms| *ms <= 300_000)
                         .map(|ms| {
                             // The producer allowance already includes grace. Older

@@ -156,6 +156,17 @@ pub trait CodeModeSession: Send + Sync {
         request: ExecuteRequest,
     ) -> CodeModeSessionResultFuture<'a, StartedCell>;
 
+    /// Attach the owner's snapshot on normal execution. Remote implementations
+    /// can defer this choice until negotiating with the actual host generation.
+    fn execute_with_default_state(
+        &self,
+        mut request: ExecuteRequest,
+        path: Option<std::path::PathBuf>,
+    ) -> CodeModeSessionResultFuture<'_, StartedCell> {
+        request.state_path = path;
+        self.execute(request)
+    }
+
     /// Observes an existing cell. Dropping the observation does not terminate it
     /// or guarantee that output already consumed by that observation is replayed.
     fn wait<'a>(&'a self, request: WaitRequest) -> CodeModeSessionResultFuture<'a, WaitOutcome>;
@@ -181,16 +192,37 @@ pub const REQUEST_CANCELLED: &str = "code-mode request cancelled";
 pub const SESSION_SHUTTING_DOWN: &str = "code mode session is shutting down";
 
 /// Returned instead of running a cell when the host that ran a session's
-/// earlier cells exited. Its stored values died with it; running the cell on
-/// the empty replacement runtime would present them as never stored.
-pub const RUNTIME_REPLACED_NOTICE: &str = "The Code Mode host process exited, so its runtime was replaced and this cell did not run. In-memory values were lost. If durability was enabled, request `// @exec: {\"persist\":true}` in the first replacement cell before storing anything. Check notices and listKeys() for restored committed values. Reconcile earlier in-flight effects before resuming; recover only missing state and retry this unstarted cell only if still needed.";
+/// earlier cells exited. Only committed snapshots can survive host loss.
+pub const RUNTIME_REPLACED_NOTICE: &str = concat!(
+    "The Code Mode host process exited, so its runtime was replaced and this cell did not run. In-memory values were lost. ",
+    "Eligible snapshots restore automatically; check notices and listKeys() for committed values. ",
+    "Reconcile earlier in-flight effects before resuming; recover only missing state and retry this unstarted cell only if still needed.",
+);
 
 /// Starts the first output item of a cell whose doubled regex escapes the
 /// runtime corrected. The cell did run; the item names each literal.
 pub const REGEX_ESCAPES_CORRECTED_NOTICE: &str = "Regex escapes corrected before running: ";
 
+/// Starts the item that lists what changed in files since this session last
+/// read them in full. A read prints it by itself, before the cell's own output of it.
+pub const SOURCE_CHANGES_NOTICE: &str = "Changed since this session last read it in full:";
+
 /// Starts the error text of a cell that ended on a rejection nothing handled.
 pub const UNHANDLED_REJECTION: &str = "Unhandled promise rejection: ";
+
+/// Separates an error's text from the JSON evidence its helper attached.
+pub const HELPER_EVIDENCE_HEADER: &str = "\nHelper evidence:\n";
+
+/// The evidence kind of a `require_checks` failure.
+pub const VERIFICATION_CHECKS: &str = "verification_checks";
+
+/// Whether the cell ended because a check it made itself was not true.
+pub fn is_failed_check(error_text: &str) -> bool {
+    error_text
+        .split_once(HELPER_EVIDENCE_HEADER)
+        .and_then(|(_, evidence)| evidence.strip_prefix(r#"{"kind":""#)?.strip_prefix(VERIFICATION_CHECKS))
+        .is_some_and(|rest| rest.starts_with('"'))
+}
 
 /// Creates code-mode sessions for Codex threads.
 ///

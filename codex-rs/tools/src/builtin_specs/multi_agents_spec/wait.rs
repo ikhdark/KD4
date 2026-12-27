@@ -27,6 +27,7 @@ const WAIT_AGENT: &str = concat!(
     "If setup ended before binding attempts, completion.unresolved_targets contains the original targets; to continue, pass them as targets with completion.mode as completion_mode. ",
     "pending means not returned by this call, not necessarily still running.\n",
     "An ordinary progress wait returns on progress or new input, or at once when the owned assignments have settled. ",
+    "Without a replay cursor it can also report newly satisfied native evidence or a change to your declared prerequisites, without advancing progress. ",
     "Process new input first; its content arrives with your next request. ",
     "Empty typed_deltas alone is no reason to wait again.\n",
     "For readiness checks, use the mode's cursor to wait only on a pending change. Do not resubscribe to a fixed terminal blocker. ",

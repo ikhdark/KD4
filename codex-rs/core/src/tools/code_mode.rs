@@ -57,6 +57,8 @@ pub(crate) use command_state::command_owns_work;
 pub(crate) use command_state::command_result_state;
 pub(crate) use command_state::state_process_handle;
 
+pub(crate) use runtime_response::is_code_mode_cell_item;
+pub(crate) use response_projection::SCRIPT_COMPLETED;
 pub(crate) use execute_handler::CodeModeExecuteHandler;
 pub(crate) use wait_handler::CodeModeWaitHandler;
 pub(crate) use wait_handler::NESTED_DEFAULT_POLL;

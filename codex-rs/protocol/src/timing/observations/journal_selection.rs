@@ -7,7 +7,7 @@ use std::sync::OnceLock;
 pub(super) struct JournalSelection {
     pub(super) requested: bool,
     pub(super) directory: Option<PathBuf>,
-    create_at_home: bool,
+    pub(super) create_at_home: bool,
 }
 
 static APP_SERVER_SELECTION: OnceLock<JournalSelection> = OnceLock::new();

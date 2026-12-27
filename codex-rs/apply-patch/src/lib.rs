@@ -64,6 +64,7 @@ pub use preflight::endpoints::mutation_continuity_identity;
 pub use preflight::verify_apply_patch_args;
 pub use source_hash::SourceHashRef;
 
+pub use provenance::CompetingChanges;
 pub use provenance::compact_change_ownership_hints;
 pub use provenance::invalidate_change_ownership_hints;
 pub use manifest::PatchByteIdentity;

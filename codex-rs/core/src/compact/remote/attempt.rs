@@ -180,6 +180,7 @@ pub(in crate::compact) async fn run_remote_compact_v2_attempt(
                     &ids,
                     crate::tool_history::PressureRetirementTrigger::ContextLimit,
                     serde_json::Value::Null,
+                    /*index*/ None,
                 );
                 candidate = history.clone();
                 candidate.record_items(
@@ -234,6 +235,7 @@ pub(in crate::compact) async fn run_remote_compact_v2_attempt(
                         &[],
                         crate::tool_history::PressureRetirementTrigger::ContextLimit,
                         evidence,
+                        /*index*/ None,
                     );
                     candidate.record_items(
                         std::iter::once(&checkpoint),

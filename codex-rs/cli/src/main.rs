@@ -275,7 +275,7 @@ async fn cli_main(
             | Subcommand::Plugin(_)
             | Subcommand::Completion(_)
             | Subcommand::Debug(DebugCommand {
-                subcommand: DebugSubcommand::Models,
+                subcommand: DebugSubcommand::Models | DebugSubcommand::RunTurn(_),
             })
             | Subcommand::Execpolicy(_)
             | Subcommand::StdioToUds(_)
@@ -453,6 +453,10 @@ async fn cli_main(
                     arg0_paths.clone(),
                 )
                 .await?;
+            }
+            DebugSubcommand::RunTurn(cmd) => {
+                debug_cmd::run_debug_run_turn_command(cmd, root_config_overrides, arg0_paths.clone())
+                    .await?;
             }
         },
         Subcommand::Execpolicy(ExecpolicyCommand { sub }) => match sub {

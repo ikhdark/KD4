@@ -231,7 +231,7 @@ impl CriterionEvidencePolicy {
 const ACCEPTANCE_CRITERION_REQUIRED: &str = "at least one acceptance criterion is required";
 
 impl AssignmentDraft {
-    pub fn normalize(self, repo_root: &Path) -> StoreResult<Assignment> {
+    pub fn normalize(mut self, repo_root: &Path) -> StoreResult<Assignment> {
         validate_nonempty("root_session_id", &self.root_session_id)?;
         validate_nonempty("objective", &self.objective)?;
         validate_nonempty("stop_condition", &self.stop_condition)?;
@@ -278,6 +278,36 @@ impl AssignmentDraft {
 
         let read_scope = normalize_repo_scopes(repo_root, &self.read_scope)?;
         let write_scope = normalize_repo_scopes(repo_root, &self.write_scope)?;
+        // Bind only an unambiguous file. An explicit policy still goes through
+        // normal admission, including rejection of malformed evidence.
+        if self.assignment_kind == AssignmentKind::ScopedWrite
+            && !self.acceptance_criteria.iter().any(|criterion| {
+                criterion.evidence_policy.kind == CriterionEvidenceRequirement::SourceInspection
+            })
+            && let [file] = write_scope.as_slice()
+            && !file.recursive
+        {
+            const INSPECT_CURRENT: &str = "Inspect the full current file after editing:";
+            let mut id = String::from("inspect");
+            let mut suffix = 0;
+            while criterion_ids.contains(id.as_str()) {
+                suffix += 1;
+                id = format!("inspect-{suffix}");
+            }
+            let requirement = format!("{}{}", super::evidence::INSPECTION_PREFIX, file.path);
+            if !self.required_evidence.contains(&requirement) {
+                self.required_evidence.push(requirement.clone());
+            }
+            self.acceptance_criteria.push(AcceptanceCriterion {
+                id,
+                text: format!("{INSPECT_CURRENT} {}", file.path),
+                evidence_policy: CriterionEvidencePolicy {
+                    kind: CriterionEvidenceRequirement::SourceInspection,
+                    freshness: EvidenceFreshness::Current,
+                    required_evidence: Some(requirement),
+                },
+            });
+        }
         let assignment = Assignment {
             assignment_id: AssignmentId::new(),
             root_session_id: self.root_session_id,

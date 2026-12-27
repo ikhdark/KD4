@@ -26,18 +26,21 @@ mod reasoning_effort;
 mod request;
 mod request_measurements;
 mod retained_capture;
+mod scripted_model;
 mod session;
 mod stream;
 mod telemetry;
 mod transport;
 
 pub use attempt::is_service_tier_label;
+pub use cache_receipts::CACHE_COLD_AFTER_SECS;
 pub use codex_api::X_CODEX_TURN_STATE_HEADER;
 pub use preconnect::WebsocketPreconnectOutcome;
 pub use retained_capture::RetainedRequestCapture;
 pub use retained_capture::RetainedRequestCaptureCallback;
 pub use retained_capture::RetainedRequestEvidence;
 pub use retained_capture::RetainedRequestIdentity;
+pub use scripted_model::{ScriptedModel, ScriptedReply, ScriptedReplyFuture, ScriptedRequest};
 pub(crate) use history::omit_response_item_id_from_wire;
 pub(crate) use history::websocket_history_items_match;
 pub(crate) use retained_capture::PendingRequestCapture;
@@ -147,6 +150,8 @@ struct ModelClientState {
     prompt_context_measurements: Arc<StdMutex<PromptContextMeasurements>>,
     startup_timing: Option<Arc<codex_turn_timing::startup_timing::StartupTimingState>>,
     retained_capture: StdMutex<RetainedRequestCaptureSink>,
+    /// Answers this thread's requests in process. No account, catalog service or socket is used.
+    scripted_model: Option<Arc<dyn scripted_model::ScriptedModel>>,
 }
 
 /// Resolved API client setup for a single request attempt.
@@ -376,6 +381,7 @@ impl ModelClient {
                 prompt_context_measurements: Arc::default(),
                 startup_timing: None,
                 retained_capture: StdMutex::default(),
+                scripted_model: None,
             }),
             http_client_factory,
             models_manager: None,
@@ -403,6 +409,9 @@ impl ModelClient {
     /// This centralizes setup used by both prewarm and normal request paths so they stay in
     /// lockstep when auth/provider resolution changes.
     async fn current_client_setup(&self) -> Result<CurrentClientSetup> {
+        if self.state.scripted_model.is_some() {
+            return Ok(scripted_model::client_setup());
+        }
         let setup = self
             .state
             .provider

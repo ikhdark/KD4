@@ -125,6 +125,12 @@ struct Lineage {
 }
 
 impl Lineage {
+    fn empty(len: usize) -> Self {
+        Self {
+            bits: vec![0; len.div_ceil(WORD_BITS)],
+            ..Self::default()
+        }
+    }
     fn include(&mut self, id: usize) {
         self.bits[id / WORD_BITS] |= 1 << (id % WORD_BITS);
     }
@@ -202,13 +208,12 @@ impl HistoryView {
         }
     }
 
-    fn describe(
+    fn hints<'a>(
         &self,
-        observed: &[(PathBuf, Option<String>)],
-        before_sequence: Option<u64>,
-    ) -> Value {
-        let index = LineageIndex::new(&self.edits);
-        let hints = observed.iter().map(|(path, current)| {
+        index: &LineageIndex<'_>,
+        observed: &'a [(PathBuf, Option<String>)],
+    ) -> Vec<Hint<'a>> {
+        observed.iter().map(|(path, current)| {
             let latest = key(path).and_then(|path| index.by_path.get(path.as_ref()).copied());
             let reason = match latest {
                 None => Some(UnknownReason::UnrecordedChange),
@@ -222,8 +227,15 @@ impl HistoryView {
                 _ => None,
             };
             Hint { path, latest, reason }
-        });
+        }).collect()
+    }
 
+    fn describe(
+        &self,
+        index: &LineageIndex<'_>,
+        hints: &[Hint<'_>],
+        before_sequence: Option<u64>,
+    ) -> Value {
         let mut result = json!({
             "scope": "process_local_committed_patch_history",
             "advisory_only": true,
@@ -233,11 +245,7 @@ impl HistoryView {
             "history_evicted": self.evicted,
             "unrecorded_changes": "unknown",
         });
-        let hints: Vec<_> = hints.collect();
-        let mut selected = Lineage {
-            bits: vec![0; self.edits.len().div_ceil(WORD_BITS)],
-            ..Lineage::default()
-        };
+        let mut selected = Lineage::empty(self.edits.len());
         let mut selected_roots = vec![false; self.edits.len()];
         for id in hints.iter().filter_map(|hint| hint.latest) {
             if !selected_roots[id] {
@@ -304,6 +312,58 @@ impl HistoryView {
     }
 }
 
+/// Paths with retained edits by another agent, including move ancestry.
+/// This is a candidate filter only. Recheck the journal after the caller
+/// captures fresh bytes, without holding a journal lock across file I/O.
+pub struct CompetingChanges {
+    candidates: HashMap<String, u64>,
+}
+
+impl CompetingChanges {
+    pub fn for_agent(agent: &str) -> Option<Self> {
+        let history = HistoryView::capture();
+        let mut other = Lineage::empty(history.edits.len());
+        for (id, edit) in history.edits.iter().enumerate() {
+            if !edit.ambiguous && edit.sequence > history.unknown_since
+                && edit.agent.as_deref().is_some_and(|author| author != agent)
+            {
+                other.include(id);
+            }
+        }
+        if other.bits.iter().all(|word| *word == 0) {
+            return None;
+        }
+        let index = LineageIndex::new(&history.edits);
+        let candidates = index.by_path.into_iter().filter_map(|(path, id)| {
+            let latest = &history.edits[id];
+            let lineage = &index.ancestors[id];
+            (!latest.ambiguous && !lineage.missing
+                && lineage.bits.iter().zip(&other.bits).any(|(left, right)| left & right != 0))
+                .then(|| (path.to_owned(), latest.sequence))
+        }).collect::<HashMap<_, _>>();
+        (!candidates.is_empty()).then_some(Self { candidates })
+    }
+
+    pub fn includes(&self, path: &Path) -> bool {
+        key(path).is_some_and(|path| self.candidates.contains_key(path.as_ref()))
+    }
+
+    /// Like compact_change_ownership_hints, but omit unknown, changed and
+    /// unrelated records rather than enriching ordinary status with them.
+    pub fn hints(&self, observed: &[(PathBuf, Option<String>)]) -> Option<Value> {
+        if observed.is_empty() {
+            return None;
+        }
+        let history = HistoryView::capture();
+        let index = LineageIndex::new(&history.edits);
+        let mut hints = history.hints(&index, observed);
+        hints.retain(|hint| hint.reason.is_none() && hint.latest.is_some_and(|id| {
+            let latest = &history.edits[id];
+            self.candidates.get(&latest.key) == Some(&latest.sequence)
+        }));
+        (!hints.is_empty()).then(|| history.describe(&index, &hints, None))
+    }
+}
 /// `observed` must come from a fresh authorized raw-byte capture. Equality only
 /// supports a hint; it cannot detect an unrecorded rewrite to identical bytes,
 /// establish exclusive ownership, or authorize an overwrite. Other processes,
@@ -315,5 +375,7 @@ pub fn compact_change_ownership_hints(
     observed: &[(PathBuf, Option<String>)],
     before_sequence: Option<u64>,
 ) -> Value {
-    HistoryView::capture().describe(observed, before_sequence)
+    let history = HistoryView::capture();
+    let index = LineageIndex::new(&history.edits);
+    history.describe(&index, &history.hints(&index, observed), before_sequence)
 }

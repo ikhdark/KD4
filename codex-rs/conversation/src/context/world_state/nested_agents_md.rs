@@ -26,6 +26,15 @@ const SCOPE_AFTER_DIRECTORY: &str = ". They add to the AGENTS.md instructions gi
 const WITHDRAWN_BEFORE_DIRECTORY: &str = "The AGENTS.md instructions given for ";
 const WITHDRAWN_AFTER_DIRECTORY: &str = " no longer apply.";
 const EDITED_BEFORE_DELIVERY: &str = "You edited these files before you were given the nested AGENTS.md instructions above. Check the edits against them and correct what does not comply:";
+const LOOKUP_TIMEOUT: &str = concat!(
+    "Nested project instruction lookup timed out. ",
+    "Earlier nested guidance may be stale or incomplete. ",
+    "Recover applicable instructions before affected work.",
+);
+const LOOKUP_RESUMED: &str = concat!(
+    "Nested project instruction lookup finished after a timeout. ",
+    "Any reported gaps still apply.",
+);
 const MAX_LISTED_EDITS: usize = 8;
 
 /// The instructions of one directory, rendered with their source path.
@@ -46,17 +55,26 @@ pub struct NestedAgentsMdState {
     pub edited: Vec<String>,
     /// Names files given earlier that a new context does not repeat.
     pub omission_notice: Option<String>,
+    /// A timeout can precede the first known directory.
+    pub refresh_timed_out: bool,
 }
 
 /// Digest of the text given for each directory.
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
 pub struct NestedAgentsMdSnapshot {
     documents: BTreeMap<String, String>,
+    #[serde(default)]
+    refresh_timed_out: bool,
 }
 
 impl NestedAgentsMdState {
     pub fn is_empty(&self) -> bool {
-        self.documents.is_empty() && self.tracked.is_empty()
+        !self.refresh_timed_out && self.documents.is_empty() && self.tracked.is_empty()
+    }
+
+    /// A completed lookup may have found no nested documents at all.
+    pub fn pending_timeout(snapshot: &serde_json::Value) -> bool {
+        snapshot.get("refresh_timed_out").and_then(serde_json::Value::as_bool) == Some(true)
     }
 
     /// Whether `text` is a delivery of this section. Compaction drops these:
@@ -78,6 +96,10 @@ fn fragment(body: String) -> Box<dyn ContextualUserFragment> {
         InternalContextSource::from_static(SOURCE),
         body,
     ))
+}
+
+fn timeout_fragment() -> Box<dyn ContextualUserFragment> {
+    fragment(crate::instruction_snapshot::instruction_recovery(LOOKUP_TIMEOUT))
 }
 
 fn document_fragment(document: &NestedAgentsMdDocument) -> Box<dyn ContextualUserFragment> {
@@ -110,6 +132,7 @@ impl WorldStateSection for NestedAgentsMdState {
 
     fn snapshot(&self) -> Self::Snapshot {
         NestedAgentsMdSnapshot {
+            refresh_timed_out: self.refresh_timed_out,
             documents: self
                 .documents
                 .iter()
@@ -127,7 +150,7 @@ impl WorldStateSection for NestedAgentsMdState {
 
     // A text that history lost must be given again, whatever removed it.
     fn retained_state_supported(previous: &Self::Snapshot, items: &[ResponseItem]) -> bool {
-        if previous.documents.is_empty() {
+        if previous.documents.is_empty() && !previous.refresh_timed_out {
             return true;
         }
         let retained = retained_texts(items, "user")
@@ -135,6 +158,8 @@ impl WorldStateSection for NestedAgentsMdState {
             .map(delivery_digest)
             .collect::<HashSet<_>>();
         previous.documents.values().all(|digest| retained.contains(digest))
+            && (!previous.refresh_timed_out
+                || retained.contains(&delivery_digest(&timeout_fragment().render())))
     }
 
     fn render_with_snapshot(
@@ -178,6 +203,14 @@ impl WorldStateSection for NestedAgentsMdState {
                     ))
                 }),
         );
+        let was_timed_out = previous.is_some_and(|state| state.refresh_timed_out);
+        if current.refresh_timed_out != was_timed_out {
+            fragments.push(if current.refresh_timed_out {
+                timeout_fragment()
+            } else {
+                fragment(LOOKUP_RESUMED.to_owned())
+            });
+        }
         (current, fragments)
     }
 }

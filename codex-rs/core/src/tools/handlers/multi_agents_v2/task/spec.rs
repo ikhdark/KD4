@@ -77,7 +77,7 @@ const RECEIPT_NEXT_ACTION: &str =
 const GATE_ATTEMPT_ID: &str =
     "Exact target attempt_id from the task you evaluated. Stale verdicts are rejected; recover and evaluate the current attempt before retrying.";
 const SET_GATE: &str =
-    "Submit an evidence-backed gate verdict. Subagents cannot seal gates; root must independently review their receipts. Use agent_control/waive_gate for permitted soft-gate waivers.";
+    "Submit evidence-backed gate verdicts. When several workers are already evaluated, send all their verdicts in one call with attempts. Each result names the attempt state and what remains; passed gates never complete a needs_main attempt. Subagents cannot seal gates; root must independently review their receipts. Use agent_control/waive_gate for permitted soft-gate waivers.";
 const SET_GATE_KIND: &str = "Gate kind to evaluate.";
 const SET_GATE_STATUS: &str = "Gate verdict. Waived is intentionally unavailable here.";
 const SET_GATE_REASON: &str = "Concise evidence-backed reason for the verdict.";
@@ -86,6 +86,11 @@ const SET_GATE_VERDICTS: &str = concat!(
     "Results are ordered and may include failures after some verdicts were recorded. ",
     "Reconcile missing or uncertain results against the task before retrying.",
 );
+const SET_GATE_ATTEMPTS: &str = concat!(
+    "Verdicts for up to 16 sealed attempts that you have already evaluated, one row per assignment. ",
+    "Rows are recorded in order; a stale or unsealed attempt fails only its own row.",
+);
+const _: () = assert!(super::gates::MAX_BATCH_ATTEMPTS == 16);
 const AMENDED_CRITERION_TEXT: &str = "Required outcome for this criterion.";
 const AMEND_REASON: &str = "Why a correction attempt is required.";
 const AMEND_OBJECTIVE: &str =
@@ -281,11 +286,22 @@ pub(super) fn set_agent_gate_spec() -> ToolSpec {
         ],
         &["assignment_id", "expected_attempt_id", "verdicts"],
     );
+    let attempts = object_schema(
+        [(
+            "attempts",
+            JsonSchema {
+                min_items: Some(1),
+                max_items: Some(super::gates::MAX_BATCH_ATTEMPTS as u64),
+                ..JsonSchema::array(batch.clone(), Some(SET_GATE_ATTEMPTS.to_string()))
+            },
+        )],
+        &["attempts"],
+    );
     function_spec(
         SET_AGENT_GATE_TOOL,
         SET_GATE,
         JsonSchema {
-            one_of: Some(vec![single, batch]),
+            one_of: Some(vec![single, batch, attempts]),
             ..JsonSchema::object(Default::default(), None, None)
         },
     )

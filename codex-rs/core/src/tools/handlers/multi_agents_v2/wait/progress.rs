@@ -12,16 +12,20 @@ use super::activity::WaitOutcome;
 use super::activity::read_wake_events;
 use super::activity::wait_for_activity;
 use super::authority::HydratedAssignments;
+use super::automatic::next_readiness;
 use super::backlog::drain_backlog;
 use super::consumer::WaitConsumer;
+use super::consumer::bound_attempt;
 use super::cursor::ProgressScan;
 use super::cursor::acquire_cursor;
 use super::delivery::publish_delivery;
 use super::folds::fold_known_events;
+use super::mailbox::wait_for_mailbox;
 use super::maintenance::MaintenanceSchedule;
 use super::open_wait::EndedWait;
 use super::open_wait::OpenWait;
-use super::owner_state::owner_state_to_report;
+use super::owner_state::OwnerState;
+use super::owner_state::owner_state;
 use super::report::report_progress;
 use super::result::WaitAgentResult;
 use super::result::record_delivered_wait;
@@ -86,14 +90,22 @@ async fn next_progress(
                 )
             })?;
         let (mut outcome, mut wake_read) = if current.updated_agents.is_empty() {
-            if let Some((owners, revision)) = owner_state_to_report(open, consumer, cursor).await? {
-                return Ok(Progress {
+            let owners = match owner_state(open, consumer, cursor).await? {
+                OwnerState::Report(owners, revision) => return Ok(Progress {
                     outcome: WaitOutcome::MaintenanceActivity,
                     wake_read: current,
                     hydrated_assignments: owners,
                     settled_revision: revision,
-                });
+                }),
+                OwnerState::Pending(owners) => owners,
+            };
+            let worker = open.turn.session_source.is_non_root_agent();
+            // A worker without durable coordination has only input to wait
+            // for. An empty stream on an initialized store can still grow.
+            if worker && !explicit_cursor && store.is_none() {
+                return Err(wait_for_mailbox(open, cursor).await);
             }
+            let caller = bound_attempt(open.session, open.turn);
             let wait = wait_for_activity(
                 &mut open.input,
                 open.deadline,
@@ -112,6 +124,23 @@ async fn next_progress(
                     open.checkpoint(cursor)?;
                     result
                 },
+                Some(mut result) = next_readiness(consumer, owners, worker, caller), if !explicit_cursor => {
+                    // A single commit can wake both subscriptions. Prioritize
+                    // the ordinary page even when its read is still in flight.
+                    let page = open.before_delivery(
+                        read_wake_events(store, root_session_id, scan.scan_cursor), cursor,
+                    ).await?;
+                    match page {
+                        Ok(page) if page.updated_agents.is_empty() => {
+                            scan.record_drained_pages(open.turn);
+                            result.cursor = cursor.map(|id| id.to_string());
+                            result.previous_delivery = open.previous_delivery.clone();
+                            result.append_fold_notes(open.folded_admission_events, open.folded_completion_events);
+                            return Err(EndedWait::Returned(Box::new(result)));
+                        }
+                        page => page.map(|page| (WaitOutcome::DurableActivity, page)),
+                    }
+                }
             }
             .map_err(|error| {
                 scan.record_drained_pages(open.turn);

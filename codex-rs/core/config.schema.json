@@ -751,6 +751,13 @@
       },
       "type": "object"
     },
+    "McpToolSurface": {
+      "enum": [
+        "code_mode",
+        "deferred"
+      ],
+      "type": "string"
+    },
     "ModelAvailabilityNuxConfig": {
       "additionalProperties": {
         "format": "uint32",
@@ -1194,6 +1201,12 @@
         "env_vars": {
           "items": {
             "$ref": "#/definitions/McpServerEnvVar"
+          },
+          "type": "array"
+        },
+        "omit_tools_from": {
+          "items": {
+            "$ref": "#/definitions/McpToolSurface"
           },
           "type": "array"
         },
@@ -2721,7 +2734,7 @@
           "$ref": "#/definitions/AnalyticsConfigToml"
         }
       ],
-      "description": "Built-in analytics settings. Set `enabled = false` under `[analytics]` to disable built-in analytics (enabled by default). Explicitly configured OTLP metrics exporters are controlled separately."
+      "description": "Built-in analytics settings. App-server event collection defaults off; built-in metrics follow the launcher's default. Set `enabled = false` to disable both. Explicit OTLP metrics exporters are controlled separately."
     },
     "approval_policy": {
       "allOf": [

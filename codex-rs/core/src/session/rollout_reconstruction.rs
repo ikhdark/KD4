@@ -8,6 +8,7 @@ use std::collections::HashMap;
 use uuid::Uuid;
 
 mod history_replay;
+mod output_success;
 mod plan_replay;
 mod process_invalidation;
 mod reasoning;
@@ -17,8 +18,8 @@ mod tool_recovery;
 mod window_baseline;
 mod world_state_replay;
 
-pub(super) use process_invalidation::append_unified_exec_resume_invalidation_with_rollout;
 pub(super) use process_invalidation::historical_process_ids;
+pub(super) use process_invalidation::unified_exec_resume_invalidation;
 pub(crate) use process_invalidation::is_unified_exec_resume_invalidation;
 pub(super) use tool_recovery::*;
 pub(crate) use plan_replay::is_plan_reconstruction_notice;
@@ -42,6 +43,8 @@ const LOG_TARGET: &str = module_path!();
 #[derive(Debug)]
 pub(super) struct RolloutReconstruction {
     pub(super) history: Vec<ResponseItem>,
+    /// Notices this rebuild added to `history` that no record holds yet.
+    pub(super) unrecorded_notices: Vec<ResponseItem>,
     pub(super) reasoning_generations: Vec<(
         codex_protocol::protocol::ReasoningGenerationItem,
         Option<codex_protocol::protocol::TokenUsage>,
@@ -59,8 +62,8 @@ pub(super) struct RolloutReconstruction {
     pub(super) first_window_id: Option<Uuid>,
     pub(super) previous_window_id: Option<Uuid>,
     pub(super) window_id: Option<Uuid>,
-    /// Input tokens of the current window's first metered request.
-    pub(super) window_input_tokens: Option<i64>,
+    /// Input of the current window's first metered request.
+    pub(super) window_first_input: Option<crate::state::FirstRequestInput>,
 }
 
 impl Session {
@@ -178,7 +181,9 @@ impl Session {
             &discarded_history_effect_indexes,
             &mut plan,
         );
-        append_plan_gap_notice(&mut history, source_index.review_marker_gap, plan_lineage.as_ref());
+        let unrecorded_notices =
+            append_plan_gap_notice(&mut history, source_index.review_marker_gap, plan_lineage.as_ref())
+                .into_iter().collect();
         if recovery_marker_retained && let Some((_, marker)) = recovery_marker {
             crate::context::append_replayed_work(
                 marker,
@@ -192,6 +197,7 @@ impl Session {
             .unwrap_or_default();
         RolloutReconstruction {
             history,
+            unrecorded_notices,
             reasoning_generations,
             reasoning_estimates,
             plan,
@@ -206,7 +212,7 @@ impl Session {
             first_window_id: window.first_id,
             previous_window_id: window.previous_id,
             window_id: window.id,
-            window_input_tokens: window_baseline::first_observed_input(rollout_suffix),
+            window_first_input: window_baseline::first_observed_input(rollout_suffix),
         }
     }
 }

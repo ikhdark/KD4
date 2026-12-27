@@ -81,7 +81,7 @@ pub(super) fn append_plan_gap_notice(
     history: &mut Vec<ResponseItem>,
     review_marker_gap: bool,
     plan_lineage: Option<&RestoredPlanLineage>,
-) {
+) -> Option<ResponseItem> {
     // Compaction preserves integrity notices verbatim, including their IDs.
     // Reuse only our exact notice; a similar user message cannot suppress it.
     if (review_marker_gap || plan_lineage.is_some_and(|lineage| !lineage.is_complete()))
@@ -91,12 +91,15 @@ pub(super) fn append_plan_gap_notice(
                     if matches!(content.as_slice(), [ContentItem::InputText { text }] if text == PLAN_GAP_TEXT))
         })
     {
-        history.push(ResponseItem::Message {
+        let notice = ResponseItem::Message {
             id: Some(codex_protocol::ResponseItemId::new(PLAN_GAP_ID)),
             role: "developer".into(),
             content: vec![ContentItem::InputText { text: PLAN_GAP_TEXT.into() }],
             phase: None,
             internal_chat_message_metadata_passthrough: None,
-        });
+        };
+        history.push(notice.clone());
+        return Some(notice);
     }
+    None
 }

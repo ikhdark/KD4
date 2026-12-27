@@ -31,6 +31,7 @@ pub(super) mod retained_results;
 pub(super) use lifecycle::bounded_failed_cell_error;
 pub(super) use lifecycle::emit_failed_code_mode_cell_item;
 pub(super) use lifecycle::failed_code_mode_cell_item;
+pub(crate) use lifecycle::is_code_mode_cell_item;
 pub(super) use lifecycle::observation_error_response;
 pub(super) use lifecycle::publish_code_mode_cell_item;
 use cancelled_calls::cancelled_call_dispositions;
@@ -41,6 +42,7 @@ use effect_notices::push_unobserved_settlements;
 use effect_notices::push_unsettled_calls;
 use retained_results::RetainedResults;
 use retained_results::collect_retained_results;
+use retained_results::finished_before_check;
 
 /// Packaged exec output, the nested call ids it delivered, and the delivery
 /// decision consumed by `attach_delivery`.
@@ -135,7 +137,8 @@ pub(super) async fn handle_runtime_response(
         packet.nested_recovery.values().any(|entry|
             entry["tool_name"].as_str().is_some_and(codex_code_mode::is_read_name)),
     );
-    let quiet_code_mode_result = completed_cleanly && response.content_items().is_empty()
+    let script_was_silent = response.script_items().next().is_none();
+    let quiet_code_mode_result = completed_cleanly && script_was_silent
         && packet.post_tool_use_feedback.is_empty()
         && packet.unsettled_nested_calls.is_empty()
         && packet.command_states.is_empty();
@@ -152,7 +155,11 @@ pub(super) async fn handle_runtime_response(
         .then(|| cancelled_call_dispositions(&packet, &aborted_call_ids));
     // Progress and synthetic activity are not acknowledgment of nested
     // effects. Hand their receipts to the model before draining the packet.
-    let needs_retained_results = !completed_cleanly || response.content_items().is_empty();
+    // A script stopped by its own check had observed its calls and, as in a
+    // clean cell, chose what to print.
+    let finished_before_check = finished_before_check(&response, &packet, observation_failed);
+    let needs_retained_results = (!completed_cleanly && finished_before_check.is_none())
+        || script_was_silent;
     let mut retained = if needs_retained_results {
         collect_retained_results(
             exec,
@@ -167,6 +174,7 @@ pub(super) async fn handle_runtime_response(
     } else {
         RetainedResults::default()
     };
+    retained.finished_before_check = finished_before_check;
     let directory_identity = retained.directory_identity.take();
     // The script handled what it observed. A cancelled wait observed only an
     // error, so the owner's settled outcome must still reach the model. Cells
@@ -195,7 +203,7 @@ pub(super) async fn handle_runtime_response(
         && packet.owner_observed
         && canonical_states.is_empty()
         && packet.unsettled_nested_calls.is_empty()
-        && packet.settled_no_effect_calls == packet.nested_calls_admitted;
+        && packet.settled_calls.without_effects == packet.nested_calls_admitted;
     let mut draft_available = false;
     if settled_without_effects
         && let Some(source) = packet.edit_draft.take()
@@ -236,7 +244,7 @@ pub(super) async fn handle_runtime_response(
         // dispatch packet. Missing counters are not proof of zero effects.
         packet.owner_observed && packet.nested_calls_admitted == 0,
         packet.owner_observed && !pending_effects_possible && canonical_states.is_empty()
-            && packet.settled_no_effect_calls + packet.unsettled_nested_calls.len() == packet.nested_calls_admitted,
+            && packet.settled_calls.without_effects + packet.unsettled_nested_calls.len() == packet.nested_calls_admitted,
     );
     if output.essential_inline.get(VISIBLE_OUTPUT_TRUNCATED_KEY) == Some(&JsonValue::Bool(true))
         && let Some(identity) = directory_identity

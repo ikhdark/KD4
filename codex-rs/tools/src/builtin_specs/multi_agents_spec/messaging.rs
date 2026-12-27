@@ -14,6 +14,7 @@ const SEND_MESSAGE: &str = concat!(
 );
 const PROGRESS_SNAPSHOT: &str = concat!(
     "Marks a replaceable progress snapshot: a newer revision replaces one that is still queued. ",
+    "Bound workers can send just revision to use their own task and attempt. Otherwise supply both IDs. ",
     "Never for results, errors, blockers, control messages or meaningful transitions. ",
     "It does not authorize progress reports or messages to ancestors.",
 );
@@ -68,11 +69,23 @@ pub fn create_send_message_tool() -> ToolSpec {
         // Preserve the task_name spelling returned by agent_control/spawn.
         ("task_name".to_string(), task_name_alias_schema()),
         ("message_id".into(), JsonSchema::string(Some(SEND_MESSAGE_ID.into()))),
-        ("progress".into(), JsonSchema { description: Some(PROGRESS_SNAPSHOT.into()), ..JsonSchema::object(BTreeMap::from([
-            ("task_id".into(), JsonSchema::string(Some(PROGRESS_TASK_ID.into()))),
-            ("attempt_id".into(), JsonSchema::string(Some(PROGRESS_ATTEMPT_ID.into()))),
-            ("revision".into(), JsonSchema { minimum: Some(0.into()), maximum: Some(9_007_199_254_740_991_u64.into()), ..JsonSchema::integer(Some(PROGRESS_REVISION.into())) }),
-        ]), Some(vec!["task_id".into(), "attempt_id".into(), "revision".into()]), Some(false.into())) }),
+        ("progress".into(), JsonSchema {
+            description: Some(PROGRESS_SNAPSHOT.into()),
+            one_of: Some([false, true].into_iter().map(|explicit| {
+                let mut fields = BTreeMap::from([("revision".to_string(), JsonSchema {
+                    minimum: Some(0.into()),
+                    maximum: Some(9_007_199_254_740_991_u64.into()),
+                    ..JsonSchema::integer(Some(PROGRESS_REVISION.into()))
+                })]);
+                if explicit {
+                    fields.insert("task_id".into(), JsonSchema::string(Some(PROGRESS_TASK_ID.into())));
+                    fields.insert("attempt_id".into(), JsonSchema::string(Some(PROGRESS_ATTEMPT_ID.into())));
+                }
+                let required = fields.keys().cloned().collect();
+                JsonSchema::object(fields, Some(required), Some(false.into()))
+            }).collect()),
+            ..JsonSchema::default()
+        }),
         (
             "message".to_string(),
             JsonSchema::string(Some(SEND_TEXT.to_string()))

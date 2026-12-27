@@ -5,7 +5,10 @@ use codex_protocol::git_eol_warning::WARNING_OPENING;
 use codex_protocol::git_eol_warning::split_warning;
 use serde_json::Value;
 
-const STDOUT_SHAPE: &str = "script: .stdout is the exact string";
+// Cells took the rows below for result fields. A pattern without escapes
+// survives being copied out of this JSON string.
+const STDOUT_SHAPE: &str =
+    "script: .stdout is the exact string, .stdout.match(/.+/g) its nonempty lines; the result has no field for the rows below";
 const OUTPUT_SHAPE: &str =
     "script: .output is display text; .stdout and .stderr are separate strings";
 

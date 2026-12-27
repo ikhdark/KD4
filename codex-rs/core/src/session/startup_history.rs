@@ -1,4 +1,5 @@
 use super::*;
+use crate::session::turn::ReliefLedger;
 use crate::context::world_state::NestedAgentsMdState;
 use crate::context::world_state::WorldStateSection;
 use crate::rollout::instruction_turns::PriorUserTurnTracker;
@@ -13,7 +14,7 @@ pub(super) async fn thread_title_from_thread_store(live_thread: &LiveThread) -> 
     (!title.is_empty() && thread.preview.trim() != title).then(|| title.to_string())
 }
 
-// A rollback reloads durable history, not these runtime-only observations.
+// A rollback can drop the records of these notices with the turn before them.
 // Keep the cold owner boundary separate: later calls and handles are live.
 struct ColdRecoveryNotices(Vec<ResponseItem>);
 
@@ -185,6 +186,7 @@ impl Session {
             InitialHistory::Resumed(resumed_history) => {
                 let turn_context = self.new_default_turn().await.map_err(std::io::Error::other)?;
                 let mut rollout_items = Arc::unwrap_or_clone(resumed_history.history);
+                ReliefLedger::of(self).resume(&rollout_items);
                 // The process can stop inside a turn before any completion or
                 // interruption is recorded. Append the same boundary the live
                 // interrupt path persists, so the model does not treat that
@@ -206,7 +208,7 @@ impl Session {
                 // Even a gapped history must retain spilled receipt sources before
                 // replacement prunes the ledger. Only complete histories may replay.
                 let pending = self.pending_receipts_for_reconstruction().await?;
-                let previous_turn_settings = self
+                let (previous_turn_settings, notices) = self
                     .apply_rollout_reconstruction_with_marker(
                         &turn_context,
                         &rollout_items,
@@ -220,6 +222,8 @@ impl Session {
                 if !unfinished_turn_boundary.is_empty() {
                     self.persist_rollout_items(&unfinished_turn_boundary).await;
                 }
+                self.persist_rollout_items(&notices).await;
+                self.expect_resumed_prompt();
                 if complete_history {
                     self.reconcile_input_receipts(&rollout_items, &turn_context, pending).await?;
                 } else {
@@ -281,7 +285,7 @@ impl Session {
                         Self::assign_missing_response_item_id(response_item);
                     }
                 }
-                self.apply_rollout_reconstruction_with_marker(
+                let (_, notices) = self.apply_rollout_reconstruction_with_marker(
                     &turn_context,
                     &rollout_items,
                     // A fork has a new process manager, not the parent's
@@ -303,6 +307,7 @@ impl Session {
                         .await
                         .map_err(std::io::Error::other)?;
                 }
+                self.persist_rollout_items(&notices).await;
 
                 // Root forks finish restoring reconstructed runtime-only settings in
                 // `ThreadManager` after session construction. Let that owner append the
@@ -339,24 +344,29 @@ impl Session {
         rollout_items: &[RolloutItem],
         invalidate_unified_exec_sessions: bool,
     ) -> Option<PreviousTurnSettings> {
-        self.apply_rollout_reconstruction_with_marker(
+        let (previous_turn_settings, notices) = self.apply_rollout_reconstruction_with_marker(
             turn_context,
             rollout_items,
             invalidate_unified_exec_sessions,
             /*recovery_marker*/ None,
         )
-        .await
+        .await;
+        self.persist_rollout_items(&notices).await;
+        previous_turn_settings
     }
 
+    /// Also returns the notices this rebuild added. The caller records them, so
+    /// the next restart finds them at the same place in the prompt.
     async fn apply_rollout_reconstruction_with_marker(
         &self,
         turn_context: &TurnContext,
         rollout_items: &[RolloutItem],
         invalidate_unified_exec_sessions: bool,
         recovery_marker: Option<(usize, &mut ResponseItem)>,
-    ) -> Option<PreviousTurnSettings> {
+    ) -> (Option<PreviousTurnSettings>, Vec<RolloutItem>) {
         let rollout_reconstruction::RolloutReconstruction {
             mut history,
+            mut unrecorded_notices,
             reasoning_generations,
             reasoning_estimates,
             plan,
@@ -370,7 +380,7 @@ impl Session {
             first_window_id,
             previous_window_id,
             window_id,
-            window_input_tokens,
+            window_first_input,
         } = self
             .reconstruct_history_from_rollout(turn_context, rollout_items, recovery_marker)
             .await;
@@ -381,13 +391,13 @@ impl Session {
                     rollout_items,
                 ))
                 .await;
-            rollout_reconstruction::append_unified_exec_resume_invalidation_with_rollout(
-                &mut history,
-                rollout_items,
-            );
-            let mut notices = history.last()
-                .filter(|item| rollout_reconstruction::is_unified_exec_resume_invalidation(item))
-                .cloned().into_iter().collect::<Vec<_>>();
+            let mut notices = Vec::new();
+            if let Some(mut notice) =
+                rollout_reconstruction::unified_exec_resume_invalidation(&history, rollout_items)
+            {
+                Self::assign_missing_response_item_id(&mut notice);
+                notices.push(notice);
+            }
             if let Some(notice) = rollout_reconstruction::unsettled_tool_recovery_notice(rollout_items) {
                 notices.push(notice);
             }
@@ -412,27 +422,17 @@ impl Session {
         }
         if let Some(notices) = self.services.session_extension_data.get::<ColdRecoveryNotices>() {
             for notice in &notices.0 {
-                if rollout_reconstruction::is_unified_exec_resume_invalidation(notice) {
-                    // A persisted checkpoint can still contain the previous
-                    // owner's older version of this notice.
-                    if !invalidate_unified_exec_sessions {
-                        if let Some(existing) = history.iter_mut()
-                            .find(|item| rollout_reconstruction::is_unified_exec_resume_invalidation(item))
-                        {
-                            *existing = notice.clone();
-                        } else {
-                            history.push(notice.clone());
-                        }
-                    }
-                } else if !history.iter().any(|item| {
-                    crate::stable_context::is_unsettled_tool_recovery_notice(item)
-                        && matches!((item, notice),
-                            (ResponseItem::Message { content: old, .. }, ResponseItem::Message { content: new, .. })
-                                if old == new)
+                // A different earlier notice stays: the provider holds it, and an
+                // inherited warning may be the only surviving record of its
+                // invocations.
+                if !history.iter().any(|item| {
+                    matches!((item, notice),
+                        (ResponseItem::Message { role: old_role, content: old, .. },
+                            ResponseItem::Message { role, content, .. })
+                            if old_role == role && old == content)
                 }) {
-                    // A different inherited warning may be the only surviving
-                    // record of its invocations; do not silently retire it.
                     history.push(notice.clone());
+                    unrecorded_notices.push(notice.clone());
                 }
             }
         }
@@ -442,8 +442,7 @@ impl Session {
         // This meets image resizing requirements without modifying persisted rollouts.
         // Those cold decodes run on the bounded blocking stage, not on this task.
         let history = crate::image_preparation::prepare_response_items_async(history).await;
-        // Rollback can reinstall an earlier unfinished plan in this same session.
-        super::candidate::forget_reconstructed_work(self);
+        super::candidate::restore_unfinished_work(self, rollout_items).await;
         self.services
             .plan_store
             .restore_reconstructed(plan, plan_lineage)
@@ -490,14 +489,15 @@ impl Session {
                     window_id,
                 },
             );
-            if let Some(tokens) = window_input_tokens {
-                state.restore_auto_compact_window_prefill(tokens);
+            if let Some(first) = window_first_input {
+                state.restore_auto_compact_window_prefill(first);
             }
             state.set_previous_turn_settings(previous_turn_settings.clone());
         }
+        ReliefLedger::of(self).history_replaced();
         // Price the installed sampling view, including restored retirement pins
         // and reasoning boundaries, just like subsequent local usage updates.
-        if window_input_tokens.is_none() && matches!(
+        if window_first_input.is_none() && matches!(
             turn_context.config.model_auto_compact_token_limit_scope,
             AutoCompactTokenLimitScope::BodyAfterPrefix
         ) && let Some(prefix_tokens) = self.clone_history().await
@@ -509,6 +509,9 @@ impl Session {
             self.set_auto_compact_window_estimated_prefill_for_scope(turn_context, prefix_tokens)
                 .await;
         }
-        previous_turn_settings
+        (
+            previous_turn_settings,
+            unrecorded_notices.into_iter().map(RolloutItem::ResponseItem).collect(),
+        )
     }
 }

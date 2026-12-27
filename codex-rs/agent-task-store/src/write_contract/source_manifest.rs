@@ -56,6 +56,26 @@ impl SourceManifest {
         }
         changed
     }
+
+    /// `changes_to` without files that only got a new name. Their content is the same.
+    pub fn content_changes_to<'a>(&'a self, after: &'a Self) -> Vec<(&'a str, crate::SourceWriteOperation)> {
+        let changed = self.changes_to(after);
+        let hashes = |manifest: &'a Self, operation| {
+            let paths = changed.iter().filter(|(_, made)| *made == operation)
+                .map(|(path, _)| *path).collect::<HashSet<_>>();
+            manifest.entries.iter().filter(|entry| paths.contains(entry.path.as_str()))
+                .filter_map(|entry| Some((entry.path.as_str(), entry.content_hash.as_deref()?)))
+                .collect::<BTreeMap<_, _>>()
+        };
+        let deleted = hashes(self, crate::SourceWriteOperation::Delete);
+        let created = hashes(after, crate::SourceWriteOperation::Create);
+        let left = deleted.values().collect::<HashSet<_>>();
+        let moved = created.values().filter(|hash| left.contains(hash)).collect::<HashSet<_>>();
+        changed.into_iter().filter(|(path, _)| {
+            !deleted.get(path).or_else(|| created.get(path)).is_some_and(|hash| moved.contains(hash))
+        }).collect()
+    }
+
     pub fn verify(&self) -> StoreResult<()> {
         let bytes = serde_json::to_vec(&(self.schema_version, &self.repository_id,
             &self.workspace_id, &self.scopes, &self.entries))?;

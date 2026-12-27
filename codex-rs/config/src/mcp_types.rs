@@ -120,6 +120,21 @@ impl AsRef<str> for McpServerEnvVar {
     }
 }
 
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum McpToolSurface {
+    CodeMode,
+    Deferred,
+}
+
+impl McpToolSurface {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::CodeMode => "code_mode",
+            Self::Deferred => "deferred",
+        }
+    }
+}
 #[derive(Serialize, Debug, Clone, PartialEq)]
 pub struct McpServerConfig {
     /// Command to launch the subprocess.
@@ -173,6 +188,9 @@ pub struct McpServerConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub disabled_tools: Option<Vec<String>>,
 
+    /// Surfaces excluded by the server, independent of tool allow/deny lists.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub omit_tools_from: Vec<McpToolSurface>,
     /// Per-tool approval settings keyed by tool name.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub tools: HashMap<String, McpServerToolConfig>,
@@ -217,6 +235,8 @@ pub struct RawMcpServerConfig {
     pub enabled_tools: Option<Vec<String>>,
     #[serde(default)]
     pub disabled_tools: Option<Vec<String>>,
+    #[serde(default)]
+    pub omit_tools_from: Option<Vec<McpToolSurface>>,
     #[serde(default)]
     pub tools: Option<HashMap<String, McpServerToolConfig>>,
 }
@@ -269,6 +289,7 @@ impl McpServerConfig {
                 "default_tools_approval_mode" => "invalid `default_tools_approval_mode`",
                 "enabled_tools" => "`enabled_tools` must be an array of strings",
                 "disabled_tools" => "`disabled_tools` must be an array of strings",
+                "omit_tools_from" => "`omit_tools_from` must be an array of supported tool surfaces",
                 "tools" => "invalid `tools` configuration",
                 // Recognize common fields from other or older transports.
                 // Arbitrary unknown keys must not appear in a warning.
@@ -304,6 +325,7 @@ impl TryFrom<RawMcpServerConfig> for McpServerConfig {
             default_tools_approval_mode,
             enabled_tools,
             disabled_tools,
+            omit_tools_from,
             tools,
         } = raw;
 
@@ -330,6 +352,7 @@ impl TryFrom<RawMcpServerConfig> for McpServerConfig {
             default_tools_approval_mode,
             enabled_tools,
             disabled_tools,
+            omit_tools_from: omit_tools_from.unwrap_or_default(),
             tools: tools.unwrap_or_default(),
         })
     }

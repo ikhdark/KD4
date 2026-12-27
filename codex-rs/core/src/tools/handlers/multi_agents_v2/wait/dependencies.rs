@@ -1,5 +1,6 @@
 //! Owns waiting until the caller's declared prerequisites are accepted.
 
+use codex_agent_task_store::DependencyReadiness;
 use codex_agent_task_store::WakeEventId;
 use serde_json::json;
 
@@ -31,7 +32,11 @@ pub(super) async fn wait_for_dependencies(
         .map_err(|error| task_store_context_error("wait_agent", "dependency subscription failed", error))?;
     let readiness = open.before_delivery(subscription.next(dependency_cursor), parsed_cursor).await?
         .map_err(|error| task_store_context_error("wait_agent", "dependency authority observation failed", error))?;
-    Ok(WaitAgentResult {
+    Ok(dependency_result(readiness))
+}
+
+pub(super) fn dependency_result(readiness: DependencyReadiness) -> WaitAgentResult {
+    WaitAgentResult {
         message: if readiness.ready {
             PREREQUISITES_ACCEPTED
         } else {
@@ -39,5 +44,5 @@ pub(super) async fn wait_for_dependencies(
         }.into(),
         typed_deltas: vec![WaitDelta::new(json!({"dependency_readiness": readiness}), None)],
         ..Default::default()
-    })
+    }
 }

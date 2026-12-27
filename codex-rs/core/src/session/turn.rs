@@ -95,6 +95,7 @@ use answer_delivery::CompletionAcceptance;
 use answer_delivery::accept_completion;
 use client_session::open_client_session;
 use completion::CompletionChecks;
+use completion::report_completion;
 use completion::run_completion_checks;
 use completion_repair::AnswerRepair;
 use completion_repair::MissingAnswerRepair;
@@ -108,6 +109,7 @@ use context_maintenance::overflow_relief::relieve_refused_checkpoint;
 use context_maintenance::overflow_relief::relieve_refused_request;
 use context_maintenance::post_sampling_relief::PostSamplingRelief;
 use context_maintenance::post_sampling_relief::relieve_before_continuation;
+pub(crate) use context_maintenance::ReliefLedger;
 use context_maintenance::summary_is_coming;
 use continuation::SettledFollowUp;
 use continuation::choose_generation_request;
@@ -774,7 +776,7 @@ pub(crate) fn run_turn<'a>(
                             &cancellation_token,
                         ))
                         .await?;
-                        match Box::pin(repair_after_stop_hook(
+                        let repair = Box::pin(repair_after_stop_hook(
                             &mut state,
                             &sess,
                             &turn_context,
@@ -787,8 +789,13 @@ pub(crate) fn run_turn<'a>(
                             allows_ordinary_final_reconciliation,
                             &settled_state,
                         ))
-                        .await?
+                        .await?;
+                        if !matches!(repair, StopHookRepair::Repair)
+                            && let Some(assessment) = &state.completion_assessment
                         {
+                            report_completion(&sess, &turn_context, &turn_execution, assessment).await;
+                        }
+                        match repair {
                             StopHookRepair::Repair => continue 'sampling_loop,
                             StopHookRepair::Rejected(result) => return Ok(result),
                             StopHookRepair::EndTurn => break 'sampling_loop,
@@ -838,7 +845,7 @@ pub(crate) fn run_turn<'a>(
                         && let Some(status) = token_status.as_ref()
                         && let Some(tool_router) = state.first_router.as_ref()
                         && ahead.can_start(&sess).await
-                        && summary_is_coming(&sess, status).await
+                        && summary_is_coming(&sess, &turn_context, status).await
                     {
                         ahead.start(&sess, &step_context, &client_session, tool_router).await;
                     }

@@ -1,5 +1,4 @@
 use super::*;
-use crate::validation_task::ValidationAdmissionError;
 use codex_protocol::protocol::RolloutItem;
 
 const TYPED_ACTOR_HEARTBEAT_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
@@ -8,10 +7,12 @@ impl AgentControl {
     /// Mirror child admission facts into the owning root rollout. The caller
     /// holds the shared budget's checkpoint guard through local and root writes.
     /// Root callers persist their own context and need no second checkpoint.
+    /// Neither does a child that outlives its root turn: that turn is not resumed,
+    /// and the next one starts its own budget. The child's own record is enough.
     pub(crate) async fn persist_root_validation_checkpoint(
         &self,
         turn: &crate::session::turn_context::TurnContext,
-    ) -> Result<(), ValidationAdmissionError> {
+    ) -> Result<(), String> {
         if !turn.session_source.is_non_root_agent() {
             return Ok(());
         }
@@ -25,29 +26,23 @@ impl AgentControl {
         // storage I/O: interruption and terminal cleanup must remain available.
         let _start_guard = session.task_start_gate.acquire().await
             .map_err(|_| "validation root turn admission is closed".to_string())?;
-        let root_turn = {
+        let owner = async || {
             let active = session.active_turn.lock().await;
-            let root_turn = active.as_ref().and_then(|active| active.task.as_ref())
+            active.as_ref().and_then(|active| active.task.as_ref())
                 .map(|task| &task.turn_context)
-                .ok_or(ValidationAdmissionError::InactiveRoot)?;
-            if root_turn.validation_root_turn != turn.validation_root_turn
-                || !Arc::ptr_eq(&root_turn.full_suite_budget, &turn.full_suite_budget)
-            {
-                return Err(ValidationAdmissionError::DifferentRoot);
-            }
-            Arc::clone(root_turn)
+                .filter(|root| root.validation_root_turn == turn.validation_root_turn
+                    && Arc::ptr_eq(&root.full_suite_budget, &turn.full_suite_budget))
+                .cloned()
+        };
+        let Some(root_turn) = owner().await else {
+            return Ok(());
         };
         let item = root_turn.to_turn_context_item_async().await;
-        {
-            let active = session.active_turn.lock().await;
-            if !active.as_ref().and_then(|active| active.task.as_ref())
-                .is_some_and(|task| Arc::ptr_eq(&task.turn_context, &root_turn))
-            {
-                return Err(ValidationAdmissionError::InactiveRoot);
-            }
+        if !owner().await.is_some_and(|current| Arc::ptr_eq(&current, &root_turn)) {
+            return Ok(());
         }
         session.persist_rollout_items_then_sync(&[RolloutItem::TurnContext(item)]).await
-            .map_err(|error| ValidationAdmissionError::Other(format!("failed to checkpoint root validation admissions: {error}")))
+            .map_err(|error| format!("failed to checkpoint root validation admissions: {error}"))
     }
 
     /// The scope, mode and exact shared budget of the turn this tree's root is

@@ -1,6 +1,9 @@
+//! Owns policy-filtered plugin catalog listings and the snapshots held during discovery.
+
 use super::PluginMarketplaceScope;
 use super::PluginsConfigInput;
 use super::PluginsManager;
+use crate::discoverable::ToolSuggestPluginDiscoveryInput;
 use crate::is_openai_curated_marketplace_name;
 use crate::manifest::load_plugin_manifest;
 use crate::marketplace::ConfiguredMarketplaceRootObservation;
@@ -35,6 +38,12 @@ use crate::marketplace::MarketplaceInterface;
 use crate::marketplace::MarketplacePluginManifestFallback;
 use crate::marketplace::MarketplacePluginPolicy;
 
+enum ListingPurpose<'a> {
+    Catalog,
+    Scoped(&'a mut HashMap<AbsolutePathBuf, String>),
+    Suggestions(&'a ToolSuggestPluginDiscoveryInput),
+}
+
 impl PluginsManager {
     /// Blocking catalog listing. Async callers must use the async entry point.
     pub fn list_marketplaces_for_config(
@@ -53,7 +62,7 @@ impl PluginsManager {
             config,
             additional_roots,
             catalog.as_ref(),
-            /*source_identities*/ None,
+            ListingPurpose::Catalog,
             &mut MarketplaceDiscoveryCache::default(),
         )?;
         outcome.errors.extend(catalog.and_then(CuratedCatalogListing::into_error));
@@ -86,7 +95,7 @@ impl PluginsManager {
                 &scope.config,
                 &scope.roots,
                 catalog.as_ref(),
-                Some(&mut scope_sources),
+                ListingPurpose::Scoped(&mut scope_sources),
                 &mut discovery_cache,
             )?;
             combined.errors.extend(outcome.errors);
@@ -138,20 +147,20 @@ impl PluginsManager {
         config: &PluginsConfigInput,
         include_openai_curated: bool,
     ) -> Result<ConfiguredMarketplaceListOutcome, MarketplaceError> {
-        self.list_marketplaces_async(config, include_openai_curated, /*retain_curated*/ false)
+        self.list_marketplaces_async(config, include_openai_curated, None)
             .await
             .map(|(outcome, _)| outcome)
     }
 
     pub(crate) async fn list_tool_suggest_marketplaces(
         &self,
-        config: &PluginsConfigInput,
+        input: &ToolSuggestPluginDiscoveryInput,
         include_openai_curated: bool,
     ) -> Result<
         (ConfiguredMarketplaceListOutcome, Option<Arc<CuratedToolSuggestSnapshot>>),
         MarketplaceError,
     > {
-        self.list_marketplaces_async(config, include_openai_curated, /*retain_curated*/ true)
+        self.list_marketplaces_async(&input.plugins, include_openai_curated, Some(input.clone()))
             .await
     }
 
@@ -159,7 +168,7 @@ impl PluginsManager {
         &self,
         config: &PluginsConfigInput,
         include_openai_curated: bool,
-        retain_curated: bool,
+        suggestions: Option<ToolSuggestPluginDiscoveryInput>,
     ) -> Result<
         (ConfiguredMarketplaceListOutcome, Option<Arc<CuratedToolSuggestSnapshot>>),
         MarketplaceError,
@@ -181,10 +190,13 @@ impl PluginsManager {
                     &config,
                     &[],
                     catalog.as_ref(),
-                    /*source_identities*/ None,
+                    match suggestions.as_ref() {
+                        Some(input) => ListingPurpose::Suggestions(input),
+                        None => ListingPurpose::Catalog,
+                    },
                     &mut MarketplaceDiscoveryCache::default(),
                 )?;
-                let snapshot = if retain_curated {
+                let snapshot = if suggestions.is_some() {
                     catalog.and_then(|catalog| {
                         catalog.into_tool_suggest_snapshot(codex_home.as_path(), &mut outcome)
                     })
@@ -207,7 +219,7 @@ impl PluginsManager {
         config: &PluginsConfigInput,
         additional_roots: &[AbsolutePathBuf],
         catalog: Option<&CuratedCatalogListing>,
-        mut source_identities: Option<&mut HashMap<AbsolutePathBuf, String>>,
+        mut purpose: ListingPurpose<'_>,
         discovery_cache: &mut MarketplaceDiscoveryCache,
     ) -> Result<ConfiguredMarketplaceListOutcome, MarketplaceError> {
         let configured_plugins = configured_plugins_from_stack(&config.config_layer_stack, codex_home);
@@ -304,7 +316,7 @@ impl PluginsManager {
                     .collect::<Vec<_>>();
 
                 if !plugins.is_empty()
-                    && let Some(source_identities) = source_identities.as_deref_mut()
+                    && let ListingPurpose::Scoped(source_identities) = &mut purpose
                 {
                     source_identities.insert(marketplace.path.clone(), source_identity);
                 }
@@ -317,10 +329,14 @@ impl PluginsManager {
             })
             .collect();
 
-        Ok(ConfiguredMarketplaceListOutcome {
+        let mut outcome = ConfiguredMarketplaceListOutcome {
             marketplaces,
             errors: marketplace_outcome.errors,
-        })
+        };
+        if let ListingPurpose::Suggestions(input) = purpose {
+            input.retain_local_candidates(codex_home, &effective_config, &mut outcome);
+        }
+        Ok(outcome)
     }
 
     /// Blocking discovery with the configured-root facts used by the CLI to

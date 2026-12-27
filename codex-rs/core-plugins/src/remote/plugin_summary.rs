@@ -32,16 +32,22 @@ pub(super) fn remote_plugin_config_id(
     })
 }
 
-pub(super) fn build_remote_plugin_summary(
+pub(super) fn summary_id(
     plugin: &RemotePluginDirectoryItem,
-    installed_plugin: Option<&RemotePluginInstalledItem>,
-) -> Result<RemotePluginSummary, RemotePluginCatalogError> {
+) -> Result<PluginId, RemotePluginCatalogError> {
     if !is_valid_remote_plugin_id(&plugin.id) {
         return Err(RemotePluginCatalogError::UnexpectedResponse(
             "remote plugin summary did not include a valid remote plugin id".to_string(),
         ));
     }
-    let plugin_id = remote_plugin_config_id(plugin)?;
+    remote_plugin_config_id(plugin)
+}
+
+pub(super) fn build_remote_plugin_summary(
+    plugin: &RemotePluginDirectoryItem,
+    installed_plugin: Option<&RemotePluginInstalledItem>,
+) -> Result<RemotePluginSummary, RemotePluginCatalogError> {
+    let plugin_id = summary_id(plugin)?;
     Ok(RemotePluginSummary {
         id: plugin_id.as_key(),
         remote_plugin_id: plugin.id.clone(),

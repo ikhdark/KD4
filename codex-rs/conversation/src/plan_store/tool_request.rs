@@ -22,15 +22,39 @@ const INVENTORY_SEPARATE_FROM_RESOLVE: &str =
     "inventory reconciliation is separate from checklist resolve; no changes were made";
 const RESOLVE_ONLY_FIELDS: &str =
     "resolve-only cannot edit the explanation or use expected_step_revisions; no changes were made";
+const DIFFERENT_STEP_IDS: &str =
+    "step_id and id name different steps in one set entry; send one of them; no changes were made";
 const ONE_PLAN_FORM: &str =
     "provide exactly one of plan, set, a nonempty pin or inventory, or use resolve with the current expected_revision; no changes were made";
 
 #[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(try_from = "SubmittedStatusUpdate")]
 pub struct PlanStatusUpdate {
     pub(super) index: Option<usize>,
     pub(super) step_id: Option<String>,
     pub(super) status: StepStatus,
+}
+
+/// One `set` row as sent. `id`, the name that `dispositions` uses, means `step_id`.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SubmittedStatusUpdate {
+    index: Option<usize>,
+    step_id: Option<String>,
+    id: Option<String>,
+    status: StepStatus,
+}
+
+impl TryFrom<SubmittedStatusUpdate> for PlanStatusUpdate {
+    type Error = &'static str;
+
+    fn try_from(row: SubmittedStatusUpdate) -> Result<Self, Self::Error> {
+        let SubmittedStatusUpdate { index, step_id, id, status } = row;
+        if step_id.is_some() && id.is_some() && step_id != id {
+            return Err(DIFFERENT_STEP_IDS);
+        }
+        Ok(Self { index, step_id: step_id.or(id), status })
+    }
 }
 
 /// One checklist action, or explicit resolution against the current stored checklist.

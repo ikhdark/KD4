@@ -308,8 +308,8 @@ impl Session {
                 .and_then(Option::as_ref)
             {
                 let summary = format!(
-                    "Automatic completion delivery to parent {parent_thread_id} failed. Read agent_task({{\"operation\":\"get\",\"arguments\":{{\"assignment_id\":\"{}\",\"attempt_id\":\"{}\"}}}}) {RECOVER_CHILD_OUTCOME}",
-                    binding.assignment_id, binding.attempt_id,
+                    "Automatic completion delivery to parent {parent_thread_id} failed. Read agent_task({}) {RECOVER_CHILD_OUTCOME}",
+                    crate::agent::attempt_result::stored_attempt_arguments(binding.assignment_id, binding.attempt_id),
                 );
                 if let Err(error) = self
                     .services

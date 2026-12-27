@@ -28,7 +28,10 @@ const ASSIGNMENT_WRITE_SCOPE: &str =
 const PROHIBITED_CHANGES: &str =
     "Typed prohibitions only, e.g. [{\"kind\":\"delete\"},{\"kind\":\"move\"}]; omit or use [] when no extra prohibition is needed. Free-text strings are not valid write contracts.";
 const RELEVANT_HANDLES: &str =
-    "Optional repository-relative file or symbol hints within the declared task scopes. The child receives the locators and whether their paths existed at admission. Does not grant read or write authority.";
+    "File and symbol hints within scope supplement automatic exact file and inspection locators when space permits. They grant no authority.";
+const RISK_HINTS: &str = "Concrete hazards that scopes and automatic overlap warnings cannot describe.";
+const CONTRACT_CLAIMS: &str = "Unique nonblank names of shared contracts. Exact matches flag overlaps, not authority.";
+const DEPENDENCIES: &str = "Prerequisite assignment UUIDs with admissible completed receipts, never inferred from overlaps.";
 
 pub fn criterion_evidence_policy_schema() -> JsonSchema {
     JsonSchema::object(BTreeMap::from([
@@ -115,8 +118,8 @@ pub(super) fn typed_assignment_schema() -> JsonSchema {
             ("write_scope".into(), JsonSchema { description: Some(ASSIGNMENT_WRITE_SCOPE.into()), ..scopes }),
             ("stop_condition".into(), nonblank_text_schema()),
             ("prohibited_changes".into(), JsonSchema::array(JsonSchema::one_of(vec![paths, operations], None), Some(PROHIBITED_CHANGES.into()))),
-            ("risk_hints".into(), strings.clone()),
-            ("contract_claims".into(), strings.clone()),
+            ("risk_hints".into(), JsonSchema { description: Some(RISK_HINTS.into()), ..strings.clone() }),
+            ("contract_claims".into(), JsonSchema { description: Some(CONTRACT_CLAIMS.into()), ..strings.clone() }),
             ("relevant_handles".into(), JsonSchema::array(JsonSchema::one_of(vec![
                 JsonSchema::object(BTreeMap::from([
                     ("kind".into(), JsonSchema::string_enum(vec!["file".into()], None)),
@@ -128,7 +131,7 @@ pub(super) fn typed_assignment_schema() -> JsonSchema {
                     ("symbol".into(), JsonSchema::string(None)),
                 ]), Some(vec!["kind".into(), "path".into(), "symbol".into()]), Some(false.into())),
             ], None), Some(RELEVANT_HANDLES.into()))),
-            ("dependencies".into(), strings),
+            ("dependencies".into(), JsonSchema { description: Some(DEPENDENCIES.into()), ..strings }),
         ]), Some(vec!["objective".into(), "acceptance_criteria".into(), "read_scope".into(), "write_scope".into(), "stop_condition".into()]), Some(false.into()))
     }
 }

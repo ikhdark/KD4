@@ -7,6 +7,9 @@ use crate::session::session::Session;
 use crate::session::turn_context::TurnContext;
 use crate::tool_history::PressureRetirementTrigger;
 
+use super::relief_ledger::ReliefLedger;
+use super::relief_ledger::ReliefPrediction;
+
 #[derive(Clone, Copy)]
 pub(super) enum RetirementOutcome {
     CancelledOrAbandoned,
@@ -69,6 +72,9 @@ pub(super) struct RetirementAttemptObservation<'a> {
     pub(super) selected_outputs: usize,
     pub(super) estimate_available: bool,
     pub(super) estimated_saved_tokens: i64,
+    /// What the next request should cost, handed to the ledger on publication.
+    pub(super) prediction: Option<ReliefPrediction>,
+    ledger: std::sync::Arc<ReliefLedger>,
 }
 
 impl<'a> RetirementAttemptObservation<'a> {
@@ -100,6 +106,8 @@ impl<'a> RetirementAttemptObservation<'a> {
             selected_outputs: 0,
             estimate_available: false,
             estimated_saved_tokens: 0,
+            prediction: None,
+            ledger: ReliefLedger::of(sess),
         }
     }
 
@@ -117,12 +125,20 @@ impl<'a> RetirementAttemptObservation<'a> {
 
     pub(super) fn publication_succeeded(&mut self, result: std::io::Result<bool>) -> bool {
         match result {
-            Ok(true) => return true,
+            Ok(true) => {
+                if let Some(mut prediction) = self.prediction.take() {
+                    prediction.event_id = Some(self.event_id.clone());
+                    self.ledger.expect(prediction);
+                }
+                return true;
+            }
             Ok(false) => self.outcome = RetirementOutcome::CancelledOrStale,
             Err(error) => {
                 let message = match self.trigger {
                     PressureRetirementTrigger::ModelSwitch =>
                         "model-switch retirement was not recorded; leaving history unchanged",
+                    PressureRetirementTrigger::ExpiredCache =>
+                        "expired-cache retirement was not recorded; leaving history unchanged",
                     PressureRetirementTrigger::Proactive =>
                         "proactive context retirement was not recorded; leaving history unchanged",
                     PressureRetirementTrigger::ContextLimit =>

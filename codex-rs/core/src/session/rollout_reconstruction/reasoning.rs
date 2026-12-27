@@ -160,12 +160,10 @@ impl<'a> ReasoningReplay<'a> {
         if self.receipts.is_empty() {
             return HashMap::new();
         }
-        // Cold installation can also remove old runtime notices *after*
+        // A rollback can also remove an old process inventory *after*
         // materialization. Keep the exact path for all unaffected positions.
-        let removable = history.raw_items().iter().position(|item| {
-            super::is_unified_exec_resume_invalidation(item)
-                || crate::unified_exec::process_inventory::is_process_inventory(item)
-        });
+        let removable = history.raw_items().iter()
+            .position(crate::unified_exec::process_inventory::is_process_inventory);
         self.receipts
             .values()
             .filter_map(|(generation, attempt, usage)| {

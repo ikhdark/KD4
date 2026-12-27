@@ -142,9 +142,16 @@ struct RuntimeStart {
     task_failure_handler: TaskFailureHandler,
 }
 
-// Historical bytes only. Scoped to one runtime session, never persisted,
+// Historical observations only. Scoped to one runtime session, never persisted,
 // never a substitute for live file admission or a patch manifest.
-pub(crate) type Preimages = Arc<Mutex<VecDeque<(String, String, Arc<str>)>>>;
+#[derive(Default)]
+pub(crate) struct SessionEvidence {
+    /// Exact file revisions by framed key, with digest and text.
+    revisions: VecDeque<(String, String, Arc<str>)>,
+    /// Small facts a helper noted in an earlier cell, oldest first.
+    facts: VecDeque<(String, String)>,
+}
+pub(crate) type Preimages = Arc<Mutex<SessionEvidence>>;
 
 struct RuntimeConfig {
     preimages: Preimages,

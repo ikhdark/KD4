@@ -11,12 +11,17 @@ pub const CODE_MODE_PRAGMA_PREFIX: &str = "// @exec:";
 struct CodeModeExecPragma {
     #[serde(default)]
     max_output_tokens: Option<usize>,
-    #[serde(default)]
-    deliver: bool,
-    #[serde(default)]
-    persist: bool,
+    #[serde(default, deserialize_with = "explicit_bool")]
+    deliver: Option<bool>,
+    #[serde(default, deserialize_with = "explicit_bool")]
+    persist: Option<bool>,
     #[serde(flatten)]
     unknown_fields: BTreeMap<String, serde::de::IgnoredAny>,
+}
+
+// Distinguish an omitted directive from an explicit override. JSON null is still invalid.
+fn explicit_bool<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Option<bool>, D::Error> {
+    bool::deserialize(de).map(Some)
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -24,7 +29,8 @@ pub struct ParsedExecSource<'a> {
     pub code: &'a str,
     pub max_output_tokens: Option<usize>,
     pub deliver: bool,
-    pub persist: bool,
+    pub allow_checked_answer: bool,
+    pub persist: Option<bool>,
 }
 
 pub fn parse_exec_source(input: &str) -> Result<ParsedExecSource<'_>, String> {
@@ -47,7 +53,8 @@ pub fn parse_exec_source(input: &str) -> Result<ParsedExecSource<'_>, String> {
             code: input,
             max_output_tokens: None,
             deliver: false,
-            persist: false,
+            allow_checked_answer: true,
+            persist: None,
         });
     };
 
@@ -82,7 +89,7 @@ pub fn parse_exec_source(input: &str) -> Result<ParsedExecSource<'_>, String> {
     }
     // An empty body is meaningful only for delivery: once a refused answer's
     // evidence is recovered, a deliver cell that prints nothing delivers it.
-    if rest.trim().is_empty() && !pragma.deliver {
+    if rest.trim().is_empty() && pragma.deliver != Some(true) {
         return Err(
             "exec pragma must be followed by JavaScript source on subsequent lines".to_string(),
         );
@@ -91,7 +98,8 @@ pub fn parse_exec_source(input: &str) -> Result<ParsedExecSource<'_>, String> {
     Ok(ParsedExecSource {
         code: rest,
         max_output_tokens: pragma.max_output_tokens,
-        deliver: pragma.deliver,
+        deliver: pragma.deliver.unwrap_or_default(),
+        allow_checked_answer: pragma.deliver.is_none(),
         persist: pragma.persist,
     })
 }

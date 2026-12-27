@@ -11,6 +11,7 @@ doctest = false
 chrono = { workspace = true }
 codex-file-system = { workspace = true }
 codex-protocol = { workspace = true }
+codex-utils-absolute-path = { workspace = true }
 codex-utils-path-uri = { workspace = true }
 hex = { workspace = true }
 serde = { workspace = true, features = ["derive"] }

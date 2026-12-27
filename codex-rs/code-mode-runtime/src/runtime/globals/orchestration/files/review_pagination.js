@@ -109,6 +109,8 @@ function startReviewPages(file, changed, allowance, reviewBudget) {
     }
   }
   file.next_page = next;
+  // next_page counts from 0, so a truth test on it skips a first page that was not shown.
+  file.has_more = true;
   file.recovery = moreReviewPages;
 }
 

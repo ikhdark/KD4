@@ -37,6 +37,14 @@ impl GitCommandControl {
         }
     }
 
+    /// The same operation, ended `margin` earlier; cancellation stays shared.
+    pub(crate) fn ending_before(&self, margin: Duration) -> Self {
+        Self {
+            deadline: self.deadline.checked_sub(margin).unwrap_or(self.deadline),
+            cancelled: Arc::clone(&self.cancelled),
+        }
+    }
+
     pub(crate) fn cancel(&self) {
         self.cancelled.store(true, Ordering::Release);
     }

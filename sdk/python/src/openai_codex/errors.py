@@ -1,3 +1,5 @@
+"""SDK error mapping and JSON-RPC replay authorization."""
+
 from __future__ import annotations
 
 from typing import Any
@@ -14,6 +16,8 @@ class CodexError(Exception):
 
 class JsonRpcError(CodexError):
     """Raw JSON-RPC error wrapper from the server."""
+
+    _request_method: str | None = None
 
     def __init__(self, code: int, message: str, data: Any = None):
         super().__init__(f"JSON-RPC error {code}: {message}")
@@ -135,6 +139,24 @@ def map_jsonrpc_error(code: int, message: str, data: Any = None) -> JsonRpcError
 def is_retryable_error(exc: BaseException) -> bool:
     """True if the RPC error explicitly permits overload replay."""
 
-    return isinstance(exc, JsonRpcError) and _can_replay_overload(
+    if not isinstance(exc, JsonRpcError) or not _can_replay_overload(
         exc.code, exc.message, exc.data
+    ):
+        return False
+    # Keep the standalone classifier usable with raw SDK errors. For an
+    # actual stdio response, even an outer helper must respect its method.
+    method = exc._request_method
+    if method is None or exc.data is None:
+        return True
+
+    from .generated.v2_all import OverloadReason
+
+    reason = exc.data["reason"]
+    if reason == OverloadReason.transport_egress.value:
+        return method == "thread/turns/list"  # Only a read-only history page.
+    if reason == OverloadReason.in_flight_task_capacity.value:
+        return method == "turn/start"
+    return reason in (
+        OverloadReason.transport_ingress.value,
+        OverloadReason.serialized_request_queue.value,
     )

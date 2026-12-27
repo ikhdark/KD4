@@ -82,7 +82,7 @@ impl Ord for TrackedPath {
 #[derive(Clone, Default)]
 pub(crate) struct PlanEndpoints(std::sync::Arc<std::sync::Mutex<EndpointSet>>);
 
-#[derive(Default)]
+#[derive(Default, serde::Serialize, serde::Deserialize)]
 struct EndpointSet {
     paths: BTreeSet<PathBuf>,
     behavior: behavior::BehaviorEdits,
@@ -90,6 +90,19 @@ struct EndpointSet {
 }
 
 impl PlanEndpoints {
+    /// The inventory in a form that a later process can restore.
+    pub(crate) fn saved(&self) -> Option<serde_json::Value> {
+        let endpoints = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        serde_json::to_value(&*endpoints).ok()
+    }
+
+    /// Someone else may have changed the files since, so this reads each of them.
+    pub(crate) fn restored(saved: serde_json::Value) -> Option<Self> {
+        let mut endpoints = serde_json::from_value::<EndpointSet>(saved).ok()?;
+        endpoints.behavior.read_current();
+        Some(Self(std::sync::Arc::new(std::sync::Mutex::new(endpoints))))
+    }
+
     fn record(&self, path: Option<&AbsolutePathBuf>) {
         let mut endpoints = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         match path {

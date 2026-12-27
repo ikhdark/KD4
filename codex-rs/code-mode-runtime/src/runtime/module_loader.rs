@@ -138,14 +138,19 @@ fn compile_with_single_escapes<'s>(
         }
         // Each literal may carry the same slip. Any other error means the cell
         // needs its author, who should see the original source's diagnostic.
+        // A doubled `\\/` instead ends its literal, so V8 rejects what follows.
         let exception = tc.exception()?;
-        if !value_to_error_text(&mut tc, exception).starts_with(INVALID_REGEX) {
-            return None;
-        }
+        let invalid_regex = value_to_error_text(&mut tc, exception).starts_with(INVALID_REGEX);
         let message = tc.message()?;
-        let offset = usize::try_from(message.get_start_position()).ok()?;
+        let rejected = usize::try_from(message.get_start_position()).ok()?;
+        let offset = if invalid_regex {
+            rejected
+        } else {
+            super::regex_escapes::literal_closed_early(&source, rejected)?
+        };
         let line = message.get_line_number(&tc)?;
-        let column = message.get_start_column() + 1;
+        // Both offsets are on one line.
+        let column = message.get_start_column() + 1 - (rejected - offset);
         let repaired = super::regex_escapes::repair_literal(&source, offset)?;
         readings.push(format!("exec_main.mjs:{line}:{column} {}", repaired.description));
         source = repaired.source;

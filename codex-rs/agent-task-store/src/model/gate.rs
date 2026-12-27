@@ -20,7 +20,7 @@ task_wire_enum! {
 }
 
 impl GateKind {
-    pub(crate) const ATTEMPT_SCOPED: [Self; 2] = [Self::Review, Self::Verification];
+    pub const ATTEMPT_SCOPED: [Self; 2] = [Self::Review, Self::Verification];
     // The pending-gate fence follows waiver policy, not verdict lifetime.
     pub(crate) const WAIVABLE: [Self; 2] = [Self::Review, Self::Verification];
 

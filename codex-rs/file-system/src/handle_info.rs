@@ -3,9 +3,13 @@
 use std::fs::File;
 use std::io;
 use std::os::windows::io::AsRawHandle;
+use std::time::Duration;
+use std::time::SystemTime;
 use windows_sys::Win32::Foundation::HANDLE;
 use windows_sys::Win32::Storage::FileSystem::BY_HANDLE_FILE_INFORMATION;
+use windows_sys::Win32::Storage::FileSystem::FILE_BASIC_INFO;
 use windows_sys::Win32::Storage::FileSystem::FILE_ID_INFO;
+use windows_sys::Win32::Storage::FileSystem::FileBasicInfo;
 use windows_sys::Win32::Storage::FileSystem::FileIdInfo;
 use windows_sys::Win32::Storage::FileSystem::GetFileInformationByHandle;
 use windows_sys::Win32::Storage::FileSystem::GetFileInformationByHandleEx;
@@ -55,6 +59,42 @@ pub fn native_file_identity(file: &File) -> io::Result<NativeFileIdentity> {
         volume_serial_number: info.VolumeSerialNumber,
         file_id: info.FileId.Identifier,
     })
+}
+
+/// When the content or attributes last changed. A copy or an archive tool can set
+/// the write time back, but not this one.
+pub fn file_change_time(file: &File) -> io::Result<SystemTime> {
+    const SECONDS_FROM_WINDOWS_TO_UNIX_EPOCH: u64 = 11_644_473_600;
+    const TICKS_PER_SECOND: u64 = 10_000_000;
+    let mut info = std::mem::MaybeUninit::<FILE_BASIC_INFO>::uninit();
+    // SAFETY: the open handle is valid and FileBasicInfo fills this exact structure on success.
+    let success = unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle() as HANDLE,
+            FileBasicInfo,
+            info.as_mut_ptr().cast(),
+            std::mem::size_of::<FILE_BASIC_INFO>() as u32,
+        )
+    };
+    if success == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: the call above succeeded.
+    let ticks = unsafe { info.assume_init() }.ChangeTime;
+    u64::try_from(ticks)
+        .ok()
+        .and_then(|ticks| {
+            let seconds =
+                (ticks / TICKS_PER_SECOND).checked_sub(SECONDS_FROM_WINDOWS_TO_UNIX_EPOCH)?;
+            let nanos = (ticks % TICKS_PER_SECOND) as u32 * 100;
+            SystemTime::UNIX_EPOCH.checked_add(Duration::new(seconds, nanos))
+        })
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "filesystem did not provide a change time",
+            )
+        })
 }
 
 /// Full 128-bit file ID (ReFS needs it). Filesystems without FileIdInfo, such

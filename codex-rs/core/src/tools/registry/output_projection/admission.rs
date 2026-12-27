@@ -49,10 +49,11 @@ pub(in crate::tools::registry) fn projection_admission_required(
             || !generic_projection_is_exempt(tool_name, force_inline_carrier))
 }
 
-/// Admission-only outputs below this size stay inline. A completed-tool
-/// history receipt is not materially smaller than the output it would replace,
-/// so a durable artifact there only adds I/O and misleading artifact counts.
-const LAZY_CANONICAL_ARTIFACT_MIN_BYTES: u64 = 4 * 1024;
+/// Admission-only outputs below this size stay inline. A checkpoint pin is not
+/// materially smaller than such an output, so a durable artifact there only
+/// adds I/O and misleading artifact counts. Above it an output without an
+/// artifact could never be retired.
+const LAZY_CANONICAL_ARTIFACT_MIN_BYTES: u64 = 1024;
 
 pub(super) fn admission_only_artifact_is_profitable(canonical: &CanonicalToolResult) -> bool {
     !canonical.complete || canonical.exact_bytes >= LAZY_CANONICAL_ARTIFACT_MIN_BYTES

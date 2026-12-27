@@ -180,6 +180,7 @@ impl EventProcessorWithHumanOutput {
                 exit_code,
                 status,
                 duration_ms,
+                output_metadata,
                 ..
             } => {
                 self.finish_live_line();
@@ -199,6 +200,15 @@ impl EventProcessorWithHumanOutput {
                         stderrln!(self,
                             "{}",
                             format!(" succeeded{duration_suffix}:").style(self.green)
+                        );
+                    }
+                    CommandExecutionStatus::Failed
+                        if output_metadata.as_ref().is_some_and(codex_protocol::items::CommandExecutionOutputMetadata::stopped_on_request) =>
+                    {
+                        let exit = exit_code.map(|code| format!(" (exit {code})")).unwrap_or_default();
+                        stderrln!(self,
+                            "{}",
+                            format!(" stopped on request{exit}{duration_suffix}:").style(self.yellow)
                         );
                     }
                     CommandExecutionStatus::Failed => {

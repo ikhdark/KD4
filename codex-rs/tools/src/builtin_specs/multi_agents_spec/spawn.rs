@@ -15,7 +15,8 @@ const SPAWN_AGENT_COMMON: &str = concat!(
     "A registered task name wins over a compact UUID; use a hyphenated UUID for a concrete thread. ",
     "The typed assignment is the worker's only input: no conversation is inherited, so put every fact and user restriction it needs in the assignment. ",
     "Model and reasoning effort are inherited, and the root's current service tier always applies; name no role, model, effort or tier.\n",
-    "An assignment that edits files needs a nonempty write_scope and a source_inspection criterion for a file in it. ",
+    "Edits need an explicit nonempty write_scope. For a single nonrecursive file the host adds a missing current inspection to your criteria and reports it in effective_capabilities.task_contract.generated_criteria. ",
+    "Otherwise include source_inspection for an owned file. ",
     "Never infer write authority from natural-language instructions. ",
     "Read-only work has write_scope [] and a nonempty read_scope, and must stay free of writes, including indirect ones. ",
     "Use report_only for findings and reports of permitted builds, benchmarks and behavior observations; ask for raw evidence and exact inputs. ",
@@ -35,7 +36,7 @@ const SPAWN_AGENT_SINGLE: &str = concat!(
 const SPAWN_AGENT_HANDOFF: &str = concat!(
     "The host delivers each worker's terminal outcome to you; one that did not complete may carry only the receipt's summary, blockers and next_action. ",
     "Take a completion up in your next substantive step, not in a round of its own. ",
-    "Overlap warnings are advisory, never proof of redundancy or completion.",
+    "Overlap warnings may also reach the worker. They are advisory, not dependencies or proof of redundancy or completion.",
 );
 const SPAWN_TASK_NAME: &str =
     "Task name for the new agent. Use lowercase letters, digits, and underscores; `root` is reserved.";

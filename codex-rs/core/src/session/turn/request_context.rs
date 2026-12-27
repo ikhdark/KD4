@@ -221,6 +221,12 @@ pub(super) async fn record_sampling_interventions(
         text.push('\n');
         text.push_str(&summary);
     }
+    if notices.contains(&Notice::SlowCommand)
+        && let Some(summary) = turn.interventions.slow_summary()
+    {
+        text.push('\n');
+        text.push_str(&summary);
+    }
     sess.record_conversation_items(turn, &[turn_advice(text)]).await?;
     for notice in notices {
         sess.note_steering(turn, "developer_message", notice.kind()).await;

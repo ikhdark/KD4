@@ -1,13 +1,21 @@
 //! Scope mandatory consumer execution and its admissible workload locations to KD4.
 
-use super::RuntimeGap;
+use super::runtime_gap::Uncovered;
+use codex_verification::adapter::FileChanges;
 use codex_verification::ledger::Ledger;
-use std::collections::BTreeSet;
 use std::path::Path;
 use std::path::PathBuf;
 
 use codex_git_utils::get_git_repo_root;
 use codex_utils_absolute_path::paths_match_after_normalization;
+
+/// Written by the schema exporter from Rust types. No program contains these files,
+/// so there is nothing to run. The types they come from are checked in their own files.
+const EXPORTED_SCHEMA: &str = "codex-rs/app-server-protocol/schema";
+
+pub(super) fn runs(path: &Path) -> bool {
+    !path.ancestors().any(|dir| dir.ends_with(EXPORTED_SCHEMA))
+}
 
 pub(super) struct Harness(Option<PathBuf>);
 
@@ -51,33 +59,20 @@ impl Harness {
             })
     }
 
-    pub(super) async fn gap<F: Future<Output = Option<String>>>(
+    pub(super) async fn uncovered<F: Future<Output = Option<String>>>(
         &self,
         ledger: &Ledger,
-        mut sources: BTreeSet<PathBuf>,
-        mut removed: BTreeSet<PathBuf>,
+        mut open: FileChanges,
         checksum: impl Fn(String) -> F,
-    ) -> Option<RuntimeGap> {
+    ) -> Option<Uncovered> {
         let root = self.0.as_ref()?;
-        let required_sources = sources.clone();
-        let required_removed = removed.clone();
         ledger
-            .reconcile_sources(
-                &mut sources,
-                &mut removed,
-                |dir| self.accepts_workdir(dir),
-                checksum,
-            )
+            .reconcile_sources(&mut open, |dir| self.accepts_workdir(dir), checksum)
             .await;
-        if sources.is_empty() && removed.is_empty() {
-            return None;
-        }
-        Some(RuntimeGap::Uncovered {
+        (!open.is_empty()).then(|| Uncovered {
             root: root.clone(),
-            verified_sources: required_sources.difference(&sources).cloned().collect(),
-            verified_removed: required_removed.difference(&removed).cloned().collect(),
-            sources,
-            removed,
+            open,
+            asked_before: false,
         })
     }
 }

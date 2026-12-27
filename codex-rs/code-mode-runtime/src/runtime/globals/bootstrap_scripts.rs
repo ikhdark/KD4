@@ -70,10 +70,10 @@ static GRAPH: BootstrapScript = BootstrapScript::new(
 // separators stable: installers share bindings and V8 caches the combined source.
 static ORCHESTRATION: BootstrapScript = BootstrapScript::new(
     concat!(
-        "((registerSearchProjection, registerCommandEvidence, observeHelper, readFileFullSnapshot, canAdmitCallback, expiredSearchKeys, snapshotBytes, undoubledRegex, resolveNativeTool, commandFacts, statuses) => {\n",
+        "((registerSearchProjection, registerCommandEvidence, observeHelper, readFileFullSnapshot, canAdmitCallback, expiredSearchKeys, snapshotBytes, sessionFact, undoubledRegex, resolveNativeTool, commandFacts, statuses, emitAnswer) => {\n",
         "const {BatchStatus, ExecutionState, PatchChangeKind, PatchOutcome, RetrievalAvailability, StepStatus, ToolDispatchState, ToolEffectsState, ToolExecutionState, ToolFailureCode} = statuses;\n",
         "const {ContinuationStopReason, FeatureStatus, HistoricalAuthenticity: Authenticity} = statuses;\n",
-        "const {CommandReturnMarginMs: returnMarginMs, DependencyCoverage, ExecObservationReason, ValidationReceiptStatus} = statuses;\n",
+        "const {CommandReturnMarginMs: returnMarginMs, DependencyCoverage, ExecObservationReason, ValidationReceiptStatus, VerificationChecks} = statuses;\n",
         include_str!("../selection.js"), "\n",
         include_str!("orchestration/discovery.js"), "\n",
         include_str!("orchestration/search/search_pagination.js"), "\n",
@@ -84,6 +84,7 @@ static ORCHESTRATION: BootstrapScript = BootstrapScript::new(
         include_str!("orchestration/output/output_selection.js"), "\n",
         include_str!("orchestration/output/recovery_directory.js"), "\n",
         include_str!("orchestration/sources/structured_reads.js"), "\n",
+        include_str!("orchestration/sources/revision_changes.js"), "\n",
         include_str!("orchestration/sources/file_reads.js"), "\n",
         include_str!("orchestration/files/range_order.js"), "\n",
         include_str!("orchestration/sources/source_batch.js"), "\n",
@@ -104,6 +105,7 @@ static ORCHESTRATION: BootstrapScript = BootstrapScript::new(
         include_str!("orchestration/sources/rust_diagnostics.js"), "\n",
         include_str!("../../../../verification/src/runtime/workload.js"), "\n",
         include_str!("orchestration/prototypes.js"), "\n",
+        include_str!("orchestration/files/nearest_lines.js"), "\n",
         include_str!("orchestration/files/mixed_edits.js"), "\n",
         include_str!("orchestration/files/patch_plans.js"), "\n",
         include_str!("orchestration/files/patch_drafts.js"), "\n",
@@ -120,6 +122,7 @@ static ORCHESTRATION: BootstrapScript = BootstrapScript::new(
         include_str!("orchestration/files/file_workflows.js"), "\n",
         include_str!("orchestration/context_evidence.js"), "\n",
         include_str!("orchestration/commands/command_workflows.js"), "\n",
+        include_str!("orchestration/commands/kept_server.js"), "\n",
         include_str!("orchestration/engineering_diff.js"), "\n",
         include_str!("orchestration/diagnostic_inputs.js"), "\n",
         include_str!("orchestration/evidence_values.js"), "\n",

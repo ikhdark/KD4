@@ -1,4 +1,5 @@
-function installCompensatedReplace({patchPath, patchHash}, {
+// Replace one bounded file and compensate only on an explicit negative verdict.
+function installCompensatedReplace({patchPath, patchHash, publishPlan}, {
   rawByteLimit, smallBytes, readRawHex, completeRawHex, rawIdentity, verifyBytes,
 }, applyInverse) {
   // Explicit compensation for an existing, bounded UTF-8 file. It is a
@@ -35,7 +36,7 @@ function installCompensatedReplace({patchPath, patchHash}, {
           patchHash(change.write_receipt?.sha256) && change.write_receipt.bytes === byteLength
           ? change.write_receipt.sha256 : null;
       };
-      const patch = await apply_patch_plan({guard:guards, replace:[[path, source_sha256, preimage, text]]});
+      const patch = await publishPlan({guard:guards, replace:[[path, source_sha256, preimage, text]]});
       const postHash = committed(patch, newBytes.length);
       if (postHash === null)
         throw Object.assign(new Error("write not confirmed; do not retry or compensate"), {evidence: patch});

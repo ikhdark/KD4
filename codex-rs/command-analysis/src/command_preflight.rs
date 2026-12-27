@@ -12,6 +12,7 @@ use crate::command_syntax::program_name;
 pub use crate::command_syntax::rg_argv_commands;
 pub use crate::full_suite::FullSuiteBudget;
 pub use crate::full_suite::FullSuitePermit;
+pub use crate::full_suite::LaunchRefusal;
 pub use crate::managed_cargo_lane::CargoAdmissionError;
 pub use crate::managed_cargo_lane::CargoCompilationSources;
 pub use crate::managed_cargo_lane::cargo_operation;

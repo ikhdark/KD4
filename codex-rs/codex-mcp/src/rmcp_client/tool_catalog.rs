@@ -453,6 +453,7 @@ fn tool_info_from_listed_tool(
     ToolInfo {
         server_name: server_name.to_owned(),
         supports_parallel_tool_calls: false,
+        omit_tools_from: Vec::new(),
         callable_name: tool.name.to_string(),
         callable_namespace: server_name.to_string(),
         namespace_description: server_instructions.map(str::to_string),

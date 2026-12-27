@@ -40,6 +40,27 @@ pub(super) fn text_callback(
     retval.set(v8::undefined(scope).into());
 }
 
+pub(super) fn checked_answer_callback(
+    scope: &mut v8::PinScope<'_, '_>,
+    args: v8::FunctionCallbackArguments,
+    _: v8::ReturnValue<v8::Value>,
+) {
+    let value = args.get(0);
+    if !value.is_string() || skip_output_conversion(scope, value) {
+        return;
+    }
+    let mut attribution = OutputAttribution::default();
+    match serialize_output_text(scope, value, &mut attribution) {
+        Ok(text) => {
+            if let Some(state) = scope.get_slot::<RuntimeState>() {
+                attribution.checked_answer = true;
+                state.emit_output(FunctionCallOutputContentItem::AttributedText { text, attribution });
+            }
+        }
+        Err(error) => throw_type_error(scope, &error),
+    }
+}
+
 /// `console.log(...)` and its siblings forward to `text(...)`, joining every
 /// argument with one space the way a terminal would. Scripts written for Node
 /// then produce model-visible output instead of a `console is not defined`

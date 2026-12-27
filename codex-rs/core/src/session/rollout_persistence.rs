@@ -1,6 +1,7 @@
 use super::*;
 
 pub(super) mod checkpoint_coverage;
+mod resumed_prompt;
 
 pub(super) const PERSISTENCE_UNCONFIRMED: &str = "session persistence unconfirmed";
 const REPLAY_CAPTURE_TASK_FAILED: &str = "context replay capture task failed";
@@ -331,7 +332,7 @@ impl Session {
     }
 
     pub(super) async fn retain_context_replay_capture(
-        &self,
+        self: &Arc<Self>,
         evidence: codex_model_client::client::RetainedRequestEvidence,
     ) -> CodexResult<()> {
         // A session cannot consume a response past a failed capture/flush. A capture of
@@ -453,8 +454,13 @@ impl Session {
                 coverage["dispatch"] = serde_json::Value::Null;
             }
         }
-        self.persist_rollout_items_ordered(&[item]).await
+        self.persist_rollout_items_ordered(std::slice::from_ref(&item)).await
             .map_err(|error| CodexErr::Fatal(format!("context replay capture persistence failed: {error}")))?;
+        if let RolloutItem::ContextReplay { physical_attempt_id, capture, .. } = &item
+            && capture["has_sampling_boundary"] == true
+        {
+            self.record_resumed_prompt(physical_attempt_id, capture);
+        }
         self.flush_rollout().await
             .map_err(|error| CodexErr::Fatal(format!("context replay capture flush failed: {error}")))
     }

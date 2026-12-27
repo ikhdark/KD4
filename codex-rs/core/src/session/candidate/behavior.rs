@@ -4,16 +4,17 @@ use super::Paths;
 use super::RuntimeGap;
 use super::TurnContext;
 use super::WorkerPaths;
+use super::harness::runs;
+use codex_utils_absolute_path::normalize_for_native_workdir;
+use codex_verification::adapter::FileChanges;
 use codex_verification::changes::eligible_code;
 use codex_verification::ledger::Ledger;
 use std::collections::BTreeSet;
 use std::path::Path;
-use std::path::PathBuf;
 
 #[derive(Default)]
 pub(super) struct Required {
-    sources: BTreeSet<PathBuf>,
-    removed: BTreeSet<PathBuf>,
+    files: FileChanges,
     unknown: bool,
 }
 
@@ -26,7 +27,7 @@ impl Required {
         if !harness.active() {
             return Self::default();
         }
-        let (Some(mut sources), Some(mut removed)) =
+        let (Some(mut changed), Some(mut removed)) =
             (tracker.behavior_endpoints(), tracker.behavior_deletions())
         else {
             return Self {
@@ -34,13 +35,20 @@ impl Required {
                 ..Self::default()
             };
         };
-        sources.retain(|p| harness.owns(p));
+        changed.retain(|p| harness.owns(p));
         removed.retain(|p| harness.owns(p));
         Self {
-            sources,
-            removed,
+            files: FileChanges { changed, removed },
             unknown: false,
         }
+    }
+
+    /// The files that a run can cover, without those that a program never contains.
+    pub(super) fn into_files(self) -> FileChanges {
+        let FileChanges { mut changed, mut removed } = self.files;
+        changed.retain(|path| runs(path));
+        removed.retain(|path| runs(path));
+        FileChanges { changed, removed }
     }
 
     pub(super) async fn include_worker(&mut self, worker: &WorkerPaths, turn: &TurnContext) {
@@ -61,7 +69,7 @@ impl Required {
         let baseline = worker.baseline.clone();
         // Recheck the original scope for a correction or failed writer.
         // A sealed first handoff supplies the complete observed scoped delta.
-        let Ok(Ok((sources, removed))) = tokio::task::spawn_blocking(move || {
+        let Ok(Ok((changed, removed))) = tokio::task::spawn_blocking(move || {
             let now = super::capture_source_manifest(&root, &scopes)?;
             if !now.matches_source_scope(&repository_id, &workspace_id, &scopes) {
                 return Err(codex_agent_task_store::StoreError::InvalidScope(
@@ -70,7 +78,7 @@ impl Required {
             }
             let paths = match baseline {
                 Some(before) => before
-                    .changes_to(&now)
+                    .content_changes_to(&now)
                     .into_iter()
                     .map(|(path, _)| path.to_owned())
                     .collect::<Vec<_>>(),
@@ -86,6 +94,9 @@ impl Required {
                 .into_iter()
                 .filter(|p| eligible_code(Path::new(p)))
                 .partition(|p| live.contains(p));
+            // The assignment stores a canonical root. Name its files the way the edit
+            // tracker does, or a file that both changed would be listed twice.
+            let root = normalize_for_native_workdir(&root);
             Ok::<_, codex_agent_task_store::StoreError>((
                 present
                     .into_iter()
@@ -99,21 +110,22 @@ impl Required {
             self.unknown = true;
             return;
         };
-        self.sources.extend(sources);
-        self.removed.extend(removed);
+        self.files.changed.extend(changed);
+        self.files.removed.extend(removed);
     }
 
     pub(super) fn include_workers(&mut self, workers: &mut Paths) {
         self.unknown |= workers.unavailable || workers.runtime.unknown;
-        self.sources.append(&mut workers.runtime.sources);
-        self.removed.append(&mut workers.runtime.removed);
+        self.files.changed.append(&mut workers.runtime.files.changed);
+        self.files.removed.append(&mut workers.runtime.files.removed);
     }
 
     pub(super) async fn gap(self, turn: &TurnContext) -> Option<RuntimeGap> {
         if self.unknown {
             return Some(RuntimeGap::UnknownEndpoints);
         }
-        if self.sources.is_empty() && self.removed.is_empty() {
+        let files = self.into_files();
+        if files.is_empty() {
             return None;
         }
         let Some(environment) = turn.environments.primary() else {
@@ -125,11 +137,13 @@ impl Required {
         let fs = environment.environment.get_filesystem();
         let fs = &fs;
         let ledger = turn.extension_data.get_or_init(Ledger::default);
-        super::harness(turn)
-            .gap(&ledger, self.sources, self.removed, |name| async move {
+        let mut open = super::harness(turn)
+            .uncovered(&ledger, files, |name| async move {
                 let path = environment.cwd().join(&name).ok()?;
                 Some(fs.checksum_file(&path, false).await.ok()??.sha256)
             })
-            .await
+            .await?;
+        open.asked_before = super::work(turn).asked_for(&open.open).await;
+        Some(RuntimeGap::Uncovered(open))
     }
 }

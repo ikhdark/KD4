@@ -11,6 +11,7 @@ use crate::client_common::ResponseAttemptIdentity;
 use crate::context_manager::SamplingHistoryExtent;
 use crate::output_item_completion::OrderedResponseItemRecorder;
 use crate::session::session::Session;
+use crate::session::turn::ReliefLedger;
 use crate::session::turn_context::TurnContext;
 use crate::tool_history::ModelGenerationId;
 
@@ -78,6 +79,7 @@ pub(super) async fn account_completed_response(
     turn_context
         .turn_timing_state
         .record_generation_token_usage(token_usage);
+    ReliefLedger::observe_response(sess, token_usage).await;
     // Anchor usage only after the response prefix is
     // published. Tool execution and auxiliary work still overlap.
     let (acknowledged_history, publication_error) =

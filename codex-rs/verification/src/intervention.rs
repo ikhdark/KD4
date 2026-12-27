@@ -2,7 +2,10 @@
 //! observations; model text, user wording and transport retries are not signals.
 
 mod refill;
+mod slow_commands;
 pub use refill::PacketKind;
+use slow_commands::SlowCommands;
+pub use slow_commands::TimedCommand;
 use std::sync::Mutex;
 use std::time::Duration;
 use std::time::Instant;
@@ -28,19 +31,8 @@ const POPULATION_GAP: &str = concat!(
     "</population_gap>",
 );
 
-const SLOW_BATCH: Duration = Duration::from_secs(15);
-const REMINDER_INTERVAL: Duration = Duration::from_secs(60);
 const LONG_COMMAND: Duration = Duration::from_secs(300);
 const RAPID_REFILL_GENERATIONS: u8 = 3;
-const REMINDER: &str = concat!(
-    "<slow_command>\n",
-    "Recent commands took substantial time. Shorten the next slow operations where practical.\n",
-    "Batch independent work safely without overloading the machine or skewing measurements.\n",
-    "About a minute per diagnostic script is a planning target, not a timeout or verification limit. Keep work intact when reliable evidence requires longer.\n",
-    "Keep all required checks and their frequency, isolation, safety and authorization limits.\n",
-    "Do not restart live work or repeat completed commands just to shorten them.\n",
-    "</slow_command>",
-);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Notice {
@@ -67,7 +59,7 @@ impl Notice {
             Self::UserSteering => USER_STEERING,
             Self::RapidRefill => RAPID_REFILL,
             Self::TimeRefresh => TIME_REFRESH,
-            Self::SlowCommand => REMINDER,
+            Self::SlowCommand => slow_commands::REMINDER,
             Self::PopulationGap => POPULATION_GAP,
         }
     }
@@ -84,10 +76,10 @@ pub struct Interventions(Mutex<State>);
 
 #[derive(Debug, Default)]
 struct State {
-    completed: Vec<(Instant, Instant)>,
+    completed: Vec<TimedCommand>,
     /// Slow commands whose reminder gave way to a background receipt.
-    deferred: Vec<(Instant, Instant)>,
-    last_notice: Option<Instant>,
+    deferred: Vec<TimedCommand>,
+    slow_commands: SlowCommands,
     population_gap: bool,
     background_delivered: bool,
     user_steering: bool,
@@ -113,8 +105,8 @@ impl Interventions {
         }
     }
 
-    pub fn observe_command(&self, start: Instant, duration: Duration) {
-        self.state().completed.push((start, start + duration));
+    pub fn observe_command(&self, command: TimedCommand) {
+        self.state().completed.push(command);
     }
 
     /// Only committed prompts count. Startup establishes contact but is not a correction.
@@ -185,6 +177,11 @@ impl Interventions {
         self.state().projection.summary()
     }
 
+    /// What the last slow-command notice was about.
+    pub fn slow_summary(&self) -> Option<String> {
+        self.state().slow_commands.summary()
+    }
+
     pub fn take_notices(&self, now: Instant, sampling: Sampling) -> Vec<Notice> {
         self.state().take_notices(now, sampling)
     }
@@ -199,7 +196,7 @@ impl State {
 
     fn take_notices(&mut self, now: Instant, sampling: Sampling) -> Vec<Notice> {
         // Consume each batch once, including when input or a terminal fence wins.
-        let mut intervals = std::mem::take(&mut self.completed);
+        let mut commands = std::mem::take(&mut self.completed);
         let mut deferred = std::mem::take(&mut self.deferred);
         self.committed_prompt = false;
         let steering = std::mem::take(&mut self.user_steering);
@@ -226,43 +223,19 @@ impl State {
                 self.queue(Notice::RapidRefill);
             }
             // One long process, not the sum of several short commands.
-            if intervals
+            if commands
                 .iter()
-                .any(|(start, end)| end.duration_since(*start) >= LONG_COMMAND)
+                .any(|command| command.elapsed() >= LONG_COMMAND)
             {
                 self.queue(Notice::TimeRefresh);
             }
-            intervals.append(&mut deferred);
+            commands.append(&mut deferred);
             if delivery {
-                self.deferred = intervals;
-            } else if self
-                .last_notice
-                .is_none_or(|last| now.saturating_duration_since(last) >= REMINDER_INTERVAL)
-                && slow_batch(&mut intervals)
-            {
-                self.last_notice = Some(now);
+                self.deferred = commands;
+            } else if self.slow_commands.report(now, commands) {
                 self.queue(Notice::SlowCommand);
             }
         }
         self.unsampled[sent..].to_vec()
     }
-}
-
-fn slow_batch(intervals: &mut [(Instant, Instant)]) -> bool {
-    if intervals.is_empty() {
-        return false;
-    }
-    // Completion order can differ from launch order. Count overlapping commands
-    // once and exclude gaps, model time between commands and output drain.
-    intervals.sort_unstable();
-    let mut through = intervals[0].0;
-    let mut elapsed = Duration::ZERO;
-    for &(start, end) in intervals.iter() {
-        elapsed += end.saturating_duration_since(start.max(through));
-        through = through.max(end);
-        if elapsed >= SLOW_BATCH {
-            return true;
-        }
-    }
-    false
 }

@@ -113,7 +113,10 @@ impl PlanHandler {
         let receipt = match receipt.as_ref().map(JsonValue::as_str) {
             None => PlanReceipt::Standard,
             Some(Some(STATUS_RECEIPT)) => PlanReceipt::Status { checked: false },
-            Some(Some("checked_status_v1")) => PlanReceipt::Status { checked: true },
+            // Deserialization defaults an omitted resolve to []; only omission permits inference.
+            Some(Some("checked_status_v1")) => PlanReceipt::Status {
+                checked: arguments.get("resolve").is_none(),
+            },
             Some(Some(FULL_RECEIPT)) => PlanReceipt::Full,
             _ => return Err(no_effects("unknown plan receipt format".into())),
         };
@@ -176,7 +179,8 @@ impl PlanHandler {
         // admission; nothing is published until persistence succeeds.
         let publication_tasks = session.terminal_tasks.clone();
         let observer = Arc::clone(&session);
-        let mut output = publication_tasks.spawn(async move {
+        let observed_turn = Arc::clone(&turn);
+        let (mut output, coverage) = publication_tasks.spawn(async move {
             // Session-local bookkeeping must not queue a repository-wide writer.
             // Keep this owner gate until durable commit AND client publication
             // finish; the state mutex alone does not order events.
@@ -352,7 +356,7 @@ impl PlanHandler {
             let resolves_input = !requested_resolve.is_empty()
                 && crate::session::candidate::requires_runtime(&turn)
                 && requested_resolve.iter().any(|id| staged.update.lineage.is_input_pin(id));
-            let mut output = PlanToolOutput {
+            let output = PlanToolOutput {
                 receipt,
                 changed: staged.changed_step_states(),
                 direct_inventory_summary,
@@ -365,7 +369,10 @@ impl PlanHandler {
                     .collect(),
                 delegations: Default::default(),
                 verification_gap: None,
+                gap_holds_answer: false,
             };
+            // A missing run is reported with the receipt. It never refuses the update:
+            // the finished answer is what gets asked about it.
             let coverage = if checked_coverage.is_some() {
                 checked_coverage
             } else if !turn.session_source.is_non_root_agent()
@@ -379,12 +386,6 @@ impl PlanHandler {
             } else {
                 None
             };
-            if let Some(coverage) = &coverage {
-                if resolves_input && let Some(gap) = &coverage.runtime_gap {
-                    return Err(no_effects(gap.message()));
-                }
-                output.verification_gap = coverage.message();
-            }
             if !staged.needs_publication() {
                 if coverage.is_some() {
                     turn.extension_data.get_or_init(|| crate::session::candidate::PlanObserved);
@@ -392,7 +393,7 @@ impl PlanHandler {
                 if let Some(measurements) = measurements {
                     turn.turn_timing_state.record_measurement_annotations(measurements);
                 }
-                return Ok(output);
+                return Ok((output, coverage));
             }
             let snapshot = staged.snapshot_item();
             // Even a no-op may retry earlier failed publication or replace a
@@ -437,13 +438,17 @@ impl PlanHandler {
                 .send_event(turn.as_ref(), EventMsg::PlanUpdate(output.current_plan.clone()))
                 .await;
 
-            Ok(output)
+            Ok((output, coverage))
         }).await.map_err(|error| FunctionCallError::RespondToModel(format!(
             "plan publication task failed: {error}"
         )))??;
 
         // Observe once for both output forms, after releasing the plan and
         // proof guards. A failed observation cannot undo a published update.
+        if let Some(coverage) = &coverage {
+            output.verification_gap = coverage.notice(&observer, &observed_turn).await;
+            output.gap_holds_answer = coverage.holds_answer(&observed_turn);
+        }
         if output.all_steps_completed() {
             let open = output.lineage.obligation_summary(&output.current_plan).unresolved;
             output.delegations = observer.observe_plan_delegations(&output.lineage, &open).await;

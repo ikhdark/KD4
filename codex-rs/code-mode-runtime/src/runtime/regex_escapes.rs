@@ -60,6 +60,30 @@ pub(super) fn repair_literal(source: &[u16], offset: usize) -> Option<RepairedLi
     })
 }
 
+/// Where the literal starts that a doubled `\\/` closed one unit early, leaving
+/// its own closing `/` directly before the token V8 rejected at `error`:
+/// `[3,/a|^\\//]` fails at the `]`, not at the literal.
+pub(super) fn literal_closed_early(source: &[u16], error: usize) -> Option<usize> {
+    let body_end = source
+        .get(..error)?
+        .strip_suffix(&[unit('\\'), unit('\\'), unit('/'), unit('/')])?;
+    if body_end.last() == Some(&unit('\\')) {
+        return None;
+    }
+    let line = body_end
+        .iter()
+        .rposition(|&unit| matches!(unit, 0x0A | 0x0D | 0x2028 | 0x2029))
+        .map_or(0, |at| at + 1);
+    (line..body_end.len()).rev().find(|&at| {
+        // Only where an expression can start; elsewhere `/` divides or is escaped.
+        body_end[at] == unit('/')
+            && body_end[line..at]
+                .iter()
+                .rfind(|&&before| before != unit(' '))
+                .is_none_or(|&before| is_ascii(before, |byte| b"(,[=:!&|?{;>".contains(&byte)))
+    })
+}
+
 /// `undoubledRegex(source)`: the single-escape reading, or undefined when the
 /// pattern has none. The caller must still compile it with its own flags.
 pub(super) fn undoubled_regex_callback(
@@ -148,7 +172,7 @@ fn read_single_escapes(units: &[u16], delimited: bool) -> Option<SingleEscapes> 
 /// `\\b` is the exception, because `\\bname` is the ordinary way to write it.
 fn is_doubled_escape(escaped: u16, next: Option<u16>) -> bool {
     is_ascii(escaped, |byte| {
-        b"^$.*+?()[]{}|b".contains(&byte)
+        b"^$.*+?()[]{}|/b".contains(&byte)
             || (b"BdDsSwW".contains(&byte)
                 && !next.is_some_and(|next| is_ascii(next, |byte| byte.is_ascii_alphabetic())))
     })

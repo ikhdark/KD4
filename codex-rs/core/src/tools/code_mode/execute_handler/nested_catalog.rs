@@ -71,6 +71,7 @@ fn nested_tool_timeout_override(
 impl CodeModeExecuteHandler {
     pub(crate) fn new_with_input_schemas(
         spec: ToolSpec,
+        read_only_assignment: bool,
         direct_nested_tool_specs: Vec<ToolSpec>,
         deferred_nested_tool_specs: Vec<ToolSpec>,
         canonical_input_schemas: HashMap<codex_tools::ToolName, serde_json::Value>,
@@ -156,6 +157,7 @@ impl CodeModeExecuteHandler {
                 LazyLock::force(&warm);
             });
         Self {
+            read_only_assignment,
             spec,
             enabled_tools,
             timeout_catalog: std::sync::Mutex::new(None),

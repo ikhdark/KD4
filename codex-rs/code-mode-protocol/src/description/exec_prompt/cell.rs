@@ -7,8 +7,9 @@ pub(super) const FIRST_STEPS: &str = r#"Read named paths directly instead of lis
 - Construct, preview, apply and review each fully decided edit in one cell, with all coupled changes in the same patch. Run dependent checks only against the final source after successful publication.
 - In the cell that acquires evidence, print together the excerpts and fields you expect to need, within the output limit, not the read receipts or whole corpus. Storing a value does not show it to you; return to the model when a result needs judgment or changes the next action, not just to print saved values."#;
 
-pub(super) const DELIVERY: &str = r#"- When all remaining work and checks are decided and a short answer can be computed mechanically from complete results, put // @exec: {"deliver": true} on the first line of the cell doing that work.
-Await the work and checks, then print only the computed answer, not intermediate values for another call to format. The host may deliver it without another model call.
+pub(super) const DELIVERY: &str = r#"- When a short final answer follows mechanically from complete results, use final_answer(answerString, {name: actual === expected, ...}) as the only output.
+It runs require_checks and offers the answer without another model call. After require_checks you can also use final_answer(answerString).
+Await all required work first. Ordinary text stays intermediate unless the cell starts with // @exec: {"deliver": true}.
 - Before answering, use `require_checks({name: actual === expected, ...})` on the required facts. Run each known check in the cell that obtains its last input.
 It checks caller-supplied booleans, not evidence or coverage. Establish result identities and population completeness from authoritative evidence and derive expectations from the contract. Never weaken a check that fails.
 - If delivery is refused, follow delivery_refused.category and its evidence; see `/workflows/declared_workflows/delivery`. Print no failure answer in the cell.
@@ -26,7 +27,7 @@ macro_rules! checked_plan_delivery {
     () => {
         concat!(
             "Only a root cell with first line // @exec: {\"deliver\": true} can also resolve a simple checklist's sole original current input automatically. ",
-            "To attest final completion, call require_checks on the completed checks before awaiting set_plan_status with completed statuses and no resolveIds. ",
+            "To attest final completion, call require_checks on the completed checks before awaiting set_plan_status with completed statuses and omitted or undefined resolveIds; [] explicitly prevents automatic closure. ",
             "Let the helper select the receipt and the host check eligibility; do not infer closure. ",
             "When the root must reconcile pins explicitly, pass every ready verified pin ID. ",
             "Pass [] on that explicit path only if no pin is ready; do not resolve an unverified pin. ",
@@ -69,11 +70,13 @@ const REQUIRE_CHECKS: &str = concat!(
     "require_checks({name:actual===expected,...}) takes a nonempty object with a separately named boolean for each required fact; anything but true throws. ",
     "The helper checks the supplied booleans, not whether they cover the contract or use complete evidence for the intended population. ",
     "Derive expectations from the contract or authoritative inputs, not guessed counts or formatting. ",
-    "The error's evidence.failed lists {name,outcome:'false'|'non_boolean'}: inspect those against retained evidence; do not weaken the criteria or replay completed work. ",
+    "The error names each failed check with what it received: undefined usually means a misread field. Inspect it against retained evidence; do not weaken the criteria or replay completed work. ",
     "For checked plan delivery see plan."
 );
 
 const DELIVERY_WORKFLOW: &str = concat!(
+    "final_answer(answerString, checks) runs require_checks and offers its sole output through the same delivery gates without a pragma. ",
+    "Use the literal call final_answer(...) in the cell. Explicit deliver:false disables automatic delivery. ",
     "A first line // @exec: {\"deliver\": true} offers the cell's printed text as the final answer without another model call. ",
     "Use it for a short answer mechanically derived from complete results; await every check the answer depends on, including an existing plan. Straightforward solo tasks need no plan. ",
     "Read delivery_refused.category. For cell_running, wait with the returned cell_id until terminal settlement; the same cell can still deliver. ",
@@ -81,7 +84,7 @@ const DELIVERY_WORKFLOW: &str = concat!(
     "For evidence_recovery_pending, pass each complete delivery_refused.recovery entry to await select_output(entry), not just its arguments; check selection_complete. ",
     "After those selections are complete, if any entry has more_missing_ranges:true or delivery_refused.omitted_recovery_count is positive, an eligible empty delivery retry asks the owner for the next batch. Use any new recovery entries, not guessed selectors or a replay. ",
     "For output_budget with a kept retained answer and required_tokens, if the answer is still valid and required_tokens <= max_retry_tokens, retry with only // @exec: {\"deliver\": true, \"max_output_tokens\": N}, replacing N with required_tokens. If it exceeds the cap, print a shorter valid replacement or give a normal final. ",
-    "For verification_gap or an attached delivery_refused.verification_gap, resolve the reported issue before claiming completion; evidence recovery alone does not establish verification. ",
+    "For verification_gap or an attached delivery_refused.verification_gap, close the gap where an authorized route exists, or state in the answer what stays unverified and why; evidence recovery alone does not establish verification. ",
     "Failed or unsettled work, truncated output and changed input can also refuse delivery. Settle or reconcile the affected work before answering, without replaying effects. ",
     "Native gates apply automatically, and unresolved plan obligations can still block the turn after cell delivery. ",
     empty_delivery_retry!(),
@@ -105,9 +108,9 @@ pub(super) fn declared_workflows() -> serde_json::Value {
 }
 
 const PERSIST: &str = concat!(
-    "By default stored values are runtime-local. ",
-    "First-line // @exec: {\"persist\":true} requests session durability for this and subsequent cells (committed JSON values, not live JS closures). ",
-    "To restore after restart request it in the first cell, before storing new values; check notices and listKeys().",
+    "Eligible sessions automatically persist committed JSON values and restore them before execution after restart. ",
+    "Live JS closures and processes are not stored. Check notices and listKeys() before relying on restored state. ",
+    "Legacy persist:false skips activation for that cell, not writes to an already active snapshot; persist:true requires host support.",
 );
 const STATE_BOUNDARY: &str = concat!(
     "Store compact exact identities, not replay instructions. ",

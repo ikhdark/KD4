@@ -58,6 +58,7 @@ pub use executor::RegularFileRead;
 pub use find_up::FindUpErrorPolicy;
 pub use find_up::find_nearest_native_ancestor_with_markers;
 pub use handle_info::NativeFileIdentity;
+pub use handle_info::file_change_time;
 pub use handle_info::file_identity;
 pub use handle_info::file_link_count;
 pub use handle_info::native_file_identity;

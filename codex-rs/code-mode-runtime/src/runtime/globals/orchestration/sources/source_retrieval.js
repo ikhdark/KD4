@@ -1,3 +1,4 @@
+// Retrieve exact source literals and keep related evidence separate.
 function makeSourceRetrieval(search) {
   const SourceSelection = Object.freeze({
     Mixed: "mixed", Exact: "exact", Incomplete: "incomplete", Relaxed: "relaxed", None: "none",
@@ -35,30 +36,36 @@ function makeSourceRetrieval(search) {
       ? paths : null;
   }
 
-  return async function retrieve_source({ exact, related = [], relax = false }, options = {}) {
+  function phrasePatterns(phrase, automatic) {
+    // Automatic discovery is for prose, not codes, identifiers or significant
+    // whitespace. Explicit relaxation also accepts the original identifier form.
+    const terms = phrase.split(automatic ? " " : /[ \t]+/);
+    const word = automatic ? /^[A-Za-z][a-z]{2,}$/ : /^[A-Za-z_][A-Za-z_0-9]{2,}$/;
+    if (terms.length < 2 || terms.length > 8 || !terms.every(term => word.test(term))) return [];
+    const entries = patterns(terms, "related");
+    return entries.length >= 2 ? entries : [];
+  }
+
+  return async function retrieve_source({ exact, related, relax }, options = {}) {
     if (!options || typeof options !== "object" || Array.isArray(options) ||
         Object.keys(options).some(key => !allowedOptions.has(key))) {
       throw new TypeError("retrieve_source accepts only literal-search scope and per-file limit options");
     }
     const exactPatterns = patterns(exact, "exact");
-    let relatedPatterns = patterns(related, "related");
-    if (!exactPatterns.length || typeof relax !== "boolean" ||
+    let relatedPatterns = patterns(related === undefined ? [] : related, "related");
+    if (!exactPatterns.length || (relax !== undefined && typeof relax !== "boolean") ||
         (relax && (exactPatterns.length !== 1 || relatedPatterns.length !== 0))) {
       throw new TypeError("supply at least one exact literal; relaxation requires one exact literal and no related terms");
     }
-    if (relax) {
-      // Only relax a plain identifier phrase. Do not reinterpret punctuation,
-      // case, codes, or a single identifier as a different query.
-      const phrase = exactPatterns[0].pattern;
-      const terms = phrase.split(/[ \t]+/);
-      if (terms.length >= 2 && terms.length <= 8 &&
-          terms.every(term => /^[A-Za-z_][A-Za-z_0-9]{2,}$/.test(term))) {
-        const unique = [...new Set(terms)];
-        if (unique.length >= 2) relatedPatterns = patterns(unique, "related");
-      }
-    }
+    const automatic = relax === undefined && related === undefined && exact.length === 1;
+    if (relax) relatedPatterns = phrasePatterns(exactPatterns[0].pattern, false);
 
+    // Keep a second search inside the original scope even if the caller mutates
+    // its arrays while the exact search is in flight.
     const searchOptions = { ...options, fixed: true, lines: true };
+    for (const key of ["path", "glob"]) {
+      if (Array.isArray(searchOptions[key])) searchOptions[key] = [...searchOptions[key]];
+    }
     const combined = await search([...exactPatterns, ...relatedPatterns], searchOptions);
     const failedScope = combined.coverage?.read_errors?.present === true &&
       combined.coverage?.result_limit_hit === false;
@@ -105,19 +112,37 @@ function makeSourceRetrieval(search) {
         ...hits(narrowed, exactPatterns)]
         .sort((a, b) => a.path < b.path ? -1 : a.path > b.path ? 1 : 0)
       : hits(exactReceipt, exactPatterns);
-    const relatedMatches = hits(combined, relatedPatterns);
-    const selection = !relax ? SourceSelection.Mixed : exactMatches.length ? SourceSelection.Exact :
-      !exactReceipt.search_complete ? SourceSelection.Incomplete : relatedMatches.length ? SourceSelection.Relaxed :
-        combined.search_complete ? SourceSelection.None : SourceSelection.Incomplete;
+    const exactComplete = exactReceipt.search_complete === true;
+    let relatedSearch, relatedError;
+    // Never spend the exact search's line budget on unsolicited suggestions.
+    if (automatic && exactComplete && !exactMatches.length) {
+      relatedPatterns = phrasePatterns(exactPatterns[0].pattern, true);
+      if (relatedPatterns.length) {
+        try {
+          relatedSearch = await search(relatedPatterns, searchOptions);
+        } catch (cause) {
+          // A failed optional lookup must not discard the completed exact receipt.
+          relatedError = { message: String(cause), evidence: cause?.evidence, tool_failure: cause?.tool_failure };
+        }
+      }
+    }
+    const relatedReceipt = relatedSearch ?? combined;
+    const relatedMatches = hits(relatedReceipt, relatedPatterns);
+    const selecting = relax || (automatic && relatedPatterns.length > 0);
+    const selection = !selecting ? SourceSelection.Mixed : exactMatches.length ? SourceSelection.Exact :
+      !exactComplete || relatedError ? SourceSelection.Incomplete : relatedMatches.length ? SourceSelection.Relaxed :
+        relatedReceipt.search_complete ? SourceSelection.None : SourceSelection.Incomplete;
     return {
       combined,
+      ...(relatedSearch ? { related_search: relatedSearch } : {}),
+      ...(relatedError ? { related_error: relatedError } : {}),
       exact_fallback: exactFallback,
       // That receipt then covers the capped files only; exact_matches joins it
       // with the uncapped files' exact lines from the combined receipt.
       ...(narrowed ? { exact_fallback_scope: "capped_files" } : {}),
       exact_matches: exactMatches,
-      exact_complete: exactReceipt.search_complete === true,
-      related_matches: !relax || selection === SourceSelection.Relaxed ? relatedMatches : [],
+      exact_complete: exactComplete,
+      related_matches: !selecting || selection === SourceSelection.Relaxed ? relatedMatches : [],
       selection,
     };
   };

@@ -8,6 +8,8 @@ use codex_protocol::items::DynamicToolCallStatus;
 use codex_protocol::items::TurnItem;
 
 use super::ExecContext;
+use crate::tools::code_mode::nested_results::script_error_body;
+use crate::tools::parallel::is_input_change_refusal;
 
 const CELL_STATE_UNCERTAIN: &str =
     "The enclosing cell state is uncertain; completed nested effects were not rolled back. Do not replay the cell.";
@@ -18,6 +20,11 @@ const FAILED_CELL_ITEM_NAMESPACE: &str = "codex.internal";
 const FAILED_CELL_ITEM_TOOL: &str = "code_mode_cell";
 const MAX_FAILED_CELL_ERROR_BYTES: usize = 4_096;
 const FAILED_CELL_ERROR_TRUNCATION_MARKER: &str = "\n… [truncated]";
+
+/// Only the host writes this item, so its state is not something a script claimed.
+pub(crate) fn is_code_mode_cell_item(item: &DynamicToolCallItem) -> bool {
+    item.namespace.as_deref() == Some(FAILED_CELL_ITEM_NAMESPACE) && item.tool == FAILED_CELL_ITEM_TOOL
+}
 
 /// Host observation is not a rollback. Route failure through packet formatting
 /// so known effects and outstanding call identities survive observer cleanup.
@@ -44,6 +51,9 @@ pub(in crate::tools::code_mode) fn failed_code_mode_cell_item(
             Some(bounded_failed_cell_error(error))
         }
         RuntimeResponse::Result { error_text: Some(error), .. } => {
+            if script_error_body(error).is_some_and(is_input_change_refusal) {
+                state = CellState::Interrupted;
+            }
             Some(failed_cell_diagnostic(call_id, error))
         }
         RuntimeResponse::Terminated { .. } => Some("code-mode cell terminated before completion".to_string()),
@@ -55,13 +65,14 @@ pub(in crate::tools::code_mode) fn failed_code_mode_cell_item(
         CellState::InProgress | CellState::Yielded => (DynamicToolCallStatus::InProgress, None),
         CellState::Failed | CellState::Terminated => (DynamicToolCallStatus::Failed, Some(false)),
         CellState::Completed => (DynamicToolCallStatus::Completed, Some(true)),
+        CellState::Interrupted => (DynamicToolCallStatus::Cancelled, None),
     };
 
     // A terminal cell has a known empty content list: its payload is carried by
     // the tool response, not this lifecycle item. Match the persisted response
     // event's Vec so live and replayed full history serialize identically.
     // In-progress cells still have unknown content.
-    let content_items = success.map(|_| Vec::new());
+    let content_items = state.is_terminal().then(Vec::new);
     Some(DynamicToolCallItem {
         id: format!("code-mode-cell:{cell_id}"),
         namespace: Some(FAILED_CELL_ITEM_NAMESPACE.to_string()),

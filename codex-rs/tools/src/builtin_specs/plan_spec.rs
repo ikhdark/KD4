@@ -23,7 +23,12 @@ const PLAN_CONTINUES_DESCRIPTION: &str = concat!(
 const PLAN_STEP_ID_DESCRIPTION: &str =
     "Full stable step ID or unique prefix of at least eight characters.";
 const PLAN_UPDATES_DESCRIPTION: &str =
-    "Update statuses without replacing other rows. Provide exactly one non-null index or step_id per entry. The resulting checklist may have at most one in_progress step.";
+    "Update statuses without replacing other rows. Provide exactly one non-null index or step_id per entry; id is the same as step_id. The resulting checklist may have at most one in_progress step.";
+/// Shown with every rejected update_plan call, so that closing a plan needs no lookup.
+pub const PLAN_CLOSING_EXAMPLE: &str = concat!(
+    r#"To close a plan send {"expected_revision":"<revision>","set":[{"step_id":"<id from step_ids>","status":"completed"}],"resolve":["<id from obligations.unresolved>"]}. "#,
+    "Send inventory dispositions in a call of their own.",
+);
 const PLAN_PIN_TEXT_DESCRIPTION: &str =
     "Original nonblank requirement text; preserved independently of checklist rows.";
 const PLAN_PINS_DESCRIPTION: &str = concat!(
@@ -83,7 +88,7 @@ const PLAN_WORKER_PROOF_DESCRIPTION: &str = "For a predeclared worker_evidence r
      The harness rechecks the attempt, receipt and source at settlement; acquisition alone does not prove examination or correctness.";
 const PLAN_RECEIPT_DESCRIPTION: &str = concat!(
     "By default set_plan_status selects status_v1 or its checked delivery attestation checked_status_v1 automatically. ",
-    "The latter requests reconciliation only for eligible root delivery; otherwise it is equivalent to status_v1. ",
+    "The latter requests reconciliation only for eligible root delivery with resolve omitted; otherwise it is equivalent to status_v1. ",
     "Both return changed statuses and unresolved IDs for status-only, no-op and already-satisfied effects; other effects return the standard view. ",
     "Use full_v1 for tagged full display state, including per-step CAS revisions. ",
     "Omit receipt for the standard Code Mode view."
@@ -235,11 +240,15 @@ pub fn create_update_plan_tool_for_role(is_worker: bool) -> ToolSpec {
     let mut updates = JsonSchema::array(JsonSchema {
         one_of: Some(vec![
             required_value("index", index.clone()),
-            required_value("step_id", JsonSchema::string(None)),
+            JsonSchema::any_of(vec![
+                required_value("step_id", JsonSchema::string(None)),
+                required_value("id", JsonSchema::string(None)),
+            ], None),
         ]),
         ..JsonSchema::object(BTreeMap::from([
             ("index".into(), index.allow_null()),
             ("step_id".into(), step_id.allow_null()),
+            ("id".into(), JsonSchema::string(None).allow_null()),
             ("status".into(), status()),
         ]), Some(vec!["status".into()]), Some(false.into()))
     }, Some(PLAN_UPDATES_DESCRIPTION.into()));

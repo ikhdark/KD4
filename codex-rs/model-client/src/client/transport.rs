@@ -149,6 +149,9 @@ impl ModelClient {
         turn_state: &super::session::TurnRouting,
     ) -> std::result::Result<ApiWebSocketConnection, ApiError> {
         let websocket_telemetry = ModelClientSession::build_websocket_telemetry(session_telemetry);
+        if let Some(model) = &self.state.scripted_model {
+            return Ok(super::scripted_model::connect(Arc::clone(model), self.state.thread_id, websocket_telemetry).await);
+        }
         // A caller's budget can only shorten the provider's own limit.
         let provider_timeout = WEBSOCKET_CONNECT_TIMEOUT;
         let websocket_connect_timeout =

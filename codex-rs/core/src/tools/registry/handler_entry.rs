@@ -49,6 +49,12 @@ pub(super) async fn handle_any_tool(
         .turn_timing_state
         .record_tool_handler_entry(invocation.tool_name.name.as_str());
     mark_tool_handler_entry();
+    if let Some(output) = crate::offline_driver::settle_tool_call(&invocation).await {
+        mark_tool_handler_exit();
+        drop(tool_execution_timing_guard);
+        crate::tools::parallel::wait_for_workspace_baseline().await;
+        return Ok(AnyToolResult::new(invocation.call_id, invocation.payload, output?));
+    }
     // Keep the reservation through the first poll: constructing an async
     // handler future alone does not start its body.
     let observer = invocation

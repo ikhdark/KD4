@@ -1,3 +1,5 @@
+mod run_turn;
+
 use clap::Parser;
 use codex_arg0::Arg0DispatchPaths;
 use codex_core::build_models_manager;
@@ -13,6 +15,8 @@ use std::sync::Arc;
 use crate::RootOptions;
 use crate::loader_overrides_for_profile;
 use crate::write_stdout_with;
+pub(super) use run_turn::DebugRunTurnCommand;
+pub(super) use run_turn::run_debug_run_turn_command;
 
 #[derive(Debug, Parser)]
 pub(super) struct DebugCommand {
@@ -28,6 +32,8 @@ pub(super) enum DebugSubcommand {
     /// Render the model-visible prompt input list as JSON.
     PromptInput(DebugPromptInputCommand),
 
+    /// Run one real turn offline with a scripted or recorded model and print what happened as JSON.
+    RunTurn(DebugRunTurnCommand),
 }
 
 #[derive(Debug, Parser)]

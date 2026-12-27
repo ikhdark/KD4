@@ -8,9 +8,11 @@
 use codex_protocol::protocol::EventMsg;
 use codex_protocol::protocol::RolloutItem;
 
-/// Input tokens of the first metered sampling request in `window`, the records
+use crate::state::FirstRequestInput;
+
+/// Input of the first metered sampling request in `window`, the records
 /// after the newest surviving compaction (all of them when there is none).
-pub(super) fn first_observed_input(window: &[RolloutItem]) -> Option<i64> {
+pub(super) fn first_observed_input(window: &[RolloutItem]) -> Option<FirstRequestInput> {
     let mut sampling = None;
     window.iter().find_map(|item| match item {
         RolloutItem::SamplingBoundary(boundary) => {
@@ -27,7 +29,8 @@ pub(super) fn first_observed_input(window: &[RolloutItem]) -> Option<i64> {
                         && boundary.physical_attempt_id == receipt.physical_attempt_id
                 })
             })
-            .and_then(|receipt| receipt.usage.known_input()),
+            .filter(|receipt| receipt.usage.known_input().is_some())
+            .map(|receipt| FirstRequestInput::from_usage(&receipt.usage)),
         _ => None,
     })
 }

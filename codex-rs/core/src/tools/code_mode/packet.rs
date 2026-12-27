@@ -86,7 +86,7 @@ pub(super) struct CodeModePacketMetrics {
     pub(super) process_handles: std::collections::BTreeSet<(u32, uuid::Uuid)>,
     pub(super) next_nested_ordinal: usize,
     // Cumulative owner proof, independent of bounded packet presentation.
-    pub(super) settled_no_effect_calls: usize,
+    pub(super) settled_calls: SettledCalls,
     // Pre-admission steering is neither a started call nor a failed tool.
     pub(super) input_change_refusals: usize,
     pub(super) post_tool_use_feedback: Vec<FunctionCallOutputContentItem>,
@@ -107,6 +107,23 @@ pub(super) struct CodeModePacketMetrics {
     /// delivered packet. That delivery is the only projection the recovered
     /// evidence crosses after its own bounded read.
     pub(super) tool_output_recovery_count: u32,
+}
+
+/// How the finished calls of a cell ended. It covers the whole cell, while one
+/// packet holds only the results since the last yield.
+#[derive(Clone, Default)]
+pub(super) struct SettledCalls {
+    /// Calls whose owner proved that they changed nothing.
+    pub(super) without_effects: usize,
+    /// Names of the other calls, in the order they finished.
+    pub(super) with_possible_effects: Vec<String>,
+    pub(super) any_failed: bool,
+}
+
+impl SettledCalls {
+    pub(super) fn count(&self) -> usize {
+        self.without_effects + self.with_possible_effects.len()
+    }
 }
 
 pub(super) struct PendingNestedCall {
@@ -171,7 +188,7 @@ pub(super) struct CodeModePacketReceipt {
     pub(super) omitted_unobserved_settlement_count: usize,
     /// Nested calls this cell has admitted so far; zero proves none ever started.
     pub(super) nested_calls_admitted: usize,
-    pub(super) settled_no_effect_calls: usize,
+    pub(super) settled_calls: SettledCalls,
 }
 
 impl CodeModePacketReceipt {

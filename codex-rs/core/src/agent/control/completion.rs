@@ -33,6 +33,7 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use crate::agent::attempt_result::INLINE_RECEIPT_BYTES;
 use crate::agent::attempt_result::receipt_matches_binding;
+use crate::agent::attempt_result::stored_attempt_locator;
 
 const ATTEMPT_READS_IN_FLIGHT: usize = 8;
 const ATTEMPT_READS_BUFFERED: usize = 64;
@@ -364,12 +365,7 @@ impl AgentControl {
                         state: attempt.state,
                         receipt_status,
                         receipt_available: receipt_status.is_some(),
-                        result_recovery: json!({"tool": "agent_task", "arguments": {
-                            "operation": "get",
-                            "arguments": {
-                                "assignment_id": binding.assignment_id, "attempt_id": binding.attempt_id
-                            }
-                        }}),
+                        result_recovery: stored_attempt_locator(binding.assignment_id, Some(binding.attempt_id)),
                         receipt: inline,
                         receipt_batch_recovery: None,
                     });
