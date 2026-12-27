@@ -1,3 +1,9 @@
+# cargo-audit and cargo-deny skip the vendored crates in ../../third_party: path
+# packages have no registry source in Cargo.lock. A clean run says nothing about
+# them, so check their versions against RustSec separately.
+# Reviewed 2026-12-26: only serde_json 1.0.154 matches (RUSTSEC-2026-0649, -0650,
+# -0659). Its KD4 patches already reject the inputs from all three advisories.
+
 [advisories]
 # Reviewed 2026-09-25. Keep this list in sync with ../deny.toml.
 ignore = [
