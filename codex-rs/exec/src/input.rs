@@ -1,3 +1,4 @@
+//! Decode prompt and schema input for fresh, verification and resumed sessions.
 use std::io::IsTerminal;
 use std::io::Read;
 use std::path::PathBuf;
@@ -81,7 +82,7 @@ pub(super) async fn prepare_initial_operation(
             images.extend(args.images.iter().cloned());
             match args.prompt.clone().or(prompt) {
                 None if !images.is_empty() => {
-                    read_prompt_from_stdin(StdinPromptBehavior::OptionalAppend).unwrap_or_default()
+                    read_prompt_from_stdin(StdinPromptBehavior::OptionalAppend)
                 }
                 prompt => resolve_prompt(prompt),
             }
@@ -90,7 +91,7 @@ pub(super) async fn prepare_initial_operation(
         // appended `<stdin>` block); images make an absent prompt optional.
         None | Some(ExecCommand::Verify { .. }) => match prompt {
             None if !images.is_empty() => {
-                read_prompt_from_stdin(StdinPromptBehavior::OptionalAppend).unwrap_or_default()
+                read_prompt_from_stdin(StdinPromptBehavior::OptionalAppend)
             }
             prompt => resolve_root_prompt(prompt),
         },
@@ -215,7 +216,8 @@ fn stdin_not_read(e: &impl std::fmt::Display) -> String {
     format!("Failed to read prompt from stdin: {e}")
 }
 
-fn read_prompt_from_stdin(behavior: StdinPromptBehavior) -> Option<String> {
+/// Optional input yields an empty string when absent; required input exits instead.
+fn read_prompt_from_stdin(behavior: StdinPromptBehavior) -> String {
     let stdin_is_terminal = std::io::stdin().is_terminal();
 
     match behavior {
@@ -229,7 +231,7 @@ fn read_prompt_from_stdin(behavior: StdinPromptBehavior) -> Option<String> {
             eprintln!("Reading prompt from stdin...");
         }
         StdinPromptBehavior::Forced => {}
-        StdinPromptBehavior::OptionalAppend if stdin_is_terminal => return None,
+        StdinPromptBehavior::OptionalAppend if stdin_is_terminal => return String::new(),
         StdinPromptBehavior::OptionalAppend => {
             eprintln!("Reading additional input from stdin...");
         }
@@ -253,14 +255,14 @@ fn read_prompt_from_stdin(behavior: StdinPromptBehavior) -> Option<String> {
 
     if buffer.trim().is_empty() {
         match behavior {
-            StdinPromptBehavior::OptionalAppend => None,
+            StdinPromptBehavior::OptionalAppend => String::new(),
             StdinPromptBehavior::RequiredIfPiped | StdinPromptBehavior::Forced => {
                 eprintln!("No prompt provided via stdin.");
                 std::process::exit(1);
             }
         }
     } else {
-        Some(buffer)
+        buffer
     }
 }
 
@@ -286,10 +288,7 @@ fn resolve_prompt(prompt_arg: Option<String>) -> String {
             } else {
                 StdinPromptBehavior::RequiredIfPiped
             };
-            let Some(prompt) = read_prompt_from_stdin(behavior) else {
-                unreachable!("required stdin prompt should produce content");
-            };
-            prompt
+            read_prompt_from_stdin(behavior)
         }
     }
 }
@@ -297,10 +296,11 @@ fn resolve_prompt(prompt_arg: Option<String>) -> String {
 fn resolve_root_prompt(prompt_arg: Option<String>) -> String {
     match prompt_arg {
         Some(prompt) if prompt != "-" => {
-            if let Some(stdin_text) = read_prompt_from_stdin(StdinPromptBehavior::OptionalAppend) {
-                prompt_with_stdin_context(&prompt, &stdin_text)
-            } else {
+            let stdin_text = read_prompt_from_stdin(StdinPromptBehavior::OptionalAppend);
+            if stdin_text.is_empty() {
                 prompt
+            } else {
+                prompt_with_stdin_context(&prompt, &stdin_text)
             }
         }
         maybe_dash => resolve_prompt(maybe_dash),

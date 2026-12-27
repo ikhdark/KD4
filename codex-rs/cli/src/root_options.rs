@@ -177,7 +177,7 @@ pub(super) fn prepend_config_flags(
 
 pub(super) fn reject_root_strict_config_for_subcommand(
     strict_config: bool,
-    subcommand: &Option<Subcommand>,
+    subcommand: &Subcommand,
 ) -> anyhow::Result<()> {
     if !strict_config {
         return Ok(());
@@ -203,9 +203,9 @@ pub(super) fn reject_root_strict_config_for_subcommand(
 /// rejection error, such as `mcp` or `app-server proxy`. `None` means the
 /// selected command is allowed to inherit root `--strict-config`.
 fn unsupported_subcommand_name_for_strict_config(
-    subcommand: &Option<Subcommand>,
+    subcommand: &Subcommand,
 ) -> Option<&'static str> {
-    let policy = subcommand.as_ref()?.routing_policy();
+    let policy = subcommand.routing_policy();
     (!policy.supports_strict_config).then_some(policy.strict_config_name)
 }
 

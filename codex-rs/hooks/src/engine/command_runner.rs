@@ -372,43 +372,18 @@ async fn run_owned_command(
                 /*overflow*/ false,
             )
         }
-        Err(CommandRunError::OutputLimit) => {
-            let cleaned_status = process.cleanup().await;
-            let status = root_status.or(cleaned_status);
-            if terminal {
-                return finish_command_run(
-                    started_at,
-                    started,
-                    CommandRunCompletion {
-                        exit_code: status.and_then(|status| status.code()),
-                        stdout: stdout_capture.into_diagnostic(),
-                        stderr: stderr_capture.into_diagnostic(),
-                        output_failure: Some(CommandOutputFailure::OutputLimit),
-                        outcome: "output_limit",
-                        ..Default::default()
-                    },
-                );
-            }
-            finish_captured_command(
-                started_at,
-                started,
-                status,
-                stdout_capture,
-                stderr_capture,
-                /*overflow*/ true,
-            )
-        }
         Err(err) => {
             let cleaned_status = process.cleanup().await;
             let status = root_status.or(cleaned_status);
-            if !terminal && status.as_ref().and_then(ExitStatus::code) == Some(2) {
+            let overflow = matches!(err, CommandRunError::OutputLimit);
+            if !terminal && (overflow || status.as_ref().and_then(ExitStatus::code) == Some(2)) {
                 return finish_captured_command(
                     started_at,
                     started,
                     status,
                     stdout_capture,
                     stderr_capture,
-                    /*overflow*/ false,
+                    overflow,
                 );
             }
             let (error, outcome) = match err {
@@ -423,7 +398,20 @@ async fn run_owned_command(
                     result.stderr = stderr_capture.into_diagnostic();
                     return result;
                 }
-                CommandRunError::OutputLimit => unreachable!("handled above"),
+                CommandRunError::OutputLimit => {
+                    return finish_command_run(
+                        started_at,
+                        started,
+                        CommandRunCompletion {
+                            exit_code: status.and_then(|status| status.code()),
+                            stdout: stdout_capture.into_diagnostic(),
+                            stderr: stderr_capture.into_diagnostic(),
+                            output_failure: Some(CommandOutputFailure::OutputLimit),
+                            outcome: "output_limit",
+                            ..Default::default()
+                        },
+                    );
+                }
             };
             finish_command_run(
                 started_at,

@@ -129,15 +129,15 @@ fn try_parse_multitool_cli(
     let mut cli = MultitoolCli::from_arg_matches(&matches)?;
     cli.config_overrides = config_overrides;
     match &mut cli.subcommand {
-        Some(Subcommand::Exec(exec)) => {
+        Subcommand::Exec(exec) => {
             let (_, exec_matches) = matches.subcommand().ok_or_else(|| {
                 MultitoolCli::command().error(clap::error::ErrorKind::MissingSubcommand, "expected exec")
             })?;
             exec.apply_cli_image_order(exec_matches);
         }
-        Some(Subcommand::Debug(DebugCommand {
+        Subcommand::Debug(DebugCommand {
             subcommand: DebugSubcommand::PromptInput(prompt),
-        })) => {
+        }) => {
             let (_, prompt_matches) = matches
                 .subcommand()
                 .and_then(|(_, debug_matches)| debug_matches.subcommand())
@@ -166,14 +166,12 @@ fn try_parse_multitool_cli(
     );
     if cli.root.permissions.is_some()
         && !matches!(
-            cli.subcommand.as_ref(),
-            Some(
-                Subcommand::Exec(_)
-                    | Subcommand::Doctor(_)
-                    | Subcommand::Debug(DebugCommand {
-                        subcommand: DebugSubcommand::PromptInput(_),
-                    })
-            )
+            &cli.subcommand,
+            Subcommand::Exec(_)
+                | Subcommand::Doctor(_)
+                | Subcommand::Debug(DebugCommand {
+                    subcommand: DebugSubcommand::PromptInput(_),
+                })
         )
     {
         return Err(MultitoolCli::command().error(
@@ -183,7 +181,7 @@ fn try_parse_multitool_cli(
     }
     // Clap intentionally permits inherited global args on subcommands, so
     // args_conflicts_with_subcommands does not enforce this setup-only boundary.
-    if let Some(Subcommand::Sandbox(sandbox)) = &cli.subcommand
+    if let Subcommand::Sandbox(sandbox) = &cli.subcommand
         && ((!setup_child_delimited
             && sandbox
                 .execution

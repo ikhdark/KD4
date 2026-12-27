@@ -89,7 +89,7 @@ struct MultitoolCli {
     root: RootOptions,
 
     #[clap(subcommand)]
-    subcommand: Option<Subcommand>,
+    subcommand: Subcommand,
 }
 
 #[derive(Debug, clap::Subcommand)]
@@ -267,41 +267,38 @@ async fn cli_main(
     } = cli;
     let root_strict_config = root.strict_config;
     reject_root_strict_config_for_subcommand(root_strict_config, &subcommand)?;
-    if let Some(subcommand) = subcommand.as_ref() {
-        profile_v2_for_subcommand(&root, subcommand)?;
-        if root.cwd.is_some() {
-            match subcommand {
-                Subcommand::Login(_)
-                | Subcommand::Logout(_)
-                | Subcommand::Plugin(_)
-                | Subcommand::Completion(_)
-                | Subcommand::Debug(DebugCommand {
-                    subcommand: DebugSubcommand::Models,
-                })
-                | Subcommand::Execpolicy(_)
-                | Subcommand::StdioToUds(_)
-                | Subcommand::Features(_) => anyhow::bail!(
-                    "root `--cd` is not supported for this command; launch from the intended directory"
-                ),
-                // App server, sandbox, and doctor validate their own modes below.
-                Subcommand::Exec(_)
-                | Subcommand::Mcp(_)
-                | Subcommand::AppServer(_)
-                | Subcommand::App(_)
-                | Subcommand::Doctor(_)
-                | Subcommand::TaskUsageRead { .. }
-                | Subcommand::Sandbox(_)
-                | Subcommand::Debug(DebugCommand {
-                    subcommand: DebugSubcommand::PromptInput(_),
-                })
-                | Subcommand::Apply(_) => {}
-            }
+    profile_v2_for_subcommand(&root, &subcommand)?;
+    if root.cwd.is_some() {
+        match &subcommand {
+            Subcommand::Login(_)
+            | Subcommand::Logout(_)
+            | Subcommand::Plugin(_)
+            | Subcommand::Completion(_)
+            | Subcommand::Debug(DebugCommand {
+                subcommand: DebugSubcommand::Models,
+            })
+            | Subcommand::Execpolicy(_)
+            | Subcommand::StdioToUds(_)
+            | Subcommand::Features(_) => anyhow::bail!(
+                "root `--cd` is not supported for this command; launch from the intended directory"
+            ),
+            // App server, sandbox, and doctor validate their own modes below.
+            Subcommand::Exec(_)
+            | Subcommand::Mcp(_)
+            | Subcommand::AppServer(_)
+            | Subcommand::App(_)
+            | Subcommand::Doctor(_)
+            | Subcommand::TaskUsageRead { .. }
+            | Subcommand::Sandbox(_)
+            | Subcommand::Debug(DebugCommand {
+                subcommand: DebugSubcommand::PromptInput(_),
+            })
+            | Subcommand::Apply(_) => {}
         }
     }
 
     match subcommand {
-        None => anyhow::bail!("a command is required; run `codex --help` to list commands"),
-        Some(Subcommand::Exec(mut exec_cli)) => {
+        Subcommand::Exec(mut exec_cli) => {
             inherit_exec_root_options(&mut exec_cli, &root)?;
             exec_cli.strict_config |= root_strict_config;
             prepend_config_flags(
@@ -310,14 +307,14 @@ async fn cli_main(
             );
             codex_exec::run_main(exec_cli, arg0_paths.clone()).await?;
         }
-        Some(Subcommand::Mcp(mut mcp_cli)) => {
+        Subcommand::Mcp(mut mcp_cli) => {
             // Propagate any root-level config overrides (e.g. `-c key=value`).
             prepend_config_flags(&mut mcp_cli.config_overrides, root_config_overrides.clone());
             let loader_overrides =
                 loader_overrides_for_profile(root.config_profile_v2.as_ref()).await?;
             mcp_cli.run(loader_overrides, root.shared.cwd).await?;
         }
-        Some(Subcommand::Plugin(plugin_cli)) => {
+        Subcommand::Plugin(plugin_cli) => {
             let PluginCli {
                 mut config_overrides,
                 subcommand,
@@ -348,7 +345,7 @@ async fn cli_main(
                 }
             }
         }
-        Some(Subcommand::AppServer(app_server_cli)) => {
+        Subcommand::AppServer(app_server_cli) => {
             app_server_cmd::run(
                 app_server_cli,
                 &root,
@@ -358,13 +355,13 @@ async fn cli_main(
             )
             .await?;
         }
-        Some(Subcommand::App(mut app_cli)) => {
+        Subcommand::App(mut app_cli) => {
             if let Some(cwd) = root.shared.cwd {
                 app_cli.path = cwd.join(app_cli.path);
             }
             app_cmd::run_app(app_cli).await?;
         }
-        Some(Subcommand::Login(mut login_cli)) => {
+        Subcommand::Login(mut login_cli) => {
             prepend_config_flags(
                 &mut login_cli.config_overrides,
                 root_config_overrides.clone(),
@@ -386,17 +383,17 @@ async fn cli_main(
                 }
             }
         }
-        Some(Subcommand::Logout(mut logout_cli)) => {
+        Subcommand::Logout(mut logout_cli) => {
             prepend_config_flags(
                 &mut logout_cli.config_overrides,
                 root_config_overrides.clone(),
             );
             run_logout(logout_cli.config_overrides).await;
         }
-        Some(Subcommand::Completion(completion_cli)) => {
+        Subcommand::Completion(completion_cli) => {
             print_completion(completion_cli)?;
         }
-        Some(Subcommand::Doctor(doctor_cli)) => {
+        Subcommand::Doctor(doctor_cli) => {
             doctor::run_doctor(
                 doctor_cli,
                 root_config_overrides.clone(),
@@ -405,13 +402,13 @@ async fn cli_main(
             )
             .await?;
         }
-        Some(Subcommand::TaskUsageRead {
+        Subcommand::TaskUsageRead {
             request_json,
             diagnostic,
             plan_limit_history,
             account,
             ..
-        }) => {
+        } => {
             task_usage::run(
                 request_json,
                 diagnostic,
@@ -422,14 +419,9 @@ async fn cli_main(
             )
             .await?;
         }
-        Some(Subcommand::Sandbox(sandbox_cli)) => {
+        Subcommand::Sandbox(sandbox_cli) => {
             if let Some(SandboxAction::Setup(setup_cli)) = sandbox_cli.action {
-                anyhow::ensure!(
-                    root.config_profile_v2.is_none() && root.cwd.is_none(),
-                    "sandbox setup does not support --profile or --cd"
-                );
-                sandbox_setup::run(setup_cli).await?;
-                return Ok(());
+                return sandbox_setup::run(setup_cli).await;
             }
             // The command would otherwise run in the current directory with no
             // sign that the root-level directory was dropped.
@@ -449,7 +441,7 @@ async fn cli_main(
             );
             codex_cli::run_command_under_windows_sandbox(sandbox_cli, loader_overrides).await?;
         }
-        Some(Subcommand::Debug(DebugCommand { subcommand })) => match subcommand {
+        Subcommand::Debug(DebugCommand { subcommand }) => match subcommand {
             DebugSubcommand::Models => {
                 run_debug_models_command(root_config_overrides).await?;
             }
@@ -463,21 +455,21 @@ async fn cli_main(
                 .await?;
             }
         },
-        Some(Subcommand::Execpolicy(ExecpolicyCommand { sub })) => match sub {
+        Subcommand::Execpolicy(ExecpolicyCommand { sub }) => match sub {
             ExecpolicySubcommand::Check(cmd) => cmd.run()?,
         },
-        Some(Subcommand::Apply(mut apply_cli)) => {
+        Subcommand::Apply(mut apply_cli) => {
             prepend_config_flags(
                 &mut apply_cli.config_overrides,
                 root_config_overrides.clone(),
             );
             run_apply_command(apply_cli, root.shared.cwd.clone()).await?;
         }
-        Some(Subcommand::StdioToUds(cmd)) => {
+        Subcommand::StdioToUds(cmd) => {
             let socket_path = cmd.socket_path;
             codex_stdio_to_uds::run(socket_path.as_path()).await?;
         }
-        Some(Subcommand::Features(FeaturesCli { sub })) => {
+        Subcommand::Features(FeaturesCli { sub }) => {
             features_cmd::run(sub, root_config_overrides).await?;
         }
     }

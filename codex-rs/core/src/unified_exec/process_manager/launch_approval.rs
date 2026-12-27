@@ -1,7 +1,5 @@
 //! Owns which approval a unified exec command needs before launch.
 
-use codex_protocol::config_types::WindowsSandboxLevel;
-
 use crate::exec_policy::ExecApprovalRequest;
 use crate::tools::runtimes::prove_noprofile_powershell_direct_argv_async;
 use crate::tools::sandboxing::same_exec_authorization_envelope;
@@ -49,7 +47,6 @@ pub(super) async fn resolve_launch_approval(
                             execution_context: request.normalization_cwd.as_deref().map(|cwd| (cwd, env)),
                             approval_policy: context.turn.approval_policy.value(),
                             permission_profile: crate::tools::sandboxing::command_permission_profile(&context.turn),
-                            windows_sandbox_level: WindowsSandboxLevel::Disabled,
                             sandbox_permissions: if request.additional_permissions_preapproved {
                                 codex_protocol::models::SandboxPermissions::UseDefault
                             } else {
@@ -70,7 +67,6 @@ pub(super) async fn resolve_launch_approval(
         execution_context: request.normalization_cwd.as_deref().map(|cwd| (cwd, env)),
         approval_policy: context.turn.approval_policy.value(),
         permission_profile: crate::tools::sandboxing::command_permission_profile(&context.turn),
-        windows_sandbox_level: WindowsSandboxLevel::Disabled,
         sandbox_permissions: if request.additional_permissions_preapproved {
             codex_protocol::models::SandboxPermissions::UseDefault
         } else {

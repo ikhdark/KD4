@@ -25,7 +25,6 @@ use codex_execpolicy::MatchOptions;
 use codex_execpolicy::Policy;
 use codex_execpolicy::blocking_append_allow_prefix_rule;
 use codex_protocol::approvals::ExecPolicyAmendment;
-use codex_protocol::config_types::WindowsSandboxLevel;
 use codex_protocol::models::PermissionProfile;
 use codex_protocol::permissions::FileSystemSandboxKind;
 use codex_protocol::protocol::AskForApproval;
@@ -169,7 +168,6 @@ pub(crate) struct ExecApprovalRequest<'a> {
     pub(crate) execution_context: Option<(&'a Path, &'a HashMap<String, String>)>,
     pub(crate) approval_policy: AskForApproval,
     pub(crate) permission_profile: PermissionProfile,
-    pub(crate) windows_sandbox_level: WindowsSandboxLevel,
     pub(crate) sandbox_permissions: SandboxPermissions,
     pub(crate) prefix_rule: Option<Vec<String>>,
 }
@@ -219,7 +217,6 @@ impl ExecPolicyManager {
             execution_context,
             approval_policy,
             permission_profile,
-            windows_sandbox_level,
             sandbox_permissions,
             prefix_rule,
         } = req;
@@ -240,7 +237,6 @@ impl ExecPolicyManager {
                         .map(|(cwd, env)| (cwd.as_path(), env)),
                     approval_policy,
                     permission_profile,
-                    windows_sandbox_level,
                     sandbox_permissions,
                     prefix_rule,
                 },
@@ -264,7 +260,6 @@ impl ExecPolicyManager {
             execution_context,
             approval_policy,
             permission_profile,
-            windows_sandbox_level,
             sandbox_permissions,
             prefix_rule,
         } = req;
@@ -287,9 +282,9 @@ impl ExecPolicyManager {
         let mut unmatched = UnmatchedCommandContext {
             approval_policy,
             permission_profile: &permission_profile,
-            // A managed filesystem policy without an enforcing backend is not protection.
-            managed_without_backend: windows_sandbox_level == WindowsSandboxLevel::Disabled
-                && profile_has_managed_filesystem_restrictions(&permission_profile),
+            // Unified exec has no enforcing Windows backend. A managed
+            // filesystem policy alone is not protection.
+            managed_without_backend: profile_has_managed_filesystem_restrictions(&permission_profile),
             sandbox_permissions,
             command_origin,
             execution_context,

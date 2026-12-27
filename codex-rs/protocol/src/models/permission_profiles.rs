@@ -129,21 +129,6 @@ impl TryFrom<ManagedFileSystemPermissions<PathUri>>
 }
 
 impl ManagedFileSystemPermissions {
-    fn from_sandbox_policy(file_system_sandbox_policy: &FileSystemSandboxPolicy) -> Self {
-        match file_system_sandbox_policy.kind {
-            FileSystemSandboxKind::Restricted => Self::Restricted {
-                entries: file_system_sandbox_policy.entries.clone(),
-                glob_scan_max_depth: file_system_sandbox_policy
-                    .glob_scan_max_depth
-                    .and_then(NonZeroUsize::new),
-            },
-            FileSystemSandboxKind::Unrestricted => Self::Unrestricted,
-            FileSystemSandboxKind::ExternalSandbox => unreachable!(
-                "external filesystem policies are represented by PermissionProfile::External"
-            ),
-        }
-    }
-
     pub fn to_sandbox_policy(&self) -> FileSystemSandboxPolicy {
         match self {
             Self::Restricted {
@@ -271,10 +256,7 @@ impl PermissionProfile {
     /// Managed read-only filesystem access with restricted network access.
     pub fn read_only() -> Self {
         let file_system = FileSystemSandboxPolicy::read_only();
-        Self::Managed {
-            file_system: ManagedFileSystemPermissions::from_sandbox_policy(&file_system),
-            network: NetworkSandboxPolicy::Restricted,
-        }
+        Self::from_runtime_permissions(&file_system, NetworkSandboxPolicy::Restricted)
     }
 
     /// Managed workspace-write filesystem access with restricted network
@@ -285,10 +267,7 @@ impl PermissionProfile {
     pub fn workspace_write() -> Self {
         let file_system =
             FileSystemSandboxPolicy::workspace_write(&[], /*exclude_tmpdir_env_var*/ false);
-        Self::Managed {
-            file_system: ManagedFileSystemPermissions::from_sandbox_policy(&file_system),
-            network: NetworkSandboxPolicy::Restricted,
-        }
+        Self::from_runtime_permissions(&file_system, NetworkSandboxPolicy::Restricted)
     }
 
     pub fn materialize_project_roots_with_workspace_roots(
@@ -303,10 +282,7 @@ impl PermissionProfile {
                 let file_system = file_system
                     .to_sandbox_policy()
                     .materialize_project_roots_with_workspace_roots(workspace_roots);
-                Self::Managed {
-                    file_system: ManagedFileSystemPermissions::from_sandbox_policy(&file_system),
-                    network,
-                }
+                Self::from_runtime_permissions(&file_system, network)
             }
             Self::Disabled => Self::Disabled,
             Self::External { network } => Self::External { network },
@@ -331,21 +307,26 @@ impl PermissionProfile {
         file_system_sandbox_policy: &FileSystemSandboxPolicy,
         network_sandbox_policy: NetworkSandboxPolicy,
     ) -> Self {
-        match file_system_sandbox_policy.kind {
-            FileSystemSandboxKind::ExternalSandbox => Self::External {
-                network: network_sandbox_policy,
-            },
-            FileSystemSandboxKind::Unrestricted if enforcement == SandboxEnforcement::Disabled => {
-                Self::Disabled
-            }
-            FileSystemSandboxKind::Restricted | FileSystemSandboxKind::Unrestricted => {
-                Self::Managed {
-                    file_system: ManagedFileSystemPermissions::from_sandbox_policy(
-                        file_system_sandbox_policy,
-                    ),
+        let file_system = match file_system_sandbox_policy.kind {
+            FileSystemSandboxKind::ExternalSandbox => {
+                return Self::External {
                     network: network_sandbox_policy,
-                }
+                };
             }
+            FileSystemSandboxKind::Unrestricted if enforcement == SandboxEnforcement::Disabled => {
+                return Self::Disabled;
+            }
+            FileSystemSandboxKind::Unrestricted => ManagedFileSystemPermissions::Unrestricted,
+            FileSystemSandboxKind::Restricted => ManagedFileSystemPermissions::Restricted {
+                entries: file_system_sandbox_policy.entries.clone(),
+                glob_scan_max_depth: file_system_sandbox_policy
+                    .glob_scan_max_depth
+                    .and_then(NonZeroUsize::new),
+            },
+        };
+        Self::Managed {
+            file_system,
+            network: network_sandbox_policy,
         }
     }
 

@@ -611,19 +611,15 @@ fn normalized_timeouts(
     source: &AbsolutePathBuf,
     warnings: &mut Vec<String>,
 ) -> (u64, u64) {
-    if event == HookEventName::Interrupt {
-        let timeout = requested.unwrap_or(1).max(1);
-        if timeout > 3 {
-            warnings.push(format!("clamping Interrupt hook timeout to 3s in {}", source.display()));
-        }
-        let timeout = timeout.min(3);
-        return (timeout, timeout);
-    }
-    if let Some(timeout) = requested {
-        let timeout = timeout.max(1);
-        return (timeout, timeout);
-    }
     let execution_timeout = match event {
+        HookEventName::Interrupt => {
+            let timeout = requested.unwrap_or(1).max(1);
+            if timeout > 3 {
+                warnings.push(format!("clamping Interrupt hook timeout to 3s in {}", source.display()));
+            }
+            let timeout = timeout.min(3);
+            return (timeout, timeout);
+        }
         HookEventName::PreToolUse
         | HookEventName::PermissionRequest
         | HookEventName::PostToolUse
@@ -632,8 +628,11 @@ fn normalized_timeouts(
         | HookEventName::SubagentStop
         | HookEventName::Stop => 30,
         HookEventName::PreCompact | HookEventName::PostCompact | HookEventName::SessionStart => 60,
-        HookEventName::Interrupt => unreachable!("Interrupt timeout is normalized separately"),
     };
+    if let Some(timeout) = requested {
+        let timeout = timeout.max(1);
+        return (timeout, timeout);
+    }
     // The original normalized default is part of persisted trust identities.
     // Keep old approvals valid while shortening only implicit execution budgets.
     (execution_timeout, 600)

@@ -24,13 +24,12 @@ pub(super) fn policy_cargo_watch(
         if let Some(short) = flag.strip_prefix('-').filter(|s| !s.starts_with('-')) {
             let switches = short.trim_start_matches(['c', 'q', 'N']);
             if matches!(switches, "h" | "V") { return Policy::ReadOnly; }
-            if let Some(name) = switches.get(..1) && matches!(name, "x" | "s" | "d" | "i" | "E" | "B" | "L" | "w" | "C") {
-                value = switches.get(1..).filter(|rest| !rest.is_empty()).or(value);
-                flag = match name {
-                    "x" => "-x", "s" => "-s", "d" => "-d", "i" => "-i", "E" => "-E",
-                    "B" => "-B", "L" => "-L", "w" => "-w", "C" => "-C",
-                    _ => unreachable!(),
-                };
+            for short_flag in ["-x", "-s", "-d", "-i", "-E", "-B", "-L", "-w", "-C"] {
+                if let Some(rest) = switches.strip_prefix(&short_flag[1..]) {
+                    value = (!rest.is_empty()).then_some(rest).or(value);
+                    flag = short_flag;
+                    break;
+                }
             }
         }
         match flag {

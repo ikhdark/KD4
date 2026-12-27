@@ -217,6 +217,12 @@ pub enum FileSystemPath<PathType = AbsolutePathBuf> {
     },
 }
 
+impl FileSystemPath {
+    fn is_absolute_root(&self) -> bool {
+        matches!(self, Self::Path { path } if path.as_path().parent().is_none())
+    }
+}
+
 impl From<FileSystemPath<AbsolutePathBuf>> for FileSystemPath<PathUri> {
     fn from(value: FileSystemPath<AbsolutePathBuf>) -> Self {
         match value {
@@ -288,14 +294,10 @@ impl FileSystemSandboxPolicy {
     }
 
     fn has_root_access(&self, predicate: impl Fn(FileSystemAccessMode) -> bool) -> bool {
-        matches!(self.kind, FileSystemSandboxKind::Restricted)
-            && self.entries.iter().any(|entry| {
-                matches!(
-                    &entry.path,
-                    FileSystemPath::Special { value }
-                        if matches!(value, FileSystemSpecialPath::Root) && predicate(entry.access)
-                )
-            })
+        self.entries.iter().any(|entry| {
+            matches!(&entry.path, FileSystemPath::Special { value: FileSystemSpecialPath::Root })
+                && predicate(entry.access)
+        })
     }
 
     pub fn has_denied_read_restrictions(&self) -> bool {
@@ -320,10 +322,6 @@ impl FileSystemSandboxPolicy {
     /// shadowed `read` entry must not downgrade the policy out of full-disk
     /// write mode.
     fn has_write_narrowing_entries(&self) -> bool {
-        if self.kind != FileSystemSandboxKind::Restricted {
-            return false;
-        }
-
         let write_targets = OnceCell::new();
         self.entries.iter().any(|entry| {
             if entry.access.can_write() {
@@ -344,19 +342,14 @@ impl FileSystemSandboxPolicy {
                 return true;
             }
 
-            let (writes, writes_root) = write_targets.get_or_init(|| {
-                let writes: HashSet<_> = self.entries.iter()
+            let writes = write_targets.get_or_init(|| {
+                self.entries.iter()
                     .filter(|entry| entry.access.can_write())
                     .map(|entry| &entry.path)
-                    .collect();
-                let writes_root = writes.contains(&FileSystemPath::Special {
-                    value: FileSystemSpecialPath::Root,
-                });
-                (writes, writes_root)
+                    .collect::<HashSet<_>>()
             });
-            !writes.contains(&entry.path)
-                && !matches!(&entry.path, FileSystemPath::Path { path }
-                    if *writes_root && path.as_path().parent().is_none())
+            // The caller already established a symbolic root write grant.
+            !writes.contains(&entry.path) && !entry.path.is_absolute_root()
         })
     }
 

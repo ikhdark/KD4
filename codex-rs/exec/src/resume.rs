@@ -1,3 +1,4 @@
+//! Resolve a validated resume target against eligible recorded sessions.
 use std::path::Path;
 
 use codex_app_server::in_process::InProcessClientHandle;
@@ -15,8 +16,24 @@ use uuid::Uuid;
 
 use crate::server::send_request_with_response;
 
-pub(crate) const RESUME_NEEDS_TARGET: &str =
+const RESUME_NEEDS_TARGET: &str =
     "resume requires a session ID or name, or the --last flag";
+
+pub(super) enum ResumeTarget<'a> {
+    Last,
+    IdOrName(&'a str),
+}
+
+impl<'a> ResumeTarget<'a> {
+    pub(super) fn from_args(args: &'a crate::cli::ResumeArgs) -> anyhow::Result<Self> {
+        if args.last {
+            Ok(Self::Last)
+        } else {
+            args.session_id.as_deref().map(Self::IdOrName)
+                .ok_or_else(|| anyhow::anyhow!("{RESUME_NEEDS_TARGET}"))
+        }
+    }
+}
 
 fn all_thread_source_kinds() -> Vec<ThreadSourceKind> {
     vec![
@@ -100,9 +117,10 @@ pub(super) async fn resolve_resume_thread_id(
     client: &InProcessClientHandle,
     config: &Config,
     state_db: Option<&StateDbHandle>,
-    args: &crate::cli::ResumeArgs,
+    target: ResumeTarget<'_>,
+    all: bool,
 ) -> anyhow::Result<String> {
-    if args.last {
+    let ResumeTarget::IdOrName(session_id) = target else {
         let mut cursor = None;
         let mut cwd_filtered_out = false;
         let mut ineligible_filtered_out = false;
@@ -111,7 +129,7 @@ pub(super) async fn resolve_resume_thread_id(
             if let Some(id) = last_resumable_thread_in_page(
                 response.data,
                 config.cwd.as_path(),
-                args.all,
+                all,
                 &mut cwd_filtered_out,
                 &mut ineligible_filtered_out,
             ) {
@@ -133,10 +151,6 @@ pub(super) async fn resolve_resume_thread_id(
             };
             cursor = Some(next_cursor);
         }
-    }
-
-    let Some(session_id) = args.session_id.as_deref() else {
-        anyhow::bail!("{RESUME_NEEDS_TARGET}");
     };
     if Uuid::parse_str(session_id).is_ok() {
         return Ok(session_id.to_string());
@@ -156,7 +170,7 @@ pub(super) async fn resolve_resume_thread_id(
             {
                 continue;
             }
-            if args.all || cwds_match(config.cwd.as_path(), &thread.cwd) {
+            if all || cwds_match(config.cwd.as_path(), &thread.cwd) {
                 return Ok(thread.id.to_string());
             }
             cwd_filtered_out = true;
@@ -172,7 +186,7 @@ pub(super) async fn resolve_resume_thread_id(
             {
                 continue;
             }
-            if args.all || cwds_match(config.cwd.as_path(), latest_thread_cwd(&thread)) {
+            if all || cwds_match(config.cwd.as_path(), latest_thread_cwd(&thread)) {
                 return Ok(thread.id);
             }
             cwd_filtered_out = true;

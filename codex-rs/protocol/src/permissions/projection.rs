@@ -230,65 +230,14 @@ fn append_default_read_only_entry_if_no_explicit_rule(
     });
 }
 
-/// Returns true when two config paths refer to the same exact target before
-/// any prefix matching is applied.
-///
-/// This is intentionally narrower than full path resolution: it only answers
-/// the "can one entry shadow another at the same specificity?" question used
-/// by `has_write_narrowing_entries`.
+/// Compare exact targets before prefix matching. A symbolic root also
+/// covers a literal filesystem root without resolving a cwd.
 fn file_system_paths_share_target(left: &FileSystemPath, right: &FileSystemPath) -> bool {
-    match (left, right) {
-        (FileSystemPath::Path { path: left }, FileSystemPath::Path { path: right }) => {
-            left == right
+    left == right || match (left, right) {
+        (FileSystemPath::Special { value: FileSystemSpecialPath::Root }, path)
+        | (path, FileSystemPath::Special { value: FileSystemSpecialPath::Root }) => {
+            path.is_absolute_root()
         }
-        (FileSystemPath::Special { value: left }, FileSystemPath::Special { value: right }) => {
-            special_paths_share_target(left, right)
-        }
-        (FileSystemPath::Path { path }, FileSystemPath::Special { value })
-        | (FileSystemPath::Special { value }, FileSystemPath::Path { path }) => {
-            special_path_matches_absolute_path(value, path)
-        }
-        (
-            FileSystemPath::GlobPattern { pattern: left },
-            FileSystemPath::GlobPattern { pattern: right },
-        ) => left == right,
-        (FileSystemPath::GlobPattern { .. }, _) | (_, FileSystemPath::GlobPattern { .. }) => false,
-    }
-}
-
-/// Compares special-path tokens that resolve to the same concrete target
-/// without needing a cwd.
-fn special_paths_share_target(left: &FileSystemSpecialPath, right: &FileSystemSpecialPath) -> bool {
-    match (left, right) {
-        (FileSystemSpecialPath::Root, FileSystemSpecialPath::Root)
-        | (FileSystemSpecialPath::Minimal, FileSystemSpecialPath::Minimal)
-        | (FileSystemSpecialPath::Tmpdir, FileSystemSpecialPath::Tmpdir) => true,
-        (
-            FileSystemSpecialPath::ProjectRoots { subpath: left },
-            FileSystemSpecialPath::ProjectRoots { subpath: right },
-        ) => left == right,
-        (
-            FileSystemSpecialPath::Unknown {
-                path: left,
-                subpath: left_subpath,
-            },
-            FileSystemSpecialPath::Unknown {
-                path: right,
-                subpath: right_subpath,
-            },
-        ) => left == right && left_subpath == right_subpath,
-        _ => false,
-    }
-}
-
-/// Matches cwd-independent special paths against absolute `Path` entries when
-/// they name the same location.
-fn special_path_matches_absolute_path(
-    value: &FileSystemSpecialPath,
-    path: &AbsolutePathBuf,
-) -> bool {
-    match value {
-        FileSystemSpecialPath::Root => path.as_path().parent().is_none(),
         _ => false,
     }
 }

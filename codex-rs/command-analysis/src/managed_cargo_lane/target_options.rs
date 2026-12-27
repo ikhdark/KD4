@@ -44,23 +44,25 @@ pub(super) fn read_target_options<'a>(
         {
             continue;
         }
-        if matches!(key, "--target-dir" | "--config" | "--manifest-path" | "-C")
-            || (key == "--path" && subcommand == "install")
-        {
-            let value = inline
+        let mut value = || {
+            inline
                 .or_else(|| tokens.next().map(|(_, value)| value.as_str()))
-                .ok_or_else(|| rejected("A target-affecting Cargo option has no value."))?;
-            match key {
-                "--target-dir" => target = Some(value.to_string()),
-                "--config" => overrides.push(value.to_string()),
-                "--manifest-path" => manifest = Some(value.to_string()),
-                "--path" => install_path = Some(value),
-                // Cargo changes cwd before expanding aliases, not again for -C
-                // options introduced by an alias.
-                "-C" if !alias_expanded => cwd = cwd.join(value),
-                "-C" => {}
-                _ => unreachable!(),
+                .ok_or_else(|| rejected("A target-affecting Cargo option has no value."))
+        };
+        match key {
+            "--target-dir" => target = Some(value()?.to_string()),
+            "--config" => overrides.push(value()?.to_string()),
+            "--manifest-path" => manifest = Some(value()?.to_string()),
+            "--path" if subcommand == "install" => install_path = Some(value()?),
+            // Cargo changes cwd before expanding aliases. Consume an alias's
+            // -C value too, but do not apply the directory change a second time.
+            "-C" => {
+                let dir = value()?;
+                if !alias_expanded {
+                    cwd = cwd.join(dir);
+                }
             }
+            _ => {}
         }
     }
     Ok(TargetOptions { cwd, target, overrides, manifest, install_path })

@@ -212,8 +212,10 @@ fn parse_completed(
     let mut should_block = false;
     let mut block_reason = None;
     let mut continuation_prompt = None;
-    let hook_event_name = match handler.event_name {
-        HookEventName::Stop | HookEventName::SubagentStop => handler.event_name,
+    let hook_event_name = handler.event_name;
+    let parse: fn(&str) -> _ = match hook_event_name {
+        HookEventName::Stop => output_parser::parse_stop,
+        HookEventName::SubagentStop => output_parser::parse_subagent_stop,
         event_name => {
             panic!("expected stop hook event, got {event_name:?}");
         }
@@ -237,11 +239,6 @@ fn parse_completed(
             }
         }
         Ok(DecisionOutput::Stdout(stdout)) => {
-            let parse: fn(&str) -> _ = match hook_event_name {
-                HookEventName::Stop => output_parser::parse_stop,
-                HookEventName::SubagentStop => output_parser::parse_subagent_stop,
-                _ => unreachable!("validated stop hook event"),
-            };
             match parse(stdout) {
                 Ok(parsed) => {
                     common::append_system_message(&mut entries, parsed.universal.system_message);

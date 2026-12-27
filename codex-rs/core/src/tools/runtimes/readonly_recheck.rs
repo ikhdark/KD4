@@ -3,7 +3,6 @@
 use std::collections::HashMap;
 use std::path::Path;
 
-use codex_protocol::config_types::WindowsSandboxLevel;
 use codex_protocol::protocol::AskForApproval;
 
 use codex_protocol::models::SandboxPermissions;
@@ -48,7 +47,6 @@ pub(crate) async fn recheck_readonly_command_before_launch(
         execution_context: Some((&cwd, env)),
         approval_policy: ctx.turn.approval_policy.value(),
         permission_profile: profile,
-        windows_sandbox_level: WindowsSandboxLevel::Disabled,
         sandbox_permissions,
         prefix_rule: None,
     };

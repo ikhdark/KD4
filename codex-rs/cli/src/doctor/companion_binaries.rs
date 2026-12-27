@@ -73,22 +73,17 @@ pub(in crate::doctor) async fn search_check() -> DoctorCheck {
         format!("{SEARCH_PROVIDER_LABEL}: bundled"),
     ];
 
-    let status = match command_version_lines(&rg_command).await {
+    let (status, summary) = match command_version_lines(&rg_command).await {
         Ok(lines) => {
             details.push(format!("{SEARCH_READINESS_LABEL}: {}", lines[0]));
-            CheckStatus::Ok
+            (CheckStatus::Ok, "search is OK (bundled)")
         }
         Err(err) => {
             details.push(format!("{SEARCH_READINESS_LABEL}: {err}"));
-            CheckStatus::Warning
+            (CheckStatus::Warning, "search command could not be verified")
         }
     };
 
-    let summary = match status {
-        CheckStatus::Ok => "search is OK (bundled)".to_string(),
-        CheckStatus::Warning => "search command could not be verified".to_string(),
-        CheckStatus::Fail => unreachable!(),
-    };
     let mut check = DoctorCheck::new("runtime.search", "search", status, summary).details(details);
     if status != CheckStatus::Ok {
         check = check.remediation(REPAIR);

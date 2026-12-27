@@ -44,18 +44,21 @@ impl BlockingParserWork {
                 .0;
         };
         let slot = &mut slots[index];
-        if slot.tx.is_none() {
-            let (tx, rx) = mpsc::channel::<BlockingJob>();
-            std::thread::Builder::new()
-                .name("powershell-parser-blocking".to_owned())
-                .spawn(move || {
-                    while let Ok(job) = rx.recv() {
-                        job();
-                    }
-                })
-                .ok()?;
-            slot.tx = Some(tx);
-        }
+        let sender = match &mut slot.tx {
+            Some(sender) => sender,
+            empty @ None => {
+                let (tx, rx) = mpsc::channel::<BlockingJob>();
+                std::thread::Builder::new()
+                    .name("powershell-parser-blocking".to_owned())
+                    .spawn(move || {
+                        while let Ok(job) = rx.recv() {
+                            job();
+                        }
+                    })
+                    .ok()?;
+                empty.insert(tx)
+            }
+        };
 
         // Reserve one slot until the blocking work returns, not just until the
         // request stops waiting. There is no unbounded queue of abandoned work.
@@ -79,7 +82,7 @@ impl BlockingParserWork {
                 }
             }
         });
-        if slot.tx.as_ref()?.send(job).is_err() {
+        if sender.send(job).is_err() {
             slot.tx = None;
             slot.busy = false;
             self.available.notify_one();

@@ -58,29 +58,30 @@ pub(super) fn with_cached_process<T>(
     deadline: Instant,
     mut operation: impl FnMut(&mut PowershellParserProcess, Instant) -> std::io::Result<T>,
 ) -> Option<T> {
-    for attempt in 0..=1 {
+    for _ in 0..2 {
         if Instant::now() >= deadline {
             return None;
         }
         if parser_process.as_ref().is_some_and(|process| process.host_path != host.path) {
             *parser_process = None;
         }
-        if parser_process.is_none() {
-            use codex_utils_pty::process_observation::ProcessObservationContext;
+        let process = match &mut *parser_process {
+            Some(process) => process,
+            empty @ None => {
+                use codex_utils_pty::process_observation::ProcessObservationContext;
 
-            let path = host.path.clone();
-            let context = ProcessObservationContext::current();
-            let process = BLOCKING_PARSER_WORK
-                .run(deadline, move || {
-                    ProcessObservationContext::scope_sync(context, || {
-                        PowershellParserProcess::spawn(path)
-                    })
-                })?
-                .ok()?;
-            *parser_process = Some(process);
-        }
-
-        let process = parser_process.as_mut()?;
+                let path = host.path.clone();
+                let context = ProcessObservationContext::current();
+                let process = BLOCKING_PARSER_WORK
+                    .run(deadline, move || {
+                        ProcessObservationContext::scope_sync(context, || {
+                            PowershellParserProcess::spawn(path)
+                        })
+                    })?
+                    .ok()?;
+                empty.insert(process)
+            }
+        };
         process.observation.reference();
         match operation(process, deadline) {
             Ok(outcome) => return Some(outcome),
@@ -93,9 +94,7 @@ pub(super) fn with_cached_process<T>(
                 *parser_process = None;
                 // Retry a broken transport once; never retry a timeout or
                 // the oversized frame the next process would likely repeat.
-                if matches!(error.kind(), ErrorKind::TimedOut | ErrorKind::FileTooLarge)
-                    || attempt == 1
-                {
+                if matches!(error.kind(), ErrorKind::TimedOut | ErrorKind::FileTooLarge) {
                     return None;
                 }
             }
@@ -159,33 +158,13 @@ impl PowershellParserProcess {
             Some(child.id()),
             None,
         );
-        let mut child = Some(ManagedParserChild { child, _slot: slot });
-        let unavailable = || {
-            std::io::Error::new(ErrorKind::BrokenPipe, "PowerShell parser child was unavailable")
-        };
-        let stdin_result = child
-            .as_mut()
-            .ok_or_else(unavailable)
-            .and_then(|process| take_child_stdin(&mut process.child));
-        let stdin = match stdin_result {
-            Ok(stdin) => stdin,
-            Err(error) => {
-                kill_child(&mut child);
-                return Err(error);
-            }
-        };
-        let stdout_result = child
-            .as_mut()
-            .ok_or_else(unavailable)
-            .and_then(|process| take_child_stdout(&mut process.child));
-        let stdout = match stdout_result {
-            Ok(stdout) => stdout,
-            Err(error) => {
-                kill_child(&mut child);
-                return Err(error);
-            }
-        };
-        let requests = match spawn_parser_io_worker(stdin, stdout) {
+        let mut process = ManagedParserChild { child, _slot: slot };
+        let requests = take_child_stdin(&mut process.child).and_then(|stdin| {
+            let stdout = take_child_stdout(&mut process.child)?;
+            spawn_parser_io_worker(stdin, stdout)
+        });
+        let mut child = Some(process);
+        let requests = match requests {
             Ok(requests) => requests,
             Err(error) => {
                 kill_child(&mut child);
@@ -221,10 +200,7 @@ impl PowershellParserProcess {
             ParserRequestBody::Syntax { payload: encode_powershell_base64(script) },
             deadline,
         )?;
-        if response.status == ParserStatus::Resolved || response.resolved_application.is_some() {
-            return Err(std::io::Error::new(ErrorKind::InvalidData, "unexpected parser resolution"));
-        }
-        let outcome = response.into_outcome();
+        let outcome = response.into_syntax_outcome()?;
         let size = script.len() + outcome.retained_bytes()
             + std::mem::size_of::<(String, PowershellParseOutcome, usize)>();
         if !matches!(outcome, PowershellParseOutcome::Failed) && size <= MAX_CACHED_SYNTAX_BYTES {
@@ -488,8 +464,15 @@ struct PowershellParserResponse {
 }
 
 impl PowershellParserResponse {
-    fn into_outcome(self) -> PowershellParseOutcome {
-        match self.status {
+    fn into_syntax_outcome(self) -> std::io::Result<PowershellParseOutcome> {
+        let unexpected_resolution = || {
+            std::io::Error::new(ErrorKind::InvalidData, "unexpected parser resolution")
+        };
+        if self.resolved_application.is_some() {
+            return Err(unexpected_resolution());
+        }
+        Ok(match self.status {
+            ParserStatus::Resolved => return Err(unexpected_resolution()),
             ParserStatus::Ok => self
                 .commands
                 .filter(|commands| {
@@ -539,10 +522,8 @@ impl PowershellParserResponse {
             ParserStatus::ParseErrors => {
                 PowershellParseOutcome::SyntaxError(self.syntax_error.unwrap_or_default())
             }
-            ParserStatus::ParseFailed | ParserStatus::Unknown | ParserStatus::Resolved => {
-                PowershellParseOutcome::Failed
-            }
-        }
+            ParserStatus::ParseFailed | ParserStatus::Unknown => PowershellParseOutcome::Failed,
+        })
     }
 }
 

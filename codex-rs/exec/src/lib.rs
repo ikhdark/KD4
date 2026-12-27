@@ -96,7 +96,7 @@ use tracing_subscriber::prelude::*;
 use crate::cli::Command as ExecCommand;
 use crate::input::InitialOperation;
 use crate::input::prepare_initial_operation;
-use crate::resume::RESUME_NEEDS_TARGET;
+use crate::resume::ResumeTarget;
 use crate::session::ExecForcedShutdown;
 use crate::session::run_exec_session;
 use launch_config::load_bootstrap_config_or_exit;
@@ -106,13 +106,19 @@ use telemetry::exec_stderr_env_filter;
 
 const EXEC_LOG_TARGET: &str = module_path!();
 
-struct ExecRunArgs {
+enum SessionMode<'a> {
+    Fresh,
+    Verify,
+    Resume { target: ResumeTarget<'a>, all: bool },
+}
+
+struct ExecRunArgs<'a> {
     arg0_paths: Arg0DispatchPaths,
     cli_overrides: Vec<(String, codex_config::TomlValue)>,
     loader_overrides: LoaderOverrides,
     strict_config: bool,
     cloud_config_bundle: CloudConfigBundleLoader,
-    command: Option<ExecCommand>,
+    mode: SessionMode<'a>,
     config: Config,
     exec_span: tracing::Span,
     initial_operation: InitialOperation,
@@ -125,16 +131,6 @@ struct ExecRunArgs {
 }
 
 pub async fn run_main(cli: Cli, arg0_paths: Arg0DispatchPaths) -> anyhow::Result<()> {
-    if let Some(ExecCommand::Resume(args)) = cli.command.as_ref() {
-        anyhow::ensure!(
-            args.last || args.session_id.is_some(),
-            "{RESUME_NEEDS_TARGET}"
-        );
-    }
-    if let Err(err) = set_default_originator("codex_exec".to_string()) {
-        tracing::warn!(?err, "Failed to set codex exec originator override {err:?}");
-    }
-
     let Cli {
         command,
         strict_config,
@@ -152,6 +148,17 @@ pub async fn run_main(cli: Cli, arg0_paths: Arg0DispatchPaths) -> anyhow::Result
         image_paths,
         config_overrides,
     } = cli;
+    let mode = match command.as_ref() {
+        None => SessionMode::Fresh,
+        Some(ExecCommand::Verify { .. }) => SessionMode::Verify,
+        Some(ExecCommand::Resume(args)) => SessionMode::Resume {
+            target: ResumeTarget::from_args(args)?,
+            all: args.all,
+        },
+    };
+    if let Err(err) = set_default_originator("codex_exec".to_string()) {
+        tracing::warn!(?err, "Failed to set codex exec originator override {err:?}");
+    }
     let shared = shared.into_inner();
     let SharedCliOptions {
         mut images,
@@ -280,7 +287,7 @@ pub async fn run_main(cli: Cli, arg0_paths: Arg0DispatchPaths) -> anyhow::Result
     };
     let config = build_config(overrides).await?;
     if config.permissions.is_retrieval_fixture() {
-        if command.is_some() {
+        if !matches!(mode, SessionMode::Fresh) {
             anyhow::bail!("a retrieval fixture requires a fresh exec session");
         }
         // Give the offline study a positive admission receipt before any model call.
@@ -345,7 +352,7 @@ pub async fn run_main(cli: Cli, arg0_paths: Arg0DispatchPaths) -> anyhow::Result
         loader_overrides: run_loader_overrides,
         strict_config,
         cloud_config_bundle: run_cloud_config_bundle,
-        command,
+        mode,
         config,
         exec_span: exec_span.clone(),
         initial_operation,

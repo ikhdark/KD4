@@ -40,15 +40,12 @@ pub(crate) enum ExecValidationOwner {
 
 impl ExecValidationOwner {
     pub(crate) fn transfer_to_watcher(&mut self) -> Option<Vec<NativeValidationTarget>> {
-        match self {
-            Self::Direct(Some(_)) => {
-                let Self::Direct(targets) = std::mem::replace(self, Self::Watcher) else {
-                    unreachable!("only direct validation ownership can transfer");
-                };
-                targets
-            }
-            Self::Direct(None) | Self::Watcher => None,
-        }
+        let targets = match self {
+            Self::Direct(targets) => targets.take()?,
+            Self::Watcher => return None,
+        };
+        *self = Self::Watcher;
+        Some(targets)
     }
 }
 

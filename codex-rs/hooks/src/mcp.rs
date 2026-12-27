@@ -286,16 +286,6 @@ impl InputBudget {
         self.charge_bytes(2 + len.saturating_sub(1)) // brackets/braces and commas
     }
 
-    fn charge_scalar(&mut self, value: &Value) -> Result<()> {
-        match value {
-            Value::Null | Value::Bool(true) => self.charge_bytes(4),
-            Value::Bool(false) => self.charge_bytes(5),
-            Value::Number(number) => self.charge_bytes(number.as_str().len()),
-            Value::String(text) => self.charge_string(text),
-            Value::Array(_) | Value::Object(_) => unreachable!("expected a JSON scalar"),
-        }
-    }
-
     // Measure substitutions in place before cloning or serializing them.
     fn charge_value(&mut self, value: &Value, depth: usize) -> Result<()> {
         self.charge_node(depth)?;
@@ -315,7 +305,10 @@ impl InputBudget {
                 }
                 Ok(())
             }
-            _ => self.charge_scalar(value),
+            Value::Null | Value::Bool(true) => self.charge_bytes(4),
+            Value::Bool(false) => self.charge_bytes(5),
+            Value::Number(number) => self.charge_bytes(number.as_str().len()),
+            Value::String(text) => self.charge_string(text),
         }
     }
 
@@ -356,8 +349,7 @@ impl InputBudget {
             }
             Value::String(text) => self.expand_string(text, event, depth),
             _ => {
-                self.charge_node(depth)?;
-                self.charge_scalar(value)?;
+                self.charge_value(value, depth)?;
                 Ok(value.clone())
             }
         }

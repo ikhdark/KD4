@@ -20,10 +20,10 @@ use super::refusals::command_permission_refusal;
 const ADDITIONAL_PERMISSIONS_MISSING: &str =
     "missing `additional_permissions`; provide at least one of `network` or `file_system` when using `with_additional_permissions`";
 
+const ESCALATION_REFUSED: &str = "command rejected: you cannot ask for escalated permissions";
+
 fn escalation_not_allowed(approval_policy: impl std::fmt::Debug) -> String {
-    format!(
-        "approval policy is {approval_policy:?}; reject command — you cannot ask for escalated permissions if the approval policy is {approval_policy:?}"
-    )
+    format!("approval policy is {approval_policy:?}; {ESCALATION_REFUSED}")
 }
 
 /// Whether a fresh inline sandbox override may reach its approval flow.

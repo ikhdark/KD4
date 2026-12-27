@@ -21,7 +21,7 @@ use tracing::warn;
 
 use crate::EventProcessorWithJsonOutput;
 use crate::ExecRunArgs;
-use crate::cli::Command as ExecCommand;
+use crate::SessionMode;
 use crate::event_processor::EventProcessor;
 use crate::event_processor::human::EventProcessorWithHumanOutput;
 use crate::input::InitialOperation;
@@ -59,14 +59,14 @@ struct ExecSession {
 
 /// Returns whether the turn failed after its failure was reported, so the caller
 /// can exit nonzero once session state and telemetry are released.
-pub(super) async fn run_exec_session(args: ExecRunArgs) -> anyhow::Result<bool> {
+pub(super) async fn run_exec_session(args: ExecRunArgs<'_>) -> anyhow::Result<bool> {
     let ExecRunArgs {
         arg0_paths,
         cli_overrides,
         loader_overrides,
         strict_config,
         cloud_config_bundle,
-        command,
+        mode,
         mut config,
         exec_span,
         initial_operation,
@@ -108,7 +108,7 @@ pub(super) async fn run_exec_session(args: ExecRunArgs) -> anyhow::Result<bool> 
         })
         .transpose()?;
 
-    if command.is_none()
+    if matches!(mode, SessionMode::Fresh)
         && json_mode
         && skip_git_repo_check
         && let Some(output) = last_message_file.as_deref()
@@ -156,7 +156,7 @@ pub(super) async fn run_exec_session(args: ExecRunArgs) -> anyhow::Result<bool> 
     if config.model_reasoning_effort.is_some()
         && match config.model.as_deref() {
             Some(model) => config.inherits_reasoning_effort_for_model(model),
-            None => matches!(command.as_ref(), Some(ExecCommand::Resume(_)))
+            None => matches!(mode, SessionMode::Resume { .. })
                 && config.has_inherited_reasoning_effort(),
         }
     {
@@ -173,7 +173,7 @@ pub(super) async fn run_exec_session(args: ExecRunArgs) -> anyhow::Result<bool> 
         &mut bootstrap_events,
         &mut request_ids,
         &config,
-        command.as_ref(),
+        mode,
         state_db.as_ref(),
     )
     .await?;

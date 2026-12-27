@@ -65,26 +65,25 @@ pub fn build_hook_prompt_message(fragments: &[HookPromptFragment]) -> Option<Res
 pub fn project_hook_prompt_messages_for_model(
     mut input: Arc<[ResponseItem]>,
 ) -> Arc<[ResponseItem]> {
-    fn is_host_hook_prompt(item: &ResponseItem) -> bool {
-        matches!(item, ResponseItem::Message { id: Some(id), role, .. }
-            if role == "user" && is_hook_prompt_message_id(id))
+    fn is_host_hook_prompt(role: &str, id: &ResponseItemId) -> bool {
+        role == "user" && is_hook_prompt_message_id(id)
     }
 
     let Some(first_change) = input.iter().position(|item| {
-        is_host_hook_prompt(item)
-            && matches!(item, ResponseItem::Message { content, .. } if content.iter().any(
+        matches!(item, ResponseItem::Message { id: Some(id), role, content, .. }
+            if is_host_hook_prompt(role, id) && content.iter().any(
                 |part| matches!(part, ContentItem::InputText { text } if hook_run_id_attribute(text).is_some())
             ))
     }) else {
         return input;
     };
-    for item in Arc::make_mut(&mut input)[first_change..]
-        .iter_mut()
-        .filter(|item| is_host_hook_prompt(item))
-    {
-        let ResponseItem::Message { content, .. } = item else {
+    for item in &mut Arc::make_mut(&mut input)[first_change..] {
+        let ResponseItem::Message { id: Some(id), role, content, .. } = item else {
             continue;
         };
+        if !is_host_hook_prompt(role, id) {
+            continue;
+        }
         for part in content {
             if let ContentItem::InputText { text } = part
                 && let Some(attribute) = hook_run_id_attribute(text)

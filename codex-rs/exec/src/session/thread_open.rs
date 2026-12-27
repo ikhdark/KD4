@@ -11,7 +11,7 @@ use codex_core::StateDbHandle;
 use codex_core::config::Config;
 use codex_protocol::protocol::SessionConfiguredEvent;
 
-use crate::cli::Command as ExecCommand;
+use crate::SessionMode;
 use crate::resume::resolve_resume_thread_id;
 use crate::server::RequestIdSequencer;
 use crate::server::send_bootstrap_request_with_response;
@@ -26,14 +26,13 @@ pub(super) async fn open_thread(
     bootstrap_events: &mut VecDeque<InProcessServerEvent>,
     request_ids: &mut RequestIdSequencer,
     config: &Config,
-    command: Option<&ExecCommand>,
+    mode: SessionMode<'_>,
     state_db: Option<&StateDbHandle>,
 ) -> anyhow::Result<SessionConfiguredEvent> {
     // Handle resume subcommand through existing `thread/list` + `thread/resume`
     // APIs so exec no longer reaches into rollout storage directly.
-    if let Some(ExecCommand::Resume(args)) = command {
-        let thread_id =
-            resolve_resume_thread_id(client, config, state_db, args).await?;
+    if let SessionMode::Resume { target, all } = mode {
+        let thread_id = resolve_resume_thread_id(client, config, state_db, target, all).await?;
         let response: ThreadResumeResponse = send_bootstrap_request_with_response(
             client,
             bootstrap_events,
