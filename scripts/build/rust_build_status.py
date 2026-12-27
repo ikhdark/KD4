@@ -50,7 +50,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from scripts.common.process_owner import run_owned, CleanupFailed, check_operation  # noqa: E402
+from scripts.common.process_owner import CleanupFailed, check_operation  # noqa: E402
 from scripts.build.cargo_resources import (  # noqa: E402
     BuildLease,
     CARGO_COMPILING_COMMANDS,
@@ -3044,7 +3044,6 @@ def _read_source_bytes(path: Path) -> bytes | None:
             if attempt == 5:
                 raise
             time.sleep(0.02 * (attempt + 1))
-    return None
 
 
 def _source_file_mode(path: Path) -> int:
@@ -5408,14 +5407,13 @@ def run_in_cargo_lane(
                         raise
                     cache_reuse["frozenBinary"].update(hitAfterLaneAdmission=True, queuedHandoff="complete")
                     return 0
-            if os.name == "nt":
-                if cargo_needs_native_output_preflight(command):
-                    record["nativeOutputPathPreflight"] = {
-                        "representativeOutput": str(cargo_lane_native_output_path(target_dir, command, build_context)),
-                        "maxUtf16Units": 259,
-                    }
-                else:
-                    record["nativeOutputPathPreflight"] = {"status": "not_applicable"}
+            if cargo_needs_native_output_preflight(command):
+                record["nativeOutputPathPreflight"] = {
+                    "representativeOutput": str(cargo_lane_native_output_path(target_dir, command, build_context)),
+                    "maxUtf16Units": 259,
+                }
+            else:
+                record["nativeOutputPathPreflight"] = {"status": "not_applicable"}
             record["sourceRoot"] = source_root_identity(repo_root)
             print(f"Cargo lane {resolved_lane}: {target_dir}", file=sys.stderr)
             build_root, child_cwd, state_path = repo_root, None, None
@@ -5558,20 +5556,15 @@ def run_in_cargo_lane(
                         cause="no invocation-scoped compiler-cache receipt; shared cache counters cannot attribute this build",
                     )
                     cargo_started = time.perf_counter()
-                    resource_options = {}
-                    runner = run_owned
-                    if os.name == "nt":
-                        record.setdefault("resources", {})
-                        runner = run_build
-                        resource_options = {"cold": cold_build, "resource_record": record["resources"],
-                                            "lane_wait_ms": record["laneWaitMs"], "lease": resource_lease}
+                    record.setdefault("resources", {})
                     try:
-                        code = runner(
+                        code = run_build(
                             child_command, env=child_env, cwd=child_cwd,
                             prepare_sccache=True, check=False,
                             stdout=messages if messages_path is not None else sys.stdout,
                             stderr=sys.stderr,
-                            **resource_options,
+                            cold=cold_build, resource_record=record["resources"],
+                            lane_wait_ms=record["laneWaitMs"], lease=resource_lease,
                         ).returncode
                         record["cargoExitCode"] = code
                         record["exitCode"] = code

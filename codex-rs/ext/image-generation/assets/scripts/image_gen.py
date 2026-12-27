@@ -22,7 +22,7 @@ import re
 import sys
 import tempfile
 import time
-from typing import Any, Dict, Iterable, List, Optional, Tuple
+from typing import Any, Dict, Iterable, List, NoReturn, Optional, Tuple
 
 from io import BytesIO
 
@@ -55,7 +55,7 @@ MAX_BATCH_LINE_BYTES = 1024 * 1024
 MAX_POSTPROCESS_JOBS = 2
 
 
-def _die(message: str, code: int = 1) -> None:
+def _die(message: str, code: int = 1) -> NoReturn:
     print(f"Error: {message}", file=sys.stderr)
     raise SystemExit(code)
 
@@ -589,7 +589,6 @@ def _normalize_job(job: Any, idx: int) -> Dict[str, Any]:
             _die(f"Job {idx}: out must be a string.")
         return job
     _die(f"Invalid job at index {idx}: expected string or object.")
-    return {}  # unreachable
 
 
 def _read_jobs_jsonl(path: str) -> List[Dict[str, Any]]:
@@ -767,17 +766,15 @@ async def _generate_one_with_retries(
     attempts: int,
     job_label: str,
 ) -> Any:
-    last_exc: Optional[Exception] = None
     for attempt in range(1, attempts + 1):
         try:
             return await client.images.generate(**payload)
         except Exception as exc:
-            last_exc = exc
             if not _is_safe_retry_error(exc) or attempt == attempts:
                 _warn_unknown_outcome(exc)
                 raise
             await asyncio.sleep(_retry_delay(exc, attempt, attempts, job_label))
-    raise last_exc or RuntimeError("unknown error")
+    raise RuntimeError("unknown error")
 
 
 async def _run_generate_batch(args: argparse.Namespace) -> int:

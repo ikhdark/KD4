@@ -150,8 +150,7 @@ def build_final_args(parsed: ParsedWrapperArgs, manifest_path: Path) -> list[str
     if "--ignore-rust-version" not in cargo_args:
         cargo_args.append("--ignore-rust-version")
     final_args.extend(parsed.lint_args)
-    if cargo_args:
-        final_args.extend(["--", *cargo_args])
+    final_args.extend(["--", *cargo_args])
     return final_args
 
 

@@ -5318,7 +5318,7 @@ Write-ProofLine "sourceSha256" $sourceSha256
 Write-ProofLine "sourceCodeModeHostSha256" $sourceCodeModeHostSha256
 # Manifest bundles have their own version/target/digest proof; local Cargo
 # inputs and build stamps cannot qualify (or invalidate) those external bytes.
-$finalBuildInputSnapshot = if ($null -eq $sourceBundle -and ($SkipBuild -or $sourceBuildStampMustRemainValid)) {
+$finalBuildInputSnapshot = if ($sourceBuildStampMustRemainValid) {
     Get-LocalPublishBuildInputSnapshot -RepoRoot $repoRoot
 }
 else {
@@ -5346,8 +5346,7 @@ Write-ProofLine "targetBeforeLastWriteUtc" (Format-UtcTimestamp $targetBeforeLas
 Write-ProofLine "codeModeHostTargetBeforeLastWriteUtc" (Format-UtcTimestamp $codeModeHostTargetBeforeLastWriteUtc)
 $sourceBuildFreshnessProvenByStamp = $false
 $sourceBuildStampInvalidated = $false
-$sourceBuildStaleByStamp = $false
-if ($null -eq $sourceBundle -and ($SkipBuild -or $sourceBuildStampMustRemainValid)) {
+if ($sourceBuildStampMustRemainValid) {
     $finalBuildStampDecision = Get-AutoSkipBuildDecision `
         -RepoRoot $repoRoot `
         -StampPath $buildStampPath `
@@ -5359,13 +5358,8 @@ if ($null -eq $sourceBundle -and ($SkipBuild -or $sourceBuildStampMustRemainVali
     if ($finalBuildStampDecision.CanSkip -and $finalBuildStampDecision.RipgrepSha256 -ceq $sourceRipgrepSha256) {
         $sourceBuildFreshnessProvenByStamp = $true
     }
-    elseif ($sourceBuildStampMustRemainValid) {
+    else {
         $sourceBuildStampInvalidated = $true
-    }
-    elseif ($finalBuildStampDecision.StampedArtifactsCurrent) {
-        # These exact artifacts are stamped as the build of other inputs, so
-        # newer artifact timestamps cannot make them current.
-        $sourceBuildStaleByStamp = $true
     }
 }
 if ($sourceBuildFreshnessProvenByStamp) {
@@ -5378,10 +5372,10 @@ elseif ($null -ne $sourceBundle) {
     $codeModeHostSourceBuildStale = $false
     Write-ProofLine "sourceBuildFreshnessBasis" "digest-bound source bundle manifest"
 }
-elseif ($sourceBuildStampInvalidated -or $sourceBuildStaleByStamp) {
+elseif ($sourceBuildStampInvalidated) {
     $codexSourceBuildStale = $true
     $codeModeHostSourceBuildStale = $true
-    Write-ProofLine "sourceBuildFreshnessBasis" $(if ($sourceBuildStampInvalidated) { "content-bound build stamp invalidated before publish" } else { "content-bound build stamp from different publish inputs" })
+    Write-ProofLine "sourceBuildFreshnessBasis" "content-bound build stamp invalidated before publish"
 }
 else {
     $codexSourceBuildStale = Test-FileStaleAgainstSource `
@@ -5494,7 +5488,6 @@ else {
 if ($binaryChanged) {
     Write-VersionProofBlock -Prefix "targetBefore" -Path $targetPath
 }
-$skipBuildBlockedByStaleSource = ($SkipBuild -or $sourceBuildStampInvalidated) -and $sourceBuildStale
 if ($targetExists) {
     Write-ProofLine "backupPath" $backupPath
 }
@@ -5514,7 +5507,7 @@ if ($binaryChanged) {
 }
 if ($null -ne $turnHostProcess) {
     $turnHostProof = "Codex thread $env:CODEX_THREAD_ID runs under pid=$($turnHostProcess.Id) ($($turnHostProcess.Path))"
-    if ($binaryChanged -and -not $DryRun -and -not $skipBuildBlockedByStaleSource) {
+    if (-not $DryRun -and -not $sourceBuildStampInvalidated) {
         # The build and its content-bound stamp are complete; stopping the host
         # here would end the turn before it can report.
         Write-ProofLine "activation" "deferred: $turnHostProof; replacing the bundle would end that turn"
@@ -5523,7 +5516,7 @@ if ($null -ne $turnHostProcess) {
         Write-Output "Build ready; activation deferred. Run $publishCommand outside this Codex session to replace the bundle and restart Desktop."
         exit 0
     }
-    if ($binaryChanged -and $DryRun) {
+    if ($DryRun) {
         Write-ProofLine "activation" "would defer: $turnHostProof; the real run builds and stamps, then leaves activation to a run outside this session"
     }
 }
@@ -5541,7 +5534,7 @@ if (-not $DryRun -and ($PublishForkFrontend -or $ConfigureDesktopLocalCli -or $R
 }
 $frontendChanged = $false
 if ($PublishForkFrontend) {
-    if ($skipBuildBlockedByStaleSource -and -not $DryRun) {
+    if ($sourceBuildStampInvalidated -and -not $DryRun) {
         Write-Host "frontendPublish: skipped: backend source build stale"
     }
     else {
@@ -5555,32 +5548,27 @@ $desktopRoutingResult = [pscustomobject]@{
 }
 $syncDesktopRouting = {
     if ($ConfigureDesktopLocalCli) {
-        if ($skipBuildBlockedByStaleSource -and -not $DryRun) {
-            Write-ProofLine "desktopLocalCliRouting" "skipped: source build stale"
-        }
-        else {
-            if (-not $DryRun) {
-                $desktopRoutingSnapshot = Get-DesktopEnvironmentRoutingSnapshot -EnvironmentTarget Process
-                if ($DesktopCliEnvironmentTarget -eq "User") {
-                    # Keep read/modify/write and the durable commit or rollback
-                    # together. Builds and Process-only routing bypass this lock.
-                    $userActivationMutex = Enter-CodexUserActivationMutex
-                    if ($null -ne (Read-CodexDesktopRoutingJournal)) {
-                        throw "Another Desktop routing transaction is pending; rerun to recover its owning runtime first."
-                    }
+        if (-not $DryRun) {
+            $desktopRoutingSnapshot = Get-DesktopEnvironmentRoutingSnapshot -EnvironmentTarget Process
+            if ($DesktopCliEnvironmentTarget -eq "User") {
+                # Keep read/modify/write and the durable commit or rollback
+                # together. Builds and Process-only routing bypass this lock.
+                $userActivationMutex = Enter-CodexUserActivationMutex
+                if ($null -ne (Read-CodexDesktopRoutingJournal)) {
+                    throw "Another Desktop routing transaction is pending; rerun to recover its owning runtime first."
                 }
             }
-            Sync-DesktopLocalCliRouting `
-                -TargetPath $targetPath `
-                -InstallDir $InstallDir `
-                -LocalCodexHome $LocalCodexHome `
-                -LocalCodexSqliteHome $LocalCodexSqliteHome `
-                -DryRun:$DryRun `
-                -EnvironmentTarget $DesktopCliEnvironmentTarget `
-                -Result ([ref]$desktopRoutingResult) `
-                -Transaction ([ref]$publishTransaction) `
-                -BundleJournalPath $publishTransactionJournalPath
         }
+        Sync-DesktopLocalCliRouting `
+            -TargetPath $targetPath `
+            -InstallDir $InstallDir `
+            -LocalCodexHome $LocalCodexHome `
+            -LocalCodexSqliteHome $LocalCodexSqliteHome `
+            -DryRun:$DryRun `
+            -EnvironmentTarget $DesktopCliEnvironmentTarget `
+            -Result ([ref]$desktopRoutingResult) `
+            -Transaction ([ref]$publishTransaction) `
+            -BundleJournalPath $publishTransactionJournalPath
     }
 }
 
@@ -5626,7 +5614,7 @@ if ($DryRun) {
     . $syncDesktopRouting
     . $decideDesktopRestart
     $staleSourceBuildFailureMessage = $null
-    if ($skipBuildBlockedByStaleSource) {
+    if ($sourceBuildStampInvalidated) {
         Write-ProofLine "replace" "not run: source build stale"
         Write-ProofLine "restartRequired" "unknown until rebuild"
         if ($FailOnStaleSourceBuild) {
@@ -5647,19 +5635,13 @@ if ($DryRun) {
     exit 0
 }
 
-if ($skipBuildBlockedByStaleSource) {
+if ($sourceBuildStampInvalidated) {
     if ($ConfigureDesktopLocalCli) {
         Write-ProofLine "desktopLocalCliRouting" "skipped: source build stale"
     }
     Write-ProofLine "replace" "blocked: source build stale"
     Write-ProofLine "restartRequired" "unknown until rebuild"
-    if ($sourceBuildStampInvalidated) {
-        throw "The content-bound build stamp no longer matches the source bundle at the final publish gate. Rerun $publishCommand."
-    }
-    if ($sourceBuildStaleByStamp) {
-        throw "SkipBuild cannot publish these source artifacts because their content-bound build stamp records different publish inputs. Run $publishCommand."
-    }
-    throw "SkipBuild cannot publish the newest Codex bundle because tracked source files are newer than one or more source artifacts. Run $publishCommand."
+    throw "The content-bound build stamp no longer matches the source bundle at the final publish gate. Rerun $publishCommand."
 }
 
 if ($runningTargetProcesses.Count -gt 0 -and $binaryChanged -and -not $AllowRunningTarget) {
