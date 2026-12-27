@@ -23,6 +23,13 @@ impl TurnTimingStateInner {
                 attempt_kind: row.attempt_kind,
                 sampling_request_id: row.sampling_request_id.clone(),
                 physical_attempt_ids: row.physical_attempt_ids.clone(),
+                request_diagnostics_status: Some(row.request_diagnostics_status),
+                stream_delivery_by_attempt: row.stream_delivery_by_attempt.clone(),
+                response_queue_timing_by_attempt: row.response_queue_timing_by_attempt.clone(),
+                token_usage_by_attempt: row.token_usage_by_attempt.iter()
+                    .map(|(id, usage)| (id.clone(), usage.receipt.clone())).collect(),
+                token_usage_physical_attempt_id: row.token_usage_physical_attempt_id.clone(),
+                token_usage: row.token_usage.clone(),
                 model_emitted_tool_call_count: row.model_emitted_tool_call_count,
                 dispatch_ms: row.dispatch_ns.map(|ns| public_ms(ns, &mut saturation)),
                 first_model_output_ms: row.first_model_output_ns.map(|ns| public_ms(ns, &mut saturation)),

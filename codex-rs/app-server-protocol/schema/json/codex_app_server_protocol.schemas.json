@@ -12593,7 +12593,59 @@
             },
             "type": "array"
           },
+          "requestDiagnosticsStatus": {
+            "anyOf": [
+              {
+                "$ref": "#/definitions/v2/TurnTimingRequestDiagnosticsStatus"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Older live snapshots omitted this status; absence is not pending."
+          },
+          "responseQueueTimingByAttempt": {
+            "additionalProperties": {
+              "additionalProperties": {
+                "$ref": "#/definitions/v2/ResponseQueueTiming"
+              },
+              "type": "object"
+            },
+            "description": "Physical attempt, then host queue stage. Missing stages are unknown.",
+            "type": "object"
+          },
           "samplingRequestId": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "streamDeliveryByAttempt": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "description": "Content-free delivery summaries for retained attempts that published one.",
+            "type": "object"
+          },
+          "tokenUsage": {
+            "anyOf": [
+              {
+                "$ref": "#/definitions/v2/TurnTimingProviderTokenUsage"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "One compatibility receipt, never an additional contribution to the attempt map."
+          },
+          "tokenUsageByAttempt": {
+            "additionalProperties": {
+              "$ref": "#/definitions/v2/TurnTimingProviderTokenUsage"
+            },
+            "description": "Provider receipts by retained physical attempt. Missing receipts are unknown.",
+            "type": "object"
+          },
+          "tokenUsagePhysicalAttemptId": {
             "type": [
               "string",
               "null"

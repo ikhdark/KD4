@@ -11,11 +11,8 @@ use super::add_saturating;
 
 impl Drop for TurnPreparationPhaseGuard<'_> {
     fn drop(&mut self) {
-        let Some(mut phase_guard) = self.phase_guard.take() else {
-            return;
-        };
-        if self.resume_preparation && phase_guard.active {
-            phase_guard.active = false;
+        if self.resume_preparation && self.phase_guard.active {
+            self.phase_guard.active = false;
             let active = self
                 .timing
                 .transition_local_phase(self.phase, TurnLocalPhase::Preparation);
@@ -164,12 +161,8 @@ impl TurnTimingState {
         phase: TurnLocalPhase,
     ) -> TurnPreparationPhaseGuard<'a> {
         debug_assert_ne!(phase, TurnLocalPhase::Preparation);
-        let mut prior_preparation = preparation.take();
-        let resume_preparation = prior_preparation.as_ref().is_some_and(|guard| guard.active);
-        let phase_guard = if resume_preparation {
-            let Some(prior_preparation) = prior_preparation.as_mut() else {
-                unreachable!("active preparation guard must be present");
-            };
+        let mut prior_preparation = preparation.take().filter(|guard| guard.active);
+        let phase_guard = if let Some(prior_preparation) = &mut prior_preparation {
             debug_assert!(Arc::ptr_eq(&prior_preparation.timing, self));
             debug_assert_eq!(
                 prior_preparation.kind,
@@ -184,13 +177,12 @@ impl TurnTimingState {
         } else {
             self.begin_local_phase(phase)
         };
-        drop(prior_preparation);
         TurnPreparationPhaseGuard {
             timing: Arc::clone(self),
             preparation,
             phase,
-            phase_guard: Some(phase_guard),
-            resume_preparation,
+            phase_guard,
+            resume_preparation: prior_preparation.is_some(),
         }
     }
 
@@ -481,6 +473,6 @@ pub struct TurnPreparationPhaseGuard<'a> {
     timing: Arc<TurnTimingState>,
     preparation: &'a mut Option<TurnTimingGuard>,
     phase: TurnLocalPhase,
-    phase_guard: Option<TurnTimingGuard>,
+    phase_guard: TurnTimingGuard,
     resume_preparation: bool,
 }

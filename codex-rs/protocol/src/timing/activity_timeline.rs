@@ -52,11 +52,13 @@ impl TurnTimingTimeline {
     /// the suffix to 128 summaries while preserving its partition and unions.
     pub fn record_coarse_interval(&mut self, interval: &TurnTimingActivityInterval) {
         const MAX_SUMMARIES: usize = 128;
-        if self
+        let summary = if let Some(last) = self
             .coarse_intervals
-            .last()
-            .is_none_or(|last| last.end_ns.saturating_sub(last.start_ns) >= 1_000_000_000)
+            .last_mut()
+            .filter(|last| last.end_ns.saturating_sub(last.start_ns) < 1_000_000_000)
         {
+            last
+        } else {
             if self.coarse_intervals.len() >= MAX_SUMMARIES {
                 let mut compacted = Vec::with_capacity(MAX_SUMMARIES);
                 let mut previous = std::mem::take(&mut self.coarse_intervals).into_iter();
@@ -70,14 +72,11 @@ impl TurnTimingTimeline {
                 }
                 self.coarse_intervals = compacted;
             }
-            self.coarse_intervals.push(TurnTimingActivitySummary {
+            self.coarse_intervals.push_mut(TurnTimingActivitySummary {
                 start_ns: interval.start_ns,
                 end_ns: interval.start_ns,
                 ..Default::default()
-            });
-        }
-        let Some(summary) = self.coarse_intervals.last_mut() else {
-            return;
+            })
         };
         let elapsed = interval.end_ns.saturating_sub(interval.start_ns);
         summary.end_ns = interval.end_ns;

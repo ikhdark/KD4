@@ -211,18 +211,16 @@ impl TurnTimingState {
         self.set_live_sampling_phase(None);
         let mut archive = ArchiveProducer::default();
         let mut state = self.state();
-        if !state.model_requests.last().is_some_and(|request| {
+        let TurnTimingStateInner { model_requests, current_request_dispatched_ids, .. } = &mut *state;
+        let Some(request) = model_requests.last_mut().filter(|request| {
             request.has_attempt(sampling_request_id, physical_attempt_id)
-        }) {
+        }) else {
             state.invalid_transition();
             return;
-        }
-        if !state.current_request_dispatched_ids.insert(physical_attempt_id.to_owned()) {
+        };
+        if !current_request_dispatched_ids.insert(physical_attempt_id.to_owned()) {
             return;
         }
-        let Some(request) = state.model_requests.last_mut() else {
-            unreachable!("request identity was checked under the same lock");
-        };
         request.dispatched_attempt_ids.insert(physical_attempt_id.to_owned());
         let attempt_kind = if internal_retry {
             TurnTimingAttemptKind::Retry

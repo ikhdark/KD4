@@ -1,6 +1,12 @@
 //! Content-free operation timings for a live turn, separate from the terminal profile.
 
-use crate::protocol::{TurnTimingAttemptKind, TurnTimingGenerationPurpose, TurnTimingGenerationReason};
+use std::collections::BTreeMap;
+
+use crate::protocol::{
+    TurnTimingAttemptKind, TurnTimingGenerationPurpose, TurnTimingGenerationReason,
+    TurnTimingProviderTokenUsage, TurnTimingRequestDiagnosticsStatus,
+};
+use crate::timing::ResponseQueueTiming;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
@@ -29,6 +35,26 @@ pub struct LiveModelRequest {
     pub attempt_kind: TurnTimingAttemptKind,
     pub sampling_request_id: Option<String>,
     pub physical_attempt_ids: Vec<String>,
+    /// Older live snapshots omitted this status; absence is not pending.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub request_diagnostics_status: Option<TurnTimingRequestDiagnosticsStatus>,
+    /// Content-free delivery summaries for retained attempts that published one.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub stream_delivery_by_attempt: BTreeMap<String, String>,
+    /// Physical attempt, then host queue stage. Missing stages are unknown.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub response_queue_timing_by_attempt: BTreeMap<String, BTreeMap<String, ResponseQueueTiming>>,
+    /// Provider receipts by retained physical attempt. Missing receipts are unknown.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub token_usage_by_attempt: BTreeMap<String, TurnTimingProviderTokenUsage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub token_usage_physical_attempt_id: Option<String>,
+    /// One compatibility receipt, never an additional contribution to the attempt map.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub token_usage: Option<TurnTimingProviderTokenUsage>,
     pub model_emitted_tool_call_count: u32,
     #[ts(type = "number | null")]
     pub dispatch_ms: Option<u64>,

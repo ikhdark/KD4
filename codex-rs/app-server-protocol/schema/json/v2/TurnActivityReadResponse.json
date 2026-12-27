@@ -92,7 +92,59 @@
           },
           "type": "array"
         },
+        "requestDiagnosticsStatus": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/TurnTimingRequestDiagnosticsStatus"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Older live snapshots omitted this status; absence is not pending."
+        },
+        "responseQueueTimingByAttempt": {
+          "additionalProperties": {
+            "additionalProperties": {
+              "$ref": "#/definitions/ResponseQueueTiming"
+            },
+            "type": "object"
+          },
+          "description": "Physical attempt, then host queue stage. Missing stages are unknown.",
+          "type": "object"
+        },
         "samplingRequestId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "streamDeliveryByAttempt": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "Content-free delivery summaries for retained attempts that published one.",
+          "type": "object"
+        },
+        "tokenUsage": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/TurnTimingProviderTokenUsage"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "One compatibility receipt, never an additional contribution to the attempt map."
+        },
+        "tokenUsageByAttempt": {
+          "additionalProperties": {
+            "$ref": "#/definitions/TurnTimingProviderTokenUsage"
+          },
+          "description": "Provider receipts by retained physical attempt. Missing receipts are unknown.",
+          "type": "object"
+        },
+        "tokenUsagePhysicalAttemptId": {
           "type": [
             "string",
             "null"
@@ -252,6 +304,146 @@
         "performanceObservations",
         "toolCallTimingOverflow",
         "toolCalls"
+      ],
+      "type": "object"
+    },
+    "ResponseQueueTiming": {
+      "description": "Observed host queue costs, NOT provider compute or additive wall-clock time. Sums include only enqueued/dequeued events; cancellation can censor a send or leave events queued. Terminal receipt is independent of provider usage.",
+      "properties": {
+        "dequeuedEvents": {
+          "format": "uint64",
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "enqueueWaitNs": {
+          "format": "uint64",
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "enqueuedEvents": {
+          "format": "uint64",
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "maxEnqueueWaitNs": {
+          "format": "uint64",
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "maxQueueResidenceNs": {
+          "format": "uint64",
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "queueResidenceNs": {
+          "format": "uint64",
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "terminalReceived": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "dequeuedEvents",
+        "enqueueWaitNs",
+        "enqueuedEvents",
+        "maxEnqueueWaitNs",
+        "maxQueueResidenceNs",
+        "queueResidenceNs",
+        "terminalReceived"
+      ],
+      "type": "object"
+    },
+    "TokenUsageCoverage": {
+      "description": "Constant-space receipt/component coverage. Counts add and subtract with the existing usage ledger, so an earlier missing receipt does not taint later turns.",
+      "properties": {
+        "cache_write_input_tokens": {
+          "default": 0,
+          "description": "Sum of the explicitly reported cache-write input class, not an estimate. Interpret with cache_write_receipts; an absent class is never known zero.",
+          "format": "int64",
+          "maximum": 9223372036854775807,
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "cache_write_receipts": {
+          "default": 0,
+          "format": "uint64",
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "cached_input_tokens": {
+          "format": "uint64",
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "input_tokens": {
+          "format": "uint64",
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "invalid_receipts": {
+          "format": "uint64",
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "output_tokens": {
+          "format": "uint64",
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "reasoning_output_tokens": {
+          "format": "uint64",
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "receipts": {
+          "format": "uint64",
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "reported_receipts": {
+          "description": "Whole usage objects received. None preserves legacy coverage uncertainty.",
+          "format": "uint64",
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "saturated": {
+          "type": "boolean"
+        },
+        "total_tokens": {
+          "format": "uint64",
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "cached_input_tokens",
+        "input_tokens",
+        "invalid_receipts",
+        "output_tokens",
+        "reasoning_output_tokens",
+        "receipts",
+        "saturated",
+        "total_tokens"
       ],
       "type": "object"
     },
@@ -610,6 +802,77 @@
         "compaction",
         "subagent",
         "other"
+      ],
+      "type": "string"
+    },
+    "TurnTimingProviderTokenUsage": {
+      "properties": {
+        "cachedInputTokens": {
+          "format": "uint64",
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "coverage": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/TokenUsageCoverage"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "inputTokens": {
+          "format": "uint64",
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "outputExcludingReportedReasoningTokens": {
+          "description": "Provider output minus explicitly reported reasoning, not visible text.",
+          "format": "uint64",
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "reasoningTokens": {
+          "format": "uint64",
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "totalTokens": {
+          "format": "uint64",
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "visibleOutputTokens": {
+          "description": "Deprecated compatibility remainder. Not a final-answer text count; consult coverage and the canonical optional field before interpreting it.",
+          "format": "uint64",
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "cachedInputTokens",
+        "inputTokens",
+        "reasoningTokens",
+        "totalTokens",
+        "visibleOutputTokens"
+      ],
+      "type": "object"
+    },
+    "TurnTimingRequestDiagnosticsStatus": {
+      "enum": [
+        "pending",
+        "complete",
+        "unavailable"
       ],
       "type": "string"
     },
