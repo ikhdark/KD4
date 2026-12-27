@@ -5,13 +5,14 @@
 - KD4 (`C:\Users\kuh\Desktop\kd4`) is the harness. Its frontend is `C:\Users\kuh\Desktop\Codex-Fork`.
 - KDR (`C:\Users\kuh\Desktop\KDR`) is a separate offline rollout reader. KDB (`C:\Users\kuh\Desktop\KDB`) is only the KD4 benchmark: it runs pinned tasks and leaves their rollouts for KDR to read. Neither runs inside KD4 or serves as a general prerequisite for work.
 - Run KDR's single Rust crate from its root with `.\kdr.cmd`. Use `catalog` for commands. KDB is PowerShell only; its one entry point is the benchmark script below. Do not add Python.
-- KDB owns `KD4binarybench/`. Analysis, metrics and pricing belong to KDR, never KDB. KDR only reads rollouts. Desktop app source, its tooling and mobile capture belong to Codex-Fork.
+- KDB owns `KD4binarybench/`. Analysis, metrics and pricing belong to KDR, never KDB. KDR never modifies the rollouts it reads. Desktop app source, its tooling and mobile capture belong to Codex-Fork.
 
 ## Repository constraints
 
 - Windows only; maintain only Windows build and run workflows.
 - KD4 and KDR features apply automatically when their conditions are met. No opt-ins; preserve explicit authorization and safety gates.
-- Never write or run tests. Checks are allowed.
+- Never write or run tests.
+- Perform checks only when the active validation policy and task restrictions permit them.
 - Edit only projects authorized by the user. Permission to edit KD4, KDR or KDB does not extend to any other project.
 - Keep the KD4 and KDR root `AGENTS.md` files byte-identical. If a change requires permission for the other copy, ask before editing either file.
 - README's are not allowed.
@@ -19,13 +20,25 @@
 - Keep KD4 prompt prefixes stable. Avoid dynamic rewrites that invalidate caches.
 - New gates in `run_turn` require measured benefit and preservation on representative recorded cases.
 
-## Avoid unnecessary file churn
+## Change decisions
 
-- Do not replace an existing implementation solely to resolve the current issue.
-- Understand its purpose and the problems it already solves.
-- Evaluate whether to extend the existing implementation, introduce a focused module, or replace the implementation.
-- Prefer the smallest complete solution that preserves valid behavior and previous fixes.
-- Replace existing logic only when there is a demonstrated reason to do so.
+For each proposed change:
+
+- Identify the problem each implementation solves, why responsibilities are separate and which differences consumers still need.
+- Decide whether the responsibility is still needed and whether apparently duplicate code serves the same purpose.
+- Compare extending the existing owner, adding a focused module, replacing the implementation or removing redundant work.
+- Choose the owner with the authoritative facts and strongest guarantees. Replace working logic only for a demonstrated reason, not just to resolve the current issue.
+- Look for a smaller upstream fix. Share facts across distinct policies without coupling decisions or failures.
+- Put decisions the harness can make reliably in runtime code rather than asking the model to make them.
+- Keep behavioral policy in instructions. Avoid competing authorities, unnecessary options and assumptions.
+- Weigh benefit against regression risk and the total reasoning, context, execution and maintenance cost, including complexity moved elsewhere.
+- Consider first-attempt correctness, task completion, model effectiveness, prompt-cache stability, context preservation and weighted subscription use.
+- Identify what would demonstrate the benefit and what would disprove the assumptions.
+- Choose the simplest complete solution that preserves correctness, verification, existing capabilities and prior fixes.
+
+## Implementation rules
+
+- Centralize shared logic and use type-safe status values instead of hardcoded strings.
 - Each file owns one concern, stated in its first line. Put new behavior in the file that owns it, or create a new file if none does.
 - Before adding a rule or check, find where that decision is already made and change it there. Never decide the same thing in two places.
 - Text the model reads (prompts, tool descriptions, guidance, notices) is a named `const` in the file that owns its topic. Use that name; never retype the text.
@@ -42,6 +55,8 @@ Analyze the execution itself, not just messages, findings or benchmark totals.
 - Match actual attempt builds, workloads and settings, including linked workers and overlapping edits. Separate independent tasks from rollout files, snapshots, archives and partial turns.
 - Use matching saved evidence first, then original records and referenced payloads for gaps. Distinguish pre-send markers from dispatched attempts. Join by turn, request, attempt and call identity. Compare actual request payloads for unresolved wire or prefix differences.
 - Relate observations to original outcomes, current source and affected consumers. Identify coverage gaps and unsupported attribution. Counters alone do not establish waste, acceptance or savings.
+- When no service tier is specified, it defaults to `default`.
+  A provider response labeled `default` does not by itself establish that requested `priority` was not honored.
 
 ### When using KDR for offline diagnosis
 
@@ -59,51 +74,12 @@ Analyze the execution itself, not just messages, findings or benchmark totals.
 - Compare calibrated subscription consumption per successfully completed task, including retries and worker usage. Raw token counts are not a substitute. Do not reduce reasoning budgets or sacrifice correctness, intelligence, reasoning depth, reliability, verification or execution quality for savings.
 - Removing duplicate work alone does not establish net gains. Missing or unauthorized measurements leave the comparison open; they cannot support a gain claim or adoption of an unverified optimization.
 
-REASONING AND DECISION CRITERIA
+## Scope and completion
 
-For every potential change, reason about:
-
-- What problem each existing implementation actually solves.
-- Why the current architecture and separation exist.
-- Whether those original reasons remain valid.
-- Whether the apparent duplication represents genuinely equivalent responsibilities.
-- Whether an existing system already possesses the required information or capability.
-- Which implementation has the strongest correctness guarantees and most appropriate ownership.
-- Whether either implementation should survive or both should be replaced.
-- Whether the responsibility needs to exist at all.
-- Whether the change removes complexity or merely relocates it.
-- Whether the model is being asked to reason about something the harness can determine reliably.
-- Whether deterministic enforcement could eliminate behavioral instructions.
-- Whether consolidation reduces unnecessary model choices and opportunities for incorrect assumptions.
-- Whether the change introduces additional reasoning, context, execution or maintenance costs elsewhere.
-- Whether shared implementation would create undesirable coupling or failure propagation.
-- Whether distinct policies can operate on shared authoritative facts.
-- Whether existing consumers depend on differences that must be preserved.
-- Whether a smaller upstream correction eliminates a larger downstream implementation.
-- Whether the proposed implementation creates new duplication, optionality or competing authority.
-- Whether the expected benefits justify the implementation complexity and regression risk.
-- Whether the change improves first-attempt correctness, task completion and model effectiveness.
-- Whether the change improves prompt-cache stability, context preservation and weighted subscription efficiency.
-- What observable evidence would establish that the implementation achieved its intended purpose.
-- What evidence would disprove the assumptions behind the change.
-- Whether the final implementation is the simplest complete solution that preserves required capabilities.
-
-EXECUTION REQUIREMENTS
-
-- This is an implementation task, not a recommendations exercise.
-- Do not stop after auditing, planning or identifying improvements.
-- Do not impose arbitrary finding, implementation or subsystem limits.
-- Do not manufacture changes to satisfy an artificial consolidation target.
-- Do not overengineer solutions.
-- Do not weaken correctness, verification or existing capabilities to achieve simplification.
-- Do not introduce additional documentation or reporting infrastructure unless functionally necessary.
-- Do not defer independently actionable improvements.
-- Do not repeatedly reconsider established conclusions without new evidence.
-- Complete all authorized work autonomously.
-- Keep progress updates and final reporting concise.
-- Report implemented changes, material remaining limitations and actual verification results.
-- Distinguish unperformed verification from successful verification.
-
-Use centralized logic, type-safe status values instead of hardcoded strings.  
-
-Completion requires repository-wide inspection and implementation of all justified improvements within scope.
+- Respect the requested scope and stopping condition. Planning, review or findings alone do not authorize edits.
+- Inspect the repository for all in-scope occurrences, including shared causes. Do not cap findings, implementation work or subsystems.
+- When implementation is authorized, complete and verify all justified in-scope improvements autonomously. Do not stop at an audit, plan or recommendations.
+- Do not defer independently actionable work or reopen settled decisions without new evidence.
+- Do not manufacture changes to meet a consolidation target. Add documentation or reporting infrastructure only when functionally necessary.
+- Keep updates and final reporting concise. Report changes, material limitations and observed verification results.
+- Distinguish successful verification from failed or unperformed work.
