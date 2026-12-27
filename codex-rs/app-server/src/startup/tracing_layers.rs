@@ -10,17 +10,15 @@ use tracing_subscriber::Layer;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 
-/// Returns the log database writer, when the server has a state database.
+/// Returns the standalone server’s log database writer.
 pub(crate) fn install_tracing(
-    state_db: Option<&StateDbHandle>,
+    state_db: &StateDbHandle,
     otel: Option<&codex_otel::OtelProvider>,
-) -> Option<LogDbLayer> {
+) -> LogDbLayer {
     let stderr_fmt = stderr_log::layer();
 
-    let log_db = state_db.cloned().map(log_db::start);
-    let log_db_layer = log_db
-        .clone()
-        .map(|layer| layer.with_filter(log_db::default_filter()));
+    let log_db = log_db::start(state_db.clone());
+    let log_db_layer = log_db.clone().with_filter(log_db::default_filter());
     let otel_logger_layer = otel.and_then(|o| o.logger_layer());
     let otel_tracing_layer = otel.and_then(|o| o.tracing_layer());
     if let Err(error) = tracing_subscriber::registry()

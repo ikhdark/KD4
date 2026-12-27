@@ -87,7 +87,7 @@ impl<T: HttpTransport> ImagesClient<T> {
                 Method::POST,
                 path,
                 extra_headers,
-                Some(body),
+                body,
                 max_response_bytes,
             )
             .await?;

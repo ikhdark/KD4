@@ -18,7 +18,6 @@ use crate::request_processors::path_utils;
 use crate::request_processors::strip_user_message_prefix;
 use crate::request_processors::warn;
 use crate::request_processors::with_thread_spawn_agent_metadata;
-use crate::request_processors::Turn;
 use crate::request_processors::build_legacy_api_turns_from_rollout_items;
 use crate::request_processors::resolve_thread_status;
 use crate::request_processors::token_usage_replay::TokenUsageReplaySnapshot;
@@ -203,14 +202,9 @@ pub(super) fn build_thread_from_loaded_snapshot(
 pub(crate) fn populate_thread_turns_from_history(
     thread: &mut Thread,
     items: &[RolloutItem],
-    active_turn: Option<&Turn>,
 ) -> std::result::Result<(), String> {
     codex_rollout::ensure_rollout_source_integrity(items).map_err(|error| error.to_string())?;
-    let mut turns = build_legacy_api_turns_from_rollout_items(items);
-    if let Some(active_turn) = active_turn {
-        merge_turn_history_with_active_turn(&mut turns, active_turn.clone());
-    }
-    thread.turns = turns;
+    thread.turns = build_legacy_api_turns_from_rollout_items(items);
     Ok(())
 }
 
@@ -223,11 +217,6 @@ pub(in crate::request_processors) fn populate_thread_turns_from_history_with_tok
     let token_usage_snapshot = token_usage_replay.into_snapshot(&turns);
     thread.turns = turns;
     token_usage_snapshot
-}
-
-pub(in crate::request_processors) fn merge_turn_history_with_active_turn(turns: &mut Vec<Turn>, active_turn: Turn) {
-    turns.retain(|turn| turn.id != active_turn.id);
-    turns.push(active_turn);
 }
 
 pub(in crate::request_processors) fn set_thread_status_and_interrupt_stale_turns(

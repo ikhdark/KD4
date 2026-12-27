@@ -15,8 +15,6 @@ use super::is_windows_separator_byte;
 use super::is_windows_separator_char;
 use super::windows_drive_uri_letter;
 
-const CONVENTION_CHECKED: &str = "host convention was checked";
-
 impl PathUri {
     /// Converts an absolute path on the current host to a `file:` URI.
     ///
@@ -146,30 +144,19 @@ impl PathUri {
                 },
             )
         };
-        let opaque = self.decode_opaque_path();
-        let convention = match &opaque {
-            Some(path) => path.convention(),
-            None => Some(self.ordinary_path_convention()),
-        };
-        if convention != Some(PathConvention::native()) {
-            return Err(invalid_path());
-        }
-        if let Some(opaque) = opaque {
-            #[cfg(unix)]
+        if let Some(opaque) = self.decode_opaque_path() {
             let decoded_path = match opaque {
+                #[cfg(unix)]
                 OpaquePath::Posix(bytes) => {
                     use std::os::unix::ffi::OsStringExt;
                     PathBuf::from(std::ffi::OsString::from_vec(bytes))
                 }
-                _ => unreachable!("{CONVENTION_CHECKED}"),
-            };
-            #[cfg(windows)]
-            let decoded_path = match opaque {
+                #[cfg(windows)]
                 OpaquePath::Windows(wide) => {
                     use std::os::windows::ffi::OsStringExt;
                     PathBuf::from(std::ffi::OsString::from_wide(&wide))
                 }
-                _ => unreachable!("{CONVENTION_CHECKED}"),
+                _ => return Err(invalid_path()),
             };
             if let Ok(path) = AbsolutePathBuf::from_absolute_path_checked(&decoded_path)
                 && (Self::from_abs_path(&path).eq(self)
@@ -184,7 +171,9 @@ impl PathUri {
 
             return Err(invalid_path());
         }
-
+        if self.ordinary_path_convention() != PathConvention::native() {
+            return Err(invalid_path());
+        }
         // The URL adapter accepts only some escaped drive spellings. Normalize the drive in a
         // temporary URL, leaving this URI's serialized identity and all other escapes intact.
         let mut url = std::borrow::Cow::Borrowed(&self.0);

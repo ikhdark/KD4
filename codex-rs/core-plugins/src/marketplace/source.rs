@@ -5,7 +5,7 @@ use crate::marketplace_add::normalize_git_url;
 use crate::marketplace_add::normalize_github_shorthand_url;
 use codex_utils_absolute_path::AbsolutePathBuf;
 use serde::Deserialize;
-use serde_json::Value as JsonValue;
+use serde::de::IgnoredAny;
 use std::path::Component;
 use std::path::Path;
 use tracing::warn;
@@ -23,51 +23,50 @@ pub(super) fn resolve_supported_plugin_source(
     plugin_name: &str,
     source: RawMarketplaceManifestPluginSource,
 ) -> Option<MarketplacePluginSource> {
-    match source {
-        RawMarketplaceManifestPluginSource::Unsupported(_) => {
+    let source = match source {
+        RawMarketplaceManifestPluginSource::Path(path) => {
+            RawMarketplaceManifestPluginSourceObject::Local { path }
+        }
+        RawMarketplaceManifestPluginSource::Object(source) => source,
+        RawMarketplaceManifestPluginSource::Unsupported(IgnoredAny) => {
             warn!(
                 target: "codex_core_plugins::marketplace",
                 path = %marketplace_path.display(),
                 plugin = plugin_name,
                 "skipping marketplace plugin with unsupported source"
             );
+            return None;
+        }
+    };
+    match resolve_plugin_source(marketplace_path, source) {
+        Ok(source) => Some(source),
+        Err(err) => {
+            warn!(
+                target: "codex_core_plugins::marketplace",
+                path = %marketplace_path.display(),
+                plugin = plugin_name,
+                error = %err,
+                "skipping marketplace plugin that failed to resolve"
+            );
             None
         }
-        source => match resolve_plugin_source(marketplace_path, source) {
-            Ok(source) => Some(source),
-            Err(err) => {
-                warn!(
-                    target: "codex_core_plugins::marketplace",
-                    path = %marketplace_path.display(),
-                    plugin = plugin_name,
-                    error = %err,
-                    "skipping marketplace plugin that failed to resolve"
-                );
-                None
-            }
-        },
     }
 }
 
 fn resolve_plugin_source(
     marketplace_path: &AbsolutePathBuf,
-    source: RawMarketplaceManifestPluginSource,
+    source: RawMarketplaceManifestPluginSourceObject,
 ) -> Result<MarketplacePluginSource, MarketplaceError> {
     match source {
-        RawMarketplaceManifestPluginSource::Path(path)
-        | RawMarketplaceManifestPluginSource::Object(
-            RawMarketplaceManifestPluginSourceObject::Local { path },
-        ) => Ok(MarketplacePluginSource::Local {
+        RawMarketplaceManifestPluginSourceObject::Local { path } => Ok(MarketplacePluginSource::Local {
             path: resolve_local_plugin_source_path(marketplace_path, &path)?,
         }),
-        RawMarketplaceManifestPluginSource::Object(
-            RawMarketplaceManifestPluginSourceObject::Url {
-                url,
-                path,
-                ref_name,
-                sha,
-            },
-        ) => Ok(MarketplacePluginSource::Git {
+        RawMarketplaceManifestPluginSourceObject::Url {
+            url,
+            path,
+            ref_name,
+            sha,
+        } => Ok(MarketplacePluginSource::Git {
             url: normalize_git_plugin_source_url(marketplace_path, &url)?,
             path: path
                 .as_deref()
@@ -76,33 +75,26 @@ fn resolve_plugin_source(
             ref_name: normalize_optional_git_selector(&ref_name),
             sha: normalize_optional_git_selector(&sha),
         }),
-        RawMarketplaceManifestPluginSource::Object(
-            RawMarketplaceManifestPluginSourceObject::GitSubdir {
-                url,
-                path,
-                ref_name,
-                sha,
-            },
-        ) => Ok(MarketplacePluginSource::Git {
+        RawMarketplaceManifestPluginSourceObject::GitSubdir {
+            url,
+            path,
+            ref_name,
+            sha,
+        } => Ok(MarketplacePluginSource::Git {
             url: normalize_git_plugin_source_url(marketplace_path, &url)?,
             path: Some(normalize_remote_plugin_subdir(marketplace_path, &path)?),
             ref_name: normalize_optional_git_selector(&ref_name),
             sha: normalize_optional_git_selector(&sha),
         }),
-        RawMarketplaceManifestPluginSource::Object(
-            RawMarketplaceManifestPluginSourceObject::Npm {
-                package,
-                version,
-                registry,
-            },
-        ) => Ok(MarketplacePluginSource::Npm {
+        RawMarketplaceManifestPluginSourceObject::Npm {
+            package,
+            version,
+            registry,
+        } => Ok(MarketplacePluginSource::Npm {
             package: normalize_npm_package(marketplace_path, &package)?,
             version: normalize_optional_npm_version(marketplace_path, version)?,
             registry: normalize_optional_npm_registry(marketplace_path, registry)?,
         }),
-        RawMarketplaceManifestPluginSource::Unsupported(_) => {
-            unreachable!("unsupported plugin sources should be filtered before resolution")
-        }
     }
 }
 
@@ -364,8 +356,7 @@ fn normalize_optional_npm_source_field(
 pub(super) enum RawMarketplaceManifestPluginSource {
     Path(String),
     Object(RawMarketplaceManifestPluginSourceObject),
-    #[allow(dead_code)]
-    Unsupported(JsonValue),
+    Unsupported(IgnoredAny),
 }
 
 #[derive(Debug, Clone, Deserialize)]

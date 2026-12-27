@@ -52,7 +52,7 @@ fn thread_rollback_response_from_stored_thread(
             "thread {thread_id} did not include persisted history after rollback"
         ));
     };
-    populate_thread_turns_from_history(&mut thread, &history.items, /*active_turn*/ None)
+    populate_thread_turns_from_history(&mut thread, &history.items)
         .map_err(|error| format!("rollback completed, but its history view is unavailable; do not repeat the rollback: {error}"))?;
     normalize_thread_turns_status(&mut thread.turns, live_turn_id);
     thread.status = loaded_status;

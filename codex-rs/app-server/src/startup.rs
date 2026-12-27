@@ -81,7 +81,7 @@ struct RecoveredSqliteDatabase {
 }
 
 pub(super) struct StateDbInitResult {
-    pub(super) state_db: Option<rollout_state_integration::StateDbHandle>,
+    pub(super) state_db: rollout_state_integration::StateDbHandle,
     pub(super) recovery_notice: Option<SqliteRecoveryNotice>,
 }
 
@@ -108,7 +108,7 @@ pub(super) async fn init_sqlite_state_db_with_fresh_start_on_corruption(
                     }
                 }
                 return Ok(StateDbInitResult {
-                    state_db: Some(state_db),
+                    state_db,
                     recovery_notice,
                 });
             }

@@ -397,7 +397,8 @@ impl McpConnectionManager {
     #[instrument(level = "trace", skip_all, fields(mcp_server_count = self.clients.len()))]
     pub async fn tool_catalog_snapshot(&self) -> Arc<McpToolCatalogSnapshot> {
         // Retry one raced build, but never wait indefinitely for a quiet interval.
-        for retry in [true, false] {
+        let mut retry = true;
+        loop {
             let revision = self.tool_catalog_revision().await;
             if let Some(snapshot) = self.cached_tool_catalog(revision) {
                 return snapshot;
@@ -406,6 +407,7 @@ impl McpConnectionManager {
             let (mut snapshot, task_failed) = self.build_tool_catalog().await;
             if revision != self.tool_catalog_revision().await {
                 if retry {
+                    retry = false;
                     tokio::task::yield_now().await;
                     continue;
                 }
@@ -425,7 +427,6 @@ impl McpConnectionManager {
             }
             return snapshot;
         }
-        unreachable!("the final aggregate attempt always returns")
     }
 
     pub async fn list_all_tools_snapshot(&self) -> Arc<Vec<ToolInfo>> {

@@ -377,18 +377,11 @@ fn configured_marketplace_source(
         MarketplaceSourceType::Local => Ok(MarketplaceSource::Local {
             path: PathBuf::from(source),
         }),
-        MarketplaceSourceType::Git => {
-            let parsed = crate::marketplace_add::canonicalize_configured_git_source(&source, ref_name).map_err(|err| {
-                format!("invalid source for marketplace `{marketplace_name}`: {err}")
-            })?;
-            if matches!(parsed, MarketplaceSource::Git { .. }) {
-                Ok(parsed)
-            } else {
-                Err(format!(
-                    "configured marketplace `{marketplace_name}` source does not match source_type `git`"
-                ))
-            }
-        }
+        MarketplaceSourceType::Git => crate::marketplace_add::canonicalize_configured_git_source(
+            &source, ref_name,
+        )
+        .map(|(url, ref_name)| MarketplaceSource::Git { url, ref_name })
+        .map_err(|err| format!("invalid source for marketplace `{marketplace_name}`: {err}")),
     }
 }
 

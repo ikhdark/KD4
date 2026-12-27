@@ -71,7 +71,7 @@ impl<T: HttpTransport> SearchClient<T> {
                 Method::POST,
                 Self::path(),
                 extra_headers,
-                Some(body),
+                body,
                 32 * 1024 * 1024,
                 Some(deadline),
             )

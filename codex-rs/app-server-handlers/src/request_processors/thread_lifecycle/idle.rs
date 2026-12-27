@@ -342,10 +342,7 @@ impl UnloadingState {
             .thread_state_manager
             .subscribe_to_has_connections(thread_id)
             .await?;
-        let thread_status_rx = listener_task_context
-            .thread_watch_manager
-            .subscribe(thread_id)
-            .await?;
+        let thread_status_rx = listener_task_context.thread_watch_manager.subscribe(thread_id);
         let has_subscribers = (*has_subscribers_rx.borrow(), Instant::now());
         let is_active = (
             matches!(*thread_status_rx.borrow(), ThreadStatus::Active { .. }),

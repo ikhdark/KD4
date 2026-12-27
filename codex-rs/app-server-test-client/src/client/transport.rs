@@ -19,6 +19,7 @@ use super::CodexClient;
 use super::RPC_TIMEOUT;
 use crate::Endpoint;
 use crate::FiniteCommand;
+use crate::endpoint::Target;
 use crate::native_io::CommandOutput;
 use crate::native_io::StdioLineReader;
 use crate::native_io::WriteWorker;
@@ -44,23 +45,18 @@ pub(super) enum ClientTransport {
 
 impl CodexClient {
     pub(crate) fn connect(endpoint: &Endpoint, config_overrides: &[String]) -> Result<Self> {
-        let (endpoint, budget) = match endpoint {
-            Endpoint::Budgeted(endpoint, budget) => (endpoint.as_ref(), Some(budget)),
-            endpoint => (endpoint, None),
-        };
-        let deadline = budget.map(|budget| budget.deadline);
+        let deadline = endpoint.deadline();
         if let Some(deadline) = deadline {
             anyhow::ensure!(Instant::now() < deadline, "finite command deadline expired before connection");
         }
-        let mut client = match endpoint {
-            Endpoint::SpawnCodex(codex_bin) => {
+        let mut client = match &endpoint.target {
+            Target::SpawnCodex(codex_bin) => {
                 Self::spawn_stdio(codex_bin, config_overrides, deadline)
             }
-            Endpoint::ConnectWs(url) => Self::connect_websocket(url, deadline),
-            Endpoint::Budgeted(..) => unreachable!("budget is attached at endpoint resolution"),
+            Target::ConnectWs(url) => Self::connect_websocket(url, deadline),
         }?;
         client.noninteractive = deadline.is_some();
-        client.shutdown_deadline = budget.map(FiniteCommand::cleanup_limit);
+        client.shutdown_deadline = endpoint.budget.as_ref().map(FiniteCommand::cleanup_limit);
         if let Some(deadline) = deadline
             && Instant::now() >= deadline
         {

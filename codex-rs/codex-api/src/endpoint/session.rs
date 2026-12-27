@@ -15,7 +15,6 @@ use codex_http_client::TransportError;
 use http::HeaderMap;
 use http::Method;
 use http::StatusCode;
-use serde_json::Value;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
@@ -98,13 +97,9 @@ impl<T: HttpTransport> EndpointSession<T> {
         method: &Method,
         path: &str,
         extra_headers: &HeaderMap,
-        body: Option<RequestBody>,
     ) -> Request {
         let mut req = self.provider.build_request(method.clone(), path);
         req.headers.extend(extra_headers.clone());
-        if let Some(body) = body {
-            req.body = Some(body);
-        }
         req
     }
 
@@ -113,7 +108,7 @@ impl<T: HttpTransport> EndpointSession<T> {
         method: Method,
         path: &str,
         extra_headers: HeaderMap,
-        body: Option<EncodedJsonBody>,
+        body: EncodedJsonBody,
         max_response_bytes: usize,
     ) -> Result<Response, ApiError> {
         self.execute_non_idempotent_with_deadline(
@@ -138,14 +133,14 @@ impl<T: HttpTransport> EndpointSession<T> {
         method: Method,
         path: &str,
         extra_headers: HeaderMap,
-        body: Option<EncodedJsonBody>,
+        body: EncodedJsonBody,
         max_response_bytes: usize,
         deadline: Option<Instant>,
     ) -> Result<Response, ApiError> {
         let may_have_dispatched = Arc::new(AtomicBool::new(false));
         let execute = async {
-            let body = body.map(RequestBody::EncodedJson);
-            let mut request = self.make_request(&method, path, &extra_headers, body);
+            let mut request = self.make_request(&method, path, &extra_headers);
+            request.body = Some(RequestBody::EncodedJson(body));
             request.max_response_bytes = Some(max_response_bytes);
             let request = prepare_request(request).await?;
             let make_request = || request.clone();
@@ -227,15 +222,13 @@ impl<T: HttpTransport> EndpointSession<T> {
         method: Method,
         path: &str,
         extra_headers: HeaderMap,
-        body: Option<Value>,
-        deadline: Option<Instant>,
+        deadline: Instant,
         configure: C,
     ) -> Result<Response, ApiError>
     where
         C: FnOnce(&mut Request),
     {
-        let mut request =
-            self.make_request(&method, path, &extra_headers, body.map(RequestBody::Json));
+        let mut request = self.make_request(&method, path, &extra_headers);
         configure(&mut request);
         let request = prepare_request(request).await?;
         let make_request = || request.clone();
@@ -250,11 +243,10 @@ impl<T: HttpTransport> EndpointSession<T> {
                 async move {
                     let req = auth.apply_auth(req).await.map_err(TransportError::from)?;
                     codex_http_client::with_dispatch_guard(auth.dispatch_guard(), async {
-                        match deadline {
-                            Some(end) if Instant::now() >= end => Err(TransportError::Timeout),
-                            Some(end) => transport.execute_with_deadline(req, end, None).await,
-                            None => transport.execute(req).await,
+                        if Instant::now() >= deadline {
+                            return Err(TransportError::Timeout);
                         }
+                        transport.execute_with_deadline(req, deadline, None).await
                     })
                     .await
                 }

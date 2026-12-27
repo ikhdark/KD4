@@ -15,14 +15,6 @@ use codex_http_client::run_with_retry_observed_until;
 use http::StatusCode;
 use tokio::time::Instant;
 
-pub(crate) trait WithStatus {
-    fn status(&self) -> StatusCode;
-
-    fn headers(&self) -> Option<&http::HeaderMap> {
-        None
-    }
-}
-
 fn http_status(err: &TransportError) -> Option<StatusCode> {
     match err {
         TransportError::Http { status, .. } => Some(*status),
@@ -30,27 +22,16 @@ fn http_status(err: &TransportError) -> Option<StatusCode> {
     }
 }
 
-impl WithStatus for Response {
-    fn status(&self) -> StatusCode {
-        self.status
-    }
-
-    fn headers(&self) -> Option<&http::HeaderMap> {
-        Some(&self.headers)
-    }
-}
-
-pub(crate) async fn run_with_request_telemetry<T, F, Fut>(
+pub(crate) async fn run_with_request_telemetry<F, Fut>(
     policy: RetryPolicy,
     telemetry: Option<Arc<dyn RequestTelemetry>>,
     make_request: impl FnMut() -> Request,
     send: F,
-    deadline: Option<Instant>,
-) -> Result<T, TransportError>
+    deadline: Instant,
+) -> Result<Response, TransportError>
 where
-    T: WithStatus,
     F: Clone + Fn(Request) -> Fut,
-    Fut: Future<Output = Result<T, TransportError>>,
+    Fut: Future<Output = Result<Response, TransportError>>,
 {
     let retry_telemetry = telemetry.clone();
     run_with_retry_observed_until(
@@ -58,21 +39,20 @@ where
         make_request,
         move |req, attempt| observe_request_attempt(telemetry.clone(), send.clone(), req, attempt),
         retry_telemetry.as_deref(),
-        deadline,
+        Some(deadline),
     )
     .await
 }
 
-pub(crate) async fn run_with_request_telemetry_non_idempotent<T, F, Fut>(
+pub(crate) async fn run_with_request_telemetry_non_idempotent<F, Fut>(
     policy: RetryPolicy,
     telemetry: Option<Arc<dyn RequestTelemetry>>,
     make_request: impl FnMut() -> Request,
     send: F,
-) -> Result<T, TransportError>
+) -> Result<Response, TransportError>
 where
-    T: WithStatus,
     F: Clone + Fn(Request, u64) -> Fut,
-    Fut: Future<Output = Result<T, TransportError>>,
+    Fut: Future<Output = Result<Response, TransportError>>,
 {
     let retry_telemetry = telemetry.clone();
     run_with_retry_non_idempotent_observed(policy, make_request, move |req, attempt| {
@@ -87,16 +67,15 @@ where
     .await
 }
 
-async fn observe_request_attempt<T, F, Fut>(
+async fn observe_request_attempt<F, Fut>(
     telemetry: Option<Arc<dyn RequestTelemetry>>,
     send: F,
     req: Request,
     attempt: u64,
-) -> Result<T, TransportError>
+) -> Result<Response, TransportError>
 where
-    T: WithStatus,
     F: Fn(Request) -> Fut,
-    Fut: Future<Output = Result<T, TransportError>>,
+    Fut: Future<Output = Result<Response, TransportError>>,
 {
     let prepared_body_len = req.prepared_body_len();
     let start = Instant::now();
@@ -137,7 +116,7 @@ where
     observation.telemetry = None;
     if let Some(t) = telemetry.as_ref() {
         let headers = match &result {
-            Ok(response) => response.headers(),
+            Ok(response) => Some(&response.headers),
             Err(TransportError::Http { headers, .. }) => headers.as_ref(),
             Err(_) => None,
         };
@@ -171,7 +150,7 @@ where
             headers,
         );
         let (status, err) = match &result {
-            Ok(resp) => (Some(resp.status()), None),
+            Ok(resp) => (Some(resp.status), None),
             Err(err) => (http_status(err), Some(err)),
         };
         t.on_request(attempt, status, err, duration);

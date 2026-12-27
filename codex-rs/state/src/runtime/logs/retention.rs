@@ -265,10 +265,10 @@ impl StateRuntime {
                     RetentionBatchResult::SizeApplied { usage, count } => {
                         plan.next += count;
                         if plan.next == plan.candidates.len() {
-                            let Some(plan) = scope.size_plan.take() else {
-                                unreachable!("active size retention plan");
-                            };
-                            scope.complete_size_batch(plan.partition, plan.keys);
+                            let partition = plan.partition;
+                            let keys = std::mem::take(&mut plan.keys);
+                            scope.size_plan = None;
+                            scope.complete_size_batch(partition, keys);
                         } else {
                             plan.usage = usage;
                         }

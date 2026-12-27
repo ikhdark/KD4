@@ -12,8 +12,6 @@ use std::sync::Mutex;
 use tokio::sync::mpsc;
 use tokio::sync::watch;
 
-const RECEIVER_REMOVED_ONLY_ON_DROP: &str =
-    "thread status subscription receiver is only removed on drop";
 const WATCH_STATE_POISONED: &str = "thread watch state poisoned";
 
 #[derive(Clone)]
@@ -32,46 +30,33 @@ pub(crate) struct ThreadWatchActiveGuard {
 }
 
 pub(crate) struct ThreadStatusSubscription {
-    receiver: Option<watch::Receiver<ThreadStatus>>,
+    // Fields drop in declaration order: release the receiver before checking
+    // whether the canonical watcher still has subscribers.
+    receiver: watch::Receiver<ThreadStatus>,
+    _registration: ThreadStatusRegistration,
+}
+
+struct ThreadStatusRegistration {
     state: Arc<Mutex<ThreadWatchState>>,
     thread_id: String,
 }
 
 impl ThreadStatusSubscription {
-    fn new(
-        receiver: watch::Receiver<ThreadStatus>,
-        state: Arc<Mutex<ThreadWatchState>>,
-        thread_id: String,
-    ) -> Self {
-        Self {
-            receiver: Some(receiver),
-            state,
-            thread_id,
-        }
-    }
-
     pub(crate) fn borrow(&self) -> watch::Ref<'_, ThreadStatus> {
-        match self.receiver.as_ref() {
-            Some(receiver) => receiver.borrow(),
-            None => unreachable!("{RECEIVER_REMOVED_ONLY_ON_DROP}"),
-        }
+        self.receiver.borrow()
     }
 
     pub(crate) async fn changed(&mut self) -> Result<(), watch::error::RecvError> {
-        match self.receiver.as_mut() {
-            Some(receiver) => receiver.changed().await,
-            None => unreachable!("{RECEIVER_REMOVED_ONLY_ON_DROP}"),
-        }
+        self.receiver.changed().await
     }
 }
 
-impl Drop for ThreadStatusSubscription {
+impl Drop for ThreadStatusRegistration {
     #[expect(
         clippy::expect_used,
         reason = "A poisoned canonical status lock cannot safely update watcher ownership"
     )]
     fn drop(&mut self) {
-        drop(self.receiver.take());
         self.state
             .lock()
             .expect(WATCH_STATE_POISONED)
@@ -339,18 +324,20 @@ impl ThreadWatchManager {
         clippy::expect_used,
         reason = "A poisoned canonical status lock may contain a partial mutation and must not publish it"
     )]
-    pub(crate) async fn subscribe(&self, thread_id: ThreadId) -> Option<ThreadStatusSubscription> {
+    pub(crate) fn subscribe(&self, thread_id: ThreadId) -> ThreadStatusSubscription {
         let thread_id = thread_id.to_string();
         let receiver = self
             .state
             .lock()
             .expect(WATCH_STATE_POISONED)
             .subscribe(thread_id.clone());
-        Some(ThreadStatusSubscription::new(
+        ThreadStatusSubscription {
             receiver,
-            Arc::clone(&self.state),
-            thread_id,
-        ))
+            _registration: ThreadStatusRegistration {
+                state: Arc::clone(&self.state),
+                thread_id,
+            },
+        }
     }
 
     fn note_active_guard_released(

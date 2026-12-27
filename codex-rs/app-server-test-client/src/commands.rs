@@ -51,10 +51,9 @@ pub(super) async fn run_command(cli: Cli, budget: Option<FiniteCommand>) -> Resu
     } = cli;
 
     let resolve_endpoint = |codex_bin, url| {
-        let endpoint = resolve_endpoint(codex_bin, url)?;
-        Ok::<_, anyhow::Error>(match &budget {
-            Some(budget) => Endpoint::Budgeted(Box::new(endpoint), budget.clone()),
-            None => endpoint,
+        Ok::<_, anyhow::Error>(Endpoint {
+            target: resolve_endpoint(codex_bin, url)?,
+            budget,
         })
     };
 

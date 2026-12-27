@@ -10,18 +10,23 @@ use super::cli::Cli;
 use super::cli::CliCommand;
 use super::finite_command::FiniteCommand;
 
-pub(super) enum Endpoint {
+pub(super) enum Target {
     SpawnCodex(PathBuf),
     ConnectWs(String),
-    Budgeted(Box<Endpoint>, FiniteCommand),
+}
+
+pub(super) struct Endpoint {
+    pub(super) target: Target,
+    pub(super) budget: Option<FiniteCommand>,
 }
 
 impl Endpoint {
+    pub(super) fn websocket(url: &str) -> Self {
+        Self { target: Target::ConnectWs(url.to_string()), budget: None }
+    }
+
     pub(super) fn deadline(&self) -> Option<Instant> {
-        match self {
-            Self::Budgeted(_, budget) => Some(budget.deadline),
-            _ => None,
-        }
+        self.budget.as_ref().map(|budget| budget.deadline)
     }
 }
 
@@ -65,7 +70,7 @@ pub(super) fn validate_endpoint_options(cli: &Cli) -> Result<()> {
         return Ok(());
     }
     let endpoint = resolve_endpoint(cli.codex_bin.clone(), cli.url.clone())?;
-    if matches!(endpoint, Endpoint::ConnectWs(_)) && !cli.config_overrides.is_empty() {
+    if matches!(endpoint, Target::ConnectWs(_)) && !cli.config_overrides.is_empty() {
         bail!(
             "--config only configures a spawned app-server; use --codex-bin or configure the existing websocket server instead"
         );
@@ -73,17 +78,17 @@ pub(super) fn validate_endpoint_options(cli: &Cli) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn resolve_endpoint(codex_bin: Option<PathBuf>, url: Option<String>) -> Result<Endpoint> {
+pub(super) fn resolve_endpoint(codex_bin: Option<PathBuf>, url: Option<String>) -> Result<Target> {
     if codex_bin.is_some() && url.is_some() {
         bail!("--codex-bin and --url are mutually exclusive");
     }
     if let Some(codex_bin) = codex_bin {
-        return Ok(Endpoint::SpawnCodex(codex_bin));
+        return Ok(Target::SpawnCodex(codex_bin));
     }
     if let Some(url) = url {
-        return Ok(Endpoint::ConnectWs(url));
+        return Ok(Target::ConnectWs(url));
     }
-    Ok(Endpoint::ConnectWs("ws://127.0.0.1:4222".to_string()))
+    Ok(Target::ConnectWs("ws://127.0.0.1:4222".to_string()))
 }
 
 pub(super) fn resolve_shared_websocket_url(

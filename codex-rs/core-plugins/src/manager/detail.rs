@@ -417,14 +417,16 @@ pub(crate) fn remote_plugin_install_required_description(
         }
     };
 
+    const NPM_PLUGIN: &str = "npm plugin";
+    const CROSS_REPO_PLUGIN: &str = "Cross-repo plugin";
+    const INSTALLATION_REQUIRED: &str = "Full details require installation.";
+    const SOURCE_LABEL: &str = "Source:";
     let source_kind = if matches!(source, MarketplacePluginSource::Npm { .. }) {
-        "an npm plugin"
+        NPM_PLUGIN
     } else {
-        "a cross-repo plugin"
+        CROSS_REPO_PLUGIN
     };
-    format!(
-        "This is {source_kind}. Install it to view more detailed information. The source of the plugin is {source_description}."
-    )
+    format!("{source_kind}. {INSTALLATION_REQUIRED} {SOURCE_LABEL} {source_description}.")
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -126,15 +126,30 @@ fn resolve_with_pac_url(
     is_cancelled: &dyn Fn() -> bool,
 ) -> SystemProxyDecision {
     let pac_url = wide_null(pac_url);
-    let options = WINHTTP_AUTOPROXY_OPTIONS {
+    let request_url = wide_null(request_url);
+    let mut options = WINHTTP_AUTOPROXY_OPTIONS {
         dwFlags: WINHTTP_AUTOPROXY_CONFIG_URL,
         dwAutoDetectFlags: 0,
         lpszAutoConfigUrl: pac_url.as_ptr(),
         lpvReserved: ptr::null_mut(),
         dwReserved: 0,
-        fAutoLogonIfChallenged: TRUE,
+        fAutoLogonIfChallenged: FALSE,
     };
-    resolve_with_winhttp_options(request_url, options, is_cancelled)
+    let result = with_shared_winhttp_session(|session| {
+        // Auto-logon disables WinHTTP's PAC cache. Retry with credentials
+        // only for an explicitly configured PAC URL that challenged us.
+        match winhttp_proxy_result(session, &request_url, &options, is_cancelled) {
+            Err(ERROR_WINHTTP_LOGIN_FAILURE) => {
+                options.fAutoLogonIfChallenged = TRUE;
+                winhttp_proxy_result(session, &request_url, &options, is_cancelled)
+            }
+            result => result,
+        }
+    });
+    match result {
+        Ok(result) => result.decision(),
+        Err(error) => SystemProxyDecision::Unavailable { failure: classify_winhttp_error(error) },
+    }
 }
 
 /// Returns `None` when WPAD discovers no PAC file on this network. A PAC file
@@ -152,31 +167,13 @@ fn resolve_with_auto_detect(
         fAutoLogonIfChallenged: FALSE,
     };
     let request_url = wide_null(request_url);
-    // WPAD stays anonymous, so this is the one lookup the auto-logon path makes.
+    // WPAD stays anonymous, even on a login challenge.
     match with_shared_winhttp_session(|session| {
         winhttp_proxy_result(session, &request_url, &options, is_cancelled)
     }) {
         Ok(result) => Some(result.decision()),
         Err(ERROR_WINHTTP_AUTODETECTION_FAILED) => None,
         Err(error) => Some(SystemProxyDecision::Unavailable { failure: classify_winhttp_error(error) }),
-    }
-}
-
-fn resolve_with_winhttp_options(
-    request_url: &str,
-    mut options: WINHTTP_AUTOPROXY_OPTIONS,
-    is_cancelled: &dyn Fn() -> bool,
-) -> SystemProxyDecision {
-    let request_url = wide_null(request_url);
-    let result = with_shared_winhttp_session(|session| {
-        resolve_with_auto_logon_fallback(options.fAutoLogonIfChallenged != FALSE, |auto_logon| {
-            options.fAutoLogonIfChallenged = if auto_logon { TRUE } else { FALSE };
-            winhttp_proxy_result(session, &request_url, &options, is_cancelled)
-        })
-    });
-    match result {
-        Ok(result) => result.decision(),
-        Err(error) => SystemProxyDecision::Unavailable { failure: classify_winhttp_error(error) },
     }
 }
 
@@ -277,19 +274,6 @@ unsafe extern "system" fn proxy_status_callback(
         // A callback may race cancellation. No borrowed memory or resolver handle
         // is used after the callback returns, and a full channel must never block.
         let _ = sender.try_send(result);
-    }
-}
-
-fn resolve_with_auto_logon_fallback<T>(
-    allow_auto_logon: bool,
-    mut resolve: impl FnMut(bool) -> Result<T, u32>,
-) -> Result<T, u32> {
-    // WinHTTP's out-of-process PAC cache is disabled when auto-logon is enabled.
-    // Try anonymously first, then preserve the caller's authentication policy
-    // only when the PAC server challenges. In particular, WPAD remains anonymous.
-    match resolve(false) {
-        Err(ERROR_WINHTTP_LOGIN_FAILURE) if allow_auto_logon => resolve(true),
-        result => result,
     }
 }
 

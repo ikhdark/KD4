@@ -403,11 +403,6 @@ impl PluginRequestProcessor {
         params: PluginUninstallParams,
     ) -> Result<PluginUninstallResponse, JSONRPCErrorError> {
         let PluginUninstallParams { plugin_id } = params;
-        if codex_plugin::PluginId::parse(&plugin_id).is_err()
-            && !is_valid_remote_plugin_id(&plugin_id)
-        {
-            return Err(invalid_request(INVALID_REMOTE_PLUGIN_ID));
-        }
         if is_valid_remote_plugin_id(&plugin_id) {
             return self.remote_plugin_uninstall_response(plugin_id).await;
         }
@@ -443,10 +438,6 @@ impl PluginRequestProcessor {
     }
 
     fn plugin_uninstall_error(err: CorePluginUninstallError) -> JSONRPCErrorError {
-        if err.is_invalid_request() {
-            return invalid_request(err.to_string());
-        }
-
         match err {
             CorePluginUninstallError::Config(err) => {
                 internal_error(format!("failed to clear plugin config: {err}"))
@@ -457,9 +448,7 @@ impl PluginRequestProcessor {
             CorePluginUninstallError::Store(err) => {
                 internal_error(plugin_uninstall_failed(&err))
             }
-            CorePluginUninstallError::InvalidPluginId(_) => {
-                unreachable!("invalid plugin ids are handled above");
-            }
+            CorePluginUninstallError::InvalidPluginId(_) => invalid_request(INVALID_REMOTE_PLUGIN_ID),
         }
     }
 
@@ -470,7 +459,6 @@ impl PluginRequestProcessor {
         let auth_epoch = self.auth_manager.with_policy_identity(|identity| identity.current_epoch)
             .map_err(|error| internal_error(error.to_string()))?;
         let config = load_latest_config(&self.config_manager, /*fallback_cwd*/ None).await?;
-        validate_remote_plugin_id(&plugin_id)?;
 
         let auth = self.remote_plugin_mutation_auth(auth_epoch).await?;
         let remote_plugin_service_config = plugin_service_config(&config);

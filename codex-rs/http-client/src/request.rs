@@ -149,10 +149,7 @@ impl Request {
                 EncodedJsonBody::encode(body).map_err(|err| err.to_string())?,
             ));
         }
-        let is_json = matches!(
-            self.body,
-            Some(RequestBody::Json(_) | RequestBody::EncodedJson(_))
-        );
+        let is_json = matches!(self.body, Some(RequestBody::EncodedJson(_)));
         let prepared = self.prepare_body_for_send()?;
         self.headers = prepared.headers;
         self.body = match (is_json, prepared.body) {
@@ -260,45 +257,40 @@ impl Request {
             });
         }
 
-        let bytes = if self.compression != RequestCompression::None {
-            if headers.contains_key(http::header::CONTENT_ENCODING) {
-                return Err(
-                    "request compression was requested but content-encoding is already set"
-                        .to_string(),
+        let bytes = match self.compression {
+            RequestCompression::None => body.bytes.clone(),
+            RequestCompression::Zstd => {
+                if headers.contains_key(http::header::CONTENT_ENCODING) {
+                    return Err(
+                        "request compression was requested but content-encoding is already set"
+                            .to_string(),
+                    );
+                }
+
+                let pre_compression_bytes = body.bytes.len();
+                let compression_start = std::time::Instant::now();
+                let compressed = zstd::stream::encode_slice(body.as_bytes(), 3)
+                    .map_err(|err| err.to_string())?;
+                let post_compression_bytes = compressed.len();
+                let compression_duration = compression_start.elapsed();
+
+                headers.insert(http::header::CONTENT_ENCODING, HeaderValue::from_static("zstd"));
+                if headers.contains_key(http::header::CONTENT_LENGTH) {
+                    headers.insert(
+                        http::header::CONTENT_LENGTH,
+                        HeaderValue::from(post_compression_bytes),
+                    );
+                }
+
+                tracing::debug!(
+                    pre_compression_bytes,
+                    post_compression_bytes,
+                    compression_duration_ms = compression_duration.as_millis(),
+                    "Compressed request body with zstd"
                 );
+
+                Bytes::from(compressed)
             }
-
-            let pre_compression_bytes = body.bytes.len();
-            let compression_start = std::time::Instant::now();
-            let (compressed, content_encoding) = match self.compression {
-                RequestCompression::None => unreachable!("guarded by compression != None"),
-                RequestCompression::Zstd => (
-                    zstd::stream::encode_slice(body.as_bytes(), 3)
-                        .map_err(|err| err.to_string())?,
-                    HeaderValue::from_static("zstd"),
-                ),
-            };
-            let post_compression_bytes = compressed.len();
-            let compression_duration = compression_start.elapsed();
-
-            headers.insert(http::header::CONTENT_ENCODING, content_encoding);
-            if headers.contains_key(http::header::CONTENT_LENGTH) {
-                headers.insert(
-                    http::header::CONTENT_LENGTH,
-                    HeaderValue::from(post_compression_bytes),
-                );
-            }
-
-            tracing::debug!(
-                pre_compression_bytes,
-                post_compression_bytes,
-                compression_duration_ms = compression_duration.as_millis(),
-                "Compressed request body with zstd"
-            );
-
-            Bytes::from(compressed)
-        } else {
-            body.bytes.clone()
         };
 
         if !headers.contains_key(http::header::CONTENT_TYPE) {

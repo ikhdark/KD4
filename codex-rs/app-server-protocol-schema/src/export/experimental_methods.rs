@@ -38,10 +38,7 @@ pub(super) fn experimental_method_types() -> HashSet<String> {
 fn collect_experimental_type_names(entries: &[&str], out: &mut HashSet<String>) {
     for entry in entries {
         let trimmed = entry.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let name = trimmed.rsplit("::").next().unwrap_or(trimmed);
+        let name = trimmed.rsplit_once("::").map_or(trimmed, |(_, name)| name);
         if !name.is_empty() {
             out.insert(name.to_string());
             // Option aliases have no declaration of their own in either export.

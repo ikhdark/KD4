@@ -69,7 +69,7 @@ pub(super) struct ProcessorTask<'a> {
     pub(super) transport_event_rx: mpsc::Receiver<TransportEvent>,
     pub(super) outbound_control_tx: mpsc::Sender<OutboundControlEvent>,
     pub(super) remote_control_handle: &'a RemoteControlHandle,
-    pub(super) backfill_state_db: Option<StateDbHandle>,
+    pub(super) backfill_state_db: StateDbHandle,
     pub(super) single_client_mode: bool,
     pub(super) shutdown_when_no_connections: bool,
     pub(super) graceful_signal_restart_enabled: bool,
@@ -267,7 +267,7 @@ impl ProcessorTask<'_> {
                 transport_event_rx: &mut transport_event_rx,
                 thread_attachments: &mut thread_attachments,
                 client_output_writer: &mut client_output_writer,
-                backfill_state_db: backfill_state_db.as_ref(),
+                backfill_state_db: &backfill_state_db,
                 single_client_mode,
                 receive_cleanup_replies,
             }

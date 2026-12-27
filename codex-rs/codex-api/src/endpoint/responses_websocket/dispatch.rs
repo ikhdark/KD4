@@ -161,24 +161,22 @@ impl ResponsesWebsocketConnection {
                             .await;
                         return;
                     }
-                    if guard.is_none() {
+                    let mut lease = ResponseConnectionLease {
+                        stream: guard,
+                        retired: &retired,
+                        armed: false,
+                    };
+                    let Some(ws_stream) = lease.stream.as_mut() else {
                         notify_send_complete();
                         let _ = tx_event
                             .send(Err(websocket_closed_before_dispatch()))
                             .await;
                         return;
-                    }
+                    };
 
-                    // This callback still cannot have dispatched a message.
+                    // A callback failure before send must not retire the socket.
                     dispatch_ready(encoded_request, digest);
-                    let mut lease = ResponseConnectionLease {
-                        stream: guard,
-                        retired: &retired,
-                        armed: true,
-                    };
-                    let Some(ws_stream) = lease.stream.as_mut() else {
-                        unreachable!("admitted websocket stream");
-                    };
+                    lease.armed = true;
                     let result = 'response: {
                         let send_result = tokio::select! {
                             biased;
@@ -243,7 +241,7 @@ impl ResponsesWebsocketConnection {
                         // the connection lock across the terminal event send.
                         drop(lease);
                         let _ = tx_event.send(Err(err)).await;
-                    } else if !lease.stream.as_ref().is_some_and(WsStream::is_closed) {
+                    } else if !ws_stream.is_closed() {
                         lease.armed = false;
                     }
                 };

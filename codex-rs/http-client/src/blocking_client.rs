@@ -262,7 +262,8 @@ impl BlockingRequestBuilder {
             request.set_deadline(tokio::time::Instant::from_std(deadline));
         }
 
-        for hop in 0..=MAX_REDIRECTS {
+        let mut redirects = 0;
+        loop {
             let current = request.url().clone();
             // Only the concrete proxy selected by the resolver provides proxy
             // authentication; never forward a proxy credential as an origin header.
@@ -285,7 +286,7 @@ impl BlockingRequestBuilder {
             ) else {
                 return Ok(BlockingHttpResponse { inner: response });
             };
-            if hop == MAX_REDIRECTS {
+            if redirects >= MAX_REDIRECTS {
                 return Err(RouteAwareRequestError::TooManyRedirects);
             }
             // Never interpret a redirect's userinfo as new credentials.
@@ -302,8 +303,8 @@ impl BlockingRequestBuilder {
             client = state.resolve_transport(&next, deadline)?;
             *next_request.url_mut() = next;
             request = next_request;
+            redirects += 1;
         }
-        unreachable!("redirect loop returns at its bound")
     }
 }
 

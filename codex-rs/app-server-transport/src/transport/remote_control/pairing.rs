@@ -322,7 +322,7 @@ impl RemoteControlHandle {
                     .as_deref()
                     .ok_or_else(pairing_unavailable_error)?;
                 if let Some(mut enrollment) = load_persisted_remote_control_enrollment(
-                    Some(state_db),
+                    state_db,
                     &remote_control_target,
                     &auth.account_id,
                     app_server_client_name,
@@ -566,7 +566,8 @@ async fn enroll_pairing_server(
         .await?;
     let mut auth_recovery = auth_manager.unauthorized_recovery();
     let mut auth_change_rx = auth_manager.auth_change_receiver();
-    for attempt in 0..auth::REMOTE_CONTROL_AUTH_ATTEMPTS {
+    let mut retries = 1..auth::REMOTE_CONTROL_AUTH_ATTEMPTS;
+    loop {
         match enroll_remote_control_server_with_client(
             &client,
             http_clients.request_state(),
@@ -579,7 +580,7 @@ async fn enroll_pairing_server(
         {
             Ok(enrollment) => return Ok(enrollment),
             Err(err) if needs_account_auth_recovery(&err) => {
-                if attempt + 1 == auth::REMOTE_CONTROL_AUTH_ATTEMPTS
+                if retries.next().is_none()
                     || !recover_remote_control_auth(&mut auth_recovery, &mut auth_change_rx, auth).await
                 {
                     return Err(err);
@@ -589,7 +590,6 @@ async fn enroll_pairing_server(
             Err(err) => return Err(err),
         }
     }
-    unreachable!("bounded auth attempts always return the last result")
 }
 
 fn remote_control_pairing_status_code(

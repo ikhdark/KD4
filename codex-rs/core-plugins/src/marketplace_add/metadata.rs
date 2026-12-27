@@ -231,7 +231,7 @@ impl MarketplaceInstallMetadata {
                 &sparse_paths == expected_paths
                     && matches!(
                         canonicalize_configured_git_source(source, ref_name.map(str::to_string)),
-                        Ok(MarketplaceSource::Git { url: configured_url, ref_name: configured_ref })
+                        Ok((configured_url, configured_ref))
                             if &configured_url == url && &configured_ref == expected_ref
                     )
             }

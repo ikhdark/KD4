@@ -28,7 +28,7 @@ pub(super) struct ProcessorDrain<'a> {
     pub(super) transport_event_rx: &'a mut mpsc::Receiver<TransportEvent>,
     pub(super) thread_attachments: &'a mut ThreadAttachments,
     pub(super) client_output_writer: &'a mut JoinHandle<()>,
-    pub(super) backfill_state_db: Option<&'a StateDbHandle>,
+    pub(super) backfill_state_db: &'a StateDbHandle,
     pub(super) single_client_mode: bool,
     pub(super) receive_cleanup_replies: bool,
 }
@@ -97,9 +97,7 @@ impl ProcessorDrain<'_> {
                             processor.drain_tasks_and_threads().await.is_ok() && single_client_mode;
                         // Hand back an active rollout-index claim so the next process resumes
                         // from its checkpoint instead of waiting out the lease, as exec does.
-                        if let Some(state_db) = backfill_state_db {
-                            state_db.stop_backfill_worker().await;
-                        }
+                        backfill_state_db.stop_backfill_worker().await;
                         threads_drained
                     };
                     tokio::pin!(cleanup);

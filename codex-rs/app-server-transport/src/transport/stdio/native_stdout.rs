@@ -73,9 +73,9 @@ impl NativeStdout {
     fn poll_pending(
         &mut self,
         cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<IoResult<(usize, bool)>> {
+    ) -> std::task::Poll<IoResult<Option<(usize, bool)>>> {
         let Some(pending) = self.pending.as_mut() else {
-            unreachable!("native operation is pending")
+            return std::task::Poll::Ready(Ok(None));
         };
         let result = match std::pin::Pin::new(&mut pending.completion).poll(cx) {
             std::task::Poll::Pending => return std::task::Poll::Pending,
@@ -92,7 +92,7 @@ impl NativeStdout {
                         "native stdout worker stopped",
                     ))
                 })
-                .map(|()| (length, flush)),
+                .map(|()| Some((length, flush))),
         )
     }
 }
@@ -104,17 +104,8 @@ impl AsyncWrite for NativeStdout {
         bytes: &[u8],
     ) -> std::task::Poll<IoResult<usize>> {
         loop {
-            if self.pending.is_some() {
-                match self.poll_pending(cx) {
-                    std::task::Poll::Pending => return std::task::Poll::Pending,
-                    std::task::Poll::Ready(Err(error)) => {
-                        return std::task::Poll::Ready(Err(error));
-                    }
-                    std::task::Poll::Ready(Ok((length, false))) => {
-                        return std::task::Poll::Ready(Ok(length));
-                    }
-                    std::task::Poll::Ready(Ok((_, true))) => {}
-                }
+            if let Some((length, false)) = std::task::ready!(self.poll_pending(cx))? {
+                return std::task::Poll::Ready(Ok(length));
             }
             if bytes.is_empty() {
                 return std::task::Poll::Ready(Ok(0));
@@ -134,15 +125,8 @@ impl AsyncWrite for NativeStdout {
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<IoResult<()>> {
         loop {
-            if self.pending.is_some() {
-                match self.poll_pending(cx) {
-                    std::task::Poll::Pending => return std::task::Poll::Pending,
-                    std::task::Poll::Ready(Err(error)) => {
-                        return std::task::Poll::Ready(Err(error));
-                    }
-                    std::task::Poll::Ready(Ok((_, true))) => return std::task::Poll::Ready(Ok(())),
-                    std::task::Poll::Ready(Ok((_, false))) => {}
-                }
+            if let Some((_, true)) = std::task::ready!(self.poll_pending(cx))? {
+                return std::task::Poll::Ready(Ok(()));
             }
             if let Err(error) = self.submit(NativeOutputOperation::Flush, 0, true) {
                 return std::task::Poll::Ready(Err(error));

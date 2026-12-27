@@ -1,3 +1,4 @@
+//! Capture and pin a Windows AF_UNIX socket generation for safe cleanup.
 use std::io;
 use std::io::Result as IoResult;
 use std::os::windows::fs::OpenOptionsExt;
@@ -37,28 +38,29 @@ impl BoundSocketFile {
         use windows_sys::Win32::Storage::FileSystem::{
             DELETE, FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE, ReOpenFile,
         };
-        if self.pin.is_none() {
-            // SAFETY: the original handle remains live. ReOpenFile opens
-            // that filesystem object, not whatever now occupies its name.
-            let handle = unsafe {
-                ReOpenFile(
-                    self.generation.as_raw_handle(),
-                    DELETE | FILE_READ_ATTRIBUTES,
-                    FILE_SHARE_READ | FILE_SHARE_WRITE,
-                    FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS,
-                )
-            };
-            if handle == INVALID_HANDLE_VALUE {
-                return Err(io::Error::last_os_error());
-            }
-            // SAFETY: ReOpenFile returned a fresh, owned file handle.
-            let file = unsafe { std::fs::File::from_raw_handle(handle) };
-            if reparse_tag_for_file(&file)? != Some(IO_REPARSE_TAG_AF_UNIX) {
-                return Err(io::Error::new(io::ErrorKind::InvalidData, "socket generation is no longer an AF_UNIX endpoint"));
-            }
-            self.pin = Some(super::SocketFile(file));
+        let slot = match &mut self.pin {
+            Some(pin) => return Ok(pin),
+            empty @ None => empty,
+        };
+        // SAFETY: the original handle remains live. ReOpenFile opens
+        // that filesystem object, not whatever now occupies its name.
+        let handle = unsafe {
+            ReOpenFile(
+                self.generation.as_raw_handle(),
+                DELETE | FILE_READ_ATTRIBUTES,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS,
+            )
+        };
+        if handle == INVALID_HANDLE_VALUE {
+            return Err(io::Error::last_os_error());
         }
-        self.pin.as_ref().ok_or_else(|| io::Error::other("socket generation was not pinned"))
+        // SAFETY: ReOpenFile returned a fresh, owned file handle.
+        let file = unsafe { std::fs::File::from_raw_handle(handle) };
+        if reparse_tag_for_file(&file)? != Some(IO_REPARSE_TAG_AF_UNIX) {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "socket generation is no longer an AF_UNIX endpoint"));
+        }
+        Ok(slot.insert(super::SocketFile(file)))
     }
 }
 

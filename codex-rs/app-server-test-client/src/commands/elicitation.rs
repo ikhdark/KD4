@@ -17,7 +17,7 @@ fn increment_response(response: &impl std::fmt::Debug) -> String {
 }
 
 pub(super) fn thread_increment_elicitation(url: &str, thread_id: String) -> Result<()> {
-    let endpoint = Endpoint::ConnectWs(url.to_string());
+    let endpoint = Endpoint::websocket(url);
     let mut client = CodexClient::connect(&endpoint, &[])?;
 
     let initialize = client.initialize()?;
@@ -37,7 +37,7 @@ fn decrement_response(response: &impl std::fmt::Debug) -> String {
 }
 
 pub(super) fn thread_decrement_elicitation(url: &str, thread_id: String, lease_id: String) -> Result<()> {
-    let endpoint = Endpoint::ConnectWs(url.to_string());
+    let endpoint = Endpoint::websocket(url);
     let mut client = CodexClient::connect(&endpoint, &[])?;
 
     let initialize = client.initialize()?;
@@ -53,7 +53,7 @@ pub(super) fn thread_decrement_elicitation(url: &str, thread_id: String, lease_i
 }
 
 pub(super) fn thread_hold_elicitation(url: &str, thread_id: String, hold_seconds: u64) -> Result<()> {
-    let endpoint = Endpoint::ConnectWs(url.to_string());
+    let endpoint = Endpoint::websocket(url);
     let mut client = CodexClient::connect(&endpoint, &[])?;
     client.observe_only = true;
 

@@ -132,7 +132,8 @@ pub(super) async fn drain_git_compatibility(
     live_path: Option<&Path>,
     through_sequence: Option<i64>,
 ) -> Result<(), GitCompatibilityDrainFailure> {
-    for index in 0..=GIT_COMPATIBILITY_THREAD_BATCH {
+    let mut remaining = GIT_COMPATIBILITY_THREAD_BATCH;
+    loop {
         let intent = state_db
             .next_thread_git_compatibility_intent(thread_id)
             .await
@@ -155,7 +156,7 @@ pub(super) async fn drain_git_compatibility(
             };
         };
         let sequence = intent.sequence;
-        if index == GIT_COMPATIBILITY_THREAD_BATCH
+        if remaining == 0
             || through_sequence.is_some_and(|target| sequence > target)
         {
             return Err(GitCompatibilityDrainFailure {
@@ -165,6 +166,7 @@ pub(super) async fn drain_git_compatibility(
                 error: std::io::Error::other("Git compatibility drain did not reach the requested boundary"),
             });
         }
+        remaining -= 1;
         let checkpointed = intent.publication_checkpoint.is_some();
         let fail = |error, unknown, confirmed| GitCompatibilityDrainFailure {
             sequence: Some(sequence),
@@ -212,7 +214,6 @@ pub(super) async fn drain_git_compatibility(
             return Ok(());
         }
     }
-    unreachable!("bounded drain returns on its final iteration")
 }
 
 fn validate_git_compatibility_record(

@@ -33,7 +33,6 @@ pub(crate) use source::canonicalize_git_sparse_paths;
 pub(crate) use source::normalize_git_url;
 pub(crate) use source::normalize_github_shorthand_url;
 pub(crate) use source::parse_marketplace_source;
-use source::stage_marketplace_source;
 use source::validate_marketplace_source_root;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -149,42 +148,41 @@ fn add_marketplace_sync(
         return already_added_outcome(marketplace_name, &source, current.root);
     }
 
-    if let MarketplaceSource::Local { path } = &source {
-        let marketplace_name = validate_marketplace_source_root(path)?;
-        validate_marketplace_name_for_add(managed_marketplace_name, &marketplace_name)
-            .map_err(MarketplaceAddError::InvalidRequest)?;
-        let _operation = crate::installed_marketplaces::try_lock_marketplace_operation(codex_home, &marketplace_name)
-            .map_err(|err| MarketplaceAddError::Internal(marketplace_operation_unavailable(err)))?;
-        if validate_marketplace_source_root(path)? != marketplace_name {
-            return Err(MarketplaceAddError::changed_during_add());
+    let (url, ref_name) = match &source {
+        MarketplaceSource::Git { url, ref_name } => (url, ref_name.as_deref()),
+        MarketplaceSource::Local { path } => {
+            let marketplace_name = validate_marketplace_source_root(path)?;
+            validate_marketplace_name_for_add(managed_marketplace_name, &marketplace_name)
+                .map_err(MarketplaceAddError::InvalidRequest)?;
+            let _operation = crate::installed_marketplaces::try_lock_marketplace_operation(codex_home, &marketplace_name)
+                .map_err(|err| MarketplaceAddError::Internal(marketplace_operation_unavailable(err)))?;
+            if validate_marketplace_source_root(path)? != marketplace_name {
+                return Err(MarketplaceAddError::changed_during_add());
+            }
+            if let Some(winner) =
+                installed_marketplace_root_for_source(codex_home, &install_root, &install_metadata)?
+                    .filter(|winner| winner.name == marketplace_name)
+            {
+                return already_added_outcome(marketplace_name, &source, winner.root);
+            }
+            if find_marketplace_root_by_name(codex_home, &install_root, &marketplace_name)?.is_some() {
+                return Err(MarketplaceAddError::conflicting_source(&marketplace_name));
+            }
+            record_added_marketplace_entry(
+                codex_home,
+                &marketplace_name,
+                &install_metadata,
+                /*last_revision*/ None,
+            )?;
+            return Ok(MarketplaceAddOutcome {
+                marketplace_name,
+                source_display: source.display(),
+                installed_root: AbsolutePathBuf::try_from(path.clone()).map_err(installed_root_unresolved)?,
+                already_added: false,
+            });
         }
-        if let Some(winner) =
-            installed_marketplace_root_for_source(codex_home, &install_root, &install_metadata)?
-                .filter(|winner| winner.name == marketplace_name)
-        {
-            return already_added_outcome(marketplace_name, &source, winner.root);
-        }
-        if find_marketplace_root_by_name(codex_home, &install_root, &marketplace_name)?.is_some() {
-            return Err(MarketplaceAddError::conflicting_source(&marketplace_name));
-        }
-        record_added_marketplace_entry(
-            codex_home,
-            &marketplace_name,
-            &install_metadata,
-            /*last_revision*/ None,
-        )?;
-        return Ok(MarketplaceAddOutcome {
-            marketplace_name,
-            source_display: source.display(),
-            installed_root: AbsolutePathBuf::try_from(path.clone()).map_err(installed_root_unresolved)?,
-            already_added: false,
-        });
-    }
-
-    let MarketplaceSource::Git { url, ref_name } = &source else {
-        unreachable!("local marketplaces are handled without staging");
     };
-    check_git_marketplace_metadata_size(url, ref_name.as_deref(), &sparse_paths)
+    check_git_marketplace_metadata_size(url, ref_name, &sparse_paths)
         .map_err(MarketplaceAddError::InvalidRequest)?;
     let staging_root = marketplace_staging_root(&install_root);
     fs::create_dir_all(&staging_root).map_err(|err| {
@@ -204,7 +202,7 @@ fn add_marketplace_sync(
         })?;
     let staged_root = staged_dir.path().to_path_buf();
 
-    let revision = stage_marketplace_source(&source, &sparse_paths, &staged_root)?;
+    let revision = install::clone_git_source(url, ref_name, &sparse_paths, &staged_root)?;
 
     let marketplace_name = validate_marketplace_source_root(&staged_root)?;
     validate_marketplace_name_for_add(managed_marketplace_name, &marketplace_name)
@@ -212,7 +210,7 @@ fn add_marketplace_sync(
     write_installed_marketplace_metadata(
         &staged_root,
         url,
-        ref_name.as_deref(),
+        ref_name,
         &sparse_paths,
         &revision,
     )
@@ -232,7 +230,7 @@ fn add_marketplace_sync(
         && let Some(winner_identity) =
             installed_marketplace_source_identity(winner).map_err(MarketplaceAddError::Internal)?
         && winner_identity
-            == git_marketplace_source_identity(url, ref_name.as_deref(), &sparse_paths)
+            == git_marketplace_source_identity(url, ref_name, &sparse_paths)
                 .map_err(MarketplaceAddError::Internal)?
         && validate_marketplace_source_root(winner).is_ok_and(|name| name == marketplace_name)
     {

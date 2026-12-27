@@ -26,6 +26,7 @@ use crate::outgoing_message::DeliveryRoute;
 use crate::outgoing_message::OutgoingEnvelope;
 use crate::outgoing_message::OutgoingMessage;
 use crate::outgoing_message::OutgoingMessageSender;
+use crate::outgoing_message::OutgoingWriteReceipt;
 use crate::outgoing_message::PendingClientRequest;
 use crate::outgoing_message::RESOURCE_DELIVERY_TIMEOUT;
 use crate::outgoing_message::ThreadScopedOutgoingMessageSender;
@@ -333,11 +334,7 @@ impl OutgoingMessageSender {
                     }
                 }
             };
-            let mut envelope = OutgoingEnvelope::ToConnection {
-                connection_id,
-                message: OutgoingMessage::Request(request.as_ref().clone()),
-                write_complete_tx: None,
-            };
+            let message = OutgoingMessage::Request(request.as_ref().clone());
             // Cancellation and recipient disconnect can remove this authority
             // while capacity and payload preparation are pending. Publish only
             // while it remains live under the same callback fence as replay.
@@ -379,9 +376,9 @@ impl OutgoingMessageSender {
                 break;
             }
             if !entry.delivered_connection_ids.contains(&connection_id) {
-                self.track_request_resolution(entry, connection_id, &route, &mut envelope);
+                let write_complete_tx = self.track_request_resolution(entry, connection_id, &route);
                 entry.delivered_connection_ids.insert(connection_id);
-                permit.send(envelope);
+                permit.send(OutgoingEnvelope::ToConnection { connection_id, message, write_complete_tx });
                 analytics_connection_id.get_or_insert(connection_id);
             }
         }
@@ -428,25 +425,18 @@ impl OutgoingMessageSender {
         entry: &mut PendingCallbackEntry,
         connection_id: ConnectionId,
         route: &DeliveryRoute,
-        envelope: &mut OutgoingEnvelope,
-    ) {
+    ) -> Option<OutgoingWriteReceipt> {
         let RequestResolution::Direct(thread_id) = entry.resolution else {
-            return;
+            return None;
         };
-        let publication = if self.has_separate_notification_lane() {
-            let (receipt, fence) = self.publication_fence(false);
-            let OutgoingEnvelope::ToConnection { write_complete_tx, .. } = envelope else {
-                unreachable!("server requests are addressed to individual connections");
-            };
-            *write_complete_tx = receipt;
+        let (receipt, fence) = self.publication_fence(false);
+        let publication = receipt.as_ref().map(|_| {
             let latest = entry.publication_fences.entry(connection_id).or_default();
             *latest.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(fence);
-            Some(Arc::clone(latest))
-        } else {
-            None
-        };
+            Arc::clone(latest)
+        });
         if entry.delivered_connection_ids.contains(&connection_id) {
-            return;
+            return receipt;
         }
         let request_id = entry.request.id().clone();
         let settled = entry.settlement.clone();
@@ -495,6 +485,7 @@ impl OutgoingMessageSender {
                 route.fail();
             }
         });
+        receipt
     }
 
     /// True only when all replay-eligible requests from the snapshot were
@@ -578,11 +569,7 @@ impl OutgoingMessageSender {
                 };
                 // The replay inventory does not keep a settled request's payload alive.
                 let Some(request) = request.upgrade() else { continue };
-                let mut envelope = OutgoingEnvelope::ToConnection {
-                    connection_id,
-                    message: OutgoingMessage::Request(request.as_ref().clone()),
-                    write_complete_tx: None,
-                };
+                let message = OutgoingMessage::Request(request.as_ref().clone());
                 // Revalidate route and callback authority after expensive copying
                 // and keep both fenced through publication.
                 let _delivery = match resolution {
@@ -618,9 +605,9 @@ impl OutgoingMessageSender {
                 if tokio::time::Instant::now() >= delivery_deadline {
                     return Err(ReplayStop::Deadline);
                 }
-                self.track_request_resolution(entry, connection_id, &route, &mut envelope);
+                let write_complete_tx = self.track_request_resolution(entry, connection_id, &route);
                 callbacks.record_replay(&request_id, connection_id);
-                permit.send(envelope);
+                permit.send(OutgoingEnvelope::ToConnection { connection_id, message, write_complete_tx });
                 drop(callbacks);
                 drop(active);
                 if codex_protocol::timing::observations::enabled() {

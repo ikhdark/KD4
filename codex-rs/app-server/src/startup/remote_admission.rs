@@ -7,13 +7,11 @@ use crate::transport::AppServerTransport;
 use crate::transport::RemoteControlPolicy;
 use crate::transport::RemoteControlStartupMode;
 use codex_app_server_transport::REMOTE_CONTROL_DISABLED_BY_REQUIREMENTS;
-use codex_app_server_transport::REMOTE_CONTROL_WITHOUT_STATE_DB;
 use codex_app_server_transport::RemoteControlHandle;
 use codex_app_server_transport::startup_cancelled;
 use codex_core::config::Config;
 use std::io::ErrorKind;
 use std::io::Result as IoResult;
-use tracing::error;
 use tracing::warn;
 
 const NO_TRANSPORT_AND_DISABLED: &str =
@@ -69,17 +67,9 @@ impl RemoteControlAdmission {
     }
 
     /// Refuses to start when no client could ever connect.
-    pub(crate) fn require_some_transport(
-        &self,
-        no_local_transport: bool,
-        state_db_available: bool,
-    ) -> IoResult<()> {
+    pub(crate) fn require_some_transport(&self, no_local_transport: bool) -> IoResult<()> {
         let remote_control_enabled = self.policy == RemoteControlPolicy::Allowed
-            && self.explicitly_requested
-            && state_db_available;
-        if self.explicitly_requested && !state_db_available {
-            error!(target: APP_SERVER_LOG_TARGET, "{REMOTE_CONTROL_WITHOUT_STATE_DB}");
-        }
+            && self.explicitly_requested;
         if no_local_transport
             && self.startup_mode != RemoteControlStartupMode::ResolvePersisted
             && !remote_control_enabled
@@ -88,8 +78,6 @@ impl RemoteControlAdmission {
                 ErrorKind::InvalidInput,
                 if self.policy == RemoteControlPolicy::DisabledByRequirements {
                     NO_TRANSPORT_AND_DISABLED
-                } else if self.explicitly_requested && !state_db_available {
-                    "no transport configured; remote control disabled because sqlite state db is unavailable"
                 } else {
                     NO_TRANSPORT_CONFIGURED
                 },

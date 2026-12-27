@@ -70,9 +70,8 @@ struct ClientManagementResponse {
     retry_at: Option<OffsetDateTime>,
 }
 
-
-pub(super) async fn list_remote_control_clients_with_client(
-    client: &RouteAwareClientPool,
+pub(super) async fn list_remote_control_clients_with_pool(
+    http_clients: &RouteAwareClientPool,
     request_state: &super::RemoteControlEnrollmentState,
     remote_control_url: &str,
     auth_manager: &Arc<AuthManager>,
@@ -80,8 +79,12 @@ pub(super) async fn list_remote_control_clients_with_client(
 ) -> io::Result<RemoteControlClientsListResponse> {
     validate_client_list_params(&params)?;
     let url = environment_clients_url(remote_control_url, &params.environment_id)?;
+    let client = http_clients
+        .client_for_url(url.as_str())
+        .await
+        .map_err(|error| io::Error::other(error.without_url()))?;
     let response = send_client_management_request(
-        client,
+        &client,
         request_state,
         auth_manager,
         ClientManagementRequest::List {
@@ -131,25 +134,6 @@ pub(super) async fn list_remote_control_clients_with_client(
     })
 }
 
-pub(super) async fn list_remote_control_clients_with_pool(
-    http_clients: &RouteAwareClientPool,
-    request_state: &super::RemoteControlEnrollmentState,
-    remote_control_url: &str,
-    auth_manager: &Arc<AuthManager>,
-    params: RemoteControlClientsListParams,
-) -> io::Result<RemoteControlClientsListResponse> {
-    validate_client_list_params(&params)?;
-    let url = environment_clients_url(remote_control_url, &params.environment_id)?;
-    let client = http_clients
-        .client_for_url(url.as_str())
-        .await
-        .map_err(|error| io::Error::other(error.without_url()))?;
-    list_remote_control_clients_with_client(
-        &client, request_state, remote_control_url, auth_manager, params,
-    )
-    .await
-}
-
 fn validate_client_list_params(params: &RemoteControlClientsListParams) -> io::Result<()> {
     if params.environment_id.is_empty() {
         return Err(io::Error::new(
@@ -167,43 +151,6 @@ fn validate_client_list_params(params: &RemoteControlClientsListParams) -> io::R
         ));
     }
     Ok(())
-}
-
-
-pub(super) async fn revoke_remote_control_client_with_client(
-    client: &RouteAwareClientPool,
-    request_state: &super::RemoteControlEnrollmentState,
-    remote_control_url: &str,
-    auth_manager: &Arc<AuthManager>,
-    params: RemoteControlClientsRevokeParams,
-) -> io::Result<RemoteControlClientsRevokeResponse> {
-    validate_client_revoke_params(&params)?;
-    let mut url = environment_clients_url(remote_control_url, &params.environment_id)?;
-    url.path_segments_mut()
-        .map_err(|()| {
-            io::Error::new(
-                ErrorKind::InvalidInput,
-                URL_CANNOT_BE_BASE,
-            )
-        })?
-        .push(&params.client_id);
-    let response = send_client_management_request(
-        client,
-        request_state,
-        auth_manager,
-        ClientManagementRequest::Revoke { url: &url },
-        "revoke remote control client",
-    )
-    .await?;
-    let ClientManagementResponse {
-        status,
-        headers,
-        body,
-        retry_at,
-        ..
-    } = response;
-    ensure_success_response(status, &headers, &url, body.len(), retry_at, "client revoke")?;
-    Ok(RemoteControlClientsRevokeResponse {})
 }
 
 pub(super) async fn revoke_remote_control_client_with_pool(
@@ -227,10 +174,23 @@ pub(super) async fn revoke_remote_control_client_with_pool(
         .client_for_url(url.as_str())
         .await
         .map_err(|error| io::Error::other(error.without_url()))?;
-    revoke_remote_control_client_with_client(
-        &client, request_state, remote_control_url, auth_manager, params,
+    let response = send_client_management_request(
+        &client,
+        request_state,
+        auth_manager,
+        ClientManagementRequest::Revoke { url: &url },
+        "revoke remote control client",
     )
-    .await
+    .await?;
+    let ClientManagementResponse {
+        status,
+        headers,
+        body,
+        retry_at,
+        ..
+    } = response;
+    ensure_success_response(status, &headers, &url, body.len(), retry_at, "client revoke")?;
+    Ok(RemoteControlClientsRevokeResponse {})
 }
 
 fn validate_client_revoke_params(params: &RemoteControlClientsRevokeParams) -> io::Result<()> {
@@ -258,18 +218,18 @@ async fn send_client_management_request(
 ) -> io::Result<ClientManagementResponse> {
     let mut auth_recovery = auth_manager.unauthorized_recovery();
     let mut auth_change_rx = auth_manager.auth_change_receiver();
-    for attempt in 0..super::auth::REMOTE_CONTROL_AUTH_ATTEMPTS {
+    let mut retries = 1..super::auth::REMOTE_CONTROL_AUTH_ATTEMPTS;
+    loop {
         let auth = load_remote_control_auth(auth_manager).await?;
         let response =
             send_client_management_request_once(client, request_state, &auth, &request, action).await?;
         if response.status.as_u16() != 401
-            || attempt + 1 == super::auth::REMOTE_CONTROL_AUTH_ATTEMPTS
+            || retries.next().is_none()
             || !recover_remote_control_auth(&mut auth_recovery, &mut auth_change_rx, &auth).await
         {
             return Ok(response);
         }
     }
-    unreachable!("bounded auth attempts always return the last response")
 }
 
 async fn send_client_management_request_once(

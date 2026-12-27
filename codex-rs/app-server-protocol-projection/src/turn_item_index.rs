@@ -213,12 +213,10 @@ impl TurnItemIndex {
         // A rollback removes an ordered suffix. Retained turn and item
         // positions do not change, even if the suffix has itemless turns.
         let retained = self.order.len() - removed.len();
-        while let Some(key) = self.item_order.last()
-            && self.turn_positions[&key.turn_id] >= retained
+        while let Some(key) = self
+            .item_order
+            .pop_if(|key| self.turn_positions[&key.turn_id] >= retained)
         {
-            let Some(key) = self.item_order.pop() else {
-                unreachable!("last item was just checked");
-            };
             self.item_locations.remove(&key);
         }
         self.order.truncate(retained);

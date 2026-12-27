@@ -51,23 +51,20 @@ pub(crate) fn parse_configured_git_marketplace(
     let MarketplaceConfig {
         last_updated: _,
         last_revision,
-        source_type,
+        source_type: _,
         source,
         ref_name,
         sparse_paths,
     } = marketplace;
-    if source_type != Some(MarketplaceSourceType::Git) {
-        return Ok(None);
-    }
     let raw_source =
         source.ok_or_else(|| "configured Git marketplace is missing source".to_string())?;
-    let source = canonicalize_configured_git_source(&raw_source, ref_name)
+    let (url, ref_name) = canonicalize_configured_git_source(&raw_source, ref_name)
         .map_err(|err| format!("invalid configured Git marketplace source: {err}"))?;
     let mut sparse_paths = sparse_paths.unwrap_or_default();
     canonicalize_git_sparse_paths(&mut sparse_paths);
     Ok(Some(ConfiguredGitMarketplace {
         name: name.to_string(),
-        source,
+        source: MarketplaceSource::Git { url, ref_name },
         sparse_paths,
         last_revision,
     }))
@@ -129,12 +126,9 @@ pub(crate) fn read_installed_marketplace_metadata(
         .map_err(source_identity_invalid)?;
 
     if metadata.source_type == MarketplaceSourceType::Git {
-        let MarketplaceSource::Git { url, ref_name } =
+        let (url, ref_name) =
             canonicalize_configured_git_source(&metadata.source, metadata.ref_name.take())
-                .map_err(source_identity_invalid)?
-        else {
-            unreachable!("canonicalize_configured_git_source only returns Git sources");
-        };
+                .map_err(source_identity_invalid)?;
         metadata.source = url;
         metadata.ref_name = ref_name;
         canonicalize_git_sparse_paths(&mut metadata.sparse_paths);
@@ -161,9 +155,7 @@ pub(crate) fn recorded_git_marketplace_source_matches(recorded: &str, expected: 
     else {
         return false;
     };
-    let Ok(MarketplaceSource::Git { url, ref_name }) =
-        canonicalize_configured_git_source(&source, ref_name)
-    else {
+    let Ok((url, ref_name)) = canonicalize_configured_git_source(&source, ref_name) else {
         return false;
     };
     canonicalize_git_sparse_paths(&mut sparse_paths);

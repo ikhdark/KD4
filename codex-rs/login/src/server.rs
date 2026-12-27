@@ -443,6 +443,9 @@ fn bind_server(port: u16) -> io::Result<TcpListener> {
     const RETRY_DELAY: Duration = Duration::from_millis(200);
     let bind = |port| TcpListener::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port));
     for attempt in 1..=MAX_ATTEMPTS {
+        if attempt > 1 {
+            thread::sleep(RETRY_DELAY);
+        }
         let err = match bind(port) {
             Ok(listener) => {
                 listener.set_nonblocking(true)?;
@@ -465,20 +468,16 @@ fn bind_server(port: u16) -> io::Result<TcpListener> {
         if err.kind() != io::ErrorKind::AddrInUse {
             return Err(err);
         }
-        if attempt == MAX_ATTEMPTS {
-            let ports = if port == DEFAULT_PORT {
-                format!("{DEFAULT_PORT} and {FALLBACK_PORT}")
-            } else {
-                port.to_string()
-            };
-            return Err(io::Error::new(
-                io::ErrorKind::AddrInUse,
-                format!("Login callback port(s) {ports} already in use"),
-            ));
-        }
-        thread::sleep(RETRY_DELAY);
     }
-    unreachable!("bind loop returns on its final attempt")
+    let ports = if port == DEFAULT_PORT {
+        format!("{DEFAULT_PORT} and {FALLBACK_PORT}")
+    } else {
+        port.to_string()
+    };
+    Err(io::Error::new(
+        io::ErrorKind::AddrInUse,
+        format!("Login callback port(s) {ports} already in use"),
+    ))
 }
 
 fn server_thread_panicked(err: impl std::fmt::Debug) -> io::Error {

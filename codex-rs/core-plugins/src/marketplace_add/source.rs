@@ -72,7 +72,7 @@ pub(crate) fn parse_marketplace_source(
 pub(crate) fn canonicalize_configured_git_source(
     source: &str,
     explicit_ref: Option<String>,
-) -> Result<MarketplaceSource, MarketplaceAddError> {
+) -> Result<(String, Option<String>), MarketplaceAddError> {
     let source = source.trim();
     if source.is_empty() {
         return Err(MarketplaceAddError::InvalidRequest(
@@ -90,22 +90,7 @@ pub(crate) fn canonicalize_configured_git_source(
         normalize_git_url(&base_source)
     };
 
-    Ok(MarketplaceSource::Git { url, ref_name })
-}
-
-pub(super) fn stage_marketplace_source(
-    source: &MarketplaceSource,
-    sparse_paths: &[String],
-    staged_root: &Path,
-) -> Result<String, MarketplaceAddError> {
-    match source {
-        MarketplaceSource::Git { url, ref_name } => {
-            super::install::clone_git_source(url, ref_name.as_deref(), sparse_paths, staged_root)
-        }
-        MarketplaceSource::Local { .. } => unreachable!(
-            "local marketplace sources are added without staging a copied install root"
-        ),
-    }
+    Ok((url, ref_name))
 }
 
 pub(super) fn validate_marketplace_source_root(root: &Path) -> Result<String, MarketplaceAddError> {
@@ -223,23 +208,11 @@ fn is_git_url(source: &str) -> bool {
     source.starts_with("http://") || source.starts_with("https://")
 }
 
-fn looks_like_github_shorthand(source: &str) -> bool {
-    let mut segments = source.split('/');
-    let owner = segments.next();
-    let repo = segments.next();
-    let extra = segments.next();
-    owner.is_some_and(is_github_shorthand_segment)
-        && repo.is_some_and(is_github_shorthand_segment)
-        && extra.is_none()
-}
-
 pub(crate) fn normalize_github_shorthand_url(source: &str) -> Option<String> {
-    if !looks_like_github_shorthand(source) {
+    let (owner, repo) = source.split_once('/')?;
+    if !is_github_shorthand_segment(owner) || !is_github_shorthand_segment(repo) {
         return None;
     }
-    let mut segments = source.split('/');
-    let owner = segments.next()?;
-    let repo = segments.next()?;
     let repo = repo.strip_suffix(".git").unwrap_or(repo);
     if repo.is_empty() {
         return None;

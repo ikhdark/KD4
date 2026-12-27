@@ -115,7 +115,7 @@ pub(super) async fn prepare_remote_control_enrollment(
 
     if enrollment.is_none() {
         let loaded_enrollment = load_persisted_remote_control_enrollment(
-            Some(state_db),
+            state_db,
             remote_control_target,
             &auth.account_id,
             connect_options.app_server_client_name,
@@ -144,14 +144,8 @@ pub(super) async fn prepare_remote_control_enrollment(
     )
     .await?;
 
-    if enrollment
-        .as_ref()
-        .ok_or_else(|| io::Error::other(ENROLLMENT_MISSING))?
-        .should_refresh_server_token()
-    {
-        let enrollment_ref = enrollment.as_ref().ok_or_else(|| {
-            io::Error::other(ENROLLMENT_MISSING)
-        })?;
+    let enrollment_ref = enrollment.as_mut().ok_or_else(|| io::Error::other(ENROLLMENT_MISSING))?;
+    if enrollment_ref.should_refresh_server_token() {
         let server_id = enrollment_ref.server_id.clone();
         let environment_id = enrollment_ref.environment_id.clone();
 
@@ -163,9 +157,6 @@ pub(super) async fn prepare_remote_control_enrollment(
             server_id,
             environment_id
         );
-        let enrollment_ref = enrollment.as_mut().ok_or_else(|| {
-            io::Error::other("missing remote control enrollment before server refresh")
-        })?;
         let client = connect_options
             .http_clients
             .client_for_url(&remote_control_target.refresh_url)

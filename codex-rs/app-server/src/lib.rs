@@ -313,7 +313,7 @@ async fn run_main_owned(
 
     collect_config_warnings(&config, &mut startup, &mut config_warnings).await?;
 
-    let log_db = install_tracing(state_db.as_ref(), otel.as_ref());
+    let log_db = install_tracing(&state_db, otel.as_ref());
     for warning in &config_warnings {
         emit_startup_warning(warning);
     }
@@ -370,7 +370,7 @@ async fn run_main_owned(
     };
 
     let no_local_transport = transport_accept_handles.is_empty();
-    remote_control.require_some_transport(no_local_transport, state_db.is_some())?;
+    remote_control.require_some_transport(no_local_transport)?;
 
     codex_app_server_handlers::record_native_capture_admission(
         &config,
@@ -379,7 +379,7 @@ async fn run_main_owned(
             remote_control_mode: remote_control.startup_mode,
             remote_control_policy: remote_control.policy,
             config_resolved,
-            state_db_available: state_db.is_some(),
+            state_db_available: true,
             ignore_user_config,
             start_plugins: runtime_options.plugin_startup_tasks == PluginStartupTasks::Start,
             default_analytics_enabled,
@@ -395,7 +395,7 @@ async fn run_main_owned(
             policy: remote_control.policy,
             http_client_factory: config.http_client_factory(),
         },
-        state_db.clone(),
+        Some(state_db.clone()),
         auth_manager.clone(),
         transport_event_tx.clone(),
         transport_shutdown_token.clone(),
@@ -458,8 +458,8 @@ async fn run_main_owned(
             config: Arc::new(config),
             config_manager,
             environment_manager,
-            log_db,
-            state_db: state_db.clone(),
+            log_db: Some(log_db),
+            state_db: Some(state_db.clone()),
             config_warnings,
             session_source,
             auth_manager,

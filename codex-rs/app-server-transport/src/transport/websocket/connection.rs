@@ -132,8 +132,8 @@ pub(crate) async fn run_websocket_connection<M, SinkError, StreamError>(
         .await;
 }
 
-pub(crate) enum IncomingWebSocketMessage<'a> {
-    Text(&'a str),
+pub(crate) enum IncomingWebSocketMessage<T> {
+    Text(T),
     Binary,
     Ping,
     Pong,
@@ -144,18 +144,22 @@ pub(crate) enum IncomingWebSocketMessage<'a> {
 /// app-server transport needs, and constructs the only outbound frames it
 /// sends directly.
 pub(crate) trait AppServerWebSocketMessage: Sized {
+    type Payload: std::ops::Deref<Target = str> + Send + 'static;
+
     fn text(text: String) -> Self;
-    fn incoming(&self) -> Option<IncomingWebSocketMessage<'_>>;
+    fn incoming(self) -> Option<IncomingWebSocketMessage<Self::Payload>>;
 }
 
 impl AppServerWebSocketMessage for AxumWebSocketMessage {
+    type Payload = axum::extract::ws::Utf8Bytes;
+
     fn text(text: String) -> Self {
         Self::Text(text.into())
     }
 
-    fn incoming(&self) -> Option<IncomingWebSocketMessage<'_>> {
+    fn incoming(self) -> Option<IncomingWebSocketMessage<Self::Payload>> {
         Some(match self {
-            Self::Text(text) => IncomingWebSocketMessage::Text(text.as_str()),
+            Self::Text(text) => IncomingWebSocketMessage::Text(text),
             Self::Binary(_) => IncomingWebSocketMessage::Binary,
             Self::Ping(_) => IncomingWebSocketMessage::Ping,
             Self::Pong(_) => IncomingWebSocketMessage::Pong,
@@ -165,13 +169,15 @@ impl AppServerWebSocketMessage for AxumWebSocketMessage {
 }
 
 impl AppServerWebSocketMessage for TungsteniteWebSocketMessage {
+    type Payload = tokio_tungstenite::tungstenite::Utf8Bytes;
+
     fn text(text: String) -> Self {
         Self::Text(text.into())
     }
 
-    fn incoming(&self) -> Option<IncomingWebSocketMessage<'_>> {
+    fn incoming(self) -> Option<IncomingWebSocketMessage<Self::Payload>> {
         Some(match self {
-            Self::Text(text) => IncomingWebSocketMessage::Text(text.as_str()),
+            Self::Text(text) => IncomingWebSocketMessage::Text(text),
             Self::Binary(_) => IncomingWebSocketMessage::Binary,
             Self::Ping(_) => IncomingWebSocketMessage::Ping,
             Self::Pong(_) => IncomingWebSocketMessage::Pong,
@@ -313,18 +319,15 @@ static WEBSOCKET_JSON_JOBS: Semaphore = Semaphore::const_new(4);
 
 static WEBSOCKET_JSON_BYTES: Semaphore = Semaphore::const_new(super::super::INGRESS_BYTE_BUDGET);
 
-async fn forward_websocket_rpc<M: AppServerWebSocketMessage + Send + 'static>(
-    message: M,
+async fn forward_websocket_rpc(
+    text: impl std::ops::Deref<Target = str> + Send + 'static,
     transport_event_tx: &ControlReserveSender<TransportEvent>,
     writer: &mpsc::Sender<QueuedOutgoingMessage>,
     connection_id: ConnectionId,
     disconnect_token: &CancellationToken,
 ) -> bool {
-    let Some(IncomingWebSocketMessage::Text(text)) = message.incoming() else {
-        return false;
-    };
     if text.len() <= WEBSOCKET_INLINE_JSON_BYTES {
-        return forward_prepared_rpc(transport_event_tx, writer, connection_id, prepare_incoming_rpc(text));
+        return forward_prepared_rpc(transport_event_tx, writer, connection_id, prepare_incoming_rpc(&text));
     }
     let Ok(input_bytes) = u32::try_from(text.len()) else {
         return false;
@@ -345,10 +348,7 @@ async fn forward_websocket_rpc<M: AppServerWebSocketMessage + Send + 'static>(
     };
     let work = AbortOnDropHandle::new(tokio::task::spawn_blocking(move || {
         let _job_credit = job_credit;
-        let Some(IncomingWebSocketMessage::Text(text)) = message.incoming() else {
-            unreachable!("only text frames are admitted for JSON preparation");
-        };
-        (prepare_incoming_rpc(text), input_credit)
+        (prepare_incoming_rpc(&text), input_credit)
     }));
     let (prepared, _input_credit) = tokio::select! {
         biased;
@@ -383,9 +383,9 @@ where
             incoming_message = websocket_reader.next() => {
                 match incoming_message {
                     Some(Ok(message)) => match message.incoming() {
-                        Some(IncomingWebSocketMessage::Text(_)) => {
+                        Some(IncomingWebSocketMessage::Text(text)) => {
                             if !forward_websocket_rpc(
-                                message,
+                                text,
                                 &transport_event_tx,
                                 &writer_tx_for_reader,
                                 connection_id,

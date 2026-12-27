@@ -49,15 +49,15 @@ pub(super) async fn with_client<T>(
     // transport or telemetry teardown can consume time.
     let displayed = output.finish();
     let settled = result.is_ok() && displayed.is_ok();
-    let cleanup_deadline = match endpoint {
-        Endpoint::Budgeted(_, budget) => {
+    let cleanup_deadline = match &endpoint.budget {
+        Some(budget) => {
             if settled {
                 budget.confirm();
             }
             Some((Instant::now() + FINITE_CLEANUP_TIMEOUT).min(budget.cleanup_limit()))
         }
-        _ if !settled => Some(Instant::now() + FINITE_CLEANUP_TIMEOUT),
-        _ => None,
+        None if !settled => Some(Instant::now() + FINITE_CLEANUP_TIMEOUT),
+        None => None,
     };
     if let Some(client) = &mut client {
         client.shutdown_deadline = cleanup_deadline;

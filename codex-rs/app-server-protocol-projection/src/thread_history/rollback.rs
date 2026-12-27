@@ -219,12 +219,11 @@ impl ImplicitRollbackBoundaries {
         eligible: impl Fn(usize) -> bool,
     ) -> usize {
         while remaining > 0 {
-            if self.raw.last_key_value().is_some_and(|(_, raw)| raw.visible == visible) {
-                if let Some((_, raw)) = self.raw.pop_last() {
-                    self.removed_owners.extend(raw.owner);
-                    if let Some(input) = raw.input_id {
-                        self.retire_input(input);
-                    }
+            if let Some(entry) = self.raw.last_entry().filter(|entry| entry.get().visible == visible) {
+                let raw = entry.remove();
+                self.removed_owners.extend(raw.owner);
+                if let Some(input) = raw.input_id {
+                    self.retire_input(input);
                 }
                 remaining -= 1;
             } else if visible > 0 {

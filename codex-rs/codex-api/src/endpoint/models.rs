@@ -95,8 +95,7 @@ impl<T: HttpTransport> ModelsClient<T> {
                 Method::GET,
                 Self::path(),
                 extra_headers,
-                /*body*/ None,
-                Some(deadline),
+                deadline,
                 |req| {
                     req.url = request_url;
                     req.max_response_bytes = Some(32 * 1024 * 1024);
